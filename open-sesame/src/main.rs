@@ -140,6 +140,7 @@ async fn run(layout: &Layout, cli: Cli) -> anyhow::Result<ExitCode> {
             project,
             include_forks,
             include_archived,
+            include_private,
         } => {
             // `sesame clone` is `sesame workspace clone` with its defaults.
             let clone = WorkspaceCmd::Clone {
@@ -154,6 +155,7 @@ async fn run(layout: &Layout, cli: Cli) -> anyhow::Result<ExitCode> {
                 project,
                 include_forks,
                 include_archived,
+                include_private,
             };
             workspace::cmd_workspace(layout, clone).await
         }

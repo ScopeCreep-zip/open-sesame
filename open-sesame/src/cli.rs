@@ -269,6 +269,10 @@ pub enum Command {
         /// Include archived repositories when using --project.
         #[arg(long, requires = "project")]
         include_archived: bool,
+
+        /// Include accessible private repositories with --project. Requires `GITHUB_TOKEN`.
+        #[arg(long, requires = "project")]
+        include_private: bool,
     },
 
     /// Unlock vaults with their enrolled factors.
@@ -479,6 +483,10 @@ pub enum WorkspaceCmd {
         /// Include archived repositories when using --project.
         #[arg(long, requires = "project")]
         include_archived: bool,
+
+        /// Include accessible private repositories with --project. Requires `GITHUB_TOKEN`.
+        #[arg(long, requires = "project")]
+        include_private: bool,
     },
 
     /// List all discovered workspaces.
@@ -955,6 +963,20 @@ pub enum SnippetCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_discovery_requires_project_for_both_clone_commands() {
+        for prefix in [
+            vec!["sesame", "clone"],
+            vec!["sesame", "workspace", "clone"],
+        ] {
+            let mut args = prefix;
+            args.extend(["https://github.com/example", "--include-private"]);
+            assert!(Cli::try_parse_from(&args).is_err());
+            args.push("--project");
+            assert!(Cli::try_parse_from(&args).is_ok());
+        }
+    }
 
     fn vault(name: &str) -> TrustProfileName {
         TrustProfileName::try_from(name).unwrap()
