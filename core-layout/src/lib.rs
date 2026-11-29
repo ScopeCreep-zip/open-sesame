@@ -105,6 +105,12 @@ pub struct Environment {
     pub session_type: Option<OsString>,
     /// The system data directories, colon-separated (`$XDG_DATA_DIRS`).
     pub data_dirs: Option<OsString>,
+    /// The system configuration directories, colon-separated
+    /// (`$XDG_CONFIG_DIRS`).
+    pub config_dirs: Option<OsString>,
+    /// The desktop environments of the session, colon-separated, most
+    /// specific first (`$XDG_CURRENT_DESKTOP`: `COSMIC`, `ubuntu:GNOME`).
+    pub current_desktop: Option<OsString>,
     /// Explicit extra configuration read roots (`$SESAME_CONFIG_READ_ROOTS`,
     /// platform path-list syntax). These grant entire directory trees.
     pub config_read_roots: Option<OsString>,
@@ -137,6 +143,8 @@ impl Environment {
             login_shell: var("SHELL").map(PathBuf::from),
             session_type: var("XDG_SESSION_TYPE"),
             data_dirs: var("XDG_DATA_DIRS"),
+            config_dirs: var("XDG_CONFIG_DIRS"),
+            current_desktop: var("XDG_CURRENT_DESKTOP"),
             config_read_roots: var("SESAME_CONFIG_READ_ROOTS"),
         }
     }
@@ -371,7 +379,8 @@ impl Layout {
     /// kernel configurations in `root/boot`, system D-Bus socket
     /// `root/run/dbus/system_bus_socket`, Wayland display
     /// `wayland-test`, SSH agent
-    /// `root/runtime/ssh-agent.sock`, no systemd notification socket, no
+    /// `root/runtime/ssh-agent.sock`, system data `root/share`, system
+    /// configuration `root/etc/xdg`, no systemd notification socket, no
     /// workspace root override (the configured root applies), and no
     /// session identity (login user, shell, session type, desktop).
     /// For tests and isolated runs: every location is beneath `root`.
@@ -393,6 +402,8 @@ impl Layout {
                 login_shell: None,
                 session_type: None,
                 data_dirs: Some(root.join("share").into_os_string()),
+                config_dirs: Some(root.join("etc").join("xdg").into_os_string()),
+                current_desktop: None,
                 config_read_roots: None,
             },
             system_policy: Some(root.join("etc").join(PDS).join("policy.toml")),
@@ -911,6 +922,79 @@ impl Layout {
             .collect()
     }
 
+    /// The system configuration directories in precedence order:
+    /// `$XDG_CONFIG_DIRS`, or `/etc/xdg` when unset (XDG Base Directory
+    /// Specification). Relative entries are ignored, as the specification
+    /// requires.
+    #[must_use]
+    pub fn system_config_dirs(&self) -> Vec<PathBuf> {
+        let list = self
+            .env
+            .config_dirs
+            .clone()
+            .unwrap_or_else(|| "/etc/xdg".into());
+        std::env::split_paths(&list)
+            .filter(|dir| dir.is_absolute())
+            .collect()
+    }
+
+    /// The session's desktop names, most specific first: `$XDG_CURRENT_DESKTOP`
+    /// split on `:` and lowercased, the form desktop-specific file names use
+    /// (`cosmic-mimeapps.list`). `unity` is named `gnome`, as
+    /// freedesktop-desktop-entry's `current_desktop` names it. Empty when
+    /// unset.
+    #[must_use]
+    pub fn current_desktops(&self) -> Vec<String> {
+        let Some(value) = self.env.current_desktop.as_ref().and_then(|v| v.to_str()) else {
+            return Vec::new();
+        };
+        value
+            .split(':')
+            .filter(|name| !name.is_empty())
+            .map(|name| match name.to_ascii_lowercase().as_str() {
+                "unity" => "gnome".to_owned(),
+                lower => lower.to_owned(),
+            })
+            .collect()
+    }
+
+    /// The `mimeapps.list` files of the XDG MIME Applications Associations
+    /// specification, highest precedence first: in the user configuration
+    /// base, each system configuration directory, the user data base's
+    /// `applications`, and each system data directory's `applications`, the
+    /// desktop-specific `<desktop>-mimeapps.list` of each current desktop
+    /// before the generic `mimeapps.list`. A base whose input is unset
+    /// contributes nothing; whether each file exists is the reader's
+    /// concern.
+    #[must_use]
+    pub fn mimeapps_lists(&self) -> Vec<PathBuf> {
+        let desktops = self.current_desktops();
+        let config = self
+            .env
+            .config_home
+            .iter()
+            .cloned()
+            .chain(self.system_config_dirs());
+        let data = self
+            .env
+            .data_home
+            .iter()
+            .cloned()
+            .chain(self.system_data_dirs())
+            .map(|dir| dir.join("applications"));
+        config
+            .chain(data)
+            .flat_map(|dir| {
+                desktops
+                    .iter()
+                    .map(|desktop| format!("{desktop}-mimeapps.list"))
+                    .chain(std::iter::once("mimeapps.list".to_owned()))
+                    .map(move |name| dir.join(name))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// The directories COSMIC's default shortcut configuration is read from
     /// (`<system data dir>/cosmic/com.system76.CosmicSettings.Shortcuts`),
     /// in precedence order.
@@ -1246,6 +1330,57 @@ mod tests {
         assert_eq!(
             set.cosmic_shortcut_defaults()[1],
             Path::new("/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts")
+        );
+    }
+
+    #[test]
+    fn mimeapps_lists_follow_the_specification_order() {
+        let layout = Layout::new(Environment {
+            config_home: Some("/home/a/.config".into()),
+            data_home: Some("/home/a/.local/share".into()),
+            config_dirs: Some("/etc/xdg:relative".into()),
+            data_dirs: Some("/usr/share".into()),
+            current_desktop: Some("ubuntu:GNOME".into()),
+            ..Environment::default()
+        });
+        assert_eq!(layout.current_desktops(), ["ubuntu", "gnome"]);
+        let expected: Vec<PathBuf> = [
+            "/home/a/.config/ubuntu-mimeapps.list",
+            "/home/a/.config/gnome-mimeapps.list",
+            "/home/a/.config/mimeapps.list",
+            "/etc/xdg/ubuntu-mimeapps.list",
+            "/etc/xdg/gnome-mimeapps.list",
+            "/etc/xdg/mimeapps.list",
+            "/home/a/.local/share/applications/ubuntu-mimeapps.list",
+            "/home/a/.local/share/applications/gnome-mimeapps.list",
+            "/home/a/.local/share/applications/mimeapps.list",
+            "/usr/share/applications/ubuntu-mimeapps.list",
+            "/usr/share/applications/gnome-mimeapps.list",
+            "/usr/share/applications/mimeapps.list",
+        ]
+        .map(PathBuf::from)
+        .to_vec();
+        assert_eq!(layout.mimeapps_lists(), expected);
+    }
+
+    #[test]
+    fn without_a_desktop_only_the_generic_lists_and_default_dirs_apply() {
+        let layout = Layout::new(Environment {
+            current_desktop: Some("Unity".into()),
+            ..Environment::default()
+        });
+        assert_eq!(layout.current_desktops(), ["gnome"]);
+        assert_eq!(layout.system_config_dirs(), [Path::new("/etc/xdg")]);
+        let none = Layout::new(Environment::default());
+        assert!(none.current_desktops().is_empty());
+        assert_eq!(
+            none.mimeapps_lists(),
+            [
+                PathBuf::from("/etc/xdg/mimeapps.list"),
+                PathBuf::from("/usr/local/share/applications/mimeapps.list"),
+                PathBuf::from("/usr/share/applications/mimeapps.list"),
+            ],
+            "no user bases, default system directories"
         );
     }
 
