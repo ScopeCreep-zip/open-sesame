@@ -969,8 +969,7 @@ secret_prefix = "MYAPP"
 
 ```toml
 [settings]
-root = "/workspace"
-user = "alice"                # stored lowercase; names the {user} directory
+root = "/workspace"           # clones land in <root>/$USER/<server>/<org>/<repo>
 transport = "https"           # or "ssh", for shorthand clone input
 default_server = "github.com" # server for `org/repo` shorthand
 workspace_repo = "workspace"  # repository placed at the namespace directory

@@ -8,7 +8,6 @@ use core_layout::Layout;
 use core_types::TrustProfileName;
 use core_workspace_types::{
     GitHost, NamespacePath, RemoteEndpoint, RemoteIdentity, WorkspaceCoordinate, WorkspaceKind,
-    WorkspaceUser,
 };
 use owo_colors::OwoColorize;
 use sesame_workspace::format::ColumnId;
@@ -24,7 +23,7 @@ use open_sesame::cli::{ProfileSpecs, WorkspaceCmd, WorkspaceConfigCmd, Workspace
 pub(crate) async fn cmd_workspace(layout: &Layout, cmd: WorkspaceCmd) -> anyhow::Result<ExitCode> {
     let done = |result: anyhow::Result<()>| result.map(|()| ExitCode::SUCCESS);
     match cmd {
-        WorkspaceCmd::Init { root, user } => done(init(layout, root, user)),
+        WorkspaceCmd::Init { root } => done(init(layout, root)),
         WorkspaceCmd::Clone {
             url,
             depth,
@@ -159,23 +158,8 @@ fn needs_privilege(path: &Path) -> anyhow::Result<bool> {
     anyhow::bail!("{} has no existing ancestor", path.display())
 }
 
-/// The workspace user: `--user`, else the login user (`$USER`). Neither is
-/// an error, not a made-up name.
-fn workspace_user(layout: &Layout, flag: Option<String>) -> anyhow::Result<WorkspaceUser> {
-    let name = match flag {
-        Some(name) => name,
-        None => layout
-            .login_user()
-            .ok_or_else(|| anyhow::anyhow!("$USER is not set; pass --user <name>"))?
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("$USER is not UTF-8; pass --user <name>"))?
-            .to_owned(),
-    };
-    WorkspaceUser::new(&name).map_err(|e| anyhow::anyhow!("invalid username '{name}': {e}"))
-}
-
-fn init(layout: &Layout, root: Option<PathBuf>, user: Option<String>) -> anyhow::Result<()> {
-    let user = workspace_user(layout, user)?;
+fn init(layout: &Layout, root: Option<PathBuf>) -> anyhow::Result<()> {
+    let user = sesame_workspace::login_user(layout)?;
     let root = match root {
         Some(root) => root,
         None => load_layout(layout)?.1.root,
@@ -212,7 +196,7 @@ fn init(layout: &Layout, root: Option<PathBuf>, user: Option<String>) -> anyhow:
     std::fs::create_dir_all(&user_dir)
         .with_context(|| format!("failed to create {}", user_dir.display()))?;
 
-    core_config::edit::set_workspace_settings(layout, &workspaces.root, workspaces.user.as_str())?;
+    core_config::edit::set_workspace_root(layout, &workspaces.root)?;
 
     println!("Workspace initialized: {}", user_dir.display());
     println!("Config written: {}", layout.workspaces_file()?.display());
@@ -1387,25 +1371,6 @@ mod tests {
         assert!(!clone_failure_hint(&auth).is_empty());
         assert!(clone_failure_hint(&other).is_empty());
         assert!(clone_failure_hint(&WorkspaceError::GitError("403 auth".into())).is_empty());
-    }
-
-    #[test]
-    fn workspace_user_prefers_flag_then_login_user() {
-        let with_user = Layout::new(core_layout::Environment {
-            login_user: Some("bob".into()),
-            ..core_layout::Environment::default()
-        });
-        assert_eq!(
-            workspace_user(&with_user, Some("alice".into()))
-                .unwrap()
-                .as_str(),
-            "alice"
-        );
-        assert_eq!(workspace_user(&with_user, None).unwrap().as_str(), "bob");
-        assert!(workspace_user(&with_user, Some(".hidden".into())).is_err());
-        let without = Layout::new(core_layout::Environment::default());
-        let err = workspace_user(&without, None).unwrap_err().to_string();
-        assert!(err.contains("$USER is not set"), "{err}");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use core_workspace_types::{GitHost, GitTransport, RepositoryName, WorkspaceUser};
+use core_workspace_types::{GitHost, GitTransport, RepositoryName};
 
 /// Workspace directory management configuration, stored at
 /// `Layout::workspaces_file`.
@@ -44,11 +44,10 @@ pub enum WorkspaceAutoMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceSettings {
-    /// Root directory for all workspaces.
+    /// Root directory for all workspaces. The `{user}` directory beneath
+    /// it is the login user of the process, never configuration
+    /// (`sesame_workspace::WorkspaceLayout::from_config`).
     pub root: std::path::PathBuf,
-    /// Username for workspace path construction. Validated as a
-    /// single filesystem-safe component.
-    pub user: WorkspaceUser,
     /// Preferred transport protocol for shorthand clone URLs.
     /// Explicit URLs with a scheme are never rewritten.
     pub transport: GitTransport,
@@ -66,7 +65,6 @@ impl Default for WorkspaceSettings {
     fn default() -> Self {
         Self {
             root: std::path::PathBuf::from("/workspace"),
-            user: WorkspaceUser::new("user").expect("hardcoded valid name"),
             transport: GitTransport::Https,
             workspace_repo: RepositoryName::new("workspace").expect("hardcoded valid name"),
             workspace_auto: WorkspaceAutoMode::default(),
@@ -84,8 +82,6 @@ impl Default for WorkspaceSettings {
 pub struct WorkspaceSettingsOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<std::path::PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<WorkspaceUser>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<GitTransport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,9 +111,6 @@ impl WorkspaceSettings {
     pub fn apply_override(&mut self, partial: &WorkspaceSettingsOverride) {
         if let Some(ref root) = partial.root {
             self.root.clone_from(root);
-        }
-        if let Some(ref user) = partial.user {
-            self.user.clone_from(user);
         }
         if let Some(transport) = partial.transport {
             self.transport = transport;
@@ -167,7 +160,10 @@ mod tests {
     fn workspace_config_defaults() {
         let ws = WorkspaceConfig::default();
         assert_eq!(ws.settings.root, std::path::PathBuf::from("/workspace"));
-        assert_eq!(ws.settings.user.as_str(), "user");
+        assert!(
+            !toml::to_string(&ws).unwrap().contains("user"),
+            "the workspace user is the login user, never configuration"
+        );
         assert_eq!(ws.settings.transport, GitTransport::Https);
         assert_eq!(ws.settings.workspace_auto, WorkspaceAutoMode::Auto);
         assert_eq!(ws.settings.default_server.to_string(), "github.com");
@@ -179,7 +175,6 @@ mod tests {
     fn workspace_config_roundtrips_toml() {
         let mut ws = WorkspaceConfig::default();
         ws.settings.root = std::path::PathBuf::from("/mnt/workspace");
-        ws.settings.user = WorkspaceUser::new("testuser").unwrap();
         ws.links.insert(
             "/mnt/workspace/testuser/github.com/org".into(),
             "work".into(),
@@ -190,7 +185,6 @@ mod tests {
             parsed.settings.root,
             std::path::PathBuf::from("/mnt/workspace")
         );
-        assert_eq!(parsed.settings.user.as_str(), "testuser");
         assert_eq!(
             parsed.links["/mnt/workspace/testuser/github.com/org"],
             "work"
@@ -240,7 +234,6 @@ mod tests {
         let mut settings = original.clone();
         settings.apply_override(&WorkspaceSettingsOverride::default());
         assert_eq!(settings.root, original.root);
-        assert_eq!(settings.user, original.user);
         assert_eq!(settings.transport, original.transport);
         assert_eq!(settings.workspace_repo, original.workspace_repo);
         assert_eq!(settings.workspace_auto, original.workspace_auto);
@@ -274,7 +267,6 @@ mod tests {
         let toml_str = "[links]\n";
         let frag: WorkspaceConfigFragment = toml::from_str(toml_str).unwrap();
         assert!(frag.settings.root.is_none());
-        assert!(frag.settings.user.is_none());
         assert!(frag.settings.transport.is_none());
         assert!(frag.settings.workspace_repo.is_none());
         assert!(frag.settings.workspace_auto.is_none());
@@ -289,7 +281,6 @@ mod tests {
         let toml_str = r#"
             [settings]
             root = "/workspace"
-            user = "alice"
             default_ssh = true
             workspace_repo = "workspace"
             workspace_auto = "auto"
@@ -297,16 +288,6 @@ mod tests {
         let parsed: WorkspaceConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(parsed.settings.transport, GitTransport::Https);
         assert_eq!(parsed.settings.default_server.to_string(), "github.com");
-    }
-
-    #[test]
-    fn rejects_invalid_user() {
-        let toml_str = r#"
-            [settings]
-            user = ".."
-        "#;
-        let result: Result<WorkspaceConfig, _> = toml::from_str(toml_str);
-        assert!(result.is_err());
     }
 
     #[test]

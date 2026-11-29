@@ -32,9 +32,11 @@ impl WorkspaceLayout {
     /// 1. `Layout::workspace_root_override` (`$SESAME_WORKSPACE_ROOT`)
     /// 2. `config.settings.root`
     ///
+    /// The user is the login user of the process ([`login_user`]).
+    ///
     /// # Errors
     ///
-    /// The `WorkspaceLayout::new` errors.
+    /// The [`login_user`] and `WorkspaceLayout::new` errors.
     pub fn from_config(
         layout: &core_layout::Layout,
         config: &WorkspaceConfig,
@@ -42,7 +44,7 @@ impl WorkspaceLayout {
         let root = layout
             .workspace_root_override()
             .unwrap_or(config.settings.root.as_path());
-        Self::new(root, config.settings.user.clone())
+        Self::new(root, login_user(layout)?)
     }
 
     /// A layout at an explicit root.
@@ -106,6 +108,23 @@ impl WorkspaceLayout {
         }
         Ok(self.path_of(coordinate))
     }
+}
+
+/// The workspace user: the login user of the process
+/// (`Layout::login_user`, `$USER`), which names the `{user}` directory.
+///
+/// # Errors
+///
+/// `WorkspaceError::LoginUser` when `$USER` is unset, not UTF-8, or not a
+/// valid directory name.
+pub fn login_user(layout: &core_layout::Layout) -> Result<WorkspaceUser, WorkspaceError> {
+    let name = layout
+        .login_user()
+        .ok_or_else(|| WorkspaceError::LoginUser("$USER is not set".into()))?;
+    let name = name.to_str().ok_or_else(|| {
+        WorkspaceError::LoginUser(format!("$USER is not UTF-8: {}", name.to_string_lossy()))
+    })?;
+    WorkspaceUser::new(name).map_err(|e| WorkspaceError::LoginUser(format!("$USER {name:?}: {e}")))
 }
 
 /// Entries of `dir` whose name equals `name` ignoring ASCII case but not
@@ -431,15 +450,18 @@ mod tests {
         let overridden = tempfile::tempdir().unwrap();
         let mut config = WorkspaceConfig::default();
         config.settings.root = configured.path().to_path_buf();
-        config.settings.user = WorkspaceUser::new("user").unwrap();
 
-        let plain = core_layout::Layout::under(configured.path());
+        let plain = core_layout::Layout::new(core_layout::Environment {
+            login_user: Some("alice".into()),
+            ..core_layout::Environment::default()
+        });
         assert_eq!(
             WorkspaceLayout::from_config(&plain, &config).unwrap().root,
             physical_path(configured.path()).unwrap()
         );
         let with_override = core_layout::Layout::new(core_layout::Environment {
             workspace_root: Some(overridden.path().to_path_buf()),
+            login_user: Some("alice".into()),
             ..core_layout::Environment::default()
         });
         assert_eq!(
@@ -448,6 +470,37 @@ mod tests {
                 .root,
             physical_path(overridden.path()).unwrap()
         );
+    }
+
+    #[test]
+    fn the_workspace_user_is_the_login_user() {
+        // An absent root is used as is (`physical_path`), so the expected
+        // directory does not depend on this machine's filesystem.
+        let mut config = WorkspaceConfig::default();
+        config.settings.root = PathBuf::from("/absent-workspace-root");
+        let with = |user: Option<&str>| {
+            core_layout::Layout::new(core_layout::Environment {
+                login_user: user.map(Into::into),
+                ..core_layout::Environment::default()
+            })
+        };
+        let layout = WorkspaceLayout::from_config(&with(Some("Alice")), &config).unwrap();
+        assert_eq!(layout.user.as_str(), "alice", "stored lowercase");
+        assert_eq!(
+            layout.user_dir(),
+            PathBuf::from("/absent-workspace-root/alice")
+        );
+        for (user, message) in [
+            (None, "$USER is not set"),
+            (Some(".hidden"), "$USER \".hidden\""),
+            (Some("a/b"), "$USER \"a/b\""),
+        ] {
+            let err = WorkspaceLayout::from_config(&with(user), &config).unwrap_err();
+            assert!(
+                matches!(&err, WorkspaceError::LoginUser(m) if m.contains(message)),
+                "{user:?}: {err}"
+            );
+        }
     }
 
     #[test]

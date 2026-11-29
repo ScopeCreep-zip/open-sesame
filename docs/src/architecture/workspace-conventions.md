@@ -232,7 +232,6 @@ The user-level workspace configuration is stored at `~/.config/pds/workspaces.to
 ```toml
 [settings]
 root = "/workspace"
-user = "alice"
 transport = "https"
 default_server = "github.com"
 workspace_repo = "workspace"
@@ -248,14 +247,19 @@ workspace_auto = "auto"
 | Field | Type | Default | Description |
 | ---------------- | ------------------------- | ------------ | ------------------------------------------------------------------------------ |
 | `root` | path | `/workspace` | Root directory for all workspaces; `$SESAME_WORKSPACE_ROOT` overrides it. |
-| `user` | `WorkspaceUser` | `user` | The `{user}` directory; validated and stored lowercase. |
 | `transport` | `https` or `ssh` | `https` | Transport for shorthand clone input; explicit URLs are never rewritten. |
 | `default_server` | `GitHost` | `github.com` | Server for `org/repo` shorthand. |
 | `workspace_repo` | `RepositoryName` | `workspace` | Repository name placed at the namespace directory as its workspace repository. |
 | `workspace_auto` | `auto`, `always`, `never` | `auto` | Org workspace repository setup on clone (below). |
 
-`sesame workspace init` writes `root` and `user` through `core_config::edit`, which edits only the
-file that defines each key and keeps comments and ordering.
+The `{user}` directory is not a setting: it is the login user of the process (`$USER`, through
+`Layout::login_user`), validated as a `WorkspaceUser` and stored lowercase, so `alice`'s clones land
+in `/workspace/alice`. An unset or invalid `$USER` is an error (`WorkspaceError::LoginUser`), never a
+substituted name.
+
+`sesame workspace init` creates `<root>/<user>` and writes `root` through `core_config::edit`, which
+edits only the file that defines the key and keeps comments and ordering; a `user` key left in the
+file is removed.
 
 **Links section:** a map from physical paths to profile names. Keys are written for the path's
 physical form (symlinks resolved, trailing separators dropped), so `/a/b` and `/a/b/` cannot both be

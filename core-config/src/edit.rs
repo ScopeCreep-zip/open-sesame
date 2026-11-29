@@ -176,13 +176,15 @@ pub fn remove_workspace_link(layout: &Layout, path: &Path) -> core_types::Result
     Ok(removed)
 }
 
-/// Set `settings.root` and `settings.user` in `workspaces.toml`.
+/// Set `settings.root` in `workspaces.toml`. A `settings.user` key is
+/// removed: the workspace user is the login user, so the key configures
+/// nothing and would misstate where workspaces are placed.
 ///
 /// # Errors
 ///
 /// When the root is not UTF-8 or the file cannot be read, parsed, or
 /// written.
-pub fn set_workspace_settings(layout: &Layout, root: &Path, user: &str) -> core_types::Result<()> {
+pub fn set_workspace_root(layout: &Layout, root: &Path) -> core_types::Result<()> {
     let path = layout.workspaces_file()?;
     let root = root
         .to_str()
@@ -191,7 +193,7 @@ pub fn set_workspace_settings(layout: &Layout, root: &Path, user: &str) -> core_
     let mut doc = read_document(&mut txn, &path)?;
     let settings = table_mut(&mut doc, "settings", &path)?;
     settings.insert("root", toml_edit::value(root));
-    settings.insert("user", toml_edit::value(user));
+    settings.remove("user");
     write_document(&mut txn, &path, &doc)?;
     txn.commit()
 }
@@ -521,13 +523,14 @@ mod tests {
     }
 
     #[test]
-    fn set_settings_preserves_other_keys() {
+    fn set_root_preserves_other_keys_and_drops_the_user_key() {
         let (_root, layout) = layout();
         let base = layout.workspaces_file().unwrap();
-        write(&base, "[settings]\ntransport = \"ssh\"\n");
-        set_workspace_settings(&layout, Path::new("/w"), "alice").unwrap();
+        write(&base, "[settings]\ntransport = \"ssh\"\nuser = \"user\"\n");
+        set_workspace_root(&layout, Path::new("/w")).unwrap();
         let text = read(&base);
-        assert!(text.contains("transport = \"ssh\""));
-        assert!(text.contains("root = \"/w\"") && text.contains("user = \"alice\""));
+        assert!(text.contains("transport = \"ssh\""), "{text}");
+        assert!(text.contains("root = \"/w\""), "{text}");
+        assert!(!text.contains("user"), "{text}");
     }
 }
