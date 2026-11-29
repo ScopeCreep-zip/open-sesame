@@ -252,10 +252,14 @@ workspace_auto = "auto"
 | `workspace_repo` | `RepositoryName` | `workspace` | Repository name placed at the namespace directory as its workspace repository. |
 | `workspace_auto` | `auto`, `always`, `never` | `auto` | Org workspace repository setup on clone (below). |
 
-The `{user}` directory is not a setting: it is the login user of the process (`$USER`, through
-`Layout::login_user`), validated as a `WorkspaceUser` and stored lowercase, so `alice`'s clones land
-in `/workspace/alice`. An unset or invalid `$USER` is an error (`WorkspaceError::LoginUser`), never a
-substituted name.
+The `{user}` directory is not a setting: it is the account the process runs as, read from the
+operating system's user database (`Layout::login_user`): the entry of the effective uid on Unix
+(`getpwuid_r`, through NSS), the process token's account on Windows (`GetUserNameW`). It is the name
+`id -un` and `whoami` report; `$USER` is not consulted, so `docker exec --user`, `sudo -u`, and
+service managers place clones under the account they run as. The name is validated as a
+`WorkspaceUser` and stored lowercase, so `alice`'s clones land in `/workspace/alice`. An account
+with no name in the user database, or a name that is not a valid directory name, is an error
+(`WorkspaceError::LoginUser`), never a substituted name.
 
 `sesame workspace init` creates `<root>/<user>` and writes `root` through `core_config::edit`, which
 edits only the file that defines the key and keeps comments and ordering; a `user` key left in the

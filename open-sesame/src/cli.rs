@@ -407,7 +407,7 @@ pub enum Command {
 #[derive(Subcommand)]
 pub enum WorkspaceCmd {
     /// Create the workspace root and the login user's directory in it
-    /// (`<root>/$USER`).
+    /// (`<root>/<account>`, the account the process runs as: `id -un`).
     Init {
         /// Workspace root directory.
         ///
