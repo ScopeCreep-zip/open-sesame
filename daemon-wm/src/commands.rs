@@ -192,8 +192,8 @@ impl Runtime {
             Command::ShowPicker { windows, hints } => {
                 self.overlay(OverlayCmd::ShowFull { windows, hints });
             }
-            Command::UpdatePicker { input, selection } => {
-                self.overlay(OverlayCmd::UpdateInput { input, selection });
+            Command::UpdatePicker { family, selection } => {
+                self.overlay(OverlayCmd::UpdatePicker { family, selection });
             }
             Command::HideAndSync => self.hide_and_sync().await?,
             Command::Hide => {

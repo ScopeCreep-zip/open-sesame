@@ -22,9 +22,9 @@ quick-switch to your previous window, or hold it to see all your windows and typ
 applications. All key combos are configurable.
 
 Each window can be bound to a letter in your config. If the app is already open, that letter focuses it. If it's not
-running, it launches it. Multiple windows of the same app get stacked hints: `g`, `gg`, `ggg`. You configure which apps
-map to which letters, what command to run if the app isn't open, and optionally which secrets and environment variables
-to inject at launch time.
+running, it launches it. Every window of an app shares its letter: typing it narrows the switcher to that app's
+windows, most recent first, and Alt+Tab keeps cycling within them. You configure which apps map to which letters, what
+command to run if the app isn't open, and optionally which secrets and environment variables to inject at launch time.
 
 Beyond window switching, Open Sesame manages encrypted secret vaults with per-profile trust boundaries, per-profile
 clipboard history, compositor-independent keyboard capture for the overlay, and per-profile text snippets. Secrets
@@ -116,7 +116,7 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Quick-switch on fast tap, full overlay on hold
 - Focus-or-launch: type a letter to focus or start an app
 - Arrow key navigation as an alternative to letters
-- Stacked hints for multiple instances: `g`, `gg`, `ggg`
+- App families: a letter narrows to that app's windows, Alt+Tab cycles within them
 - Configurable key combos, delays, colors, and theming
 - Native Wayland layer-shell overlay with COSMIC theming
 - Sub-200ms activation with staged commit model
@@ -184,8 +184,9 @@ Works like traditional Alt+Tab but with letter hints visible for instant selecti
 **Tap** -- instantly switch to your previous window. If you release Alt within 250ms (configurable), the overlay never
 appears and the switch is committed.
 
-**Hold** -- the overlay fades in after 150ms (configurable) showing all windows with hints. Type a letter to jump, or
-use arrows to navigate. Release Alt to commit the selection.
+**Hold** -- the overlay fades in after 150ms (configurable) showing all windows with hints. Type a letter to narrow to
+that app's windows, then keep pressing Tab (or the letter, or the arrows) to cycle within them. Release Alt to commit
+the selection.
 
 **Alt+Shift+Tab** -- cycle backward through the MRU stack.
 
@@ -194,10 +195,11 @@ use arrows to navigate. Release Alt to commit the selection.
 
 ### Alt+Space (Launcher Mode)
 
-Opens the full overlay immediately with all windows, letter hints, and a search field.
+Opens the full overlay immediately with all windows and their letter hints, and works like Alt+Tab: Space cycles,
+release commits.
 
-Type a letter to jump to a window. Keep typing to fuzzy-search installed applications. If no window matches, the
-matched application launches with your configured secrets, env vars, and optionally inside a Nix devshell.
+Type a letter to narrow to that app's windows; Space, Tab, or the letter again cycles within them. If the app has no
+window open, releasing Alt launches it with your configured secrets, env vars, and optionally inside a Nix devshell.
 
 Key bindings configured in `config.toml` determine which letter maps to which app. If the app isn't running, the
 `launch` command starts it. Tags compose environment from multiple launch profiles, even across trust profile
@@ -211,12 +213,13 @@ boundaries.
 
 | Key | Action |
 | --- | --- |
-| Letter keys | Jump to the window with that hint |
-| Arrow keys | Navigate through window list |
-| Enter | Activate selected window |
+| Letter key | Narrow to that app's windows at the most recent one, or stage its launch when none is open |
+| Same letter, Tab, Space, Down | Next window (within the narrowed app) |
+| Shift+Tab, Up | Previous window (within the narrowed app) |
+| Backspace | Widen back to every window |
+| Enter | Commit the selection or the staged launch |
 | Escape | Cancel and return to origin window |
-| Repeat letter | `gg`, `ggg` for multiple windows with the same hint |
-| Alt release | Commit the current selection |
+| Alt release | Commit the selection or the staged launch |
 
 Both timing parameters (overlay delay, quick-switch threshold) are configurable per profile. See the
 [WM configuration](#configuration) section below.
@@ -794,7 +797,7 @@ max_visible_windows = 20
 
 # ── Key Bindings ──────────────────────────────────────────────────
 # Each section maps a letter to app IDs and an optional launch command.
-# Multiple windows of the same app get repeated keys: g, gg, ggg
+# Every window of an app shares its key; the key narrows to them.
 # Find your app_ids: sesame wm list
 
 # Terminals

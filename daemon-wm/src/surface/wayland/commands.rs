@@ -25,21 +25,21 @@ impl OverlayApp {
                 self.show(View::Picker {
                     windows,
                     hints,
-                    input: String::new(),
+                    family: None,
                     selection: 0,
                     staged_launch: None,
                 });
             }
-            OverlayCmd::UpdateInput { input, selection } => {
+            OverlayCmd::UpdatePicker { family, selection } => {
                 self.activation.input();
                 if let View::Picker {
-                    input: shown,
+                    family: shown,
                     selection: selected,
                     staged_launch,
                     ..
                 } = &mut self.view
                 {
-                    *shown = input;
+                    *shown = family;
                     *selected = selection;
                     *staged_launch = None;
                     self.needs_redraw = true;

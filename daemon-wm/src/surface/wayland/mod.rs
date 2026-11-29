@@ -24,12 +24,16 @@ use std::sync::mpsc;
 #[derive(Debug)]
 pub enum OverlayCmd {
     ShowBorder,
+    /// Show the picker: every window with its app key, unnarrowed, the
+    /// first window selected.
     ShowFull {
         windows: Vec<WindowInfo>,
-        hints: Vec<String>,
+        hints: Vec<char>,
     },
-    UpdateInput {
-        input: String,
+    /// Narrow the picker to the windows of `family` (every window when
+    /// `None`) and select window `selection`, an index into every window.
+    UpdatePicker {
+        family: Option<char>,
         selection: usize,
     },
     Hide,

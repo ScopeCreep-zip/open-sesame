@@ -1,33 +1,56 @@
 # Hint Assignment
 
-The `hints` module (`daemon-wm/src/hints.rs`) assigns mnemonic letter hints to windows for
-keyboard-driven selection. Each window's hint repeats its application's key: windows of one
-application take consecutive repetitions (`f`, `ff`, `fff`), which numeric shorthand abbreviates
-(`f2`, `f3`). The same key launches the application when no window of it is open
-(focus-or-launch).
+The `hints` module (`daemon-wm/src/hints.rs`) gives every window a one-letter hint: its
+application's key. The windows sharing a key are a family. Typing a key narrows the picker to
+that family, and the switcher's own cycling then moves within it, so one key and the usual
+Alt+Tab motion reach any window of an application however many are open. The same key launches
+the application when no window of it is open (focus-or-launch).
 
 ## Hint Assignment
 
 `assign_app_hints(app_ids, key_bindings, hint_keys)` returns one hint per window, in window
-order:
-
-1. Each window's key is resolved with `key_for_app()` (see [Key Selection](#key-selection)).
-2. A window takes its key repeated once per earlier window with the same key.
-
-For a window list of Firefox, Ghostty, Firefox the hints are `f`, `g`, `ff`.
+order: each window's key, resolved with `key_for_app()` (see [Key Selection](#key-selection)).
+Every window of an application shares its key. For a window list of Firefox, Ghostty, Firefox
+the hints are `f`, `g`, `f`.
 
 An application without a key (no binding and no letter in its name) takes the first
 `hint_keys` key that no other application on screen uses. When every pool key is taken, it
-takes the first pool key, shared by repetition. With `hint_keys = "asd"`, windows of
-`alacritty`, `org.x.123`, and `org.y.456` receive `a`, `s`, `ss`: `a` belongs to alacritty,
-so both letterless applications share `s`.
+takes the first pool key. With `hint_keys = "asd"`, windows of `alacritty`, `org.x.123`, and
+`org.y.456` receive `a`, `s`, `s`: `a` belongs to alacritty, so both letterless applications
+share the `s` family.
 
 `hint_keys` (default `"asdfghjkl"`) must be a non-empty set: configuration validation reports
 an error for an empty pool or a repeated key.
 
+## Families
+
+`members(family, hints)` lists the windows the picker shows: the windows whose hint equals the
+family's key (ignoring ASCII case), or every window when the picker is not narrowed, in window
+order. The controller cycles and the renderer draws through this one function, so the rows
+drawn are the rows cycled and the highlighted row is the window a commit activates.
+
+Window order is recency order with the window you are on last (see
+[Snapshot](window-manager.md#snapshot)), so a family lists its windows from the most recently
+used to the least, the origin last:
+
+| Input | Picker | Selection |
+| --- | --- | --- |
+| A key | Narrowed to the key's family | The family's most recent window other than the origin |
+| The same key again | Unchanged | One window on within the family, wrapping |
+| Alt+Tab / Alt+Space again, Down | Unchanged | One window on within the family, wrapping |
+| Shift with the activation, Up | Unchanged | One window back within the family, wrapping |
+| Another key | Narrowed to that key's family | That family's most recent window other than the origin |
+| Backspace | Every window | Unchanged |
+| A key without windows, with a launch | Narrowed; shows `Launch <command>` | Unchanged; the launch is staged |
+| A key without windows or launch | Unchanged | Unchanged |
+
+The modifier release or Enter commits the selection, or the staged launch. With twelve Edge
+windows open, Alt+Space then `e` narrows to Edge at the most recent one, and each further Tab or
+`e` moves to the next Edge window in recency order.
+
 ## Key Selection
 
-`key_for_app(app_id, key_bindings)` resolves the base key for each application.
+`key_for_app(app_id, key_bindings)` resolves the key of each application.
 
 ### 1. Key Bindings
 
@@ -69,44 +92,18 @@ application's name, lowercased:
 | `m` | spotify | `spotify` |
 | `t` | thunderbird | `thunderbird` |
 
-## Numeric Shorthand
-
-`normalize_input()` lowercases the input and expands numeric shorthand before matching: one
-repeated letter followed by a count from 1 to 26 expands to that many repetitions.
-
-- `a2` normalizes to `aa`
-- `aa3` normalizes to `aaa`
-- `f1` normalizes to `f`
-
-Any other input is only lowercased: `ab2` (mixed letters), `a27` (count beyond 26), `a0`, and
-`42` (no letter) stay as typed. Typing `S` therefore matches the hint `s`.
-
-## Match Results
-
-`match_input(input, hints)` normalizes the input and returns one of three `MatchResult`
-variants:
-
-- **`Exact(index)`** -- Exactly one hint starts with the normalized input, and equals it. The
-  controller selects this window.
-- **`Partial(indices)`** -- Several hints start with the normalized input, one of which may
-  equal it (typing `a` with hints `a`, `aa`, `aaa` yields `Partial([0, 1, 2])`). The display
-  narrows to those rows; Enter or the modifier release commits the selection.
-- **`NoMatch`** -- No hint starts with the normalized input, or the input is empty. The
-  controller checks for a launch binding.
-
 ## Focus-or-Launch
 
-When the input matches no hint and is a single character, the controller looks the character
-up with `hints::binding_for_key(key, key_bindings)` (case-insensitive). If the binding has a
-`launch` command:
+When a typed key has no window, the controller looks it up with
+`hints::binding_for_key(key, key_bindings)` (case-insensitive). If the binding has a `launch`
+command:
 
 1. A pending launch is staged with the binding's command, `tags`, and `launch_args`.
 2. The overlay shows the staged intent (`Launch <command>`).
 3. The launch executes on modifier release or Enter (see
    [Staged Launch](window-manager.md#staged-launch)).
 
-Without a launch command the input filters to no rows and the overlay shows that nothing
-matches.
+A key with neither a window nor a launch command changes nothing.
 
 ## Tags and Launch Args
 

@@ -62,7 +62,8 @@ pub struct WmConfig {
     pub text_color: String,
     /// Hint badge color (hex).
     pub hint_color: String,
-    /// Matched hint badge color (hex).
+    /// Hint badge color (hex) of the rows of the family the picker is
+    /// narrowed to.
     pub hint_matched_color: String,
     /// Quick-switch threshold in ms -- Alt+Tab released within this time
     /// activates the previous window instantly (v1 default: 250ms).
