@@ -77,17 +77,6 @@ impl Color {
         }
     }
 
-    /// Each color channel raised by `amount`, saturating; alpha unchanged.
-    #[must_use]
-    pub const fn brightened(self, amount: u8) -> Self {
-        Self::rgba(
-            self.r.saturating_add(amount),
-            self.g.saturating_add(amount),
-            self.b.saturating_add(amount),
-            self.a,
-        )
-    }
-
     /// This color with its alpha scaled to `percent` percent.
     #[must_use]
     pub fn faded(self, percent: u8) -> Self {
@@ -113,9 +102,6 @@ impl Color {
 // Theme
 // ---------------------------------------------------------------------------
 
-/// How much a partially matched badge brightens (about 12%).
-const PARTIAL_MATCH_BRIGHTEN: u8 = 31;
-
 /// Platform-agnostic overlay theme. One material, one visual identity.
 #[derive(Debug, Clone)]
 pub struct OverlayTheme {
@@ -131,9 +117,10 @@ pub struct OverlayTheme {
     pub badge_background: Color,
     /// Badge pill text.
     pub badge_text: Color,
-    /// Badge when hint is matched (accent color).
+    /// Badge of the rows of the family the picker is narrowed to (accent
+    /// color).
     pub badge_matched_background: Color,
-    /// Badge text when matched.
+    /// Badge text of the narrowed family's rows.
     pub badge_matched_text: Color,
     /// Selection highlight: subtle white wash over the row.
     pub selection_highlight: Color,
@@ -267,49 +254,43 @@ impl Columns {
 // Views
 // ---------------------------------------------------------------------------
 
-/// The window picker as drawn: every window with its hint, the typed
-/// input, the selected row, and a launch staged by the input.
+/// The window picker as drawn: every window with its app key, the family
+/// the picker is narrowed to, the selected window (an index into every
+/// window), and the launch a key without windows staged.
 #[derive(Debug, Clone, Copy)]
 pub struct Picker<'v> {
     pub windows: &'v [WindowInfo],
-    pub hints: &'v [String],
-    pub input: &'v str,
+    pub hints: &'v [char],
+    pub family: Option<char>,
     pub selection: usize,
     pub staged_launch: Option<&'v str>,
     pub columns: Columns,
 }
 
-/// How a row's hint relates to the typed input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HintMatch {
-    None,
-    Partial,
-    Exact,
-}
-
 /// One picker row as drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Row<'r> {
-    hint: &'r str,
+    hint: char,
     window: &'r WindowInfo,
     selected: bool,
-    matched: HintMatch,
+    /// Whether the row belongs to the family the picker is narrowed to.
+    matched: bool,
 }
 
-/// The rows of `picker` its input leaves visible (every row when the input
-/// is empty), with how each hint matches it.
-fn visible_rows<'v>(picker: &Picker<'v>, input: &str) -> Vec<(&'v str, &'v WindowInfo, HintMatch)> {
-    picker
-        .windows
-        .iter()
-        .zip(picker.hints)
-        .filter(|(_, hint)| hint.starts_with(input))
-        .map(|(window, hint)| {
-            let matched = match () {
-                () if input.is_empty() => HintMatch::None,
-                () if *hint == input => HintMatch::Exact,
-                () => HintMatch::Partial,
-            };
-            (hint.as_str(), window, matched)
+/// The rows `picker` shows: the windows of its family, or every window
+/// unnarrowed, in window order. The selected row is the window at the
+/// selection's index among every window, so the highlighted row is the
+/// window a release or Enter activates.
+fn visible_rows<'v>(picker: &Picker<'v>) -> Vec<Row<'v>> {
+    crate::hints::members(picker.family, picker.hints)
+        .into_iter()
+        .filter_map(|index| {
+            Some(Row {
+                hint: *picker.hints.get(index)?,
+                window: picker.windows.get(index)?,
+                selected: index == picker.selection,
+                matched: picker.family.is_some(),
+            })
         })
         .collect()
 }
@@ -453,39 +434,28 @@ impl<'a> Canvas<'a> {
         self.message(&unlock_prompt_text(profile, password_len, error))
     }
 
-    /// The window picker: the visible rows on a card with the input below
-    /// it, or the staged launch (or that nothing matches) when the input
-    /// leaves no row.
+    /// The window picker: the visible rows on a card with the family key
+    /// below it, or the staged launch when the family has no window.
     pub fn picker(&mut self, picker: &Picker<'_>) -> Rect {
-        let input = picker.input.to_lowercase();
-        let rows = visible_rows(picker, &input);
-        if rows.is_empty() && !input.is_empty() {
+        let rows = visible_rows(picker);
+        if let (true, Some(key)) = (rows.is_empty(), picker.family) {
             return match picker.staged_launch {
                 Some(command) => self.message(&format!("Launch {command}")),
-                None => self.message(&format!("No matches for \u{2018}{}\u{2019}", picker.input)),
+                None => self.message(&format!(
+                    "No \u{2018}{}\u{2019} windows",
+                    key.to_uppercase()
+                )),
             };
         }
         let card = self
             .layout
             .card(rows.len(), self.width, self.height, picker.columns);
         self.card(card, self.layout.corner_radius);
-        let selection = picker.selection.min(rows.len().saturating_sub(1));
-        for (index, &(hint, window, matched)) in rows.iter().enumerate() {
-            let row = Row {
-                hint,
-                window,
-                selected: index == selection,
-                matched,
-            };
-            self.row(
-                &card,
-                self.layout.row_y(card.y, index),
-                &row,
-                picker.columns,
-            );
+        for (index, row) in rows.iter().enumerate() {
+            self.row(&card, self.layout.row_y(card.y, index), row, picker.columns);
         }
-        if !picker.input.is_empty() {
-            self.input_pill(&card, picker.input);
+        if let Some(key) = picker.family {
+            self.key_pill(&card, key);
         }
         card
     }
@@ -516,13 +486,10 @@ impl<'a> Canvas<'a> {
             width: layout.badge_width,
             height: layout.badge_height,
         };
-        let (badge_background, badge_text) = match row.matched {
-            HintMatch::Exact => (theme.badge_matched_background, theme.badge_matched_text),
-            HintMatch::Partial => (
-                theme.badge_background.brightened(PARTIAL_MATCH_BRIGHTEN),
-                theme.badge_text,
-            ),
-            HintMatch::None => (theme.badge_background, theme.badge_text),
+        let (badge_background, badge_text) = if row.matched {
+            (theme.badge_matched_background, theme.badge_matched_text)
+        } else {
+            (theme.badge_background, theme.badge_text)
         };
         fill_rounded_rect(
             &mut self.pixmap,
@@ -530,7 +497,7 @@ impl<'a> Canvas<'a> {
             layout.badge_radius,
             badge_background,
         );
-        let hint = row.hint.to_uppercase();
+        let hint = row.hint.to_uppercase().to_string();
         let hint = Text {
             content: &hint,
             size: layout.text_size,
@@ -569,10 +536,11 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The typed input in a pill of card material below `card`.
-    fn input_pill(&mut self, card: &Rect, input: &str) {
+    /// `key`, the key the picker is narrowed by, in a pill of card material
+    /// below `card`.
+    fn key_pill(&mut self, card: &Rect, key: char) {
         let layout = self.layout;
-        let content = format!("\u{203a} {input}");
+        let content = format!("\u{203a} {}", key.to_uppercase());
         let text = Text {
             content: &content,
             size: layout.text_size,
@@ -638,9 +606,8 @@ mod tests {
     }
 
     #[test]
-    fn colors_brighten_and_fade_without_overflow() {
+    fn colors_fade_without_overflow() {
         let c = Color::rgba(250, 10, 0, 200);
-        assert_eq!(c.brightened(31), Color::rgba(255, 41, 31, 200));
         assert_eq!(c.faded(70).a, 140);
         assert_eq!(c.faded(200).a, 200, "fading never adds opacity");
     }
@@ -667,27 +634,44 @@ mod tests {
     }
 
     #[test]
-    fn input_filters_rows_and_grades_their_hints() {
-        let windows = [window("a", "A"), window("b", "B"), window("c", "C")];
-        let hints = ["f".to_owned(), "fd".to_owned(), "g".to_owned()];
-        let picker = Picker {
+    fn a_family_narrows_the_rows_and_selects_by_window() {
+        let windows = [
+            window("edge", "One"),
+            window("ghostty", "Shell"),
+            window("edge", "Two"),
+            window("edge", "Three"),
+        ];
+        let hints = ['e', 'g', 'e', 'e'];
+        let mut picker = Picker {
             windows: &windows,
             hints: &hints,
-            input: "F",
-            selection: 0,
+            family: Some('e'),
+            // Window 2, the second row of the narrowed list.
+            selection: 2,
             staged_launch: None,
             columns: Columns {
                 app_id: true,
                 title: true,
             },
         };
-        let rows = visible_rows(&picker, "f");
-        let graded: Vec<(&str, HintMatch)> = rows.iter().map(|(h, _, m)| (*h, *m)).collect();
+        let rows = visible_rows(&picker);
+        let drawn: Vec<(&str, bool, bool)> = rows
+            .iter()
+            .map(|row| (row.window.title.as_str(), row.selected, row.matched))
+            .collect();
         assert_eq!(
-            graded,
-            [("f", HintMatch::Exact), ("fd", HintMatch::Partial)]
+            drawn,
+            [
+                ("One", false, true),
+                ("Two", true, true),
+                ("Three", false, true)
+            ],
+            "the highlighted row is window 2, not the narrowed list's third row"
         );
-        assert_eq!(visible_rows(&picker, "").len(), 3);
+        picker.family = None;
+        let rows = visible_rows(&picker);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[2].selected && !rows[2].matched);
     }
 
     #[test]

@@ -35,13 +35,13 @@ impl OverlayApp {
             View::Picker {
                 windows,
                 hints,
-                input,
+                family,
                 selection,
                 staged_launch,
             } => Some(canvas.picker(&Picker {
                 windows,
                 hints,
-                input,
+                family: *family,
                 selection: *selection,
                 staged_launch: staged_launch.as_deref(),
                 columns: self.columns,

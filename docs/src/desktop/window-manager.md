@@ -37,15 +37,19 @@ decisions. `Runtime::handle` feeds it an `Event`, and `Runtime::execute` perform
 - **Idle** -- Nothing happening. No overlay visible, no timers running.
 - **Armed** -- The overlay surface is mapped but draws nothing, holding keyboard exclusivity.
   The controller waits for a modifier release (quick-switch) or the dwell deadline (Picking).
-  Carries `entered_at`, the `Snapshot`, `selection`, `input`, `dwell_ms`, and an optional
+  Carries `entered_at`, the `Snapshot`, `selection`, `family`, `dwell_ms`, and an optional
   pending `LaunchRequest`.
-- **Picking** -- The picker is visible. The user browses the window list or types hint
-  characters. Carries the `Snapshot`, `selection`, `input`, and an optional pending launch.
+- **Picking** -- The picker is visible. The user cycles through the windows or types an app
+  key to narrow them to its family. Carries the `Snapshot`, `selection`, `family`, and an
+  optional pending launch.
 - **Launching** -- A `LaunchExecute` request is in flight to `daemon-launcher`.
 - **LaunchError** -- A launch failed. The overlay shows the reason; any key dismisses.
 - **Unlocking** -- Vault unlock in progress: `profiles_to_unlock`, `current_index`,
   `password_len`, `unlock_mode` (`Resolving`, `Password`, `Verifying`),
   and the `LaunchRequest` retried after unlock.
+
+In Armed and Picking, `selection` indexes every window of the snapshot and `family` is the app
+key the picker is narrowed to (`None` for every window).
 
 ### Events
 
@@ -56,8 +60,8 @@ decisions. `Runtime::handle` feeds it an `Event`, and `Runtime::execute` perform
 | `ActivateLauncher` | IPC `WmActivateOverlayLauncher` | Launcher mode (`[global] launcher_key`, default Alt+Space) |
 | `ActivateLauncherBackward` | IPC `WmActivateOverlayLauncherBackward` | Launcher mode, backward (launcher key with Shift) |
 | `ModifierReleased` | Overlay keyboard or IPC `InputKeyEvent` | The last cycle modifier (Alt, Super, Control) released |
-| `Char(char)` | Overlay or IPC key event | Character typed (alphanumeric characters are kept) |
-| `Backspace` | Overlay or IPC key event | Backspace |
+| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept) |
+| `Backspace` | Overlay or IPC key event | Backspace: widen to every window |
 | `SelectionDown` / `SelectionUp` | Overlay or IPC key event | Arrow navigation |
 | `Confirm` | Overlay or IPC key event | Enter |
 | `Escape` / `Dismiss` | Overlay or IPC key event / stale activation | Cancel |
@@ -117,14 +121,23 @@ The snapshot reads recency and writes none: the MRU stack is the compositor's fo
 recorded from its activation reports (see [MRU Stack](#mru-stack)), so the window focused before
 the current one is the quick-switch target however focus moved.
 
-Keyboard actions only update the selection and input. The picker the overlay draws is always
-the snapshot's rows at the controller's selection (`Snapshot::picker_at`), so the highlighted
-row is the one a release or Enter activates.
+Keyboard actions only update the selection and the family. The picker the overlay draws is
+always the snapshot's rows narrowed to the controller's family at its selection
+(`Snapshot::picker_at`), the selection an index into every window, so the highlighted row is the
+one a release or Enter activates.
 
 Before a fresh activation, `Runtime::activate` re-reads the theme (dark/light, accent, and
 frosted-glass changes apply without a restart) and asks the poll thread for a fresh window
 list, waiting up to 200 ms (`FRESH_WINDOWS_WAIT`) so windows closed since the last poll are not
 offered.
+
+## Families
+
+Typing an app key narrows the picker to that key's family and selects its most recent window
+other than the origin (`Snapshot::family_entry`). Every later motion -- the same key again, a
+reactivation, `SelectionDown`/`SelectionUp` -- steps within the family the picker is narrowed
+to (`Snapshot::step`), wrapping. Another key switches family; Backspace widens back to every
+window and keeps the selection. [Hints](hints.md#families) lists each input's effect.
 
 ## Quick-Switch
 
@@ -132,7 +145,7 @@ On `ModifierReleased` in Armed, the controller activates `initial_forward()` (th
 window) when all of these hold:
 
 1. Less than `dwell_ms` has elapsed since `entered_at`.
-2. No input has been typed.
+2. No app key has been typed (the picker is not narrowed).
 3. The selection has not moved from `initial_forward()`.
 
 Otherwise it activates the current selection. A fast Alt+Tab release therefore switches to the
@@ -152,7 +165,8 @@ At the deadline, `on_dwell_timeout()` enters Picking and shows the picker.
 ## Reactivation
 
 An activation while Armed or Picking (a repeated Alt+Tab or launcher key the compositor
-intercepted) moves the selection one step in its direction, wrapping, enters Picking, and emits
+intercepted) moves the selection one step in its direction within the family the picker is
+narrowed to (every window when it is not), wrapping, enters Picking, and emits
 `Command::ResetGrace` so the overlay's modifier grace period restarts (the shortcut's modifier
 is still held). The restart keeps the activation's confirmed keyboard source (compositor or IPC)
 and its last input; only the grace and timeout clocks start again. The advance is timestamped:
@@ -161,14 +175,14 @@ arriving through the keyboard and is suppressed.
 
 ## Staged Launch
 
-When the typed input matches no hint and is a single key whose binding has a `launch` command
-(`hints::binding_for_key`), the controller stages a `LaunchRequest` (command, tags, launch
-args) and emits `Command::ShowLaunchStaged`. The launch is not executed yet:
+When a typed key has no open window and its binding has a `launch` command
+(`hints::binding_for_key`), the controller narrows to the key's empty family, stages a
+`LaunchRequest` (command, tags, launch args), and emits `Command::ShowLaunchStaged`. The launch
+is not executed yet:
 
 - **ModifierReleased** or **Confirm** with a staged launch enters Launching and emits
   `Command::ShowLaunching` and `Command::LaunchApp`.
-- Typing more, or a hint match, clears the staged launch; so does a Backspace that empties the
-  input.
+- A key with open windows replaces the staged launch with its family; Backspace cancels it.
 - **Escape** dismisses the overlay.
 
 `Runtime::launch_app` releases the keyboard grab, sends `LaunchExecute` under the configured
@@ -213,9 +227,9 @@ keyboard), `Picker`, `Launching`, `LaunchError`, `UnlockPrompt`, or `UnlockProgr
 | Command | Effect |
 | --- | --- |
 | `ShowBorder` | Starts an activation, view `Border`, keyboard `Exclusive` |
-| `ShowFull { windows, hints }` | View `Picker` with empty input (starts an activation when none is running) |
-| `UpdateInput { input, selection }` | Picker input and selection; clears the staged launch |
-| `ShowLaunchStaged { command }` | Picker shows `Launch <command>` when the input leaves no row |
+| `ShowFull { windows, hints }` | View `Picker`, unnarrowed, first window selected (starts an activation when none is running) |
+| `UpdatePicker { family, selection }` | Picker narrowed to `family` with window `selection` selected; clears the staged launch |
+| `ShowLaunchStaged { command }` | Picker shows `Launch <command>` when the family has no window |
 | `ShowLaunching` / `ShowLaunchError` | Launch status views |
 | `ShowUnlockPrompt` / `ShowUnlockProgress` | Unlock views (the prompt receives `password_len`, never password bytes) |
 | `Hide` | View `Hidden`: keyboard `None`, empty input region, no blur |
@@ -265,11 +279,11 @@ times the scale, in a shm `SlotPool` resized with the surface.
 `render::Canvas` draws one frame on a transparent `tiny_skia::Pixmap` (tiny-skia zero-fills
 it, so the Armed view draws nothing). Each view returns the card it drew:
 
-- **Picker**: a centered card with one row per visible window: the hint badge (matched,
-  partially matched, or unmatched colors), the app name column (`show_app_id`), and the title
-  column (`show_title`, ellipsized). The selected row gets the selection wash. Typed input shows
-  in a pill below the card. Input that leaves no row shows `Launch <command>` for a staged
-  launch, or that nothing matches.
+- **Picker**: a centered card with one row per window of the family the picker is narrowed to
+  (every window when it is not): the hint badge (the matched colors for a narrowed family's
+  rows), the app name column (`show_app_id`), and the title column (`show_title`, ellipsized).
+  The selected window's row gets the selection wash. The family key shows in a pill below the
+  card. A family without windows shows `Launch <command>` for a staged launch.
 - **Messages**: launch status, launch errors, the unlock prompt (one dot per character, at
   most 32), and unlock progress, each on a centered card.
 
@@ -433,7 +447,7 @@ closes.
 | `card_color` | String | `"#1e1e1ef0"` | Card background color |
 | `text_color` | String | `"#ffffff"` | Text color |
 | `hint_color` | String | `"#646464"` | Hint badge color |
-| `hint_matched_color` | String | `"#4caf50"` | Matched hint badge color |
+| `hint_matched_color` | String | `"#4caf50"` | Hint badge color of a narrowed family's rows |
 | `key_bindings` | BTreeMap | (see [Hints](hints.md)) | Per-key app bindings and launch commands |
 | `show_title` | bool | true | Title column |
 | `show_app_id` | bool | false | App name column |

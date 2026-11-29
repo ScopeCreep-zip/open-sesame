@@ -92,8 +92,9 @@ max_visible_windows = 20
 #   tags        = launch profile tags to compose at launch time
 #   launch_args = additional CLI arguments passed to the launched command
 #
-# Multiple windows of the same app get repeated keys: g, gg, ggg
-# Numeric shorthand: g2 = gg, g3 = ggg
+# Every window of an app shares its key. Typing the key narrows the picker to
+# that app's windows, most recent first; Alt+Tab, Alt+Space, the arrow keys,
+# or the same key again then cycle within them. Backspace widens back.
 #
 # Find your app_ids:  sesame wm list
 

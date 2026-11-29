@@ -21,17 +21,22 @@
 //! target for quick-switch or initial selection. With no focused window
 //! (an empty workspace) there is no origin, and the most recently used
 //! window is the target.
+//!
+//! Families: every window's hint is its app's key, and the windows sharing
+//! a key are a family. Typing a key narrows the picker to its family and
+//! selects the family's most recent window other than the origin; from
+//! there the same key, Alt+Tab, Alt+Space, and the arrow keys cycle within
+//! the family in recency order. Another key switches family, Backspace
+//! widens back to every window, and a key with no window stages its
+//! binding's launch. The release or Enter commits either way.
 
-use crate::hints::{self, MatchResult};
+use crate::hints;
 use crate::mru::{self, MruStore};
 use crate::surface::wayland::WindowInfo;
 use core_config::WmConfig;
 use core_types::{EventKind, LaunchDenial, LaunchOutcome, SecurityLevel, TrustProfileName, Window};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-
-/// Maximum input buffer length.
-const MAX_INPUT_LENGTH: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Commands — concrete orders the main loop executes without interpretation
@@ -48,10 +53,14 @@ pub enum Command {
     /// Send `OverlayCmd::ShowFull` with the given data.
     ShowPicker {
         windows: Vec<WindowInfo>,
-        hints: Vec<String>,
+        hints: Vec<char>,
     },
-    /// Send `OverlayCmd::UpdateInput`.
-    UpdatePicker { input: String, selection: usize },
+    /// Send `OverlayCmd::UpdatePicker`: the picker narrowed to `family`
+    /// (every window when `None`) with window `selection` selected.
+    UpdatePicker {
+        family: Option<char>,
+        selection: usize,
+    },
     /// Send `OverlayCmd::HideAndSync`, wait for the `SurfaceUnmapped` ack.
     HideAndSync,
     /// Send `OverlayCmd::Hide` (no sync needed).
@@ -171,8 +180,8 @@ pub enum UnlockStatus {
 struct Snapshot {
     /// MRU-reordered, truncated window list.
     windows: Vec<Window>,
-    /// Assigned hint strings (parallel to windows).
-    hints: Vec<String>,
+    /// Each window's app key (parallel to windows): its family.
+    hints: Vec<char>,
     /// Overlay-ready window info (parallel to windows).
     overlay_windows: Vec<WindowInfo>,
     /// Index of the origin window in `windows`, if present.
@@ -241,7 +250,7 @@ impl Snapshot {
     }
 
     /// The command that shows the picker with this snapshot's rows; the
-    /// overlay resets its input and selection.
+    /// overlay shows it unnarrowed with the first window selected.
     fn show_picker(&self) -> Command {
         Command::ShowPicker {
             windows: self.overlay_windows.clone(),
@@ -249,16 +258,44 @@ impl Snapshot {
         }
     }
 
-    /// The commands that show the picker at `input` and `selection`, so the
-    /// row the overlay highlights is the one a release or Enter activates.
-    fn picker_at(&self, input: &str, selection: usize) -> Vec<Command> {
+    /// The commands that show the picker narrowed to `family` at
+    /// `selection`, so the row the overlay highlights is the one a release
+    /// or Enter activates.
+    fn picker_at(&self, family: Option<char>, selection: usize) -> Vec<Command> {
         vec![
             self.show_picker(),
-            Command::UpdatePicker {
-                input: input.to_owned(),
-                selection,
-            },
+            Command::UpdatePicker { family, selection },
         ]
+    }
+
+    /// The selection one window on from `selection` in `direction` among
+    /// `family`'s windows (every window when `None`), wrapping. A
+    /// `selection` outside the family moves to its first (forward) or last
+    /// (backward) window; a family without windows leaves `selection` as
+    /// it is.
+    fn step(&self, family: Option<char>, selection: usize, direction: Direction) -> usize {
+        let members = hints::members(family, &self.hints);
+        match members.iter().position(|&index| index == selection) {
+            Some(position) => members[direction.step(position, members.len())],
+            None => match direction {
+                Direction::Forward => members.first(),
+                Direction::Backward => members.last(),
+            }
+            .copied()
+            .unwrap_or(selection),
+        }
+    }
+
+    /// The window typing `key` selects: its family's most recent window
+    /// that is not the origin, else its only window; `None` when no window
+    /// of the family is open.
+    fn family_entry(&self, key: char) -> Option<usize> {
+        let members = hints::members(Some(key), &self.hints);
+        members
+            .iter()
+            .copied()
+            .find(|&index| Some(index) != self.origin_index)
+            .or_else(|| members.first().copied())
     }
 
     /// The initial selection in `direction`: the first (forward) or last
@@ -299,16 +336,13 @@ impl Snapshot {
     }
 }
 
-/// The launch a single typed key stages: its binding's command, tags, and
-/// arguments; `None` for longer input or a key without a launch command.
+/// The launch typing `key` stages when no window of its family is open: its
+/// binding's command, tags, and arguments; `None` for a key without a
+/// launch command.
 fn staged_launch(
-    input: &str,
+    key: char,
     key_bindings: &BTreeMap<String, core_config::WmKeyBinding>,
 ) -> Option<LaunchRequest> {
-    let mut chars = input.chars();
-    let (Some(key), None) = (chars.next(), chars.next()) else {
-        return None;
-    };
     let binding = hints::binding_for_key(key, key_bindings)?;
     Some(LaunchRequest {
         command: binding.launch.clone()?,
@@ -373,6 +407,8 @@ pub enum UnlockMode {
     Verifying,
 }
 
+/// The overlay's phase. In Armed and Picking, `selection` indexes every
+/// window of `snap`, and `family` is the key the picker is narrowed to.
 #[derive(Debug)]
 enum Phase {
     Idle,
@@ -380,14 +416,14 @@ enum Phase {
         entered_at: Instant,
         snap: Snapshot,
         selection: usize,
-        input: String,
+        family: Option<char>,
         dwell_ms: u32,
         pending_launch: Option<LaunchRequest>,
     },
     Picking {
         snap: Snapshot,
         selection: usize,
-        input: String,
+        family: Option<char>,
         pending_launch: Option<LaunchRequest>,
     },
     /// Waiting for `LaunchExecuteResponse` from daemon-launcher.
@@ -515,7 +551,7 @@ impl OverlayController {
             entered_at: Instant::now(),
             snap,
             selection,
-            input: String::new(),
+            family: None,
             dwell_ms,
             pending_launch: None,
         };
@@ -528,7 +564,7 @@ impl OverlayController {
         self.phase = Phase::Picking {
             snap,
             selection,
-            input: String::new(),
+            family: None,
             pending_launch: None,
         };
     }
@@ -571,26 +607,27 @@ impl OverlayController {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Idle => self.arm(Snapshot::build(windows, config, &self.mru), config, mode),
             // Re-activation via IPC (e.g. repeated Alt+Tab intercepted by
-            // the compositor): cycle the selection, show the picker so the
-            // user sees feedback, and reset the modifier-poll grace timer
-            // to prevent a premature commit.
+            // the compositor): cycle the selection within the family the
+            // picker is narrowed to, show the picker so the user sees
+            // feedback, and reset the modifier-poll grace timer to prevent
+            // a premature commit.
             Phase::Armed {
                 snap,
                 selection,
-                input,
+                family,
                 pending_launch,
                 ..
             } => {
                 let mut cmds = vec![snap.show_picker()];
-                cmds.extend(self.reactivate(snap, selection, input, pending_launch, mode));
+                cmds.extend(self.reactivate(snap, selection, family, pending_launch, mode));
                 cmds
             }
             Phase::Picking {
                 snap,
                 selection,
-                input,
+                family,
                 pending_launch,
-            } => self.reactivate(snap, selection, input, pending_launch, mode),
+            } => self.reactivate(snap, selection, family, pending_launch, mode),
             other @ (Phase::Launching | Phase::LaunchError | Phase::Unlocking { .. }) => {
                 self.phase = other;
                 Vec::new()
@@ -621,7 +658,7 @@ impl OverlayController {
             entered_at: Instant::now(),
             selection: snap.initial(mode.direction()),
             snap,
-            input: String::new(),
+            family: None,
             dwell_ms,
             pending_launch: None,
         };
@@ -633,33 +670,30 @@ impl OverlayController {
         ]
     }
 
-    /// Cycle a re-activated overlay's selection in `mode`'s direction and
-    /// enter Picking. An advance is recorded so the duplicate
+    /// Cycle a re-activated overlay's selection in `mode`'s direction within
+    /// `family` and enter Picking. An advance is recorded so the duplicate
     /// `SelectionDown`/`SelectionUp` from the keyboard handler is
     /// suppressed.
     fn reactivate(
         &mut self,
         snap: Snapshot,
         selection: usize,
-        input: String,
+        family: Option<char>,
         pending_launch: Option<LaunchRequest>,
         mode: ActivationMode,
     ) -> Vec<Command> {
         if !snap.windows.is_empty() {
             self.last_ipc_advance = Some(Instant::now());
         }
-        let selection = mode.direction().step(selection, snap.windows.len());
+        let selection = snap.step(family, selection, mode.direction());
         let cmds = vec![
-            Command::UpdatePicker {
-                input: input.clone(),
-                selection,
-            },
+            Command::UpdatePicker { family, selection },
             Command::ResetGrace,
         ];
         self.phase = Phase::Picking {
             snap,
             selection,
-            input,
+            family,
             pending_launch,
         };
         cmds
@@ -675,7 +709,7 @@ impl OverlayController {
                 entered_at,
                 dwell_ms,
                 selection,
-                input,
+                family,
                 snap,
                 pending_launch,
             } => {
@@ -685,18 +719,18 @@ impl OverlayController {
                 }
 
                 if snap.windows.is_empty() {
-                    let cmds = snap.picker_at(&input, selection);
+                    let cmds = snap.picker_at(family, selection);
                     self.phase = Phase::Picking {
                         snap,
                         selection,
-                        input,
+                        family,
                         pending_launch: None,
                     };
                     return cmds;
                 }
 
                 let quick = entered_at.elapsed() < Duration::from_millis(u64::from(dwell_ms));
-                if quick && selection == snap.initial_forward() && input.is_empty() {
+                if quick && selection == snap.initial_forward() && family.is_none() {
                     // Quick-switch: fast release, no interaction → MRU previous.
                     self.activate_index(snap.initial_forward(), &snap)
                 } else {
@@ -708,7 +742,7 @@ impl OverlayController {
                 selection,
                 snap,
                 pending_launch,
-                input,
+                family,
             } => {
                 // Pending launch takes priority over window activation.
                 if let Some(launch) = pending_launch {
@@ -719,7 +753,7 @@ impl OverlayController {
                     self.phase = Phase::Picking {
                         snap,
                         selection,
-                        input,
+                        family,
                         pending_launch: None,
                     };
                     return Vec::new();
@@ -772,28 +806,7 @@ impl OverlayController {
     // -----------------------------------------------------------------------
 
     fn on_dwell_timeout(&mut self) -> Vec<Command> {
-        match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Armed {
-                snap,
-                selection,
-                input,
-                pending_launch,
-                ..
-            } => {
-                let cmds = snap.picker_at(&input, selection);
-                self.phase = Phase::Picking {
-                    snap,
-                    selection,
-                    input,
-                    pending_launch,
-                };
-                cmds
-            }
-            other => {
-                self.phase = other;
-                Vec::new()
-            }
-        }
+        self.transition_armed_to_picking()
     }
 
     // -----------------------------------------------------------------------
@@ -802,19 +815,15 @@ impl OverlayController {
 
     fn on_char(&mut self, ch: char) -> Vec<Command> {
         match &mut self.phase {
-            Phase::Armed { input, .. } | Phase::Picking { input, .. } => {
-                // Centralised character filter: only alphanumeric chars are valid
-                // for launcher search input. All printable chars pass through the
-                // overlay/IPC layers; filtering happens here so every input path
-                // shares the same policy.
+            Phase::Armed { .. } | Phase::Picking { .. } => {
+                // Centralised key filter: app keys are letters and digits.
+                // Every printable character passes through the overlay and
+                // IPC layers; filtering here gives every input path the same
+                // policy.
                 if !ch.is_alphanumeric() {
                     return Vec::new();
                 }
-                if input.len() >= MAX_INPUT_LENGTH {
-                    return Vec::new();
-                }
-                input.push(ch);
-                self.check_hint_or_launch()
+                self.select_family(ch.to_ascii_lowercase())
             }
             Phase::Unlocking {
                 unlock_mode: UnlockMode::Password,
@@ -832,43 +841,59 @@ impl OverlayController {
         }
     }
 
-    /// Apply the typed input: an exact hint selects its window, and a single
-    /// key no hint matches stages its binding's launch; any other input
-    /// only filters, clearing a staged launch. Nothing commits here —
-    /// commitment happens on the modifier release or Enter, which leaves
-    /// the user time to see the selection, correct it with Backspace, or
-    /// dismiss with Escape. From Armed, the picker is shown.
-    fn check_hint_or_launch(&mut self) -> Vec<Command> {
-        let (input, is_armed, matched, launch) = match &self.phase {
-            Phase::Armed { input, snap, .. } | Phase::Picking { input, snap, .. } => {
-                let matched = hints::match_input(input, &snap.hints);
-                let launch = (matched == MatchResult::NoMatch)
-                    .then(|| staged_launch(input, &snap.key_bindings))
-                    .flatten();
-                tracing::debug!(%input, ?matched, staged = ?launch, "typed input applied");
-                (
-                    input.clone(),
-                    matches!(self.phase, Phase::Armed { .. }),
-                    matched,
-                    launch,
-                )
-            }
-            _ => return Vec::new(),
+    /// Narrow the picker to `key`'s family. The first press selects the
+    /// family's most recent window other than the origin; pressing the key
+    /// the picker is narrowed to again moves one window on within the
+    /// family, as Alt+Tab does. A key without an open window stages its
+    /// binding's launch; a key with neither changes nothing. Nothing
+    /// commits here: the modifier release or Enter does, which leaves the
+    /// user time to see the selection, widen with Backspace, or dismiss
+    /// with Escape. From Armed, the picker is shown.
+    fn select_family(&mut self, key: char) -> Vec<Command> {
+        let (Phase::Armed {
+            snap,
+            selection,
+            family,
+            pending_launch,
+            ..
+        }
+        | Phase::Picking {
+            snap,
+            selection,
+            family,
+            pending_launch,
+        }) = &mut self.phase
+        else {
+            return Vec::new();
         };
-        if let MatchResult::Exact(index) = matched {
-            self.update_selection(index);
-        }
+        let launch = match snap.family_entry(key) {
+            Some(_) if *family == Some(key) => {
+                *selection = snap.step(*family, *selection, Direction::Forward);
+                None
+            }
+            Some(entry) => {
+                *selection = entry;
+                None
+            }
+            None => {
+                let Some(launch) = staged_launch(key, &snap.key_bindings) else {
+                    tracing::debug!(%key, "key names no open window and no launch");
+                    return Vec::new();
+                };
+                Some(launch)
+            }
+        };
+        *family = Some(key);
         let staged = launch.as_ref().map(|launch| launch.command.clone());
-        match launch {
-            Some(launch) => self.set_pending_launch(launch),
-            None => self.clear_pending_launch(),
-        }
-        let mut cmds = if is_armed {
+        *pending_launch = launch;
+        let selection = *selection;
+        tracing::debug!(%key, selection, ?staged, "family selected");
+        let mut cmds = if matches!(self.phase, Phase::Armed { .. }) {
             self.transition_armed_to_picking()
         } else {
             vec![Command::UpdatePicker {
-                input,
-                selection: self.current_selection(),
+                family: Some(key),
+                selection,
             }]
         };
         if let Some(command) = staged {
@@ -877,20 +902,22 @@ impl OverlayController {
         cmds
     }
 
+    /// Show the armed overlay's picker at its family and selection and
+    /// enter Picking; any other phase is left as it is.
     fn transition_armed_to_picking(&mut self) -> Vec<Command> {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Armed {
                 snap,
                 selection,
-                input,
+                family,
                 pending_launch,
                 ..
             } => {
-                let cmds = snap.picker_at(&input, selection);
+                let cmds = snap.picker_at(family, selection);
                 self.phase = Phase::Picking {
                     snap,
                     selection,
-                    input,
+                    family,
                     pending_launch,
                 };
                 cmds
@@ -917,28 +944,31 @@ impl OverlayController {
             .is_some_and(|ts| ts.elapsed() < REACTIVATION_DEDUP)
     }
 
-    /// Move the selection one window in `direction`; from Armed, the picker
-    /// is shown.
+    /// Move the selection one window in `direction` within the family the
+    /// picker is narrowed to; from Armed, the picker is shown.
     fn on_selection(&mut self, direction: Direction) -> Vec<Command> {
         if self.is_reactivation_duplicate() {
             return Vec::new();
         }
         match &mut self.phase {
             Phase::Armed {
-                selection, snap, ..
+                selection,
+                snap,
+                family,
+                ..
             } => {
-                *selection = direction.step(*selection, snap.windows.len());
+                *selection = snap.step(*family, *selection, direction);
                 self.transition_armed_to_picking()
             }
             Phase::Picking {
                 selection,
                 snap,
-                input,
+                family,
                 ..
             } => {
-                *selection = direction.step(*selection, snap.windows.len());
+                *selection = snap.step(*family, *selection, direction);
                 vec![Command::UpdatePicker {
-                    input: input.clone(),
+                    family: *family,
                     selection: *selection,
                 }]
             }
@@ -960,30 +990,27 @@ impl OverlayController {
                     Vec::new()
                 }
             }
+            // Backspace widens the picker back to every window, keeping the
+            // selection, and cancels a staged launch.
             Phase::Armed {
-                input,
+                family,
                 pending_launch,
                 ..
             } => {
-                input.pop();
-                // Clear pending launch if input is emptied (user cancelled).
-                if input.is_empty() {
-                    *pending_launch = None;
-                }
+                *family = None;
+                *pending_launch = None;
                 Vec::new()
             }
             Phase::Picking {
-                input,
+                family,
                 selection,
                 pending_launch,
                 ..
             } => {
-                input.pop();
-                if input.is_empty() {
-                    *pending_launch = None;
-                }
+                *family = None;
+                *pending_launch = None;
                 vec![Command::UpdatePicker {
-                    input: input.clone(),
+                    family: None,
                     selection: *selection,
                 }]
             }
@@ -1170,44 +1197,6 @@ impl OverlayController {
         }
 
         cmds
-    }
-
-    // -----------------------------------------------------------------------
-    // Helpers
-    // -----------------------------------------------------------------------
-
-    fn current_selection(&self) -> usize {
-        match &self.phase {
-            Phase::Armed { selection, .. } | Phase::Picking { selection, .. } => *selection,
-            _ => 0,
-        }
-    }
-
-    fn update_selection(&mut self, idx: usize) {
-        match &mut self.phase {
-            Phase::Armed { selection, .. } | Phase::Picking { selection, .. } => {
-                *selection = idx;
-            }
-            _ => {}
-        }
-    }
-
-    fn set_pending_launch(&mut self, launch: LaunchRequest) {
-        match &mut self.phase {
-            Phase::Armed { pending_launch, .. } | Phase::Picking { pending_launch, .. } => {
-                *pending_launch = Some(launch);
-            }
-            _ => {}
-        }
-    }
-
-    fn clear_pending_launch(&mut self) {
-        match &mut self.phase {
-            Phase::Armed { pending_launch, .. } | Phase::Picking { pending_launch, .. } => {
-                *pending_launch = None;
-            }
-            _ => {}
-        }
     }
 }
 
@@ -1739,7 +1728,7 @@ mod tests {
                 ..
             }
         ));
-        // Backspace clears input and pending launch.
+        // Backspace widens the picker and cancels the staged launch.
         ctrl.handle(Event::Backspace, &windows, &test_config());
         assert!(matches!(
             ctrl.phase,
@@ -1754,6 +1743,222 @@ mod tests {
             !cmds.iter().any(|c| matches!(c, Command::LaunchApp(_))),
             "backspace must cancel staged launch"
         );
+    }
+
+    // === Families: a key narrows, cycling stays within the family ===
+
+    /// Five windows in display order — ghostty, edge "Two", firefox, edge
+    /// "Three", and the origin edge "One" — as a snapshot.
+    fn family_snapshot() -> (Vec<Window>, Snapshot) {
+        let windows: Vec<Window> = [
+            ("com.mitchellh.ghostty", "Shell", false),
+            ("microsoft-edge", "Two", false),
+            ("firefox", "Web", false),
+            ("microsoft-edge", "Three", false),
+            ("microsoft-edge", "One", true),
+        ]
+        .into_iter()
+        .map(|(app_id, title, focused)| {
+            Window::new(
+                core_types::WindowId::new(),
+                core_types::AppId::new(app_id),
+                title.into(),
+                focused,
+            )
+        })
+        .collect();
+        let snap = Snapshot::with_origin(&windows, &test_config(), Some(4));
+        (windows, snap)
+    }
+
+    /// The family the picker is narrowed to and the selected window.
+    fn narrowed(ctrl: &OverlayController) -> (Option<char>, usize) {
+        match &ctrl.phase {
+            Phase::Armed {
+                family, selection, ..
+            }
+            | Phase::Picking {
+                family, selection, ..
+            } => (*family, *selection),
+            other => panic!("expected Armed or Picking, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_key_narrows_to_its_family_at_its_most_recent_other_window() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.pick_with_snapshot(snap);
+        let cmds = ctrl.handle(Event::Char('E'), &windows, &test_config());
+        assert_eq!(narrowed(&ctrl), (Some('e'), 1), "edge \"Two\"");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::UpdatePicker {
+                    family: Some('e'),
+                    selection: 1
+                }
+            )),
+            "the picker is told the family: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Command::ActivateWindow { .. })),
+            "a key never commits"
+        );
+    }
+
+    #[test]
+    fn the_same_key_again_cycles_within_the_family_in_recency_order() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.pick_with_snapshot(snap);
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            ctrl.handle(Event::Char('e'), &windows, &test_config());
+            visited.push(narrowed(&ctrl).1);
+        }
+        assert_eq!(visited, [1, 3, 4, 1], "Two, Three, the origin One, wrap");
+    }
+
+    #[test]
+    fn alt_tab_and_alt_space_cycle_within_the_narrowed_family() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.pick_with_snapshot(snap);
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        let mut visited = Vec::new();
+        for event in [
+            Event::Activate,
+            Event::ActivateLauncher,
+            Event::ActivateBackward,
+            Event::ActivateLauncherBackward,
+            Event::ActivateBackward,
+        ] {
+            let cmds = ctrl.handle(event, &windows, &test_config());
+            let (family, selection) = narrowed(&ctrl);
+            assert_eq!(family, Some('e'), "re-activation keeps the family");
+            assert_eq!(displayed_selection(&cmds), Some(selection), "{cmds:?}");
+            visited.push(selection);
+        }
+        assert_eq!(
+            visited,
+            [3, 4, 3, 1, 4],
+            "forward, forward, back, back, wrap"
+        );
+    }
+
+    #[test]
+    fn the_arrow_keys_cycle_within_the_narrowed_family() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.pick_with_snapshot(snap);
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        let mut visited = Vec::new();
+        for event in [Event::SelectionDown, Event::SelectionUp, Event::SelectionUp] {
+            ctrl.handle(event, &windows, &test_config());
+            visited.push(narrowed(&ctrl).1);
+        }
+        assert_eq!(visited, [3, 1, 4], "down, up, up wrapping to the origin");
+    }
+
+    #[test]
+    fn another_key_switches_family_and_backspace_widens() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.pick_with_snapshot(snap);
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        ctrl.handle(Event::Char('f'), &windows, &test_config());
+        assert_eq!(narrowed(&ctrl), (Some('f'), 2), "firefox");
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        assert_eq!(
+            narrowed(&ctrl),
+            (Some('e'), 1),
+            "a switch re-enters at the family's most recent other window"
+        );
+        let cmds = ctrl.handle(Event::Backspace, &windows, &test_config());
+        assert_eq!(narrowed(&ctrl), (None, 1), "widened, selection kept");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::UpdatePicker {
+                    family: None,
+                    selection: 1
+                }
+            )),
+            "{cmds:?}"
+        );
+        ctrl.handle(Event::SelectionDown, &windows, &test_config());
+        assert_eq!(
+            narrowed(&ctrl),
+            (None, 2),
+            "cycling spans every window again"
+        );
+    }
+
+    #[test]
+    fn the_release_commits_the_window_cycled_to_in_the_family() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.arm_with_snapshot(snap, 5000);
+        let cmds = ctrl.handle(Event::Char('e'), &windows, &test_config());
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::ShowPicker { .. })),
+            "a key in Armed shows the picker: {cmds:?}"
+        );
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &test_config());
+        let activated = cmds.iter().find_map(|c| match c {
+            Command::ActivateWindow { window } => Some(window.title.as_str()),
+            _ => None,
+        });
+        assert_eq!(activated, Some("Three"), "{cmds:?}");
+        assert!(ctrl.is_idle());
+    }
+
+    #[test]
+    fn a_key_with_open_windows_replaces_a_staged_launch() {
+        let (_mru, mut ctrl) = test_controller();
+        // Ghostty and edge: no firefox window.
+        let windows = vec![test_windows()[0].clone(), test_windows()[2].clone()];
+        ctrl.handle(Event::ActivateLauncher, &windows, &test_config());
+        ctrl.handle(Event::Char('f'), &windows, &test_config());
+        assert!(matches!(
+            ctrl.phase,
+            Phase::Picking {
+                family: Some('f'),
+                pending_launch: Some(_),
+                ..
+            }
+        ));
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        assert!(matches!(
+            ctrl.phase,
+            Phase::Picking {
+                family: Some('e'),
+                pending_launch: None,
+                ..
+            }
+        ));
+        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &test_config());
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::ActivateWindow { window } if window.app_id.as_str() == "microsoft-edge")
+            ),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_without_windows_or_launch_changes_nothing() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, snap) = family_snapshot();
+        ctrl.pick_with_snapshot(snap);
+        ctrl.handle(Event::Char('e'), &windows, &test_config());
+        let cmds = ctrl.handle(Event::Char('z'), &windows, &test_config());
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert_eq!(narrowed(&ctrl), (Some('e'), 1));
     }
 
     // === Navigation shows picker ===
