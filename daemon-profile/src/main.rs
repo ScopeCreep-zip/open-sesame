@@ -72,14 +72,12 @@ impl DaemonTracker {
 }
 
 /// Start the context signal sources (Linux desktop builds: Wi-Fi network
-/// changes on the system bus `layout` names, and compositor focus changes)
-/// feeding `tx`. Headless builds have none, and the context engine keeps
-/// its configured default.
+/// changes on the system bus `layout` names, and the focused app from the
+/// compositor backend's activation reports) feeding `tx`. Headless builds
+/// have none, and the context engine keeps its configured default.
 fn spawn_context_monitors(layout: &core_layout::Layout, tx: mpsc::Sender<ContextSignal>) {
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     {
-        use platform_linux::focus_monitor::FocusEvent;
-
         match layout.system_bus_socket() {
             Ok(system_bus) => {
                 let ssid_tx = tx.clone();
@@ -101,18 +99,34 @@ fn spawn_context_monitors(layout: &core_layout::Layout, tx: mpsc::Sender<Context
             Err(e) => tracing::warn!(error = %e, "SSID monitor unavailable"),
         }
 
-        let (raw_tx, mut raw_rx) = mpsc::channel::<FocusEvent>(16);
-        match platform_linux::focus_monitor::spawn(raw_tx) {
-            Ok(()) => tracing::info!("focus monitor spawned"),
-            Err(e) => tracing::warn!(error = %e, "focus monitor unavailable"),
-        }
+        let (activations, mut activated) = mpsc::unbounded_channel();
+        let backend = match platform_linux::compositor::detect_compositor(&activations) {
+            Ok(backend) => {
+                tracing::info!(
+                    backend = backend.name(),
+                    "focus context from the compositor backend"
+                );
+                backend
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no compositor backend: no focus context");
+                return;
+            }
+        };
         tokio::spawn(async move {
-            while let Some(event) = raw_rx.recv().await {
-                let FocusEvent::Focus(app_id) = event else {
+            // The backend dispatches its connection for as long as the
+            // reports are read.
+            let _backend = backend;
+            let mut focused: Option<core_types::AppId> = None;
+            while let Some(window) = activated.recv().await {
+                // The focused app is the context: another window of it is
+                // no change.
+                if focused.as_ref() == Some(&window.app_id) {
                     continue;
-                };
+                }
+                focused = Some(window.app_id.clone());
                 if tx
-                    .send(ContextSignal::AppFocused(core_types::AppId::new(app_id)))
+                    .send(ContextSignal::AppFocused(window.app_id))
                     .await
                     .is_err()
                 {

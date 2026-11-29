@@ -1,10 +1,12 @@
-//! The compositor window list: a poll loop on its own OS thread with
-//! on-demand refresh, or, without a compositor backend, focus tracking.
+//! The compositor window list and window recency.
 //!
-//! Compositor backends do synchronous Wayland roundtrips with `poll(2)`,
-//! which would stall the daemon's single-threaded tokio runtime, so the
-//! poll loop runs on a dedicated thread.
+//! The list is polled on its own OS thread with on-demand refresh:
+//! compositor backends do synchronous Wayland work that would stall the
+//! daemon's single-threaded tokio runtime. Recency is not polled: the
+//! backend reports each window activation the compositor makes, and
+//! [`record_activations`] is the one writer of the MRU stack.
 
+use crate::mru::MruStore;
 use core_types::Window;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -57,11 +59,27 @@ impl Refresh {
     }
 }
 
+/// Record every window activation the compositor reports on `activations`
+/// in `mru`, in order, for the life of the daemon: the compositor's focus
+/// history, however each window was focused (pointer, keyboard shortcut,
+/// a new window, a workspace switch, daemon-wm itself).
+pub fn record_activations(
+    mut activations: tokio::sync::mpsc::UnboundedReceiver<Window>,
+    mru: MruStore,
+) {
+    tokio::spawn(async move {
+        while let Some(window) = activations.recv().await {
+            mru.save(&window.id.to_string());
+        }
+        tracing::info!("compositor activation reports ended");
+    });
+}
+
 /// Track the compositor's windows in `windows` with `list`: a poll thread
 /// enumerates every `POLL_INTERVAL` and on request, and a task publishes
 /// each list. After `MAX_FAILURES` consecutive failures the compositor
-/// connection is dead: the thread reports it through
-/// [`Refresh::lost`], and the event loop stops the daemon.
+/// connection is dead: the thread reports it through [`Refresh::lost`],
+/// and the event loop stops the daemon.
 ///
 /// # Errors
 ///
@@ -98,48 +116,6 @@ pub fn poll_compositor(
         published,
         compositor_lost,
     })
-}
-
-/// Track windows by compositor focus alone (no compositor backend): a
-/// focused app id is a window, closed when its app closes.
-#[cfg(target_os = "linux")]
-pub fn track_focus(windows: &Windows) {
-    use platform_linux::focus_monitor::FocusEvent;
-    let (focus_tx, mut focus_rx) = tokio::sync::mpsc::channel::<FocusEvent>(16);
-    if let Err(e) = platform_linux::focus_monitor::spawn(focus_tx) {
-        tracing::warn!(error = %e, "focus monitor unavailable");
-        return;
-    }
-    let windows = Arc::clone(windows);
-    tokio::spawn(async move {
-        while let Some(event) = focus_rx.recv().await {
-            let mut windows = windows.lock().await;
-            match event {
-                FocusEvent::Focus(app_id) => focus(&mut windows, &app_id),
-                FocusEvent::Closed(app_id) => windows.retain(|w| w.app_id.as_str() != app_id),
-            }
-        }
-    });
-}
-
-/// Mark `app_id`'s windows focused and every other unfocused; a first
-/// focus of `app_id` adds a window for it. Focus events carry only the app
-/// id: the window is titled by it, with a `WindowId` minted for the
-/// session, and every other field unobserved.
-fn focus(windows: &mut Vec<Window>, app_id: &str) {
-    let mut known = false;
-    for window in windows.iter_mut() {
-        window.is_focused = window.app_id.as_str() == app_id;
-        known |= window.is_focused;
-    }
-    if !known {
-        windows.push(Window::new(
-            core_types::WindowId::new(),
-            core_types::AppId::new(app_id),
-            app_id.to_owned(),
-            true,
-        ));
-    }
 }
 
 /// Why the poll loop returned.
@@ -229,19 +205,6 @@ mod tests {
         assert_eq!(end, Some(PollEnd::CompositorDead));
     }
 
-    #[test]
-    fn focus_marks_one_app_and_adds_it_once() {
-        let mut windows = Vec::new();
-        focus(&mut windows, "firefox");
-        focus(&mut windows, "ghostty");
-        focus(&mut windows, "firefox");
-        let focused: Vec<(&str, bool)> = windows
-            .iter()
-            .map(|w| (w.app_id.as_str(), w.is_focused))
-            .collect();
-        assert_eq!(focused, [("firefox", true), ("ghostty", false)]);
-    }
-
     #[tokio::test]
     async fn a_refresh_waits_for_the_next_published_list() {
         let windows: Windows = Arc::default();
@@ -249,6 +212,37 @@ mod tests {
         let before = *refresh.published.borrow();
         refresh.fresh(Duration::from_secs(5)).await;
         assert!(*refresh.published.borrow() > before, "a list was published");
+    }
+
+    /// Every reported activation enters the MRU stack in order, so focus
+    /// changes made between two polls are all in the history.
+    #[tokio::test]
+    async fn every_reported_activation_is_recorded_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MruStore::new(dir.path().join("mru"));
+        let window = |app: &str| {
+            Window::new(
+                core_types::WindowId::new(),
+                core_types::AppId::new(app),
+                app.into(),
+                true,
+            )
+        };
+        let (a, b, c) = (window("a"), window("b"), window("c"));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for activated in [&a, &b, &c, &a] {
+            tx.send(activated.clone()).unwrap();
+        }
+        let (a, b, c) = (a.id, b.id, c.id);
+        drop(tx);
+        record_activations(rx, store.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.load().stack != [a.to_string(), c.to_string(), b.to_string()] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the activations are recorded");
     }
 
     #[tokio::test]

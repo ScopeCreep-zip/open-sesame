@@ -1,7 +1,7 @@
 //! Linux API wrappers for PDS daemons.
 //!
 //! Provides safe Rust abstractions over evdev (input capture), Wayland
-//! toplevel protocols (window list, activation, focus monitoring), Wayland
+//! toplevel protocols (window list, activation requests and events), Wayland
 //! clipboard capture (data-control), D-Bus (the `NetworkManager` SSID
 //! monitor), the Secret Service credential store (`keyring`), systemd
 //! notification, Landlock, and seccomp-bpf.
@@ -46,8 +46,6 @@ pub(crate) mod backend_wlr;
 pub mod clipboard;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub mod compositor;
-#[cfg(all(target_os = "linux", feature = "desktop"))]
-pub mod focus_monitor;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub mod input;
 #[cfg(all(target_os = "linux", feature = "desktop"))]

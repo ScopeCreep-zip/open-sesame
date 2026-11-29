@@ -76,7 +76,7 @@ impl OverlayApp {
                 error,
             }),
             OverlayCmd::ShowUnlockProgress { message } => self.show(View::UnlockProgress(message)),
-            OverlayCmd::ResetGrace => self.activation = Activation::now(),
+            OverlayCmd::ResetGrace => self.activation.restart(),
             OverlayCmd::ConfirmKeyboardInput => self.activation.confirm_ipc(),
             OverlayCmd::Reconfigure {
                 theme,

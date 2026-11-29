@@ -1,11 +1,15 @@
 //! MRU (Most Recently Used) window stack.
 //!
 //! Maintains a fully ordered stack of window IDs on disk, most recently
-//! focused first. Used to sort the Alt+Tab window list so that:
+//! focused first, written from the compositor's activation reports
+//! (`winlist::record_activations`) and persisted across daemon restarts.
+//! Used to sort the Alt+Tab window list so that:
 //!
-//! - Index 0 = most recently used (after reorder: the quick-switch target)
+//! - Index 0 = most recently used
 //! - Last index = least recently used
-//! - Origin (currently focused) is demoted to end by `reorder()`
+//!
+//! The overlay snapshot then moves the origin (the compositor's focused
+//! window) to the end.
 //!
 //! File format: one window ID per line, most recent first. Capped at 64
 //! entries. Uses advisory file locking (flock) for atomic read-modify-write.
@@ -114,22 +118,6 @@ impl MruStore {
             tracing::warn!(path = %self.path.display(), error = %e, "mru: prune failed");
         }
     }
-
-    /// Seed the stack from a window list if it is empty: the focused
-    /// window (or the first, when none is focused) goes on top. No-op when
-    /// the stack already has entries or `windows` is empty.
-    pub fn seed_if_empty(&self, windows: &[core_types::Window]) {
-        if !self.load().stack.is_empty() {
-            tracing::debug!("mru: seed_if_empty skipped, state already populated");
-            return;
-        }
-        let Some(seed) = windows.iter().find(|w| w.is_focused).or(windows.first()) else {
-            tracing::warn!("mru: seed_if_empty called with empty window list");
-            return;
-        };
-        self.save(&seed.id.to_string());
-        tracing::info!(current = %seed.app_id, focused = seed.is_focused, "mru: seeded");
-    }
 }
 
 /// Read the stack at `path` under a shared lock. A missing file is an
@@ -221,8 +209,7 @@ fn write_locked(file: &mut File, state: &MruState) -> std::io::Result<()> {
 ///
 /// Windows in the MRU stack are sorted by their stack position (most recent
 /// first). Windows not in the stack are placed after all MRU-tracked windows,
-/// preserving their relative compositor order. The currently focused window
-/// (stack position 0) sorts first; the overlay snapshot moves it last.
+/// preserving their relative compositor order (the stable sort keeps it).
 ///
 /// The closure returns a `String` rather than `&str` because ID types
 /// (e.g. `WindowId`) format via `Display` without storing a `String` field
@@ -467,36 +454,6 @@ mod tests {
         prune_from(&path, &live).unwrap();
         assert!(!path.exists());
         assert!(stack(&path).is_empty());
-    }
-
-    fn window(app: &str, focused: bool) -> core_types::Window {
-        core_types::Window::new(
-            core_types::WindowId::new(),
-            core_types::AppId::new(app),
-            app.into(),
-            focused,
-        )
-    }
-
-    #[test]
-    fn seed_puts_the_focused_window_on_an_empty_stack() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MruStore::new(dir.path().join("mru"));
-        let windows = [window("a", false), window("b", true)];
-        store.seed_if_empty(&windows);
-        assert_eq!(store.load().stack, [windows[1].id.to_string()]);
-        // A populated stack is left as it is.
-        store.seed_if_empty(&[window("c", true)]);
-        assert_eq!(store.load().stack, [windows[1].id.to_string()]);
-    }
-
-    #[test]
-    fn seed_without_focus_uses_the_first_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MruStore::new(dir.path().join("mru"));
-        let windows = [window("a", false), window("b", false)];
-        store.seed_if_empty(&windows);
-        assert_eq!(store.load().stack, [windows[0].id.to_string()]);
     }
 
     #[test]

@@ -80,15 +80,25 @@ impl Activation {
         self.ended = false;
     }
 
-    /// What the activation reports at `elapsed` with Alt held (`alt_held`),
-    /// marking it ended when it reports anything:
+    /// Restart the grace period and stale timeouts from now (a repeated
+    /// shortcut proves its modifier is still held). The keyboard source and
+    /// the last input stand: a confirmed keyboard is not unconfirmed by a
+    /// re-activation.
+    pub fn restart(&mut self) {
+        self.started = Some(Instant::now());
+        self.ended = false;
+    }
+
+    /// What the activation reports at `elapsed` with a cycle modifier held
+    /// (`held`), marking it ended when it reports anything:
     /// - no key event within [`STALE_ACTIVATION_TIMEOUT`]: dismiss;
     /// - IPC keyboard but no input within [`IPC_IDLE_TIMEOUT`]: dismiss;
-    /// - compositor keyboard, past [`MODIFIER_POLL_GRACE`], Alt released:
-    ///   the modifier release.
+    /// - compositor keyboard, past [`MODIFIER_POLL_GRACE`], no cycle
+    ///   modifier held: the modifier release. This catches a release that
+    ///   happened before focus arrived, which no modifiers update reports.
     ///
-    /// Alt held again rearms the release.
-    fn report(&mut self, elapsed: Duration, alt_held: bool) -> Option<OverlayEvent> {
+    /// A cycle modifier held again rearms the release.
+    fn report(&mut self, elapsed: Duration, held: bool) -> Option<OverlayEvent> {
         let event = match self.keyboard {
             _ if self.ended => None,
             KeyboardInput::Unconfirmed if elapsed >= STALE_ACTIVATION_TIMEOUT => {
@@ -101,14 +111,14 @@ impl Activation {
                 );
                 Some(OverlayEvent::Dismiss)
             }
-            KeyboardInput::Compositor if elapsed >= MODIFIER_POLL_GRACE && !alt_held => {
+            KeyboardInput::Compositor if elapsed >= MODIFIER_POLL_GRACE && !held => {
                 Some(OverlayEvent::ModifierReleased)
             }
             _ => None,
         };
         if event.is_some() {
             self.ended = true;
-        } else if alt_held {
+        } else if held {
             self.ended = false;
         }
         event
@@ -128,7 +138,7 @@ impl OverlayApp {
             self.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         }
         let elapsed = self.activation.elapsed();
-        if let Some(event) = self.activation.report(elapsed, self.alt_held) {
+        if let Some(event) = self.activation.report(elapsed, self.cycle_held) {
             self.send_event(event);
         }
     }
@@ -138,8 +148,8 @@ impl OverlayApp {
 mod tests {
     use super::*;
 
-    fn report(activation: &mut Activation, ms: u64, alt_held: bool) -> Option<OverlayEvent> {
-        activation.report(Duration::from_millis(ms), alt_held)
+    fn report(activation: &mut Activation, ms: u64, held: bool) -> Option<OverlayEvent> {
+        activation.report(Duration::from_millis(ms), held)
     }
 
     #[test]
@@ -175,6 +185,28 @@ mod tests {
         );
         assert!(matches!(
             report(&mut activation, 350, false),
+            Some(OverlayEvent::ModifierReleased)
+        ));
+    }
+
+    /// A re-activation restarts the timers but keeps the confirmed
+    /// keyboard: an IPC keyboard is not dismissed as unconfirmed, and a
+    /// compositor keyboard still reports the release after the new grace.
+    #[test]
+    fn a_restart_keeps_the_confirmed_keyboard() {
+        let mut ipc = Activation::now();
+        ipc.confirm_ipc();
+        ipc.restart();
+        assert!(
+            report(&mut ipc, 3_000, false).is_none(),
+            "an IPC keyboard is not dismissed as unconfirmed"
+        );
+        let mut compositor = Activation::now();
+        compositor.key_event();
+        compositor.restart();
+        assert!(report(&mut compositor, 100, false).is_none(), "new grace");
+        assert!(matches!(
+            report(&mut compositor, 200, false),
             Some(OverlayEvent::ModifierReleased)
         ));
     }

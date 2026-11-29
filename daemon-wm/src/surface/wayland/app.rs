@@ -88,8 +88,10 @@ pub(crate) struct OverlayApp {
     // -- Overlay state --
     pub view: View,
     pub activation: Activation,
-    /// Whether the compositor reports Alt held on the overlay's keyboard.
-    pub alt_held: bool,
+    /// Whether the overlay's keyboard holds a cycle modifier (Alt, Super,
+    /// Control): the keys pressed at enter, then the compositor's modifier
+    /// state; nothing once focus leaves.
+    pub cycle_held: bool,
 
     // -- Communication --
     pub event_tx: tokio::sync::mpsc::Sender<OverlayEvent>,
