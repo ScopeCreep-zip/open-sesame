@@ -2,7 +2,8 @@
 //!
 //! Captures keyboard events via evdev and translates them with XKB.
 //! While daemon-wm holds a grab, key events are forwarded to it over the
-//! bus; Alt/Meta releases are forwarded unconditionally.
+//! bus; cycle modifier releases (Alt, Meta, Super, Control) are forwarded
+//! unconditionally.
 //!
 //! Landlock: /dev/input (read, with device ioctls) and its sysfs metadata
 //! (read), bus client, configuration (read). No network access beyond
@@ -72,12 +73,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The key event to forward to daemon-wm, if any: every event while
-/// `grabbed`; otherwise only Alt/Meta releases. Those are forwarded
-/// regardless of the grab because on a single-threaded runtime the
-/// `InputGrabRequest` may arrive after the user has already released Alt;
+/// `grabbed`; otherwise only cycle modifier releases
+/// (`keysym::is_cycle_modifier`). Those are forwarded regardless of the
+/// grab because on a single-threaded runtime the `InputGrabRequest` may
+/// arrive after the user has already released the shortcut's modifier;
 /// without them daemon-wm would miss the release that ends its cycle.
-/// Presses are not needed, which bounds the ungrabbed traffic to four
-/// keysyms.
+/// Presses are not needed, which bounds the ungrabbed traffic to the eight
+/// modifier keysyms' releases.
 fn forwarded(event: EventKind, grabbed: bool) -> Option<EventKind> {
     match event {
         _ if grabbed => Some(event),
@@ -85,7 +87,7 @@ fn forwarded(event: EventKind, grabbed: bool) -> Option<EventKind> {
             keyval,
             pressed: false,
             ..
-        } if keysym::is_alt_or_meta(keyval) => Some(event),
+        } if keysym::is_cycle_modifier(keyval) => Some(event),
         _ => None,
     }
 }
@@ -260,13 +262,26 @@ mod tests {
     }
 
     #[test]
-    fn grabbed_keys_all_forward_and_ungrabbed_only_alt_meta_releases() {
+    fn grabbed_keys_all_forward_and_ungrabbed_only_cycle_modifier_releases() {
         assert!(forwarded(key(0x61, true), true).is_some());
         assert!(forwarded(key(keysym::ALT_L, true), true).is_some());
         assert!(forwarded(key(0x61, false), false).is_none());
         assert!(forwarded(key(keysym::ALT_L, true), false).is_none());
-        for keyval in [keysym::META_L, keysym::META_R, keysym::ALT_L, keysym::ALT_R] {
-            assert!(forwarded(key(keyval, false), false).is_some());
+        assert!(forwarded(key(keysym::SHIFT_L, false), false).is_none());
+        for keyval in [
+            keysym::META_L,
+            keysym::META_R,
+            keysym::ALT_L,
+            keysym::ALT_R,
+            keysym::SUPER_L,
+            keysym::SUPER_R,
+            keysym::CONTROL_L,
+            keysym::CONTROL_R,
+        ] {
+            assert!(
+                forwarded(key(keyval, false), false).is_some(),
+                "{keyval:#x}"
+            );
         }
     }
 

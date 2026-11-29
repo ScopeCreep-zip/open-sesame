@@ -3,30 +3,41 @@
 //! The [`CompositorBackend`] trait abstracts the toplevel operations
 //! daemon-wm performs over two Wayland protocol sets:
 //! - `ext_foreign_toplevel_list_v1` + `zcosmic_toplevel_info_v1` +
-//!   `zcosmic_toplevel_manager_v1` (COSMIC), in `backend_cosmic`;
+//!   `zcosmic_toplevel_manager_v1` (COSMIC), in `backend_cosmic`, through
+//!   `cosmic-client-toolkit`;
 //! - `wlr-foreign-toplevel-management-v1` (Hyprland, sway, niri, Wayfire),
 //!   in `backend_wlr`.
 //!
-//! Focus tracking lives in `focus_monitor`.
+//! Both publish into one `wayland::Toplevels` registry on a dedicated
+//! dispatch thread, and report every window activation the compositor
+//! makes on [`Activations`].
 //!
 //! To add a new compositor backend:
-//! 1. Create `backend_<name>.rs` implementing `CompositorBackend`.
+//! 1. Create `backend_<name>.rs` implementing `CompositorBackend` over a
+//!    `wayland::Toplevels` registry.
 //! 2. Add `pub(crate) mod backend_<name>;` to `lib.rs`.
 //! 3. Add a match arm to `detect_compositor()` below.
 
 use core_types::{Window, WindowId};
 
+/// Where a backend reports each window activation, in the order the
+/// compositor made them: a window that becomes activated (focused) is
+/// sent, as committed, once per activation, including the window focused
+/// when the backend connects.
+pub type Activations = tokio::sync::mpsc::UnboundedSender<Window>;
+
 /// The toplevel operations every compositor backend provides.
 ///
-/// Methods are synchronous: the window list is a snapshot a dispatch
-/// thread maintains, and requests are Wayland round-trips that block the
-/// calling thread. Async callers run requests on a blocking thread.
+/// Methods are synchronous: the window list is a registry a dispatch
+/// thread maintains, and requests are sent on that thread's connection.
 pub trait CompositorBackend: Send + Sync {
-    /// The open toplevel windows.
+    /// The open toplevel windows, in the order the compositor announced
+    /// them. Recency is reported on the backend's [`Activations`], not by
+    /// this order.
     ///
     /// # Errors
     ///
-    /// `core_types::Error::Platform` when the snapshot cannot be read.
+    /// `core_types::Error::Platform` when the registry cannot be read.
     fn list_windows(&self) -> core_types::Result<Vec<Window>>;
 
     /// Bring window `id` to the foreground with input focus.
@@ -49,7 +60,8 @@ pub trait CompositorBackend: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-/// Detect and instantiate the compositor backend.
+/// Detect and instantiate the compositor backend, reporting window
+/// activations on `activations`.
 ///
 /// Detection order:
 /// 1. COSMIC-specific protocols (with the `cosmic` feature);
@@ -58,10 +70,12 @@ pub trait CompositorBackend: Send + Sync {
 /// # Errors
 ///
 /// `core_types::Error::Platform` when no backend can connect.
-pub fn detect_compositor() -> core_types::Result<Box<dyn CompositorBackend>> {
+pub fn detect_compositor(
+    activations: &Activations,
+) -> core_types::Result<Box<dyn CompositorBackend>> {
     #[cfg(feature = "cosmic")]
     {
-        match crate::backend_cosmic::CosmicBackend::connect() {
+        match crate::backend_cosmic::CosmicBackend::connect(activations.clone()) {
             Ok(backend) => {
                 tracing::info!(
                     "compositor backend: cosmic (ext_foreign_toplevel + zcosmic_toplevel)"
@@ -74,7 +88,7 @@ pub fn detect_compositor() -> core_types::Result<Box<dyn CompositorBackend>> {
         }
     }
 
-    match crate::backend_wlr::WlrBackend::connect() {
+    match crate::backend_wlr::WlrBackend::connect(activations.clone()) {
         Ok(backend) => {
             tracing::info!("compositor backend: wlr-foreign-toplevel-management-v1");
             Ok(Box::new(backend))

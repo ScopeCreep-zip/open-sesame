@@ -38,18 +38,19 @@ the nix desktop package, `daemon-input` is wrapped with `XKB_CONFIG_ROOT` pointi
 
 1. The XKB keycode is `evdev_keycode + 8`.
 2. The keysym (`key_get_one_sym`) and UTF-32 character (`key_get_utf32`) are read **before** the
-   state is updated, so pressing Alt reports modifiers without Alt; `daemon-wm` relies on this to
-   detect the Alt release.
+   state is updated, so pressing Alt reports modifiers without Alt and releasing it reports them
+   with Alt; `daemon-wm` relies on this to tell the last cycle modifier's release
+   (`keysym::ends_cycle`).
 3. The modifier mask is read (below).
 4. The state is updated with the key direction.
 5. `unicode` is set on presses only, when the character is non-zero.
 
-| Modifier | XKB name | Bit | GDK name |
+| Modifier | XKB name | Bit | `core_types::keysym` (GDK name) |
 | --- | --- | --- | --- |
-| Shift | `MOD_NAME_SHIFT` | 0 | `GDK_SHIFT_MASK` |
-| Control | `MOD_NAME_CTRL` | 2 | `GDK_CONTROL_MASK` |
-| Alt | `MOD_NAME_ALT` | 3 | `GDK_ALT_MASK` |
-| Super | `MOD_NAME_LOGO` | 26 | `GDK_SUPER_MASK` |
+| Shift | `MOD_NAME_SHIFT` | 0 | `SHIFT_MASK` (`GDK_SHIFT_MASK`) |
+| Control | `MOD_NAME_CTRL` | 2 | `CONTROL_MASK` (`GDK_CONTROL_MASK`) |
+| Alt | `MOD_NAME_ALT` | 3 | `ALT_MASK` (`GDK_ALT_MASK`) |
+| Super | `MOD_NAME_LOGO` | 26 | `SUPER_MASK` (`GDK_SUPER_MASK`) |
 
 Each is tested with `mod_name_is_active(…, STATE_MODS_EFFECTIVE)`.
 
@@ -63,10 +64,11 @@ The daemon tracks `grab_active` and `grab_requester`.
 - **During a grab**, every press and release is translated and published as `InputKeyEvent`
   (`SecurityLevel::Internal`).
 - **Outside a grab**, every event still updates the XKB state, so modifiers are right when a grab
-  starts, and only releases of Meta_L, Meta_R, Alt_L, and Alt_R (keysyms `0xFFE7..=0xFFEA`) are
-  published. A grab request can arrive after the user released Alt; forwarding these releases
-  unconditionally lets `daemon-wm` see the release anyway, at the cost of at most four keysyms of
-  extra traffic.
+  starts, and only releases of the cycle modifiers (`keysym::is_cycle_modifier`: Control_L,
+  Control_R, Meta_L, Meta_R, Alt_L, Alt_R, Super_L, Super_R) are published. A grab request can
+  arrive after the user released the shortcut's modifier; forwarding these releases
+  unconditionally lets `daemon-wm` see the release anyway, at the cost of eight keysyms'
+  releases of extra traffic.
 
 A failed `InputKeyEvent` publish ends the daemon: a lost key event would desynchronize the
 overlay.
@@ -87,7 +89,11 @@ layer surface and as `InputKeyEvent`. `daemon-wm`'s `KeyDeduplicator` (`ipc_keys
 last 8 `(keyval, pressed, time)` entries in a ring and rejects an event matching an entry's
 keyval and direction within 50 ms. A press and a release of one key never deduplicate each other.
 
-`map_ipc_key_to_event(keyval, modifiers, unicode)` maps a forwarded keysym to an overlay event:
+A forwarded release counts only when it ends the cycle (`keysym::ends_cycle`): the release of a
+cycle modifier whose event mask holds no other cycle modifier. The overlay keyboard's report of
+the same release deduplicates with it under one key, whichever modifier was released last.
+
+`map_ipc_key_to_event(keyval, unicode)` maps a forwarded key press to an overlay event:
 
 | Keysym | Key | Event |
 | --- | --- | --- |

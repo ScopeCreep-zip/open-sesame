@@ -1,16 +1,147 @@
-//! Wayland client plumbing shared by the compositor backends: the
-//! dispatch loop of a dedicated event thread, and decoding of packed
-//! toplevel state arrays.
+//! Wayland client plumbing shared by the compositor backends: the toplevel
+//! registry both publish into, the dispatch loop of a dedicated event
+//! thread, and decoding of packed toplevel state arrays.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use core_types::WindowId;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
 use wayland_client::{Connection, EventQueue};
 
-/// Whether a toplevel `state` event's packed array (native-endian `u32`
-/// values, as both the wlr and COSMIC toplevel protocols send it) holds
-/// `value`. A trailing partial element is not a value.
+use crate::compositor::Activations;
+
+/// One committed toplevel: the window it lists as, and the protocol handle
+/// requests on it are sent with.
+#[derive(Debug, Clone)]
+pub(crate) struct Toplevel<H> {
+    pub id: WindowId,
+    pub app_id: String,
+    pub title: String,
+    pub state: ToplevelState,
+    pub handle: H,
+}
+
+impl<H> Toplevel<H> {
+    /// Whether the toplevel is listed: one without an app id is not, since
+    /// no hint or binding can name it.
+    fn listed(&self) -> bool {
+        !self.app_id.is_empty()
+    }
+
+    /// Whether the toplevel is the listed, activated (focused) window an
+    /// activation report names.
+    fn focused(&self) -> bool {
+        self.listed() && self.state.activated
+    }
+
+    /// The window the toplevel lists as.
+    fn window(&self) -> core_types::Window {
+        self.state.window(self.id, &self.app_id, self.title.clone())
+    }
+}
+
+/// The toplevels a backend tracks, written by its dispatch thread at each
+/// protocol commit point and read by its callers. Entries keep the order
+/// the compositor announced them in. Each transition of a toplevel to
+/// activated is reported on `activations`: the compositor's activation
+/// events are the one source of window recency.
+#[derive(Debug)]
+pub(crate) struct Toplevels<H> {
+    entries: Vec<Toplevel<H>>,
+    activations: Activations,
+}
+
+impl<H: Clone> Toplevels<H> {
+    /// No toplevels yet; activations are reported on `activations`.
+    pub(crate) fn new(activations: Activations) -> Self {
+        Self {
+            entries: Vec::new(),
+            activations,
+        }
+    }
+
+    /// Commit `toplevel`: replace the entry of its id in place or append
+    /// it, and report it when it became the focused window (it was not
+    /// focused, listed, or known before).
+    pub(crate) fn commit(&mut self, toplevel: Toplevel<H>) {
+        let report = toplevel.focused().then(|| toplevel.window());
+        let id = toplevel.id;
+        let existing = self.entries.iter_mut().find(|entry| entry.id == id);
+        let was_focused = if let Some(entry) = existing {
+            std::mem::replace(entry, toplevel).focused()
+        } else {
+            self.entries.push(toplevel);
+            false
+        };
+        if let Some(window) = report.filter(|_| !was_focused)
+            && self.activations.send(window).is_err()
+        {
+            tracing::debug!(window_id = %id, "activation consumer gone");
+        }
+    }
+
+    /// Remove the toplevel `id`.
+    pub(crate) fn close(&mut self, id: &WindowId) {
+        self.entries.retain(|entry| entry.id != *id);
+    }
+
+    /// The listed windows, in the compositor's announcement order.
+    pub(crate) fn windows(&self) -> Vec<core_types::Window> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.listed())
+            .map(Toplevel::window)
+            .collect()
+    }
+
+    /// The request handle of toplevel `id`.
+    fn handle(&self, id: &WindowId) -> Option<H> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == *id)
+            .map(|entry| entry.handle.clone())
+    }
+}
+
+/// `toplevels`, locked.
+///
+/// # Errors
+///
+/// `core_types::Error::Platform` when the lock is poisoned: the dispatch
+/// thread panicked mid-commit.
+pub(crate) fn locked<H>(
+    toplevels: &Mutex<Toplevels<H>>,
+) -> core_types::Result<MutexGuard<'_, Toplevels<H>>> {
+    toplevels
+        .lock()
+        .map_err(|e| core_types::Error::Platform(format!("toplevel registry poisoned: {e}")))
+}
+
+/// Send `request` on the handle of toplevel `id` and flush it on `conn`,
+/// the dispatch thread's connection.
+///
+/// # Errors
+///
+/// `core_types::Error::Platform` when the window is unknown, the registry
+/// is poisoned, or the flush fails.
+pub(crate) fn request<H: Clone>(
+    toplevels: &Mutex<Toplevels<H>>,
+    conn: &Connection,
+    id: &WindowId,
+    request: impl FnOnce(&H),
+) -> core_types::Result<()> {
+    let handle = locked(toplevels)?
+        .handle(id)
+        .ok_or_else(|| core_types::Error::Platform(format!("window {id} not found")))?;
+    request(&handle);
+    conn.flush()
+        .map_err(|e| core_types::Error::Platform(format!("Wayland flush failed: {e}")))
+}
+
+/// Whether a wlr toplevel `state` event's packed array (native-endian
+/// `u32` values) holds `value`. A trailing partial element is not a value.
 fn has_state(packed: &[u8], value: u32) -> bool {
     packed
         .chunks_exact(4)
@@ -29,7 +160,7 @@ pub(crate) struct StateValues {
 }
 
 /// The state values of `zwlr_foreign_toplevel_handle_v1`, read by the wlr
-/// backend and the focus monitor.
+/// backend.
 pub(crate) const WLR_STATE: StateValues = {
     use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State;
     StateValues {
@@ -171,6 +302,85 @@ mod tests {
         let mut partial = packed.clone();
         partial.extend([3, 0]);
         assert!(!has_state(&partial, 3));
+    }
+
+    fn toplevel(id: WindowId, app_id: &str, activated: bool) -> Toplevel<()> {
+        Toplevel {
+            id,
+            app_id: app_id.into(),
+            title: app_id.into(),
+            state: ToplevelState {
+                activated,
+                ..ToplevelState::default()
+            },
+            handle: (),
+        }
+    }
+
+    /// Each transition to activated is reported once, in the order the
+    /// compositor made them; a commit that leaves a toplevel activated is
+    /// not a new activation.
+    #[test]
+    fn every_activation_is_reported_once_in_order() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut toplevels = Toplevels::new(tx);
+        let (a, b) = (WindowId::new(), WindowId::new());
+        toplevels.commit(toplevel(a, "a", true));
+        toplevels.commit(toplevel(b, "b", false));
+        toplevels.commit(toplevel(a, "a", true));
+        toplevels.commit(toplevel(a, "a", false));
+        toplevels.commit(toplevel(b, "b", true));
+        toplevels.commit(toplevel(b, "b", false));
+        toplevels.commit(toplevel(a, "a", true));
+        let mut reported = Vec::new();
+        while let Ok(window) = rx.try_recv() {
+            assert!(window.is_focused, "reported as committed, activated");
+            reported.push(window.id);
+        }
+        assert_eq!(reported, [a, b, a]);
+    }
+
+    /// An activated toplevel without an app id is not listed, so it is not
+    /// reported; it is once its app id arrives while still activated.
+    #[test]
+    fn an_unlisted_window_is_reported_once_listed() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut toplevels = Toplevels::new(tx);
+        let c = WindowId::new();
+        toplevels.commit(toplevel(c, "", true));
+        assert!(rx.try_recv().is_err(), "unlisted");
+        toplevels.commit(toplevel(c, "c", true));
+        assert_eq!(rx.try_recv().map(|window| window.id), Ok(c));
+        assert!(rx.try_recv().is_err(), "once");
+    }
+
+    /// Windows list in announcement order, a commit keeps an entry's
+    /// place, a close removes it, and a toplevel without an app id is not
+    /// listed.
+    #[test]
+    fn windows_list_in_announcement_order() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut toplevels = Toplevels::new(tx);
+        let (a, b, c, d) = (
+            WindowId::new(),
+            WindowId::new(),
+            WindowId::new(),
+            WindowId::new(),
+        );
+        toplevels.commit(toplevel(a, "a", false));
+        toplevels.commit(toplevel(b, "b", false));
+        toplevels.commit(toplevel(c, "c", false));
+        toplevels.commit(toplevel(d, "", false));
+        toplevels.commit(toplevel(a, "a", true));
+        toplevels.close(&b);
+        let ids: Vec<WindowId> = toplevels.windows().iter().map(|w| w.id).collect();
+        assert_eq!(ids, [a, c]);
+        assert!(toplevels.windows()[0].is_focused);
+        assert!(toplevels.handle(&b).is_none(), "closed");
+        assert!(
+            toplevels.handle(&d).is_some(),
+            "unlisted, still requestable"
+        );
     }
 
     #[test]

@@ -14,10 +14,13 @@
 //! at activation time and carried through phase transitions. No recomputation
 //! occurs after user keyboard actions — only index updates and command emission.
 //!
-//! Origin handling: after `mru::reorder`, the currently focused window (origin)
-//! sits at the last index — lowest priority in cycling order. The user can
-//! still reach it by cycling all the way around or by typing its hint key.
-//! Origin is never the *default* target for quick-switch or initial selection.
+//! Origin handling: the origin is the window the compositor reports
+//! focused, and only that window; it moves to the last index, lowest
+//! priority in cycling order. The user can still reach it by cycling all
+//! the way around or by typing its hint key. Origin is never the *default*
+//! target for quick-switch or initial selection. With no focused window
+//! (an empty workspace) there is no origin, and the most recently used
+//! window is the target.
 
 use crate::hints::{self, MatchResult};
 use crate::mru::{self, MruStore};
@@ -181,9 +184,8 @@ struct Snapshot {
 
 impl Snapshot {
     fn build(windows: &[Window], config: &WmConfig, store: &MruStore) -> Self {
-        // Prune MRU entries for windows that no longer exist. This prevents
-        // stale origin detection and keeps the MRU file accurate across
-        // window open/close cycles.
+        // Prune MRU entries for windows that no longer exist, so the file
+        // stays bounded by the live windows across open/close cycles.
         let live_ids: std::collections::HashSet<String> =
             windows.iter().map(|w| w.id.to_string()).collect();
         store.prune(&live_ids);
@@ -193,18 +195,16 @@ impl Snapshot {
         mru::reorder(&mut win_list, |w| w.id.to_string(), &mru_state);
         win_list.truncate(usize::try_from(config.max_visible_windows).unwrap_or(usize::MAX));
 
-        // Rotate origin (MRU current, typically index 0) to the end of the
-        // list. This gives the picker a natural display order:
+        // Rotate the origin (the window the compositor reports focused,
+        // which the activation reports put on top of the stack) to the
+        // end. This gives the picker a natural display order:
         //   top    = MRU previous (switch target)
         //   ...    = remaining windows in MRU order
         //   bottom = origin (currently focused, lowest priority)
-        let origin_index = mru_state.current().and_then(|current_id| {
-            let pos = win_list
-                .iter()
-                .position(|w| w.id.to_string() == current_id)?;
+        let origin_index = win_list.iter().position(|w| w.is_focused).map(|pos| {
             let origin = win_list.remove(pos);
             win_list.push(origin);
-            Some(win_list.len() - 1)
+            win_list.len() - 1
         });
 
         let snap = Self::ordered(win_list, config, origin_index);
@@ -212,7 +212,7 @@ impl Snapshot {
             window_count = snap.windows.len(),
             ?origin_index,
             hints = ?snap.hints,
-            mru_origin = mru_state.current().unwrap_or("<none>"),
+            mru_current = mru_state.current().unwrap_or("<none>"),
             quick_target = snap.windows.first().map(|w| w.id.to_string()).as_deref().unwrap_or("<none>"),
             "snapshot: pre-computed overlay data"
         );
@@ -681,8 +681,7 @@ impl OverlayController {
             } => {
                 // Pending launch takes priority over window activation.
                 if let Some(launch) = pending_launch {
-                    self.phase = Phase::Launching;
-                    return vec![Command::ShowLaunching, Command::LaunchApp(launch)];
+                    return self.launch_staged(launch);
                 }
 
                 if snap.windows.is_empty() {
@@ -713,8 +712,7 @@ impl OverlayController {
             } => {
                 // Pending launch takes priority over window activation.
                 if let Some(launch) = pending_launch {
-                    self.phase = Phase::Launching;
-                    return vec![Command::ShowLaunching, Command::LaunchApp(launch)];
+                    return self.launch_staged(launch);
                 }
 
                 if snap.windows.is_empty() {
@@ -759,6 +757,14 @@ impl OverlayController {
         } else {
             dismissed()
         }
+    }
+
+    /// Execute the staged `launch`: the commit of a release or Enter when
+    /// the typed key names an app with no window.
+    fn launch_staged(&mut self, launch: LaunchRequest) -> Vec<Command> {
+        self.phase = Phase::Launching;
+        self.last_ipc_advance = None;
+        vec![Command::ShowLaunching, Command::LaunchApp(launch)]
     }
 
     // -----------------------------------------------------------------------
@@ -1008,6 +1014,16 @@ impl OverlayController {
                 self.phase = unlocking;
                 Vec::new()
             }
+            // Enter commits as the release does: a staged launch first,
+            // otherwise the selection.
+            Phase::Armed {
+                pending_launch: Some(launch),
+                ..
+            }
+            | Phase::Picking {
+                pending_launch: Some(launch),
+                ..
+            } => self.launch_staged(launch),
             Phase::Armed {
                 selection, snap, ..
             }
@@ -1217,26 +1233,97 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = MruStore::new(dir.path().join("mru"));
         let windows = test_windows();
-        // Firefox focused most recently, edge before it, plus a closed window.
+        // Ghostty is focused; firefox was focused before it, edge before
+        // that, plus a closed window.
         store.save("closed-window");
         store.save(&windows[2].id.to_string());
         store.save(&windows[1].id.to_string());
+        store.save(&windows[0].id.to_string());
         let mut ctrl = OverlayController::new(store.clone());
         ctrl.handle(Event::Activate, &windows, &test_config());
         let Phase::Armed { snap, .. } = &ctrl.phase else {
             panic!("expected Armed");
         };
         let order: Vec<&str> = snap.windows.iter().map(|w| w.app_id.as_str()).collect();
-        // Origin (firefox) rotated to the end; edge is the switch target.
+        // Origin (ghostty) rotated to the end; firefox is the switch target.
         assert_eq!(
             order,
-            ["microsoft-edge", "com.mitchellh.ghostty", "firefox"]
+            ["firefox", "microsoft-edge", "com.mitchellh.ghostty"]
         );
         assert_eq!(snap.origin_index, Some(2));
         assert_eq!(
             store.load().stack,
-            [windows[1].id.to_string(), windows[2].id.to_string()],
+            [
+                windows[0].id.to_string(),
+                windows[1].id.to_string(),
+                windows[2].id.to_string()
+            ],
             "activation prunes entries for windows that no longer exist"
+        );
+    }
+
+    /// The compositor's focused window is the origin even when daemon-wm
+    /// did not focus it (pointer click, compositor shortcut): the window
+    /// focused before it is the switch target.
+    #[test]
+    fn the_compositor_focused_window_is_the_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MruStore::new(dir.path().join("mru"));
+        let mut windows = test_windows();
+        for (window, focused) in windows.iter_mut().zip([false, true, false]) {
+            window.is_focused = focused;
+        }
+        // The stack holds ghostty, then edge; firefox, focused, has no
+        // entry (its activation report has not been recorded).
+        store.save(&windows[2].id.to_string());
+        store.save(&windows[0].id.to_string());
+        let mut ctrl = OverlayController::new(store.clone());
+        ctrl.handle(Event::Activate, &windows, &test_config());
+        let Phase::Armed {
+            snap, selection, ..
+        } = &ctrl.phase
+        else {
+            panic!("expected Armed");
+        };
+        let order: Vec<&str> = snap.windows.iter().map(|w| w.app_id.as_str()).collect();
+        assert_eq!(
+            order,
+            ["com.mitchellh.ghostty", "microsoft-edge", "firefox"],
+            "firefox (focused) is the origin; ghostty (focused before it) the target"
+        );
+        assert_eq!(snap.origin_index, Some(2));
+        assert_eq!(*selection, 0);
+        assert_eq!(
+            store.load().stack,
+            [windows[0].id.to_string(), windows[2].id.to_string()],
+            "the snapshot writes no recency: activation reports do"
+        );
+    }
+
+    /// With no focused window (an empty workspace) there is no origin: the
+    /// most recently used window is the quick-switch target, not demoted.
+    #[test]
+    fn without_a_focused_window_the_most_recent_is_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MruStore::new(dir.path().join("mru"));
+        let mut windows = test_windows();
+        for window in &mut windows {
+            window.is_focused = false;
+        }
+        store.save(&windows[2].id.to_string());
+        store.save(&windows[1].id.to_string());
+        let mut ctrl = OverlayController::new(store);
+        ctrl.handle(Event::Activate, &windows, &test_config());
+        let Phase::Armed {
+            snap, selection, ..
+        } = &ctrl.phase
+        else {
+            panic!("expected Armed");
+        };
+        assert_eq!(snap.origin_index, None);
+        assert_eq!(
+            snap.windows[*selection].id, windows[1].id,
+            "firefox, most recent"
         );
     }
 
@@ -1914,6 +2001,23 @@ mod tests {
                 .any(|c| matches!(c, Command::ActivateWindow { .. }))
         );
         assert!(ctrl.is_idle());
+    }
+
+    /// Enter commits a staged launch, as the release does.
+    #[test]
+    fn confirm_executes_a_staged_launch() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = vec![test_windows()[0].clone()]; // no firefox window
+        ctrl.handle(Event::ActivateLauncher, &windows, &test_config());
+        ctrl.handle(Event::Char('f'), &windows, &test_config());
+        let cmds = ctrl.handle(Event::Confirm, &windows, &test_config());
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+            ),
+            "{cmds:?}"
+        );
+        assert!(matches!(ctrl.phase, Phase::Launching));
     }
 
     #[test]

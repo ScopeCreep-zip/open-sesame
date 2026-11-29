@@ -89,7 +89,7 @@ Signals that trigger rule evaluation:
 | Signal | Source |
 | --- | --- |
 | `SsidChanged(String)` | WiFi network change via D-Bus SSID monitor (`platform_linux::dbus::ssid_monitor`). |
-| `AppFocused(AppId)` | Wayland compositor focus change via `platform_linux::focus_monitor::spawn`. |
+| `AppFocused(AppId)` | The focused app changed, from the compositor backend's activation reports (`platform_linux::compositor::detect_compositor`). |
 | `UsbDeviceAttached(String)` | USB device insertion (vendor:product identifier). |
 | `UsbDeviceDetached(String)` | USB device removal. |
 | `HardwareKeyPresent(String)` | Hardware security key detection (e.g., YubiKey). |

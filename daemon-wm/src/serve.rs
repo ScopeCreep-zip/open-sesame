@@ -24,6 +24,10 @@ const RESPAWN_WINDOW: Duration = Duration::from_mins(2);
 const RESPAWN_DELAY: Duration = Duration::from_secs(2);
 /// Longest wait for a fresh window list when the overlay activates.
 const FRESH_WINDOWS_WAIT: Duration = Duration::from_millis(200);
+/// The deduplicator key of the cycle's end, whichever modifier was
+/// released last and whichever source (overlay keyboard, IPC) reported it
+/// first: one release, one commit.
+const CYCLE_END: (u32, bool) = (keysym::ALT_L, false);
 
 /// The window-manager settings of the configured default profile; its
 /// compiled defaults when the configuration has no table for it.
@@ -150,7 +154,7 @@ fn overlay_key_event(event: &OverlayEvent, dedup: &mut KeyDeduplicator) -> Optio
         OverlayEvent::SelectionUp => (keysym::UP, true, Event::SelectionUp),
         OverlayEvent::Confirm => (keysym::RETURN, true, Event::Confirm),
         OverlayEvent::Escape => (keysym::ESCAPE, true, Event::Escape),
-        OverlayEvent::ModifierReleased => (keysym::ALT_L, false, Event::ModifierReleased),
+        OverlayEvent::ModifierReleased => (CYCLE_END.0, CYCLE_END.1, Event::ModifierReleased),
         OverlayEvent::Dismiss => return Some(Event::Dismiss),
         OverlayEvent::SurfaceUnmapped => return None,
     };
@@ -159,11 +163,13 @@ fn overlay_key_event(event: &OverlayEvent, dedup: &mut KeyDeduplicator) -> Optio
 
 /// The controller event of an IPC key event, when it is one the overlay
 /// handles and `dedup` has not already seen from the overlay. Of releases,
-/// only Alt/Meta (the end of a cycle) count.
+/// only the one that ends the cycle counts: the last cycle modifier
+/// released, by the event's `modifiers` (`keysym::ends_cycle`).
 fn ipc_key_event(
     dedup: &mut KeyDeduplicator,
     keyval: u32,
     pressed: bool,
+    modifiers: u32,
     unicode: Option<char>,
 ) -> Option<Event> {
     if pressed {
@@ -172,7 +178,7 @@ fn ipc_key_event(
             .then(|| map_ipc_key_to_event(keyval, unicode))
             .flatten()
     } else {
-        (keysym::is_alt_or_meta(keyval) && dedup.accept(keyval, false))
+        (keysym::ends_cycle(keyval, pressed, modifiers) && dedup.accept(CYCLE_END.0, CYCLE_END.1))
             .then_some(Event::ModifierReleased)
     }
 }
@@ -312,10 +318,12 @@ impl Runtime {
             EventKind::InputKeyEvent {
                 keyval,
                 pressed,
+                modifiers,
                 unicode,
                 ..
             } => {
-                self.ipc_key(*keyval, *pressed, *unicode).await?;
+                self.ipc_key(*keyval, *pressed, *modifiers, *unicode)
+                    .await?;
                 None
             }
             _ => None,
@@ -365,6 +373,7 @@ impl Runtime {
         &mut self,
         keyval: u32,
         pressed: bool,
+        modifiers: u32,
         unicode: Option<char>,
     ) -> anyhow::Result<()> {
         if self.controller.is_idle() {
@@ -374,7 +383,7 @@ impl Runtime {
             self.ipc_keyboard_confirmed = true;
             self.overlay(OverlayCmd::ConfirmKeyboardInput);
         }
-        match ipc_key_event(&mut self.dedup, keyval, pressed, unicode) {
+        match ipc_key_event(&mut self.dedup, keyval, pressed, modifiers, unicode) {
             Some(event) => self.handle(event).await,
             None => Ok(()),
         }
@@ -408,15 +417,46 @@ mod tests {
             overlay_key_event(&OverlayEvent::Confirm, &mut dedup),
             Some(Event::Confirm)
         ));
-        assert!(ipc_key_event(&mut dedup, keysym::RETURN, true, None).is_none());
+        assert!(ipc_key_event(&mut dedup, keysym::RETURN, true, 0, None).is_none());
         assert!(matches!(
-            ipc_key_event(&mut dedup, keysym::ALT_R, false, None),
+            ipc_key_event(&mut dedup, keysym::ALT_R, false, keysym::ALT_MASK, None),
             Some(Event::ModifierReleased)
         ));
         assert!(overlay_key_event(&OverlayEvent::SurfaceUnmapped, &mut dedup).is_none());
         assert!(
-            ipc_key_event(&mut dedup, 0x61, false, Some('a')).is_none(),
-            "only Alt/Meta releases"
+            ipc_key_event(&mut dedup, 0x61, false, 0, Some('a')).is_none(),
+            "only cycle modifier releases"
+        );
+    }
+
+    /// The overlay and IPC report one cycle end, even through different
+    /// modifier keys: the first report commits, the second is a duplicate.
+    #[test]
+    fn one_cycle_end_from_both_sources_counts_once() {
+        let mut dedup = KeyDeduplicator::new();
+        assert!(matches!(
+            overlay_key_event(&OverlayEvent::ModifierReleased, &mut dedup),
+            Some(Event::ModifierReleased)
+        ));
+        assert!(
+            ipc_key_event(&mut dedup, keysym::SUPER_L, false, keysym::SUPER_MASK, None).is_none()
+        );
+    }
+
+    /// Releasing one cycle modifier while another is held does not end the
+    /// cycle; releasing the last one does.
+    #[test]
+    fn only_the_last_cycle_modifier_released_ends_the_cycle() {
+        let mut dedup = KeyDeduplicator::new();
+        let held = keysym::ALT_MASK | keysym::SUPER_MASK;
+        assert!(ipc_key_event(&mut dedup, keysym::ALT_L, false, held, None).is_none());
+        assert!(matches!(
+            ipc_key_event(&mut dedup, keysym::SUPER_L, false, keysym::SUPER_MASK, None),
+            Some(Event::ModifierReleased)
+        ));
+        assert!(
+            ipc_key_event(&mut dedup, keysym::SHIFT_L, false, keysym::SHIFT_MASK, None).is_none(),
+            "Shift holds no cycle"
         );
     }
 

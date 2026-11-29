@@ -10,7 +10,7 @@ use wayland_client::{
 };
 
 use super::OverlayEvent;
-use super::app::OverlayApp;
+use super::app::{OverlayApp, View};
 
 impl SeatHandler for OverlayApp {
     fn seat_state(&mut self) -> &mut SeatState {
@@ -44,6 +44,51 @@ impl SeatHandler for OverlayApp {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
+/// The modifier mask (`core_types::keysym` GDK bits) of the overlay
+/// keyboard's `modifiers`, as daemon-input reports it over IPC.
+const fn mask(modifiers: Modifiers) -> u32 {
+    use core_types::keysym::{ALT_MASK, CONTROL_MASK, SHIFT_MASK, SUPER_MASK};
+    /// `bit` when `set`, else nothing.
+    const fn bit(set: bool, bit: u32) -> u32 {
+        if set { bit } else { 0 }
+    }
+    bit(modifiers.shift, SHIFT_MASK)
+        | bit(modifiers.ctrl, CONTROL_MASK)
+        | bit(modifiers.alt, ALT_MASK)
+        | bit(modifiers.logo, SUPER_MASK)
+}
+
+/// Whether `modifiers` hold the cycle open
+/// (`core_types::keysym::CYCLE_MASK`).
+const fn cycle_held(modifiers: Modifiers) -> bool {
+    mask(modifiers) & core_types::keysym::CYCLE_MASK != 0
+}
+
+/// Whether the keys pressed when the keyboard entered the overlay
+/// (`keysyms`) hold the cycle open.
+fn cycle_held_at_enter(keysyms: &[Keysym]) -> bool {
+    keysyms
+        .iter()
+        .any(|keysym| core_types::keysym::is_cycle_modifier(keysym.raw()))
+}
+
+/// Whether a modifiers update ends the cycle: a cycle modifier was `held`
+/// and the update leaves none held. The modifier state is the one source
+/// of the release: a key release event of one cycle modifier says nothing
+/// of the others, and a compositor may report the release only as a
+/// modifiers change.
+const fn cycle_ended(held: bool, modifiers: Modifiers) -> bool {
+    held && !cycle_held(modifiers)
+}
+
+/// Whether losing keyboard focus while `view` is shown dismisses the
+/// overlay: any shown view. Focus taken from an exclusive overlay (another
+/// surface, a lock screen) is a cancellation, and the release that would
+/// end the cycle can no longer reach it.
+const fn dismissed_by_leave(view: &View) -> bool {
+    !matches!(view, View::Hidden)
+}
+
 /// The overlay event a key press means, if any. Tab is not one: cycling
 /// is driven by IPC re-activation, and handling it here would advance
 /// twice.
@@ -73,12 +118,12 @@ impl KeyboardHandler for OverlayApp {
         _: &wl_surface::WlSurface,
         _: u32,
         _: &[u32],
-        _: &[Keysym],
+        keysyms: &[Keysym],
     ) {
         self.activation.key_event();
-        // The overlay is entered while Alt+Tab is held; modifier updates
-        // follow.
-        self.alt_held = true;
+        // The keys held as focus arrives; the modifiers event that follows
+        // every enter keeps it current.
+        self.cycle_held = cycle_held_at_enter(keysyms);
     }
 
     fn leave(
@@ -89,6 +134,12 @@ impl KeyboardHandler for OverlayApp {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        // Every held key is released on leave.
+        self.cycle_held = false;
+        if dismissed_by_leave(&self.view) {
+            tracing::info!("overlay lost keyboard focus, dismissing");
+            self.send_event(OverlayEvent::Dismiss);
+        }
     }
 
     fn press_key(
@@ -111,15 +162,11 @@ impl KeyboardHandler for OverlayApp {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        event: KeyEvent,
+        _: KeyEvent,
     ) {
+        // A release is input; whether it ends the cycle is the modifier
+        // state's to say (`update_modifiers`).
         self.activation.key_event();
-        if matches!(
-            event.keysym,
-            Keysym::Alt_L | Keysym::Alt_R | Keysym::Meta_L | Keysym::Meta_R
-        ) {
-            self.send_event(OverlayEvent::ModifierReleased);
-        }
     }
 
     fn update_modifiers(
@@ -132,7 +179,12 @@ impl KeyboardHandler for OverlayApp {
         _: RawModifiers,
         _: u32,
     ) {
-        self.alt_held = modifiers.alt;
+        let ended = cycle_ended(self.cycle_held, modifiers);
+        self.cycle_held = cycle_held(modifiers);
+        if ended {
+            self.activation.key_event();
+            self.send_event(OverlayEvent::ModifierReleased);
+        }
     }
 
     fn repeat_key(
@@ -144,5 +196,73 @@ impl KeyboardHandler for OverlayApp {
         event: KeyEvent,
     ) {
         self.press_key(conn, qh, keyboard, serial, event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alt() -> Modifiers {
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn logo() -> Modifiers {
+        Modifiers {
+            logo: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn shift_and_locks() -> Modifiers {
+        Modifiers {
+            shift: true,
+            caps_lock: true,
+            num_lock: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn alt_super_and_control_hold_the_cycle_and_shift_and_locks_do_not() {
+        assert!(cycle_held(alt()));
+        assert!(cycle_held(logo()));
+        assert!(cycle_held(ctrl()));
+        assert!(!cycle_held(shift_and_locks()));
+    }
+
+    #[test]
+    fn the_cycle_ends_when_the_last_cycle_modifier_is_released() {
+        assert!(cycle_ended(true, shift_and_locks()), "Alt held, then none");
+        assert!(!cycle_ended(true, alt()), "still held");
+        assert!(!cycle_ended(true, logo()), "Super still held after Alt");
+        assert!(!cycle_ended(false, shift_and_locks()), "nothing was held");
+    }
+
+    #[test]
+    fn the_keys_pressed_at_enter_say_whether_the_cycle_is_held() {
+        assert!(cycle_held_at_enter(&[Keysym::Alt_L, Keysym::Tab]));
+        assert!(cycle_held_at_enter(&[Keysym::Super_L, Keysym::space]));
+        assert!(cycle_held_at_enter(&[Keysym::Control_R]));
+        assert!(!cycle_held_at_enter(&[Keysym::Shift_L, Keysym::Tab]));
+        assert!(!cycle_held_at_enter(&[]), "released before focus arrived");
+    }
+
+    #[test]
+    fn losing_focus_dismisses_every_shown_view() {
+        assert!(!dismissed_by_leave(&View::Hidden), "hiding releases focus");
+        assert!(dismissed_by_leave(&View::Border));
+        assert!(dismissed_by_leave(&View::Launching));
+        assert!(dismissed_by_leave(&View::UnlockProgress(String::new())));
     }
 }

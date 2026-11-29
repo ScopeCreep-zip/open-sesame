@@ -9,7 +9,7 @@ holds no business logic. Every module is compiled only on Linux (`#[cfg(target_o
 | Feature | Modules | Dependencies |
 | --- | --- | --- |
 | none (default) | `cosmic_keys`, `dbus`, `global_shortcuts`, `keyring`, `sandbox`, `security`, `systemd` | zbus, ashpd, oo7, landlock, libseccomp, sd-notify, rustix |
-| `desktop` | adds `compositor`, `backend_wlr`, `focus_monitor`, `clipboard`, `input`, `wayland` | wayland-client, wayland-protocols, wayland-protocols-wlr, wl-clipboard-rs, evdev |
+| `desktop` | adds `compositor`, `backend_wlr`, `clipboard`, `input`, `wayland` | wayland-client, wayland-protocols, wayland-protocols-wlr, wl-clipboard-rs, evdev |
 | `cosmic` | implies `desktop`; adds `backend_cosmic`, `cosmic_theme` | cosmic-client-toolkit, cosmic-protocols, cosmic-theme, cosmic-config (GPL-3.0) |
 
 The `cosmic` feature isolates the GPL-3.0 obligation of the COSMIC crates to builds that opt in.
@@ -20,71 +20,83 @@ daemon-wm builds with `cosmic`; daemon-clipboard, daemon-input, and daemon-profi
 
 ### The `CompositorBackend` Trait
 
-`compositor.rs` defines the toplevel operations daemon-wm performs. The trait is `Send + Sync`
-and synchronous: the window list is a snapshot a dispatch thread maintains, and requests are
-Wayland round-trips that block the calling thread, so async callers run them on a blocking thread.
+`compositor.rs` defines the toplevel operations of the compositor backends. The trait is
+`Send + Sync` and synchronous: the window list is a registry a dispatch thread maintains, and a
+request takes the registry lock and flushes the dispatch connection, so async callers run it on a
+blocking thread.
 
 | Method | Result |
 | --- | --- |
-| `list_windows()` | The open toplevels as `core_types::Window`s |
+| `list_windows()` | The open toplevels as `core_types::Window`s, in the compositor's announcement order |
 | `activate_window(id)` | The window brought to the foreground with input focus |
 | `close_window(id)` | The window asked to close |
 | `name()` | `cosmic` or `wlr`, for diagnostics |
 
 An unknown window or an undeliverable request is `core_types::Error::Platform`.
 
-`detect_compositor()` returns the first backend that connects: with the `cosmic` feature the
-COSMIC backend, then the wlr backend; neither is `Error::Platform` ("no supported compositor
-backend"). Detection runs once at daemon-wm startup.
+`detect_compositor(activations)` returns the first backend that connects: with the `cosmic`
+feature the COSMIC backend, then the wlr backend; neither is `Error::Platform` ("no supported
+compositor backend"). daemon-wm and daemon-profile each detect one at startup.
+
+### Activation Reports
+
+Every backend reports each window activation the compositor makes on the `Activations` channel
+passed to `detect_compositor`: the activated `Window`, as committed, once per transition of a
+toplevel to activated, in the compositor's order, starting with the window focused when the backend
+connects. The channel is unbounded, so the dispatch thread never blocks and no report is dropped.
+
+The compositor activates at most one toplevel per seat: cosmic-comp marks the last window of the
+focused output's active workspace focus stack (`Shell::update_active`), and no window while a lock
+surface or a tiling group holds focus or the workspace is empty. The reports are therefore the
+compositor's focus history, whatever caused each change: pointer, keyboard shortcut, a newly mapped
+window, a workspace switch, or an activation request.
+
+- **daemon-wm** records each report in its MRU stack, the one writer of window recency.
+- **daemon-profile** sends `ContextSignal::AppFocused` when the focused app changes.
 
 ### Shared Wayland Plumbing
 
-`wayland.rs` holds what both backends and the focus monitor share:
+`wayland.rs` holds what both backends share:
 
+- `Toplevels<H>`: the registry, shared between the dispatch thread and the callers. Entries keep
+  the compositor's announcement order; `commit` replaces an entry in place or appends it and
+  sends the activation report, `close` removes it, `windows()` lists every entry with an app id.
+  `H` is the protocol handle requests are sent on. `request(toplevels, conn, id, f)` sends `f` on
+  the handle of `id` and flushes `conn`.
 - `dispatch_forever(conn, queue, state, name)`: the loop of a dedicated event thread, in the order
   `wayland_client::EventQueue` documents for an external poll loop: flush, `dispatch_pending`,
   `prepare_read`, `poll(2)` on the socket for at most 50 ms, read. A failed step is logged with the
   connection's protocol error and backs off exponentially from 100 ms to 30 s.
-- `ToplevelState::decode(packed, values)`: the activated, minimized, and fullscreen flags of a
+- `ToplevelState::decode(packed, values)`: the activated, minimized, and fullscreen flags of a wlr
   toplevel `state` event's packed array of native-endian `u32` values (a trailing partial element
-  is ignored), under each protocol's enum values (`WLR_STATE`, and the COSMIC values in
-  `backend_cosmic`).
+  is ignored), under `WLR_STATE`.
 
 ### COSMIC Backend
 
-`backend_cosmic.rs` binds `ext_foreign_toplevel_list_v1` (version 1) and `zcosmic_toplevel_info_v1`
-(versions 2 to 3) once and dispatches them forever on the `cosmic-dispatch` thread. Each new
-toplevel gets its cosmic handle (`get_cosmic_toplevel`) for its state; the snapshot is republished
-on every `Done`, cosmic `State`, and `Closed` event. Toplevels without an identifier or `app_id`
-are not listed.
+`backend_cosmic.rs` uses `cosmic-client-toolkit` on one connection, dispatched on the
+`cosmic-dispatch` thread:
 
-- **Window identity**: `WindowId` is UUID v5 of the protocol identifier in a fixed namespace (the
-  bytes of `open-sesame-wind`), so it is stable across enumerations.
-- **Order**: the focused window is moved to the end of the list.
-- **Requests**: activate and close each use a disposable connection
-  (`CosmicBackend::on_toplevel`). It enumerates, obtains the target's cosmic handle, issues the
-  `zcosmic_toplevel_manager_v1` request with the seat, and round-trips. cosmic-comp panics when
-  protocol objects are destroyed while a request is in flight, so the objects are never destroyed;
-  the connection is dropped instead, isolating the shared dispatch connection.
+- `ToplevelInfoState` binds `ext_foreign_toplevel_list_v1` (version 1) and
+  `zcosmic_toplevel_info_v1` (versions 2 to 3, required: without it no toplevel state is known),
+  requests each toplevel's cosmic handle, and reports a toplevel new or updated at its
+  `ext_foreign_toplevel_handle_v1.done`, once its cosmic state has arrived. Each report commits
+  the toplevel; `toplevel_closed` removes it.
+- `ToplevelManagerState` binds `zcosmic_toplevel_manager_v1` (versions 1 to 4). Activate and close
+  are sent on the toplevel's cosmic handle with the seat and flushed.
+
+Two roundtrips at connection deliver the existing toplevels and their state. `WindowId` is UUID v5
+of the protocol identifier in a fixed namespace (the bytes of `open-sesame-wind`), so a toplevel
+keeps its id across connections and daemon restarts.
 
 ### wlr Backend
 
 `backend_wlr.rs` binds `wlr-foreign-toplevel-management-v1` (versions 1 to 3) and `wl_seat`
 (versions 1 to 9), and dispatches on the `wlr-dispatch` thread. Pending per-toplevel state
-(`app_id`, title, state) is published to the shared snapshot on each `Done`, the protocol's commit
-point; `Closed` removes the toplevel and destroys its handle. `WindowId`s are UUIDv7s minted per
-toplevel. Activate and close call the handle's proxy (proxies are `Send + Sync` in
-wayland-client 0.31) and flush the shared connection. The protocol is offered by sway, Hyprland,
-niri, Wayfire, and cosmic-comp.
-
-### Focus Monitor
-
-`focus_monitor::spawn(tx)` binds `wlr-foreign-toplevel-management-v1` (versions 1 to 3), receives
-the existing toplevels on the calling thread, then dispatches on the `focus-monitor` thread. It
-sends `FocusEvent::Focus(app_id)` on a `Done` whose toplevel is activated with an `app_id` other
-than the last one sent, and `FocusEvent::Closed(app_id)` when a toplevel with an `app_id` closes.
-Events are sent with `try_send`: a full channel drops the event and logs it. daemon-profile runs it
-in a Wayland session for context-based profile activation.
+(`app_id`, title, state) is committed on each `done`, the protocol's commit point; `closed` removes
+the toplevel and destroys its handle. The protocol names no stable identifier, so `WindowId`s are
+UUIDv7s minted per handle, for the connection's lifetime. Activate and close are sent on the
+handle's proxy (proxies are `Send + Sync` in wayland-client 0.31). The protocol is offered by sway,
+Hyprland, niri, Wayfire, and cosmic-comp.
 
 ## Clipboard
 
@@ -273,7 +285,9 @@ allowlists each daemon passes are described in [Sandbox Model](../architecture/s
 ## Adding a Compositor Backend
 
 1. Create `backend_<name>.rs` implementing `CompositorBackend` (`Send + Sync`, synchronous
-   methods; a dispatch thread through `wayland::dispatch_forever` keeps the snapshot).
+   methods) over a `wayland::Toplevels` registry its dispatch thread
+   (`wayland::dispatch_forever`) commits into at the protocol's commit point; the registry sends
+   the activation reports.
 2. Add `pub(crate) mod backend_<name>;` to `lib.rs` under its feature.
 3. Add it to `detect_compositor()`, more specific protocols before generic ones.
 4. Add the feature and its protocol dependencies to `Cargo.toml`.

@@ -139,9 +139,10 @@ pub enum EventKind {
         keycode: u32,
         /// true = key press, false = key release.
         pressed: bool,
-        /// Active modifier bitmask at time of event. Uses GDK-compatible
-        /// bit positions: bit 0 = Shift, bit 2 = Control, bit 3 = Alt (Mod1),
-        /// bit 26 = Super (Mod4).
+        /// Modifier mask before the event is applied, in GDK bit positions
+        /// ([`crate::keysym::SHIFT_MASK`], [`crate::keysym::CONTROL_MASK`],
+        /// [`crate::keysym::ALT_MASK`], [`crate::keysym::SUPER_MASK`]): the
+        /// release of a modifier still carries its own bit.
         modifiers: u32,
         /// Unicode character for the key, if applicable. None for modifier
         /// keys, function keys, etc. Only populated on key press, not release.

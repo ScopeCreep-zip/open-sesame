@@ -55,7 +55,7 @@ decisions. `Runtime::handle` feeds it an `Event`, and `Runtime::execute` perform
 | `ActivateBackward` | IPC `WmActivateOverlayBackward` | Backward activation (Alt+Shift+Tab) |
 | `ActivateLauncher` | IPC `WmActivateOverlayLauncher` | Launcher mode (`[global] launcher_key`, default Alt+Space) |
 | `ActivateLauncherBackward` | IPC `WmActivateOverlayLauncherBackward` | Launcher mode, backward (launcher key with Shift) |
-| `ModifierReleased` | Overlay keyboard or IPC `InputKeyEvent` | Alt/Meta released |
+| `ModifierReleased` | Overlay keyboard or IPC `InputKeyEvent` | The last cycle modifier (Alt, Super, Control) released |
 | `Char(char)` | Overlay or IPC key event | Character typed (alphanumeric characters are kept) |
 | `Backspace` | Overlay or IPC key event | Backspace |
 | `SelectionDown` / `SelectionUp` | Overlay or IPC key event | Arrow navigation |
@@ -106,10 +106,16 @@ lifecycle:
 1. MRU entries for windows that no longer exist are pruned.
 2. The window list is MRU-ordered (`mru::reorder`) and truncated to `max_visible_windows`
    (default 20).
-3. The origin (the focused window, top of the MRU stack) is moved to the last index.
+3. The origin, the window the compositor reports focused, is moved to the last index. With no
+   focused window (an empty workspace) there is no origin, and the most recently used window is
+   the quick-switch target.
 4. Hints are assigned with `hints::assign_app_hints` (see [Hints](hints.md)), parallel to the
    window list, with the overlay rows (`WindowInfo`: `app_id`, `title`).
 5. The key bindings are copied for focus-or-launch.
+
+The snapshot reads recency and writes none: the MRU stack is the compositor's focus history,
+recorded from its activation reports (see [MRU Stack](#mru-stack)), so the window focused before
+the current one is the quick-switch target however focus moved.
 
 Keyboard actions only update the selection and input. The picker the overlay draws is always
 the snapshot's rows at the controller's selection (`Snapshot::picker_at`), so the highlighted
@@ -145,11 +151,13 @@ At the deadline, `on_dwell_timeout()` enters Picking and shows the picker.
 
 ## Reactivation
 
-An `Activate` or `ActivateBackward` while Armed or Picking (a repeated Alt+Tab the compositor
-intercepted) moves the selection one step, wrapping, enters Picking, and emits
-`Command::ResetGrace` so the overlay's modifier grace period restarts (Alt is still held). The
-advance is timestamped: one `SelectionDown`/`SelectionUp` within 100 ms
-(`REACTIVATION_DEDUP`) is the same keystroke arriving through the keyboard and is suppressed.
+An activation while Armed or Picking (a repeated Alt+Tab or launcher key the compositor
+intercepted) moves the selection one step in its direction, wrapping, enters Picking, and emits
+`Command::ResetGrace` so the overlay's modifier grace period restarts (the shortcut's modifier
+is still held). The restart keeps the activation's confirmed keyboard source (compositor or IPC)
+and its last input; only the grace and timeout clocks start again. The advance is timestamped:
+one `SelectionDown`/`SelectionUp` within 100 ms (`REACTIVATION_DEDUP`) is the same keystroke
+arriving through the keyboard and is suppressed.
 
 ## Staged Launch
 
@@ -214,7 +222,7 @@ keyboard), `Picker`, `Launching`, `LaunchError`, `UnlockPrompt`, or `UnlockProgr
 | `HideAndSync` | `Hide`, then `SurfaceUnmapped` to the daemon |
 | `ResetGrace` | Restarts the activation's grace period |
 | `ConfirmKeyboardInput` | Keyboard input arrives over IPC this activation |
-| `UpdateTheme` | New theme, redraw |
+| `Reconfigure { theme, columns, reply }` | New renderer settings, redraw; acknowledged on `reply` when given (a configuration application) |
 | `Quit` | The thread ends |
 
 `Runtime::hide_and_sync` releases the keyboard grab, sends `HideAndSync`, and waits up to
@@ -229,8 +237,22 @@ or `Ipc`) and reports at most one end:
 - No key event within 3 seconds (`STALE_ACTIVATION_TIMEOUT`): `Dismiss`. While unconfirmed,
   the overlay re-requests exclusive keyboard focus on every poll.
 - IPC keyboard but no input within 30 seconds (`IPC_IDLE_TIMEOUT`): `Dismiss`.
-- Compositor keyboard, past the 150 ms grace period (`MODIFIER_POLL_GRACE`), Alt released:
-  `ModifierReleased`. Alt held again rearms the release.
+- Compositor keyboard, past the 150 ms grace period (`MODIFIER_POLL_GRACE`), no cycle
+  modifier held: `ModifierReleased`. This catches a release made before keyboard focus arrived.
+  A cycle modifier held again rearms the release.
+
+The cycle modifiers are Alt, Super, and Control (`core_types::keysym::CYCLE_MASK`); Shift only
+reverses the direction. The keyboard handler tracks whether one is held (`cycle_held`):
+
+- **Enter**: from the keys pressed as focus arrives.
+- **Modifiers**: from the compositor's modifier state. The update that leaves no cycle modifier
+  held reports `ModifierReleased` at once. The modifier state is the one source of the release:
+  releasing Alt while Super is still held ends nothing.
+- **Leave**: nothing is held. Losing focus while a view is shown dismisses the overlay
+  (`Dismiss`): the release that ends the cycle can no longer reach it.
+
+The overlay keyboard and IPC report one release under one deduplicator key (`CYCLE_END`),
+whichever modifier was released last; a release outside Armed and Picking does nothing.
 
 ### Scale and Buffers
 
@@ -282,10 +304,16 @@ Colors are CSS hex (`#RRGGBB` or `#RRGGBBAA`) parsed by `Color::from_hex`.
 `mru::MruStore` keeps the most-recently-used window stack in the file `Layout::mru_file`
 names: one window ID per line, most recent first, capped at 64 entries.
 
+It has one writer: `winlist::record_activations` saves each window the compositor backend
+reports activated ([Linux Platform](../platform/linux.md#activation-reports)), in order, from
+the window focused when the backend connects onward. Every focus change is recorded, whether by
+pointer, keyboard shortcut, a newly mapped window, a workspace switch, or daemon-wm's own
+activation. The file persists history across daemon restarts; COSMIC window IDs are stable
+across them.
+
 - `load()` reads under a shared `flock`; a missing file is an empty stack.
 - `save(target)` moves `target` to the top under an exclusive `flock`.
 - `prune(live_ids)` drops entries for windows that no longer exist.
-- `seed_if_empty(windows)` seeds an empty stack with the focused window at startup.
 - `reorder(windows, get_id, state)` sorts by stack position; windows not in the stack keep
   their compositor order after the tracked ones.
 
@@ -337,8 +365,9 @@ Key events arrive from two sources:
    exclusive focus, sent as `OverlayEvent`s.
 2. **IPC `InputKeyEvent`**: `daemon-input` forwards evdev key events while this daemon holds a
    grab. `ipc_keys::map_ipc_key_to_event` maps X11 keysyms (`core_types::keysym`) to controller
-   events; Tab is ignored (cycling comes from reactivation), and of releases only Alt/Meta
-   count.
+   events; Tab is ignored (cycling comes from reactivation). Of releases only the one that ends
+   the cycle counts: a cycle modifier released with no other cycle modifier in the event's mask
+   (`keysym::ends_cycle`).
 
 Both pass through one `KeyDeduplicator` (8 recent entries, 50 ms window, direction-aware), so
 the first arrival of each keystroke is handled. `Command::ShowBorder` publishes
@@ -348,21 +377,19 @@ windows confirms IPC input at once: the compositor grants no focus without a top
 
 ## Window List
 
-When `platform_linux::compositor::detect_compositor` finds a backend, the stack is seeded from
-its first enumeration and the `wm-winlist-poll` thread re-enumerates every 2 seconds
+When `platform_linux::compositor::detect_compositor` finds a backend, its activation reports
+feed the MRU stack and the `wm-winlist-poll` thread re-enumerates every 2 seconds
 (`POLL_INTERVAL`) and on request (`Refresh::fresh`); the compositor backend's synchronous
 Wayland roundtrips would otherwise stall the single-threaded runtime. After 10 consecutive
 failed enumerations (`MAX_FAILURES`) the compositor connection is dead: the thread reports it
 (`Refresh::lost`), and the event loop stops the daemon with an error for a systemd restart.
 
-Without a backend, `winlist::track_focus` builds the list from the wlr-foreign-toplevel focus
-monitor (`platform_linux::focus_monitor`): each focused app ID is a window, removed when it
-closes. Without that protocol the list stays empty.
+Without a backend no window is listed or activatable; the launcher still launches.
 
-Window activation (`Runtime::activate_window`) calls the backend's `activate_window` on the
-blocking pool and, when the compositor accepts it, records the window in the MRU stack. Without
-a backend, or when the compositor refuses, the activation fails (`WmActivateWindowResponse
-{ success: false }`).
+Window activation (`Runtime::activate_window`) sends the backend's `activate_window` on the
+blocking pool; the compositor's activation report then records the window in the MRU stack.
+Without a backend, or when the request cannot be delivered, the activation fails
+(`WmActivateWindowResponse { success: false }`).
 
 ## IPC Interface
 

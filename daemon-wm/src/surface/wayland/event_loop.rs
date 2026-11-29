@@ -89,7 +89,7 @@ fn connect(
         columns,
         view: View::Hidden,
         activation: Activation::default(),
-        alt_held: false,
+        cycle_held: false,
         event_tx,
         running: true,
         needs_redraw: false,

@@ -101,34 +101,22 @@ impl XkbContext {
         )
     }
 
-    /// Build a GDK-compatible modifier bitmask from the current XKB state.
+    /// The `InputKeyEvent` modifier mask (`core_types::keysym` GDK bits) of
+    /// the current XKB state.
     fn active_modifiers(&self) -> u32 {
-        let mut mask = 0u32;
-        if self.state.mod_name_is_active(
-            xkbcommon::xkb::MOD_NAME_SHIFT,
-            xkbcommon::xkb::STATE_MODS_EFFECTIVE,
-        ) {
-            mask |= 1 << 0; // GDK_SHIFT_MASK
-        }
-        if self.state.mod_name_is_active(
-            xkbcommon::xkb::MOD_NAME_CTRL,
-            xkbcommon::xkb::STATE_MODS_EFFECTIVE,
-        ) {
-            mask |= 1 << 2; // GDK_CONTROL_MASK
-        }
-        if self.state.mod_name_is_active(
-            xkbcommon::xkb::MOD_NAME_ALT,
-            xkbcommon::xkb::STATE_MODS_EFFECTIVE,
-        ) {
-            mask |= 1 << 3; // GDK_ALT_MASK
-        }
-        if self.state.mod_name_is_active(
-            xkbcommon::xkb::MOD_NAME_LOGO,
-            xkbcommon::xkb::STATE_MODS_EFFECTIVE,
-        ) {
-            mask |= 1 << 26; // GDK_SUPER_MASK
-        }
-        mask
+        use core_types::keysym::{ALT_MASK, CONTROL_MASK, SHIFT_MASK, SUPER_MASK};
+        [
+            (xkbcommon::xkb::MOD_NAME_SHIFT, SHIFT_MASK),
+            (xkbcommon::xkb::MOD_NAME_CTRL, CONTROL_MASK),
+            (xkbcommon::xkb::MOD_NAME_ALT, ALT_MASK),
+            (xkbcommon::xkb::MOD_NAME_LOGO, SUPER_MASK),
+        ]
+        .into_iter()
+        .filter(|(name, _)| {
+            self.state
+                .mod_name_is_active(name, xkbcommon::xkb::STATE_MODS_EFFECTIVE)
+        })
+        .fold(0, |mask, (_, bit)| mask | bit)
     }
 }
 
@@ -231,6 +219,7 @@ pub struct RawKeyEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_types::keysym::{ALT_L, ALT_MASK, ends_cycle};
 
     /// The system keymap; the tests need the XKB data files.
     fn context() -> XkbContext {
@@ -266,14 +255,17 @@ mod tests {
         let mut ctx = context();
         // Press left Alt (evdev keycode 56): the mask predates the press.
         let (keyval, _, _, modifiers, _) = fields(&ctx.process_key(56, true));
-        assert_eq!(keyval, core_types::keysym::ALT_L);
+        assert_eq!(keyval, ALT_L);
         assert_eq!(
-            modifiers & (1 << 3),
+            modifiers & ALT_MASK,
             0,
             "Alt should not be in pre-press modifiers"
         );
         assert!(ctx.is_alt_active(), "Alt should be active after press");
-        ctx.process_key(56, false);
+        // The release carries Alt's own bit and ends the cycle.
+        let (keyval, _, pressed, modifiers, _) = fields(&ctx.process_key(56, false));
+        assert_eq!(modifiers & ALT_MASK, ALT_MASK, "the release predates it");
+        assert!(ends_cycle(keyval, pressed, modifiers));
         assert!(
             !ctx.is_alt_active(),
             "Alt should not be active after release"

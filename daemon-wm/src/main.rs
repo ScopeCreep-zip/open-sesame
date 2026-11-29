@@ -72,9 +72,11 @@ fn main() -> anyhow::Result<()> {
         .block_on(run(layout, config, mru_store))
 }
 
-/// Track the compositor's windows in `windows`: through the compositor
-/// backend when one is detected (seeding the MRU stack on first launch),
-/// by compositor focus alone otherwise.
+/// Track the compositor's windows in `windows` and their recency in `mru`
+/// through the compositor backend: the list by polling, recency from the
+/// activations the backend reports (the window focused at connection
+/// first). Without a backend no window is listed or activatable; the
+/// launcher still works.
 ///
 /// # Errors
 ///
@@ -84,21 +86,19 @@ async fn track_windows(
     windows: &Windows,
     mru: &MruStore,
 ) -> anyhow::Result<(daemon_wm::commands::Backend, Option<Refresh>)> {
-    let backend = match platform_linux::compositor::detect_compositor() {
+    let (activations, reported) = tokio::sync::mpsc::unbounded_channel();
+    let backend = match platform_linux::compositor::detect_compositor(&activations) {
         Ok(backend) => backend,
         Err(e) => {
-            tracing::warn!(error = %e, "no compositor backend available, tracking windows by focus");
-            winlist::track_focus(windows);
+            tracing::warn!(error = %e, "no compositor backend available: no windows are listed");
             return Ok((None, None));
         }
     };
     tracing::info!(backend = backend.name(), "compositor backend detected");
+    winlist::record_activations(reported, mru.clone());
     let backend: Arc<dyn platform_linux::compositor::CompositorBackend> = Arc::from(backend);
     match backend.list_windows() {
-        Ok(list) => {
-            mru.seed_if_empty(&list);
-            *windows.lock().await = list;
-        }
+        Ok(list) => *windows.lock().await = list,
         Err(e) => tracing::warn!(error = %e, "initial window enumeration failed"),
     }
     let poll_backend = Arc::clone(&backend);

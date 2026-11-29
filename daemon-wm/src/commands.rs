@@ -33,7 +33,8 @@ pub type Backend = Option<Arc<dyn platform_linux::compositor::CompositorBackend>
 pub struct Runtime {
     /// Vault salts and enrollments for inline unlock.
     pub layout: Layout,
-    /// The MRU stack window activations are recorded in.
+    /// The MRU stack the window list is ordered by; the compositor's
+    /// activation reports write it (`winlist::record_activations`).
     pub mru: MruStore,
     /// Commands to the overlay render thread.
     pub overlay_cmd_tx: std::sync::mpsc::Sender<OverlayCmd>,
@@ -47,8 +48,8 @@ pub struct Runtime {
     pub controller: OverlayController,
     /// The compositor's window list.
     pub windows: Windows,
-    /// On-demand refresh of `windows`; `None` when they are tracked by
-    /// focus alone.
+    /// On-demand refresh of `windows`; `None` without a compositor
+    /// backend.
     pub refresh: Option<Refresh>,
     /// The default profile's window-manager settings.
     pub wm_config: WmConfig,
@@ -117,12 +118,14 @@ impl Runtime {
             .context("InputGrabRelease publish failed: keyboard grab not released")
     }
 
-    /// Focus `window` through the compositor and record it as most recently
-    /// used. Returns whether the compositor accepted the activation; without
-    /// a compositor backend no window can be activated.
+    /// Focus `window` through the compositor. Returns whether the request
+    /// was delivered; without a compositor backend no window can be
+    /// activated. The compositor reports the activation it makes, which
+    /// records the window as most recently used.
     ///
-    /// The activation request blocks on Wayland round-trips, so it runs on
-    /// the blocking pool, not the event loop's thread.
+    /// The request takes the backend's registry lock and flushes its
+    /// connection, so it runs on the blocking pool, not the event loop's
+    /// thread.
     pub async fn activate_window(&self, window: &Window) -> bool {
         #[cfg(target_os = "linux")]
         let Some(backend) = &self.backend else {
@@ -145,7 +148,6 @@ impl Runtime {
                 return false;
             }
         }
-        self.mru.save(&window.id.to_string());
         tracing::info!(target = %window.id, app_id = %window.app_id, "window activated");
         true
     }
