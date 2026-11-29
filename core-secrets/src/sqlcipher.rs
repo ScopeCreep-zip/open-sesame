@@ -16,10 +16,42 @@ use core_crypto::{EncryptionKey, KeyContext, SecureBytes};
 use core_types::{BoxFuture, HkdfAlgorithm};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use zeroize::Zeroizing;
 
 use crate::store::{SecretsStore, not_found};
+
+/// Initialize `SQLite` and `SQLCipher` once, before the first connection.
+///
+/// `sqlite3_initialize` marks `SQLite` initialized and leaves its init mutex
+/// before it runs `SQLITE_EXTRA_INIT` (`sqlcipher_extra_init`) outside
+/// that mutex (`sqlite3Initialize`, `SQLite`'s `main.c`). A thread opening its
+/// first connection in that window takes the initialized fast path, and
+/// its `PRAGMA key` reaches `sqlcipherCodecAttach` while `sqlcipher_init`
+/// is 0: the key is refused (`SQLITE_ERROR`) before `SQLCipher` has set up
+/// its logging, so nothing is logged. rusqlite opens connections without
+/// serializing initialization. Every opener waits here until the first
+/// call has finished `SQLCipher`'s initialization, as `SQLCipher`'s own
+/// threading test (`test/sqlcipher-threads.test`) initializes before its
+/// threads start.
+///
+/// The first call opens and closes an in-memory connection: opening runs
+/// `sqlite3_initialize`, `sqlcipher_extra_init` included, on that thread
+/// before it returns, while every other opener blocks on the `OnceLock`.
+/// The stores of this module are the process's only `SQLCipher` connections.
+fn initialize() -> core_types::Result<()> {
+    static INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
+    INITIALIZED
+        .get_or_init(|| {
+            Connection::open_in_memory()
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|e| {
+            core_types::Error::Secrets(format!("SQLite/SQLCipher initialization failed: {e}"))
+        })
+}
 
 /// Encrypted secret storage backed by `SQLCipher`.
 ///
@@ -48,8 +80,8 @@ impl SqlCipherStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database cannot be opened, the key is rejected,
-    /// or schema migration fails.
+    /// Returns an error if `SQLite` cannot be initialized, the database cannot
+    /// be opened, the key is rejected, or schema migration fails.
     pub fn open(
         db_path: &Path,
         vault_key: &SecureBytes,
@@ -62,6 +94,7 @@ impl SqlCipherStore {
             )));
         }
 
+        initialize()?;
         let conn = Connection::open(db_path).map_err(|e| {
             core_types::Error::Secrets(format!(
                 "failed to open database {}: {e}",
@@ -269,6 +302,65 @@ mod tests {
             .unwrap()
             .query_row(rusqlite::params![key], |row| row.get(0))
             .unwrap()
+    }
+
+    /// Marks the re-run child and names its database directory: `SQLite`
+    /// initializes once per process, so the first open runs in a fresh
+    /// child.
+    const CHILD: &str = "PDS_CORE_SECRETS_FIRST_OPEN_CHILD";
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PDS_CORE_SECRETS_FIRST_OPEN_CHILD is this module's test marker"
+    )]
+    fn child_dir() -> Option<PathBuf> {
+        std::env::var_os(CHILD).map(PathBuf::from)
+    }
+
+    /// Stores opened concurrently as a process's first `SQLite` use all set
+    /// their key: an open racing `SQLCipher`'s initialization had its
+    /// `PRAGMA key` refused ("PRAGMA key failed"), with nothing logged.
+    #[test]
+    fn concurrent_first_opens_all_set_their_key() {
+        const THREADS: usize = 16;
+        const RUNS: usize = 20;
+        if let Some(dir) = child_dir() {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let openers: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let db = dir.join(format!("{i}.db"));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        open(&db, &test_vault_key()).map(drop)
+                    })
+                })
+                .collect();
+            let refused = openers
+                .into_iter()
+                .filter_map(|opener| opener.join().expect("opener thread").err())
+                .inspect(|e| eprintln!("refused: {e}"))
+                .count();
+            std::process::exit(i32::try_from(refused).unwrap_or(i32::MAX));
+        }
+        for run in 0..RUNS {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sqlcipher::tests::concurrent_first_opens_all_set_their_key",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, dir.path())
+                .status()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "run {run}: refused opens of {THREADS} concurrent first opens: {status}"
+            );
+        }
     }
 
     #[tokio::test]
