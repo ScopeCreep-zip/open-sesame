@@ -2,18 +2,32 @@
 //!
 //! Consumed by daemon-wm and daemon-launcher.
 
-use serde::{Deserialize, Serialize};
+use core_types::{AppRole, DefaultApp};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 /// Per-key app binding for hint assignment and launch-or-focus.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Every layer of the configuration, the compiled defaults
+/// ([`WmConfig::default`]) included, stacks field by field: a field a
+/// higher layer sets replaces that field below it, and a field it leaves
+/// out keeps the value below. TOML has no null, so the two optional fields
+/// have a value that clears them: `role = "none"` and `launch = ""`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WmKeyBinding {
     /// App ID patterns that match this key.
     #[serde(default)]
     pub apps: Vec<String>,
-    /// Command to launch if no matching window exists (launch-or-focus).
-    #[serde(default)]
+    /// Command to launch if no matching window exists (launch-or-focus);
+    /// `""` in configuration names none (focus only).
+    #[serde(default, with = "launch_field")]
     pub launch: Option<String>,
+    /// The desktop role this key follows: the application the desktop's
+    /// default for the role names joins `apps`, and launches when `launch`
+    /// is unset (see [`WmConfig::with_default_apps`]); `"none"` in
+    /// configuration follows none.
+    #[serde(default, with = "role_field")]
+    pub role: Option<AppRole>,
     /// Launch profile tags to compose at launch time.
     /// Supports qualified cross-profile references: `"work:corp"`.
     #[serde(default)]
@@ -21,6 +35,150 @@ pub struct WmKeyBinding {
     /// Additional CLI arguments to pass to the launched command.
     #[serde(default)]
     pub launch_args: Vec<String>,
+    /// Whether the key is bound: `false` turns it off, so it neither
+    /// focuses nor launches and is free for application initials.
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+}
+
+impl Default for WmKeyBinding {
+    fn default() -> Self {
+        Self {
+            apps: Vec::new(),
+            launch: None,
+            role: None,
+            tags: Vec::new(),
+            launch_args: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// A binding's `enabled` when the configuration leaves it out.
+const fn enabled() -> bool {
+    true
+}
+
+/// `launch` in configuration: a command, or `""` for none.
+mod launch_field {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` passes the field by reference"
+    )]
+    pub fn serialize<S: Serializer>(launch: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(launch.as_deref().unwrap_or_default())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        let command = String::deserialize(d)?;
+        Ok((!command.is_empty()).then_some(command))
+    }
+}
+
+/// `role` in configuration: an [`AppRole`] name, or `"none"`.
+mod role_field {
+    use core_types::AppRole;
+    use serde::de::IntoDeserializer;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// The configuration name of no role.
+    const NONE: &str = "none";
+
+    #[expect(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `with` passes the field by reference"
+    )]
+    pub fn serialize<S: Serializer>(role: &Option<AppRole>, s: S) -> Result<S::Ok, S::Error> {
+        match role {
+            Some(role) => role.serialize(s),
+            None => s.serialize_str(NONE),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AppRole>, D::Error> {
+        let name = String::deserialize(d)?;
+        if name == NONE {
+            return Ok(None);
+        }
+        AppRole::deserialize(name.as_str().into_deserializer()).map(Some)
+    }
+}
+
+/// What one configuration sets an optional binding field to: a value, or
+/// cleared (`role = "none"`, `launch = ""`).
+#[derive(Debug)]
+enum Setting<T> {
+    Value(T),
+    Cleared,
+}
+
+impl<T> From<Option<T>> for Setting<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Cleared, Self::Value)
+    }
+}
+
+impl<T> Setting<T> {
+    /// The field's value under this setting.
+    fn into_field(self) -> Option<T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Cleared => None,
+        }
+    }
+}
+
+/// One configuration's binding of a key: the fields it sets, each `None`
+/// when it leaves that field to the binding below.
+#[derive(Debug, Default, Deserialize)]
+struct BindingLayer {
+    #[serde(default)]
+    apps: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "set_launch")]
+    launch: Option<Setting<String>>,
+    #[serde(default, deserialize_with = "set_role")]
+    role: Option<Setting<AppRole>>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    launch_args: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+fn set_launch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Setting<String>>, D::Error> {
+    launch_field::deserialize(d).map(|launch| Some(launch.into()))
+}
+
+fn set_role<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Setting<AppRole>>, D::Error> {
+    role_field::deserialize(d).map(|role| Some(role.into()))
+}
+
+impl BindingLayer {
+    /// Set each field this layer sets on `binding`.
+    fn over(self, binding: &mut WmKeyBinding) {
+        if let Some(apps) = self.apps {
+            binding.apps = apps;
+        }
+        if let Some(launch) = self.launch {
+            binding.launch = launch.into_field();
+        }
+        if let Some(role) = self.role {
+            binding.role = role.into_field();
+        }
+        if let Some(tags) = self.tags {
+            binding.tags = tags;
+        }
+        if let Some(launch_args) = self.launch_args {
+            binding.launch_args = launch_args;
+        }
+        if let Some(enabled) = self.enabled {
+            binding.enabled = enabled;
+        }
+    }
 }
 
 /// A named, composable launch profile for environment injection.
@@ -46,7 +204,7 @@ pub struct LaunchProfile {
 }
 
 /// Window manager overlay configuration for a profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WmConfig {
     /// Hint keys for apps without a mnemonic one (no key binding and no
@@ -68,8 +226,10 @@ pub struct WmConfig {
     /// Quick-switch threshold in ms -- Alt+Tab released within this time
     /// activates the previous window instantly (v1 default: 250ms).
     pub quick_switch_threshold_ms: u32,
-    /// Per-key app bindings for hint assignment and launch-or-focus.
-    #[serde(default)]
+    /// Per-key app bindings for hint assignment and launch-or-focus: the
+    /// compiled defaults ([`WmConfig::default`]) with each configured
+    /// binding's fields over them ([`WmKeyBinding`]).
+    #[serde(deserialize_with = "key_bindings_over_defaults")]
     pub key_bindings: BTreeMap<String, WmKeyBinding>,
     /// Show window titles in the overlay.
     pub show_title: bool,
@@ -77,6 +237,113 @@ pub struct WmConfig {
     pub show_app_id: bool,
     /// Maximum windows visible in the overlay list.
     pub max_visible_windows: u32,
+}
+
+/// The compiled key bindings, the lowest configuration layer: one key per
+/// desktop role, resolved to the desktop's default application for it, and
+/// keys for common applications the roles do not cover.
+/// [`crate::EXAMPLE_CONFIG`] holds the same bindings as editable TOML; the
+/// user documentation is `docs/src/desktop/hints.md`.
+#[must_use]
+pub(crate) fn default_key_bindings() -> BTreeMap<String, WmKeyBinding> {
+    let role = |role: AppRole, apps: &[&str]| WmKeyBinding {
+        apps: apps.iter().map(|&app| app.to_owned()).collect(),
+        role: Some(role),
+        ..WmKeyBinding::default()
+    };
+    let app = |apps: &[&str], launch: Option<&str>| WmKeyBinding {
+        apps: apps.iter().map(|&app| app.to_owned()).collect(),
+        launch: launch.map(str::to_owned),
+        ..WmKeyBinding::default()
+    };
+    [
+        ("t", role(AppRole::Terminal, &[])),
+        ("n", role(AppRole::Files, &[])),
+        ("x", role(AppRole::TextEditor, &[])),
+        ("w", role(AppRole::WebBrowser, &[])),
+        ("m", role(AppRole::Mail, &[])),
+        ("u", role(AppRole::Music, &["spotify"])),
+        ("p", role(AppRole::Video, &[])),
+        ("i", role(AppRole::Photos, &[])),
+        ("k", role(AppRole::Calendar, &[])),
+        ("a", role(AppRole::AppStore, &[])),
+        ("o", role(AppRole::Settings, &[])),
+        ("r", role(AppRole::SystemMonitor, &[])),
+        (
+            "g",
+            app(&["ghostty", "com.mitchellh.ghostty"], Some("ghostty")),
+        ),
+        (
+            "f",
+            app(&["firefox", "org.mozilla.firefox"], Some("firefox")),
+        ),
+        (
+            "e",
+            app(
+                &["microsoft-edge", "com.microsoft.Edge"],
+                Some("microsoft-edge"),
+            ),
+        ),
+        ("c", app(&["chromium", "google-chrome"], None)),
+        (
+            "v",
+            app(&["code", "Code", "cursor", "Cursor"], Some("code")),
+        ),
+        ("s", app(&["slack", "Slack"], Some("slack"))),
+        ("d", app(&["discord", "Discord"], Some("discord"))),
+    ]
+    .into_iter()
+    .map(|(key, binding)| (key.to_owned(), binding))
+    .collect()
+}
+
+/// The configured `key_bindings` over the compiled defaults, field by
+/// field: each field a configured binding sets replaces the compiled one
+/// (see [`WmKeyBinding`]); a key the defaults lack starts from an empty
+/// binding.
+fn key_bindings_over_defaults<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, WmKeyBinding>, D::Error> {
+    let layers = BTreeMap::<String, BindingLayer>::deserialize(deserializer)?;
+    let mut bindings = default_key_bindings();
+    for (key, layer) in layers {
+        layer.over(bindings.entry(key).or_default());
+    }
+    Ok(bindings)
+}
+
+impl WmConfig {
+    /// This configuration with each enabled role binding completed from
+    /// `apps`, the desktop's application for each role: the application's
+    /// window app ids join the binding's `apps`, and its entry is the
+    /// `launch` when the binding names none. A binding whose role has no
+    /// application stays as configured.
+    #[must_use]
+    pub fn with_default_apps(&self, apps: &[DefaultApp]) -> Self {
+        let mut config = self.clone();
+        for binding in config.key_bindings.values_mut() {
+            let Some(app) = binding
+                .role
+                .filter(|_| binding.enabled)
+                .and_then(|role| apps.iter().find(|app| app.role == role))
+            else {
+                continue;
+            };
+            for id in &app.window_app_ids {
+                if !binding
+                    .apps
+                    .iter()
+                    .any(|pattern| pattern.eq_ignore_ascii_case(id))
+                {
+                    binding.apps.push(id.clone());
+                }
+            }
+            if binding.launch.is_none() {
+                binding.launch = Some(app.entry_id.clone());
+            }
+        }
+        config
+    }
 }
 
 impl Default for WmConfig {
@@ -90,39 +357,7 @@ impl Default for WmConfig {
             hint_color: "#646464".into(),
             hint_matched_color: "#4caf50".into(),
             quick_switch_threshold_ms: 250,
-            key_bindings: [
-                (
-                    "g",
-                    vec!["ghostty", "com.mitchellh.ghostty"],
-                    Some("ghostty"),
-                ),
-                ("f", vec!["firefox", "org.mozilla.firefox"], Some("firefox")),
-                ("e", vec!["microsoft-edge"], Some("microsoft-edge")),
-                ("c", vec!["chromium", "google-chrome"], None),
-                ("v", vec!["code", "Code", "cursor", "Cursor"], Some("code")),
-                (
-                    "n",
-                    vec!["nautilus", "org.gnome.Nautilus"],
-                    Some("nautilus"),
-                ),
-                ("s", vec!["slack", "Slack"], Some("slack")),
-                ("d", vec!["discord", "Discord"], Some("discord")),
-                ("m", vec!["spotify"], Some("spotify")),
-                ("t", vec!["thunderbird"], Some("thunderbird")),
-            ]
-            .into_iter()
-            .map(|(k, apps, launch)| {
-                (
-                    k.to_string(),
-                    WmKeyBinding {
-                        apps: apps.into_iter().map(String::from).collect(),
-                        launch: launch.map(String::from),
-                        tags: Vec::new(),
-                        launch_args: Vec::new(),
-                    },
-                )
-            })
-            .collect(),
+            key_bindings: default_key_bindings(),
             show_title: true,
             show_app_id: false,
             max_visible_windows: 20,
@@ -174,6 +409,8 @@ mod tests {
         "#;
         let kb: WmKeyBinding = toml::from_str(toml_str).unwrap();
         assert!(kb.tags.is_empty());
+        assert_eq!(kb.role, None);
+        assert!(kb.enabled, "a binding is enabled unless it says otherwise");
     }
 
     #[test]
@@ -191,6 +428,28 @@ mod tests {
     }
 
     #[test]
+    fn a_binding_names_its_role_by_kebab_case() {
+        let kb: WmKeyBinding = toml::from_str("role = \"text-editor\"\n").unwrap();
+        assert_eq!(kb.role, Some(AppRole::TextEditor));
+        assert!(toml::from_str::<WmKeyBinding>("role = \"editor\"\n").is_err());
+    }
+
+    /// The clearing values read as no role and no launch, and a binding
+    /// without them is written with them, so it reads back the same.
+    #[test]
+    fn none_and_an_empty_launch_clear_and_round_trip() {
+        let kb: WmKeyBinding =
+            toml::from_str("apps = [\"foot\"]\nrole = \"none\"\nlaunch = \"\"\n").unwrap();
+        assert_eq!((kb.role, kb.launch.as_deref()), (None, None));
+        let written = toml::to_string(&kb).unwrap();
+        assert!(
+            written.contains("role = \"none\"") && written.contains("launch = \"\""),
+            "{written}"
+        );
+        assert_eq!(toml::from_str::<WmKeyBinding>(&written).unwrap(), kb);
+    }
+
+    #[test]
     fn launch_profile_with_cwd() {
         let toml_str = r#"
             env = { RUST_LOG = "debug" }
@@ -202,5 +461,147 @@ mod tests {
             lp.cwd.as_deref(),
             Some("/workspace/alice/github.com/org/repo")
         );
+    }
+
+    #[test]
+    fn every_role_has_one_default_key() {
+        let bindings = default_key_bindings();
+        for role in AppRole::ALL {
+            let keys: Vec<&String> = bindings
+                .iter()
+                .filter(|(_, binding)| binding.role == Some(role))
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(keys.len(), 1, "{role}: {keys:?}");
+        }
+        assert!(bindings.keys().all(|key| key.chars().count() == 1));
+    }
+
+    /// The bindings of a `wm` table's `text` over the compiled defaults.
+    fn bindings(text: &str) -> BTreeMap<String, WmKeyBinding> {
+        toml::from_str::<WmConfig>(text).unwrap().key_bindings
+    }
+
+    #[test]
+    fn a_wm_table_keeps_the_defaults_and_a_configured_field_replaces_one() {
+        let defaults = default_key_bindings();
+        assert_eq!(bindings("show_title = false\n"), defaults);
+        let configured = bindings("[key_bindings.v]\napps = [\"vivaldi\"]\nlaunch = \"vivaldi\"\n");
+        assert_eq!(configured.len(), defaults.len());
+        assert_eq!(configured["v"].apps, ["vivaldi"]);
+        assert_eq!(configured["v"].launch.as_deref(), Some("vivaldi"));
+        assert_eq!(configured["t"], defaults["t"]);
+    }
+
+    /// A field a configuration leaves out keeps its compiled value: `w`
+    /// launched with Firefox still follows the web-browser role.
+    #[test]
+    fn a_configured_binding_keeps_the_compiled_fields_it_leaves_out() {
+        let w = &bindings("[key_bindings.w]\nlaunch = \"firefox\"\n")["w"];
+        assert_eq!(w.role, Some(AppRole::WebBrowser));
+        assert_eq!(w.launch.as_deref(), Some("firefox"));
+        let g = &bindings("[key_bindings.g]\ntags = [\"dev\"]\n")["g"];
+        assert_eq!(g.apps, ["ghostty", "com.mitchellh.ghostty"]);
+        assert_eq!(g.launch.as_deref(), Some("ghostty"));
+        assert_eq!(g.tags, ["dev"]);
+        assert_eq!(
+            bindings("[key_bindings.t]\n")["t"],
+            default_key_bindings()["t"],
+            "an empty table changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_configuration_clears_compiled_fields_and_turns_keys_off() {
+        let configured = bindings(
+            "[key_bindings.w]\nrole = \"none\"\napps = [\"firefox\"]\nlaunch = \"firefox\"\n\
+             [key_bindings.g]\nlaunch = \"\"\n\
+             [key_bindings.p]\nenabled = false\n\
+             [key_bindings.z]\napps = [\"zed\"]\nlaunch = \"zed-editor\"\n",
+        );
+        assert_eq!(configured["w"].role, None, "w is Firefox, not the role");
+        assert_eq!(configured["g"].launch, None, "g focuses Ghostty only");
+        assert!(!configured["p"].enabled);
+        assert_eq!(configured["p"].role, Some(AppRole::Video));
+        let z = &configured["z"];
+        assert!(z.enabled, "a new key starts from an enabled empty binding");
+        assert_eq!((z.role, z.launch.as_deref()), (None, Some("zed-editor")));
+    }
+
+    fn app(role: AppRole, entry_id: &str, window_app_ids: &[&str]) -> DefaultApp {
+        DefaultApp {
+            role,
+            entry_id: entry_id.to_owned(),
+            window_app_ids: window_app_ids.iter().map(|&id| id.to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn role_bindings_take_the_desktops_application() {
+        let config = WmConfig::default().with_default_apps(&[
+            app(
+                AppRole::WebBrowser,
+                "com.microsoft.Edge",
+                &["com.microsoft.Edge", "microsoft-edge"],
+            ),
+            app(
+                AppRole::Music,
+                "com.system76.CosmicPlayer",
+                &["com.system76.CosmicPlayer"],
+            ),
+        ]);
+        let browser = &config.key_bindings["w"];
+        assert_eq!(browser.apps, ["com.microsoft.Edge", "microsoft-edge"]);
+        assert_eq!(browser.launch.as_deref(), Some("com.microsoft.Edge"));
+        let music = &config.key_bindings["u"];
+        assert_eq!(music.apps, ["spotify", "com.system76.CosmicPlayer"]);
+        assert_eq!(music.launch.as_deref(), Some("com.system76.CosmicPlayer"));
+        assert_eq!(
+            config.key_bindings["t"],
+            WmConfig::default().key_bindings["t"],
+            "a role without an application stays as configured"
+        );
+    }
+
+    #[test]
+    fn a_configured_launch_wins_over_the_role() {
+        let mut config = WmConfig::default();
+        config.key_bindings.insert(
+            "t".into(),
+            WmKeyBinding {
+                apps: vec!["Com.Mitchellh.Ghostty".into()],
+                launch: Some("ghostty".into()),
+                role: Some(AppRole::Terminal),
+                ..WmKeyBinding::default()
+            },
+        );
+        let config = config.with_default_apps(&[app(
+            AppRole::Terminal,
+            "com.mitchellh.ghostty",
+            &["com.mitchellh.ghostty"],
+        )]);
+        let terminal = &config.key_bindings["t"];
+        assert_eq!(terminal.launch.as_deref(), Some("ghostty"));
+        assert_eq!(
+            terminal.apps,
+            ["Com.Mitchellh.Ghostty"],
+            "an id already a pattern, ignoring case, is not repeated"
+        );
+    }
+
+    #[test]
+    fn a_disabled_role_binding_takes_no_application() {
+        let mut config = WmConfig::default();
+        config.key_bindings.get_mut("w").unwrap().enabled = false;
+        let config = config.with_default_apps(&[app(
+            AppRole::WebBrowser,
+            "com.microsoft.Edge",
+            &["com.microsoft.Edge"],
+        )]);
+        assert_eq!(config.key_bindings["w"], {
+            let mut w = default_key_bindings()["w"].clone();
+            w.enabled = false;
+            w
+        });
     }
 }

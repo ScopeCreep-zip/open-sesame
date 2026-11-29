@@ -142,6 +142,9 @@ pub(crate) async fn cmd_init(
 
 // ── Step 1: Config ──────────────────────────────────────────────────────────
 
+/// Create the user configuration, when there is none, as the example
+/// configuration: the compiled defaults with the default profile, written
+/// out with their comments to edit in place.
 fn init_config(layout: &Layout) -> anyhow::Result<()> {
     let config_path = layout.config_file()?;
     let mut transaction = core_config::Transaction::for_update(layout)?;
@@ -151,13 +154,7 @@ fn init_config(layout: &Layout) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut config = core_config::Config::default();
-    config.profiles.insert(
-        core_types::DEFAULT_PROFILE_NAME.into(),
-        core_config::ProfileConfig::default(),
-    );
-    let toml_str = toml::to_string_pretty(&config).context("failed to serialize default config")?;
-    transaction.write(&config_path, toml_str.as_bytes())?;
+    transaction.write(&config_path, core_config::EXAMPLE_CONFIG.as_bytes())?;
     transaction.commit()?;
 
     step_done(&format!("Creating {}", config_path.display()));
@@ -591,4 +588,33 @@ pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
     println!("  Run `sesame init` to start fresh.");
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The configuration `init` creates is the example, byte for byte, and
+    /// loads with its default profile; an existing configuration is kept.
+    #[test]
+    fn init_writes_the_example_configuration_once() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::under(root.path());
+        init_config(&layout).unwrap();
+        let path = layout.config_file().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            core_config::EXAMPLE_CONFIG
+        );
+        assert!(
+            core_config::load_config(&layout)
+                .unwrap()
+                .default_profile_config()
+                .is_some()
+        );
+        let edited = "config_version = 3\n";
+        std::fs::write(&path, edited).unwrap();
+        init_config(&layout).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    }
 }

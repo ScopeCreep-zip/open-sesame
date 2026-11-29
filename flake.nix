@@ -54,6 +54,7 @@
 
       # nix flake check (mise run test:nix; the Test workflow's nix job).
       checks = forAllSystems (system: {
+        user-config = (pkgsFor system).callPackage ./nix/config-check.nix { };
         home-manager-module = (pkgsFor system).callPackage ./nix/home-manager-check.nix {
           homeManager = konductor.inputs.home-manager;
           module = self.homeManagerModules.default;
@@ -84,6 +85,7 @@
           headlessPkg = systemPkgs.open-sesame;
           desktopPkg = systemPkgs.open-sesame-desktop;
           isHeadless = cfg.headless;
+          userConfig = import ./nix/config.nix { inherit lib; };
 
           # The units are the packages' own (contrib/systemd, ExecStart
           # patched to the store), the units the .deb, .rpm, and Arch
@@ -170,8 +172,11 @@
                 }
               '';
               description = ''
-                Window manager key bindings and WM settings for the default profile.
-                Keys are placed under `profiles.default.wm` in the generated config.
+                Window manager key bindings and WM settings for the default profile,
+                deep-merged over `profiles.default.wm` (these win per key) into the
+                user configuration layer. Unset keys keep the compiled defaults: each
+                key binding field set here replaces only that field of the key's
+                default.
               '';
             };
 
@@ -196,9 +201,10 @@
               '';
               description = ''
                 Additional profile configuration. Each key is a trust profile name.
-                Values are merged into `profiles.<name>` in the generated config.
-                The "default" profile's `wm` section comes from `settings` above;
-                use this for `launch_profiles` and additional profiles/vaults.
+                Values are deep-merged into `profiles.<name>` in the generated config.
+                The "default" profile's `wm` table is deep-merged with `settings`
+                above, `settings` winning per key; use this for `launch_profiles` and
+                additional profiles/vaults.
               '';
             };
 
@@ -246,47 +252,11 @@
                 # get the stable path even without an explicit import-environment.
                 systemd.user.sessionVariables.SSH_AUTH_SOCK = "\${HOME}/.ssh/agent.sock";
 
-                xdg.configFile."pds/config.toml" =
-                  let
-                    hasConfig = cfg.settings != { } || cfg.profiles != { };
-                    # Build the profiles attrset: start with default (wm from settings),
-                    # then deep-merge any explicit profile overrides.
-                    defaultProfile = {
-                      name = "default";
-                      wm = cfg.settings;
-                    };
-                    # Merge explicit default profile attrs (e.g. launch_profiles) into the
-                    # base default profile, then add all other named profiles.
-                    explicitDefault = cfg.profiles.default or { };
-                    mergedDefault =
-                      defaultProfile
-                      // explicitDefault
-                      // {
-                        # Preserve wm from settings even if profiles.default is set.
-                        wm = cfg.settings;
-                      };
-                    otherProfiles = lib.filterAttrs (n: _: n != "default") cfg.profiles;
-                    # Add `name` field to each non-default profile.
-                    namedOtherProfiles = lib.mapAttrs (name: value: { inherit name; } // value) otherProfiles;
-                    allProfiles = {
-                      default = mergedDefault;
-                    }
-                    // namedOtherProfiles;
-                  in
-                  lib.mkIf hasConfig {
-                    source = tomlFormat.generate "open-sesame-config" {
-                      config_version = 3;
-                      global = {
-                        default_profile = "default";
-                        ipc = { };
-                        logging = { };
-                      };
-                      profiles = allProfiles;
-                      crypto = { };
-                      agents = { };
-                      extensions = { };
-                    };
-                  };
+                xdg.configFile."pds/config.toml" = lib.mkIf (cfg.settings != { } || cfg.profiles != { }) {
+                  source = tomlFormat.generate "open-sesame-config" (userConfig {
+                    inherit (cfg) settings profiles;
+                  });
+                };
 
                 # The units' ReadWritePaths (%t/pds, %E/pds, %C/open-sesame)
                 # bind-mount into each service's namespace and must exist on the

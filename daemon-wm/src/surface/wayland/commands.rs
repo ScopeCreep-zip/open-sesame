@@ -22,24 +22,32 @@ impl OverlayApp {
                     self.activation = Activation::now();
                 }
                 self.activation.rearm();
+                let rows = (0..windows.len()).collect();
                 self.show(View::Picker {
                     windows,
                     hints,
                     family: None,
+                    rows,
                     selection: 0,
                     staged_launch: None,
                 });
             }
-            OverlayCmd::UpdatePicker { family, selection } => {
+            OverlayCmd::UpdatePicker {
+                family,
+                rows,
+                selection,
+            } => {
                 self.activation.input();
                 if let View::Picker {
                     family: shown,
+                    rows: shown_rows,
                     selection: selected,
                     staged_launch,
                     ..
                 } = &mut self.view
                 {
                     *shown = family;
+                    *shown_rows = rows;
                     *selected = selection;
                     *staged_launch = None;
                     self.needs_redraw = true;

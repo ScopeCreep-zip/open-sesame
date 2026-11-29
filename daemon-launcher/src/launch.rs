@@ -448,6 +448,8 @@ mod tests {
             scanner::CachedEntry {
                 id: id.into(),
                 exec: exec.into(),
+                startup_wm_class: None,
+                terminal: false,
             },
         )
     }

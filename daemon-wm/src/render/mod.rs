@@ -255,13 +255,15 @@ impl Columns {
 // ---------------------------------------------------------------------------
 
 /// The window picker as drawn: every window with its app key, the family
-/// the picker is narrowed to, the selected window (an index into every
-/// window), and the launch a key without windows staged.
+/// the picker is narrowed to, the windows shown for it (`rows`, computed by
+/// the controller, `hints::members`), the selected window, and the launch a
+/// key without windows staged. `rows` and `selection` index every window.
 #[derive(Debug, Clone, Copy)]
 pub struct Picker<'v> {
     pub windows: &'v [WindowInfo],
     pub hints: &'v [char],
     pub family: Option<char>,
+    pub rows: &'v [usize],
     pub selection: usize,
     pub staged_launch: Option<&'v str>,
     pub columns: Columns,
@@ -277,14 +279,14 @@ struct Row<'r> {
     matched: bool,
 }
 
-/// The rows `picker` shows: the windows of its family, or every window
-/// unnarrowed, in window order. The selected row is the window at the
-/// selection's index among every window, so the highlighted row is the
-/// window a release or Enter activates.
+/// The rows `picker` shows: its `rows`, in order. The selected row is the
+/// window at the selection's index among every window, so the highlighted
+/// row is the window a release or Enter activates.
 fn visible_rows<'v>(picker: &Picker<'v>) -> Vec<Row<'v>> {
-    crate::hints::members(picker.family, picker.hints)
-        .into_iter()
-        .filter_map(|index| {
+    picker
+        .rows
+        .iter()
+        .filter_map(|&index| {
             Some(Row {
                 hint: *picker.hints.get(index)?,
                 window: picker.windows.get(index)?,
@@ -642,10 +644,12 @@ mod tests {
             window("edge", "Three"),
         ];
         let hints = ['e', 'g', 'e', 'e'];
+        let every = [0, 1, 2, 3];
         let mut picker = Picker {
             windows: &windows,
             hints: &hints,
             family: Some('e'),
+            rows: &[0, 2, 3],
             // Window 2, the second row of the narrowed list.
             selection: 2,
             staged_launch: None,
@@ -669,6 +673,7 @@ mod tests {
             "the highlighted row is window 2, not the narrowed list's third row"
         );
         picker.family = None;
+        picker.rows = &every;
         let rows = visible_rows(&picker);
         assert_eq!(rows.len(), 4);
         assert!(rows[2].selected && !rows[2].matched);

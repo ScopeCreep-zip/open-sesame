@@ -15,10 +15,10 @@ Entries are filtered before indexing:
 
 | Condition | Action |
 | --- | --- |
-| `NoDisplay=true` | Skipped. Non-launchable entries (e.g., D-Bus activatable services). |
-| `Hidden=true` | Skipped. Explicitly hidden by the packager. |
+| `Hidden=true` | Skipped. The entry is deleted, per the Desktop Entry Specification. |
 | No `Exec=` field | Skipped. Not a launchable application. |
-| Duplicate ID | Only the first occurrence is kept. |
+| `NoDisplay=true` | Cached for launching by ID, not indexed for search: a desktop's default application may be one. |
+| Duplicate ID | Only the first occurrence (highest precedence) is kept. |
 
 ### Indexed Fields
 
@@ -29,8 +29,38 @@ For each surviving entry, the scanner produces a `MatchItem` with:
 - **extra**: a space-joined string of `Keywords=` and `Categories=` values, used to broaden
   fuzzy match surface.
 
-The `Exec` line is cached separately in a `CachedEntry` for post-scan use during launch
-execution. The Exec cache is stored as a `HashMap<String, CachedEntry>` keyed by entry ID.
+The `Exec` line, `StartupWMClass`, and `Terminal` flag are cached separately in a `CachedEntry`
+for post-scan use during launch execution and default-application resolution. The cache is
+stored as a `HashMap<String, CachedEntry>` keyed by entry ID.
+
+## Default Applications
+
+`LaunchDefaultApps` asks daemon-launcher which application each desktop role (`AppRole`:
+web browser, files, mail, music, video, photos, calendar, terminal, text editor, app store,
+settings, system monitor) resolves to; daemon-wm asks when an activation starts
+([Snapshot](../desktop/window-manager.md#snapshot)). `daemon-launcher/src/default_apps.rs`
+answers from the files as they are at each request.
+
+The `[Default Applications]` groups of the XDG MIME Applications Associations specification's
+`mimeapps.list` files (`Layout::mimeapps_lists`) are read, highest precedence first:
+
+1. `$XDG_CONFIG_HOME/<desktop>-mimeapps.list`, then `$XDG_CONFIG_HOME/mimeapps.list`
+2. the same in each `$XDG_CONFIG_DIRS` directory (default `/etc/xdg`)
+3. the same in `$XDG_DATA_HOME/applications`
+4. the same in each `$XDG_DATA_DIRS` directory's `applications`
+
+`<desktop>` is each `$XDG_CURRENT_DESKTOP` name, lowercased, most specific first (`unity` is
+`gnome`). The first file naming an eligible entry for any of the role's MIME types decides the
+role; within a file the role's MIME types are taken in order (the types COSMIC Settings' Default
+Applications page writes: `x-scheme-handler/http` for the web browser, `inode/directory` for
+files, `x-scheme-handler/terminal` for the terminal, `text/plain` for the text editor), and
+within a type its listed entries in order. An entry is eligible when it is cached (installed,
+not `Hidden`, with `Exec`) and not `Terminal=true`: such an entry's windows belong to the
+terminal it runs in. When no file decides, the desktop's shipped application is the last resort
+(on COSMIC: Files, Player, Viewer, Terminal, Edit, Store, Settings, and Monitor).
+
+A resolved application's window app IDs are its entry ID and, when different, its
+`StartupWMClass`. A role with no eligible application is absent from the answer.
 
 ## Fuzzy Search
 

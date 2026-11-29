@@ -53,6 +53,10 @@ pub struct Runtime {
     pub refresh: Option<Refresh>,
     /// The default profile's window-manager settings.
     pub wm_config: WmConfig,
+    /// The application each desktop role resolves to, as daemon-launcher
+    /// last reported it (`LaunchDefaultApps`); the controller sees
+    /// `wm_config` with its role bindings completed from it.
+    pub default_apps: Vec<core_types::DefaultApp>,
     /// Key events already handled from the overlay or IPC.
     pub dedup: KeyDeduplicator,
     /// Whether keyboard input arrived over IPC this activation cycle.
@@ -68,9 +72,10 @@ impl Runtime {
     ///
     /// The [`execute`](Self::execute) errors.
     pub async fn handle(&mut self, event: Event) -> anyhow::Result<()> {
+        let config = self.wm_config.with_default_apps(&self.default_apps);
         let commands = {
             let windows = self.windows.lock().await;
-            self.controller.handle(event, &windows, &self.wm_config)
+            self.controller.handle(event, &windows, &config)
         };
         self.execute(commands).await
     }
@@ -192,8 +197,16 @@ impl Runtime {
             Command::ShowPicker { windows, hints } => {
                 self.overlay(OverlayCmd::ShowFull { windows, hints });
             }
-            Command::UpdatePicker { family, selection } => {
-                self.overlay(OverlayCmd::UpdatePicker { family, selection });
+            Command::UpdatePicker {
+                family,
+                rows,
+                selection,
+            } => {
+                self.overlay(OverlayCmd::UpdatePicker {
+                    family,
+                    rows,
+                    selection,
+                });
             }
             Command::HideAndSync => self.hide_and_sync().await?,
             Command::Hide => {

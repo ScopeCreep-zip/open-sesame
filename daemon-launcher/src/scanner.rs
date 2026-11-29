@@ -1,8 +1,9 @@
 //! XDG desktop entry discovery.
 //!
 //! Scans `$XDG_DATA_DIRS/applications/` for `.desktop` files and converts them
-//! to `MatchItem` for injection into the fuzzy matcher. Filters out entries
-//! with `NoDisplay=true`, `Hidden=true`, or missing `Exec=` fields (ADR-LNC-003).
+//! to `MatchItem` for injection into the fuzzy matcher. Entries with
+//! `Hidden=true` or no `Exec=` field are not applications (ADR-LNC-003);
+//! `NoDisplay=true` entries are launchable but not listed.
 //!
 //! [`scan_all`] is synchronous (freedesktop-desktop-entry is sync) and
 //! must be called via `tokio::task::spawn_blocking`.
@@ -11,22 +12,29 @@ use core_fuzzy::MatchItem;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-/// A cached desktop entry: its Exec line, preserved for launching after
-/// the scan.
+/// A cached desktop entry: what launching it and resolving it as a role's
+/// default application need after the scan.
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
     pub id: String,
     pub exec: String,
+    /// `StartupWMClass`: the class its windows carry when it differs from
+    /// the desktop-file ID.
+    pub startup_wm_class: Option<String>,
+    /// `Terminal=true`: the entry runs inside a terminal.
+    pub terminal: bool,
 }
 
 /// Scan all XDG desktop entry paths in a single pass, returning both fuzzy
-/// matcher items and cached Exec lines for post-sandbox launching.
+/// matcher items and cached entries for post-sandbox launching.
 ///
 /// Filters:
-/// - `NoDisplay=true` → skipped (non-launchable, e.g. D-Bus activatable only)
-/// - `Hidden=true` → skipped (explicitly hidden by packager)
+/// - `Hidden=true` → skipped (the entry is deleted, per the specification)
 /// - No `Exec=` field → skipped (not a launchable application)
-/// - Duplicate IDs → only the first occurrence is kept
+/// - `NoDisplay=true` → cached but not a matcher item: it is launchable by
+///   its ID (a desktop's default application may be one) and kept out of
+///   menus and search
+/// - Duplicate IDs → only the first occurrence (highest precedence) is kept
 ///
 /// This function is blocking. Call via `tokio::task::spawn_blocking`.
 pub fn scan_all() -> (Vec<MatchItem>, Vec<CachedEntry>) {
@@ -41,7 +49,7 @@ pub fn scan_all() -> (Vec<MatchItem>, Vec<CachedEntry>) {
         let Some(exec) = e.exec() else {
             continue;
         };
-        if e.no_display() || e.hidden() {
+        if e.hidden() {
             continue;
         }
         let id = e.id().to_owned();
@@ -52,7 +60,12 @@ pub fn scan_all() -> (Vec<MatchItem>, Vec<CachedEntry>) {
         cached.push(CachedEntry {
             id: id.clone(),
             exec: exec.to_owned(),
+            startup_wm_class: e.startup_wm_class().map(str::to_owned),
+            terminal: e.terminal(),
         });
+        if e.no_display() {
+            continue;
+        }
 
         let name = e.name(&locales).map_or_else(|| id.clone(), Cow::into_owned);
         let keywords = e.keywords(&locales).unwrap_or_default();

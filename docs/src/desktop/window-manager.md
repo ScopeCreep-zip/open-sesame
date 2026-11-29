@@ -114,22 +114,27 @@ lifecycle:
    focused window (an empty workspace) there is no origin, and the most recently used window is
    the quick-switch target.
 4. Hints are assigned with `hints::assign_app_hints` (see [Hints](hints.md)), parallel to the
-   window list, with the overlay rows (`WindowInfo`: `app_id`, `title`).
-5. The key bindings are copied for focus-or-launch.
+   window list, with the overlay rows (`WindowInfo`: `app_id`, `title`), from the key bindings
+   with each role completed from the latest default applications (`WmConfig::with_default_apps`).
+5. Those key bindings are copied for families and focus-or-launch.
 
 The snapshot reads recency and writes none: the MRU stack is the compositor's focus history,
 recorded from its activation reports (see [MRU Stack](#mru-stack)), so the window focused before
 the current one is the quick-switch target however focus moved.
 
-Keyboard actions only update the selection and the family. The picker the overlay draws is
-always the snapshot's rows narrowed to the controller's family at its selection
-(`Snapshot::picker_at`), the selection an index into every window, so the highlighted row is the
-one a release or Enter activates.
+Keyboard actions only update the selection and the family. Every `UpdatePicker` carries the
+family's windows the controller computed (`Snapshot::members`, the [family
+rule](hints.md#families)) as the rows the overlay draws, and the selection, an index into every
+window, so the highlighted row is the one a release or Enter activates.
 
-Before a fresh activation, `Runtime::activate` re-reads the theme (dark/light, accent, and
-frosted-glass changes apply without a restart) and asks the poll thread for a fresh window
-list, waiting up to 200 ms (`FRESH_WINDOWS_WAIT`) so windows closed since the last poll are not
-offered.
+Before every activation, `Runtime::activate` asks the poll thread for a fresh window list,
+waiting up to 200 ms (`FRESH_WINDOWS_WAIT`) so windows closed since the last poll are not
+offered. A fresh activation (from Idle) also re-reads the theme (dark/light, accent, and
+frosted-glass changes apply without a restart) and, within the same wait, asks daemon-launcher
+which application each desktop role resolves to (`LaunchDefaultApps`, see [Default
+Applications](../launch/desktop-entries.md#default-applications)), so a default changed in the
+desktop's settings applies at the next activation. Without an answer in time the previous
+resolution stands; before the first answer, role keys have no application.
 
 ## Families
 
@@ -228,7 +233,7 @@ keyboard), `Picker`, `Launching`, `LaunchError`, `UnlockPrompt`, or `UnlockProgr
 | --- | --- |
 | `ShowBorder` | Starts an activation, view `Border`, keyboard `Exclusive` |
 | `ShowFull { windows, hints }` | View `Picker`, unnarrowed, first window selected (starts an activation when none is running) |
-| `UpdatePicker { family, selection }` | Picker narrowed to `family` with window `selection` selected; clears the staged launch |
+| `UpdatePicker { family, rows, selection }` | Picker narrowed to `family`, drawing the windows `rows`, with window `selection` selected; clears the staged launch |
 | `ShowLaunchStaged { command }` | Picker shows `Launch <command>` when the family has no window |
 | `ShowLaunching` / `ShowLaunchError` | Launch status views |
 | `ShowUnlockPrompt` / `ShowUnlockProgress` | Unlock views (the prompt receives `password_len`, never password bytes) |
@@ -279,9 +284,9 @@ times the scale, in a shm `SlotPool` resized with the surface.
 `render::Canvas` draws one frame on a transparent `tiny_skia::Pixmap` (tiny-skia zero-fills
 it, so the Armed view draws nothing). Each view returns the card it drew:
 
-- **Picker**: a centered card with one row per window of the family the picker is narrowed to
-  (every window when it is not): the hint badge (the matched colors for a narrowed family's
-  rows), the app name column (`show_app_id`), and the title column (`show_title`, ellipsized).
+- **Picker**: a centered card with one row per window of the picker's `rows`: the hint badge
+  (the matched colors for a narrowed family's rows), the app name column (`show_app_id`), and
+  the title column (`show_title`, ellipsized).
   The selected window's row gets the selection wash. The family key shows in a pill below the
   card. A family without windows shows `Launch <command>` for a staged launch.
 - **Messages**: launch status, launch errors, the unlock prompt (one dot per character, at

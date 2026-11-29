@@ -1,10 +1,11 @@
 # Open Sesame Configuration
 # =========================
 #
-# Config locations (XDG, later overrides earlier):
-#   /etc/pds/config.toml              # System defaults
-#   ~/.config/pds/config.toml         # User config
-#   ~/.config/pds/config.d/*.toml     # Overrides (alphabetical)
+# `sesame init` writes this file as ~/.config/pds/config.toml; edit it in
+# place. Every live setting below is its compiled default (verified by
+# core-config's tests); the commented sections are examples. A setting
+# removed from your file keeps its compiled default. Where this file goes
+# and how its layers stack: README.md, Configuration.
 #
 # Commands:
 #   sesame wm list       # Show windows with assigned hint keys
@@ -84,53 +85,88 @@ max_visible_windows = 20
 
 # --- Key Bindings ------------------------------------------------------------
 #
-# Each [profiles.<profile>.wm.key_bindings.<letter>] section defines one
-# shortcut key completely:
+# Each [profiles.<profile>.wm.key_bindings.<key>] section binds one key:
 #
-#   apps        = list of app_id patterns that match this key
-#   launch      = command to run if no matching window (focus-or-launch)
-#   tags        = launch profile tags to compose at launch time
-#   launch_args = additional CLI arguments passed to the launched command
+#   apps        = app_id patterns the key focuses (sesame wm list shows yours)
+#   launch      = what the key launches when none of them is open;
+#                 "" for none (focus only)
+#   role        = a desktop role the key follows: web-browser, files, mail,
+#                 music, video, photos, calendar, terminal, text-editor,
+#                 app-store, settings, system-monitor; its default
+#                 application joins `apps` and is the launch when `launch`
+#                 is unset; "none" for none
+#   tags        = launch profiles composed at launch (see Launch Profiles)
+#   launch_args = arguments appended to the launch command
+#   enabled     = false turns the key off (default true)
 #
-# Every window of an app shares its key. Typing the key narrows the picker to
-# that app's windows, most recent first; Alt+Tab, Alt+Space, the arrow keys,
-# or the same key again then cycle within them. Backspace widens back.
-#
-# Find your app_ids:  sesame wm list
+# A field set here replaces that field of the key's compiled binding; a
+# field or key left out keeps its compiled value. Apps no key covers take
+# their initial. Full rules: docs/src/desktop/hints.md.
 
-# Terminals
+# Desktop roles: each key follows the desktop's default application for its
+# role (COSMIC Settings > Default Applications, or mimeapps.list).
+
+[profiles.default.wm.key_bindings.t]
+role = "terminal"
+
+[profiles.default.wm.key_bindings.n]
+role = "files"
+
+[profiles.default.wm.key_bindings.x]
+role = "text-editor"
+
+[profiles.default.wm.key_bindings.w]
+role = "web-browser"
+
+[profiles.default.wm.key_bindings.m]
+role = "mail"
+
+[profiles.default.wm.key_bindings.u]
+role = "music"
+apps = ["spotify"]
+
+[profiles.default.wm.key_bindings.p]
+role = "video"
+# enabled = false   # turn the key off, freeing p for app initials
+
+[profiles.default.wm.key_bindings.i]
+role = "photos"
+
+[profiles.default.wm.key_bindings.k]
+role = "calendar"
+
+[profiles.default.wm.key_bindings.a]
+role = "app-store"
+
+[profiles.default.wm.key_bindings.o]
+role = "settings"
+
+[profiles.default.wm.key_bindings.r]
+role = "system-monitor"
+
+# Applications.
+
 [profiles.default.wm.key_bindings.g]
 apps = ["ghostty", "com.mitchellh.ghostty"]
 launch = "ghostty"
 
-# Browsers
 [profiles.default.wm.key_bindings.f]
-apps = ["firefox", "org.mozilla.firefox", "Firefox"]
+apps = ["firefox", "org.mozilla.firefox"]
 launch = "firefox"
 
 [profiles.default.wm.key_bindings.e]
-apps = ["microsoft-edge", "com.microsoft.Edge", "Microsoft-edge"]
+apps = ["microsoft-edge", "com.microsoft.Edge"]
 launch = "microsoft-edge"
 
-[profiles.default.wm.key_bindings.v]
-apps = ["vivaldi", "vivaldi-stable"]
-launch = "vivaldi"
-
+# No launch: focus open windows only.
 [profiles.default.wm.key_bindings.c]
-apps = ["chromium", "google-chrome", "Chromium", "Google-chrome"]
-# No launch — just focus existing windows
+apps = ["chromium", "google-chrome"]
+# launch = "chromium"   # launch it when no window is open
 
-# Editors
-[profiles.default.wm.key_bindings.z]
-apps = ["zed", "dev.zed.Zed"]
-launch = "zed-editor"
+[profiles.default.wm.key_bindings.v]
+apps = ["code", "Code", "cursor", "Cursor"]
+launch = "code"
 
-# File Managers
-[profiles.default.wm.key_bindings.n]
-apps = ["nautilus", "org.gnome.Nautilus", "com.system76.CosmicFiles"]
-launch = "nautilus"
-
-# Communication
 [profiles.default.wm.key_bindings.s]
 apps = ["slack", "Slack"]
 launch = "slack"
@@ -139,14 +175,21 @@ launch = "slack"
 apps = ["discord", "Discord"]
 launch = "discord"
 
-[profiles.default.wm.key_bindings.t]
-apps = ["thunderbird", "Thunderbird"]
-launch = "thunderbird"
-
-# Media
-[profiles.default.wm.key_bindings.m]
-apps = ["spotify", "Spotify"]
-launch = "spotify"
+# Changes: edit a section above in place, or uncomment one of these.
+#
+# # Make w Firefox whatever the desktop's default browser: no role, its
+# # own apps and launch (replacing the w section above).
+# [profiles.default.wm.key_bindings.w]
+# role = "none"
+# apps = ["firefox", "org.mozilla.firefox"]
+# launch = "firefox"
+#
+# # Add a key for an app the defaults do not cover, launching through the
+# # "dev" launch profile below.
+# [profiles.default.wm.key_bindings.z]
+# apps = ["zed", "dev.zed.Zed"]
+# launch = "zed-editor"
+# tags = ["dev"]
 
 # --- Launch Profiles ---------------------------------------------------------
 #
@@ -157,9 +200,9 @@ launch = "spotify"
 # When multiple tags are applied, env vars merge (later tag wins on conflict),
 # secrets accumulate, and last devshell/cwd wins.
 
-[profiles.default.launch_profiles.dev]
-env = { RUST_LOG = "debug" }
-secrets = ["github-token"]
+# [profiles.default.launch_profiles.dev]
+# env = { RUST_LOG = "debug" }
+# secrets = ["github-token"]
 # devshell = "/workspace/myproject#rust"
 # cwd = "/workspace/alice/github.com/org/repo"
 
