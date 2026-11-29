@@ -138,10 +138,12 @@ impl XkbContext {
 /// `EventStream`s, and spawns one tokio task per device. All tasks funnel
 /// key events into the returned receiver channel.
 ///
-/// If no keyboard devices are found (user not in `input` group, or no
-/// keyboards attached), logs a warning and returns an empty receiver.
-/// This is not fatal: daemon-wm's overlay surface still receives keyboard
-/// input from the compositor.
+/// If no keyboard device can be opened and identified (none attached, the
+/// user outside the `input` group, or device access denied by the
+/// sandbox), logs a warning and returns an empty receiver. This is not
+/// fatal: daemon-wm's overlay surface still receives keyboard input from
+/// the compositor, but the window switcher cannot tell a held Alt from a
+/// tap.
 pub fn spawn_keyboard_readers() -> mpsc::Receiver<RawKeyEvent> {
     let (tx, rx) = mpsc::channel::<RawKeyEvent>(256);
 
@@ -151,9 +153,13 @@ pub fn spawn_keyboard_readers() -> mpsc::Receiver<RawKeyEvent> {
         .collect();
 
     if keyboards.is_empty() {
+        // evdev's enumeration skips every device it cannot open or query,
+        // so the cause is not known here: name each one.
         tracing::warn!(
-            "no keyboard devices found — ensure your user is in the 'input' group: \
-             `sudo usermod -aG input $USER` (logout/login required)"
+            "no keyboard device could be opened and identified under /dev/input: \
+             none is attached, the user is not in the 'input' group \
+             (`sudo usermod -aG input $USER`, then log in again), or the sandbox \
+             denies device access"
         );
         return rx;
     }

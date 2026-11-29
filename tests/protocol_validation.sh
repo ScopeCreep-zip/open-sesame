@@ -552,6 +552,21 @@ for daemon in "${SANDBOXED[@]}"; do
     fi
 done
 
+# A keyboard the harness user can read must be one daemon-input captures:
+# without it the window switcher cannot see Alt held, and every activation
+# is a tap. udev names keyboards `*-event-kbd` under /dev/input/by-path.
+kbd=""
+for device in /dev/input/by-path/*-event-kbd; do
+    [[ -r "$device" ]] && kbd=$device && break
+done
+if [[ -z "$kbd" ]]; then
+    echo "INFO: L-09 skipped: no keyboard device readable by $(id -un)"
+elif grep -q "opening keyboard device for event capture" <<<"$(log_of daemon-input)"; then
+    pass "L-09: daemon-input captures the attached keyboard ($kbd)"
+else
+    fail "L-09: daemon-input captures the attached keyboard ($kbd)" "$(log_tail daemon-input)"
+fi
+
 sesame_run status
 expect_match "L-05: the vault is unlocked after init" "$PROFILE +unlocked"
 

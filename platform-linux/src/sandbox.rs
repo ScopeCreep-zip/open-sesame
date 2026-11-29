@@ -124,6 +124,11 @@ pub fn landlock_enforcement(gaps: &[SandboxProtection]) -> EnforcementStatus {
 #[derive(Debug, Clone, Copy)]
 pub enum FsAccess {
     ReadOnly,
+    /// `ReadOnly` plus `ioctl(2)` on the character and block devices
+    /// beneath: Landlock decides device ioctls (`IoctlDev`, ABI 5) when the
+    /// device is opened, and `ReadOnly` excludes them, so a device read
+    /// through its ioctls (evdev's `EVIOCG*` metadata queries) needs this.
+    ReadDevice,
     ReadWrite,
     /// Read-write for non-directory paths (sockets, regular files).
     /// Excludes directory-only flags (`ReadDir`, `MakeDir`, etc.) that would
@@ -226,6 +231,7 @@ pub fn apply_landlock(
     for rule in rules {
         let mut access = match rule.access {
             FsAccess::ReadOnly => AccessFs::from_read(abi),
+            FsAccess::ReadDevice => AccessFs::from_read(abi) | AccessFs::IoctlDev,
             FsAccess::ReadWrite => AccessFs::from_all(abi),
             FsAccess::ReadWriteFile => AccessFs::from_file(abi),
             FsAccess::Execute => AccessFs::Execute.into(),
@@ -432,6 +438,7 @@ mod tests {
     const ABSTRACT: &str =
         "sandbox::tests::an_abstract_socket_outside_the_domain_is_refused_where_enforced";
     const STATUS: &str = "sandbox::tests::the_status_is_the_kernels_coverage";
+    const DEVICE: &str = "sandbox::tests::device_ioctls_need_the_device_read_grant";
 
     /// The child exit code of each status `apply_landlock` returns.
     const FULL: i32 = 20;
@@ -630,6 +637,43 @@ mod tests {
         let gaps = landlock_gaps();
         let all = SandboxProtection::ALL;
         assert_eq!(gaps.as_slice(), &all[all.len() - gaps.len()..]);
+    }
+
+    /// The child opens `/dev/null` for reading under a rule granting it
+    /// `ReadOnly` (given `read`) or `ReadDevice` (given `device`) and
+    /// issues `FS_IOC_GETFLAGS`, which Landlock forwards to the device
+    /// driver (not one of the ioctls it always permits): `/dev/null`
+    /// answers `ENOTTY` when the ioctl reaches it, and Landlock `EACCES`
+    /// when it refuses it.
+    #[test]
+    fn device_ioctls_need_the_device_read_grant() {
+        if let Some(phase) = child_input() {
+            let access = if phase == Path::new("device") {
+                FsAccess::ReadDevice
+            } else {
+                FsAccess::ReadOnly
+            };
+            let rule = LandlockRule {
+                path: PathBuf::from("/dev/null"),
+                access,
+            };
+            apply_landlock(&[rule], &[]).expect("landlock applies");
+            let device = std::fs::File::open("/dev/null").expect("/dev/null opens for reading");
+            std::process::exit(match rustix::fs::ioctl_getflags(&device) {
+                Err(rustix::io::Errno::ACCESS) => DENIED,
+                Ok(_) | Err(_) => PERMITTED,
+            });
+        }
+        assert_eq!(
+            run_child(DEVICE, Path::new("read")).code(),
+            Some(expected(SandboxProtection::DeviceIoctl)),
+            "a read-only grant refuses device ioctls where the kernel enforces them"
+        );
+        assert_eq!(
+            run_child(DEVICE, Path::new("device")).code(),
+            Some(PERMITTED),
+            "the device read grant admits device ioctls"
+        );
     }
 
     #[test]

@@ -167,15 +167,24 @@ impl FetchError {
 enum Endpoint {
     Org,
     User,
+    AccessiblePrivate,
 }
 
 impl Endpoint {
-    fn url(self, owner: &str, page: u32) -> String {
-        let kind = match self {
-            Self::Org => "orgs",
-            Self::User => "users",
+    fn url(self, owner: &str, page: u32, opts: &ListOptions) -> String {
+        let (path, filter) = match self {
+            Self::Org => (
+                format!("orgs/{owner}/repos"),
+                if opts.include_private {
+                    "type=all"
+                } else {
+                    "type=public"
+                },
+            ),
+            Self::User => (format!("users/{owner}/repos"), "type=owner"),
+            Self::AccessiblePrivate => ("user/repos".into(), "visibility=private"),
         };
-        format!("https://api.github.com/{kind}/{owner}/repos?per_page=100&type=public&page={page}")
+        format!("https://api.github.com/{path}?per_page=100&{filter}&page={page}")
     }
 }
 
@@ -194,28 +203,45 @@ fn list_all(
     let mut page = 1u32;
     let mut all = Vec::new();
     loop {
-        let url = endpoint.url(owner, page);
+        let url = endpoint.url(owner, page, opts);
         let result = match fetch(&url) {
             Err(FetchError::Http(ureq::Error::StatusCode(404)))
                 if endpoint == Endpoint::Org && page == 1 =>
             {
                 endpoint = Endpoint::User;
-                let user_url = endpoint.url(owner, page);
+                let user_url = endpoint.url(owner, page, opts);
                 fetch(&user_url).map_err(|e| e.into_workspace_error(&user_url))
             }
             other => other.map_err(|e| e.into_workspace_error(&url)),
         };
         let listing = result?;
-        if listing.repos.is_empty() {
-            break;
-        }
         for repo in listing.repos {
             if (!opts.include_forks && repo.fork) || (!opts.include_archived && repo.archived) {
                 continue;
             }
-            all.push(RepoInfo::try_from(repo)?);
+            let info = RepoInfo::try_from(repo)?;
+            if endpoint == Endpoint::AccessiblePrivate
+                && !info
+                    .identity
+                    .namespace()
+                    .to_string()
+                    .eq_ignore_ascii_case(owner)
+            {
+                continue;
+            }
+            if !all
+                .iter()
+                .any(|existing: &RepoInfo| existing.identity == info.identity)
+            {
+                all.push(info);
+            }
         }
         if !listing.has_next {
+            if endpoint == Endpoint::User && opts.include_private {
+                endpoint = Endpoint::AccessiblePrivate;
+                page = 1;
+                continue;
+            }
             break;
         }
         page += 1;
@@ -224,11 +250,27 @@ fn list_all(
 }
 
 impl Forge for GitHub {
+    fn validate_options(&self, opts: &ListOptions) -> Result<(), WorkspaceError> {
+        if opts.include_private
+            && self
+                .token
+                .as_deref()
+                .is_none_or(|token| token.trim().is_empty())
+        {
+            return Err(WorkspaceError::ConfigError(
+                "--include-private requires GITHUB_TOKEN with access to the requested repositories"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn list_org_repos(
         &self,
         org: &str,
         opts: &ListOptions,
     ) -> Result<Vec<RepoInfo>, WorkspaceError> {
+        self.validate_options(opts)?;
         list_all(org, opts, |url| self.fetch_page(url))
     }
 }
@@ -325,5 +367,80 @@ mod tests {
         .unwrap();
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].identity.repository().as_str(), "keep");
+    }
+
+    #[test]
+    fn private_org_listing_preserves_filter_across_pages() {
+        let opts = ListOptions {
+            include_private: true,
+            ..ListOptions::default()
+        };
+        let mut calls = 0;
+        let repos = list_all("org", &opts, |url| {
+            calls += 1;
+            assert!(url.contains("type=all"));
+            assert!(url.ends_with(&format!("page={calls}")));
+            Ok(Page {
+                repos: vec![api_repo(&format!("https://github.com/org/repo{calls}"))],
+                has_next: calls == 1,
+            })
+        })
+        .unwrap();
+        assert_eq!(repos.len(), 2);
+    }
+
+    #[test]
+    fn public_listing_requests_public_repositories() {
+        list_all("org", &ListOptions::default(), |url| {
+            assert!(url.contains("type=public"));
+            Ok(page(vec![]))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn private_user_listing_adds_only_requested_owners_accessible_repositories() {
+        let opts = ListOptions {
+            include_private: true,
+            ..ListOptions::default()
+        };
+        let repos = list_all("Alice", &opts, |url| {
+            if url.contains("/orgs/") {
+                Err(FetchError::Http(ureq::Error::StatusCode(404)))
+            } else if url.contains("/users/") {
+                assert!(url.contains("type=owner"));
+                Ok(page(vec![api_repo("https://github.com/Alice/public")]))
+            } else {
+                assert!(url.contains("/user/repos?"));
+                assert!(url.contains("visibility=private"));
+                Ok(page(vec![
+                    api_repo("https://github.com/alice/private"),
+                    api_repo("https://github.com/bob/private"),
+                ]))
+            }
+        })
+        .unwrap();
+        let names: Vec<_> = repos
+            .iter()
+            .map(|repo| repo.identity.repository().as_str())
+            .collect();
+        assert_eq!(names, ["public", "private"]);
+    }
+
+    #[test]
+    fn private_listing_requires_nonempty_credentials_before_network_access() {
+        for token in [None, Some(String::new()), Some(" \t".into())] {
+            let client = GitHub {
+                agent: ureq::Agent::config_builder().build().into(),
+                token,
+            };
+            let opts = ListOptions {
+                include_private: true,
+                ..ListOptions::default()
+            };
+            let error = client.list_org_repos("org", &opts).unwrap_err();
+            assert!(error.to_string().contains("GITHUB_TOKEN"));
+            assert!(client.validate_options(&ListOptions::default()).is_ok());
+        }
     }
 }

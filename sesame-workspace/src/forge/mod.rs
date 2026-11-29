@@ -56,10 +56,19 @@ pub struct ListOptions {
     pub include_forks: bool,
     /// Include archived repositories.
     pub include_archived: bool,
+    /// Include accessible private repositories; requires forge credentials.
+    pub include_private: bool,
 }
 
 /// A forge backend that can list repositories for an organization or user.
 pub trait Forge {
+    /// Validate listing requirements before workspace setup.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkspaceError::ConfigError` when required credentials are absent.
+    fn validate_options(&self, opts: &ListOptions) -> Result<(), WorkspaceError>;
+
     /// List repositories in the given organization/user namespace.
     ///
     /// # Errors

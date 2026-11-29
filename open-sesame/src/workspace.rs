@@ -37,6 +37,7 @@ pub(crate) async fn cmd_workspace(layout: &Layout, cmd: WorkspaceCmd) -> anyhow:
             project,
             include_forks,
             include_archived,
+            include_private,
         } => done(clone(
             layout,
             &CloneRequest {
@@ -52,6 +53,7 @@ pub(crate) async fn cmd_workspace(layout: &Layout, cmd: WorkspaceCmd) -> anyhow:
                 filters: sesame_workspace::forge::ListOptions {
                     include_forks,
                     include_archived,
+                    include_private,
                 },
             },
         )),
@@ -564,6 +566,10 @@ fn clone_project(
     host: &GitHost,
     namespace: &NamespacePath,
 ) -> anyhow::Result<()> {
+    let forge = sesame_workspace::forge::forge_for_server(&host.as_str())?.ok_or_else(|| {
+        anyhow::anyhow!("forge API not supported for server {host} (supported: github.com)")
+    })?;
+    forge.validate_options(&req.filters)?;
     setup_org_workspace(layout, config, host, namespace, req.org, req.url)?;
 
     let options = sesame_workspace::project::ProjectCloneOptions {

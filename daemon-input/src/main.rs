@@ -4,8 +4,9 @@
 //! While daemon-wm holds a grab, key events are forwarded to it over the
 //! bus; Alt/Meta releases are forwarded unconditionally.
 //!
-//! Landlock: /dev/input and its sysfs metadata (read), bus client,
-//! configuration (read). No network access beyond local IPC.
+//! Landlock: /dev/input (read, with device ioctls) and its sysfs metadata
+//! (read), bus client, configuration (read). No network access beyond
+//! local IPC.
 
 mod keyboard;
 
@@ -205,6 +206,11 @@ fn status_response() -> EventKind {
 /// configuration (read), the systemd notification socket, and the evdev
 /// device nodes with their sysfs metadata.
 ///
+/// The keyboards are opened inside the sandbox, so `/dev/input` is granted
+/// with device ioctls (`FsAccess::ReadDevice`): evdev identifies each device
+/// (`EVIOCGNAME`, `EVIOCGBIT`) by ioctl, and a read-only grant leaves every
+/// device unidentified, so no keyboard would be found.
+///
 /// # Errors
 ///
 /// When a granted location cannot be placed, the kernel is below the
@@ -217,9 +223,12 @@ fn apply_sandbox(layout: &core_layout::Layout, config: &core_config::Config) -> 
     let mut rules = ipc_client_rules(layout)?;
     rules.extend(config_rules(layout, FsAccess::ReadOnly)?);
     rules.extend(notify_rules(layout)?);
+    rules.push(LandlockRule {
+        path: "/dev/input".into(),
+        access: FsAccess::ReadDevice,
+    });
     rules.extend(
         [
-            "/dev/input",
             // evdev enumerate() reads device symlinks and metadata here,
             "/sys/class/input",
             // and follows them to the device nodes' metadata here.

@@ -124,13 +124,20 @@ denies every path outside the ruleset, so a skipped rule grants less. A path who
 be determined is an error. On a non-directory inode (a socket, a file), directory-only rights are
 masked off before the rule is added.
 
+`FsAccess::ReadOnly` grants `Execute`, `ReadFile`, and `ReadDir` (the landlock crate's
+`AccessFs::from_read`). It does not grant `IoctlDev`: Landlock records the ioctl right of a
+character or block device when the device is opened and refuses every driver ioctl without it
+(`EACCES`), except the few the kernel always permits (`FIOCLEX`, `FIONBIO`, and the file-system
+queries). A daemon that opens devices inside its sandbox and identifies them by ioctl is granted
+them with `FsAccess::ReadDevice`, `ReadOnly` plus `IoctlDev`.
+
 | Daemon | Rules |
 | --- | --- |
 | daemon-profile | `config_rules(ReadWrite)`, `<runtime>/pds` (read-write: it binds the bus socket and writes the keys and endpoint), `notify_rules`; with the `desktop` feature `system_bus_rules` (the Wi-Fi monitor) and, in a Wayland session, `wayland_rules` (the focus monitor) |
 | daemon-secrets | `ipc_client_rules`, `config_rules(ReadWrite)` (vault databases, salts, metadata), `notify_rules` |
 | daemon-wm | `ipc_client_rules`, `wayland_rules`, `config_rules(ReadOnly)` (vault salts and enrollments for inline unlock), `ssh_agent_rules`, `notify_rules`; `~/.cache/open-sesame` (read-write: MRU stack); read: `~/.config/cosmic` (the COSMIC theme, opened only where its config directories exist), user data, `/etc/fonts`, `/usr/share/fonts`, `/lib`, `/nix/store`, `/proc`, `/usr/share`, `/usr/share/X11/xkb`. No DRI or GPU paths: rendering is `wl_shm` |
 | daemon-clipboard | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`, `wayland_rules`, `~/.cache/open-sesame` (read-write: history database) |
-| daemon-input | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`; read: `/dev/input`, `/sys/class/input`, `/sys/devices` (evdev) |
+| daemon-input | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`; `/dev/input` (`ReadDevice`: evdev identifies keyboards with `EVIOCG*` ioctls); read: `/sys/class/input`, `/sys/devices` (evdev metadata) |
 | daemon-snippets | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules` |
 
 ### daemon-launcher
