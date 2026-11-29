@@ -161,7 +161,8 @@ kernel records each kill (`type=SECCOMP`) when `kill_process` is listed in
 socket a daemon opens is Unix-domain, so no daemon creates a network, netlink, packet, or vsock
 socket. `io_uring` is in no allowlist, so it cannot create sockets around the filter.
 
-Every allowlist is `core_daemon::sandbox::BASE_SYSCALLS` (file I/O, memory, threads, the tokio event
+Every allowlist is `core_daemon::sandbox::BASE_SYSCALLS` (file I/O, memory, `mremap`, with which
+glibc's `realloc` grows an mmap-backed allocation, threads, the tokio event
 loop and timers, `nanosleep` and `clock_nanosleep`, with which coherent configuration readers back
 off while a transaction publishes, Unix sockets, signals, inotify, `memfd_secret`, `getrandom`,
 `getcwd`, which backtrace capture of an error report makes, and `mlock`/`munlock`: SQLCipher locks

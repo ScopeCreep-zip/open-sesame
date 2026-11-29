@@ -49,6 +49,9 @@ pub const BASE_SYSCALLS: &[&str] = &[
     "munmap",
     "madvise",
     "brk",
+    // glibc's realloc grows an mmap-backed chunk (M_MMAP_THRESHOLD, 128 KiB
+    // by default) in place with mremap.
+    "mremap",
     "memfd_secret",
     // Locked memory: SQLCipher's private heap (mlock'd at the first
     // database use, munlock'd by its atexit shutdown) and the
@@ -320,6 +323,53 @@ mod tests {
         expected.push("flock".to_owned());
         expected.sort();
         assert_eq!(profile.allowed_syscalls, expected);
+    }
+
+    /// Marks the re-run child of a sandbox test: a seccomp filter applies
+    /// to the process for good, so the filtered work runs in a child.
+    const CHILD: &str = "PDS_CORE_DAEMON_SANDBOX_CHILD";
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PDS_CORE_DAEMON_SANDBOX_CHILD is this module's test marker"
+    )]
+    fn is_child() -> bool {
+        std::env::var_os(CHILD).is_some()
+    }
+
+    /// glibc's `realloc` grows an mmap-backed chunk (at least
+    /// `M_MMAP_THRESHOLD`, 128 KiB by default) with `mremap(2)`. Every
+    /// daemon allocates through it: daemon-clipboard's capture thread was
+    /// killed (SIGSYS, syscall 25) growing a large selection's buffer.
+    #[test]
+    fn the_base_allowlist_admits_growing_a_large_allocation() {
+        const GROWN: i32 = 10;
+        if is_child() {
+            platform_linux::sandbox::apply_seccomp(&seccomp_profile(
+                core_types::Daemon::Clipboard,
+                &[],
+            ))
+            .expect("seccomp loads");
+            let mut buffer = vec![1u8; 1 << 20];
+            buffer.resize(16 << 20, 2);
+            std::hint::black_box(&buffer);
+            std::process::exit(GROWN);
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "sandbox::tests::the_base_allowlist_admits_growing_a_large_allocation",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("run child test");
+        assert_eq!(
+            status.code(),
+            Some(GROWN),
+            "the child under the base allowlist: {status}"
+        );
     }
 
     #[test]
