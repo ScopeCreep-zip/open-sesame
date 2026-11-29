@@ -110,21 +110,27 @@ impl WorkspaceLayout {
     }
 }
 
-/// The workspace user: the login user of the process
-/// (`Layout::login_user`, `$USER`), which names the `{user}` directory.
+/// The workspace user: the account the process runs as
+/// (`Layout::login_user`, from the user database), which names the
+/// `{user}` directory.
 ///
 /// # Errors
 ///
-/// `WorkspaceError::LoginUser` when `$USER` is unset, not UTF-8, or not a
-/// valid directory name.
+/// `WorkspaceError::LoginUser` when the user database has no name for the
+/// process's account, or the name is not UTF-8 or not a valid directory
+/// name.
 pub fn login_user(layout: &core_layout::Layout) -> Result<WorkspaceUser, WorkspaceError> {
-    let name = layout
-        .login_user()
-        .ok_or_else(|| WorkspaceError::LoginUser("$USER is not set".into()))?;
-    let name = name.to_str().ok_or_else(|| {
-        WorkspaceError::LoginUser(format!("$USER is not UTF-8: {}", name.to_string_lossy()))
+    let name = layout.login_user().ok_or_else(|| {
+        WorkspaceError::LoginUser("the user database has no name for the process's account".into())
     })?;
-    WorkspaceUser::new(name).map_err(|e| WorkspaceError::LoginUser(format!("$USER {name:?}: {e}")))
+    let name = name.to_str().ok_or_else(|| {
+        WorkspaceError::LoginUser(format!(
+            "account name is not UTF-8: {}",
+            name.to_string_lossy()
+        ))
+    })?;
+    WorkspaceUser::new(name)
+        .map_err(|e| WorkspaceError::LoginUser(format!("account name {name:?}: {e}")))
 }
 
 /// Entries of `dir` whose name equals `name` ignoring ASCII case but not
@@ -491,9 +497,9 @@ mod tests {
             PathBuf::from("/absent-workspace-root/alice")
         );
         for (user, message) in [
-            (None, "$USER is not set"),
-            (Some(".hidden"), "$USER \".hidden\""),
-            (Some("a/b"), "$USER \"a/b\""),
+            (None, "no name for the process's account"),
+            (Some(".hidden"), "account name \".hidden\""),
+            (Some("a/b"), "account name \"a/b\""),
         ] {
             let err = WorkspaceLayout::from_config(&with(user), &config).unwrap_err();
             assert!(

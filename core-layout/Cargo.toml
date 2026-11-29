@@ -16,3 +16,10 @@ dirs = { workspace = true }
 # Exclusive (O_CREAT|O_EXCL), uniquely named temporaries for atomic writes.
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+
+# The login user: the account of the process, one implementation per target.
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+whoami = { workspace = true }

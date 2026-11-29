@@ -95,7 +95,9 @@ pub struct Environment {
     /// Workspace root override (`$SESAME_WORKSPACE_ROOT`), taking
     /// precedence over the configured `[settings] root`.
     pub workspace_root: Option<PathBuf>,
-    /// The login user name (`$USER`).
+    /// The login user name: the account the process runs as, from the
+    /// operating system's user database (the effective uid's entry through
+    /// `getpwuid_r` on Unix, `GetUserNameW` on Windows), never `$USER`.
     pub login_user: Option<OsString>,
     /// The user's login shell (`$SHELL`).
     pub login_shell: Option<PathBuf>,
@@ -131,12 +133,43 @@ impl Environment {
             notify_socket: var("NOTIFY_SOCKET"),
             system_bus_address: var("DBUS_SYSTEM_BUS_ADDRESS"),
             workspace_root: var("SESAME_WORKSPACE_ROOT").map(PathBuf::from),
-            login_user: var("USER"),
+            login_user: account_name(),
             login_shell: var("SHELL").map(PathBuf::from),
             session_type: var("XDG_SESSION_TYPE"),
             data_dirs: var("XDG_DATA_DIRS"),
             config_read_roots: var("SESAME_CONFIG_READ_ROOTS"),
         }
+    }
+}
+
+/// The name of the account the process runs as, from the operating
+/// system's user database: the identity `id -un` (Unix) and `whoami`
+/// (Windows) report. `$USER` is not consulted: `docker exec --user`,
+/// `sudo -u`, and service managers run a process as an account without
+/// setting it.
+///
+/// - Unix: the user database entry of the effective uid
+///   (`getpwuid_r(3)`, resolved through NSS: files, LDAP, sssd).
+/// - Windows: the account of the process token (`GetUserNameW`).
+///
+/// `None` when the account has no entry, the lookup fails, or the target
+/// has no user database.
+fn account_name() -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .ok()
+            .flatten()
+            .map(|user| OsString::from(user.name))
+            .filter(|name| !name.is_empty())
+    }
+    #[cfg(windows)]
+    {
+        whoami::username_os().ok().filter(|name| !name.is_empty())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
     }
 }
 
@@ -842,7 +875,9 @@ impl Layout {
 
     // -- Session identity ---------------------------------------------------
 
-    /// The login user name (`$USER`), `None` when unset.
+    /// The login user name: the account the process runs as
+    /// ([`Environment::login_user`]), `None` when the user database has no
+    /// name for it.
     #[must_use]
     pub fn login_user(&self) -> Option<&OsStr> {
         self.env.login_user.as_deref()
@@ -1108,6 +1143,21 @@ mod tests {
         assert_eq!(
             layout.bus_socket().unwrap(),
             Path::new("/r/runtime/pds/bus.sock")
+        );
+    }
+
+    /// The account of the process's effective uid is the login user,
+    /// whatever `$USER` says: `docker exec --user`, `sudo -u`, and service
+    /// managers run as an account without setting `$USER` to it.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_user_is_the_account_of_the_effective_uid() {
+        let account = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .expect("user database lookup")
+            .expect("the test process's uid has a user database entry");
+        assert_eq!(
+            Environment::from_process().login_user,
+            Some(OsString::from(account.name))
         );
     }
 
