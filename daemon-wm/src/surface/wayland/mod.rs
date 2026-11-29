@@ -30,10 +30,12 @@ pub enum OverlayCmd {
         windows: Vec<WindowInfo>,
         hints: Vec<char>,
     },
-    /// Narrow the picker to the windows of `family` (every window when
-    /// `None`) and select window `selection`, an index into every window.
+    /// Narrow the picker to `family` (every window when `None`), showing
+    /// the windows `rows` the controller computed for it, and select window
+    /// `selection`; both index every window.
     UpdatePicker {
         family: Option<char>,
+        rows: Vec<usize>,
         selection: usize,
     },
     Hide,

@@ -31,12 +31,14 @@ pub(crate) enum View {
     /// exclusivity until the picker shows or the modifier is released.
     Border,
     /// The window picker: every window and its app key, the family it is
-    /// narrowed to, the selected window (an index into every window), and
-    /// the launch a key without windows staged.
+    /// narrowed to and the windows shown for it, the selected window, and
+    /// the launch a key without windows staged. `rows` and `selection`
+    /// index every window.
     Picker {
         windows: Vec<WindowInfo>,
         hints: Vec<char>,
         family: Option<char>,
+        rows: Vec<usize>,
         selection: usize,
         staged_launch: Option<String>,
     },

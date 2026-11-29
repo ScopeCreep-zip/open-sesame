@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthCombineMode, AuthFactorId};
 use crate::constants::Timestamp;
+use crate::default_apps::DefaultApp;
 use crate::denial::{LaunchOutcome, SecretDenialReason, UnlockRejectedReason};
 use crate::ids::{
     AgentId, AppId, ClipboardEntryId, CompositorWorkspaceId, DaemonId, MonitorId, ProfileId,
@@ -617,6 +618,17 @@ pub enum EventKind {
         profile: TrustProfileName,
         reason: String,
     },
+
+    /// Ask daemon-launcher which application each `AppRole` resolves to on
+    /// this desktop, from the desktop's own default-application records as
+    /// they are now.
+    LaunchDefaultApps,
+
+    /// Response to `LaunchDefaultApps`: one entry per role that resolves to
+    /// an installed application; a role without one is absent.
+    LaunchDefaultAppsResponse {
+        apps: Vec<DefaultApp>,
+    },
 }
 
 /// Implement `fmt::Debug` for `EventKind` with automatic redaction of sensitive variants.
@@ -786,5 +798,7 @@ impl_event_debug! {
         ProfileDeactivationFailed { target, reason },
         KeyringUnlockRequest { profile },
         KeyringUnlockFailed { profile, reason },
+        LaunchDefaultApps,
+        LaunchDefaultAppsResponse { apps },
     }
 }

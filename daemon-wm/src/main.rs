@@ -149,6 +149,7 @@ async fn run(
         windows,
         refresh,
         wm_config,
+        default_apps: Vec::new(),
         dedup: KeyDeduplicator::new(),
         ipc_keyboard_confirmed: false,
         // Pre-allocated and mlock'd so password bytes are neither swapped

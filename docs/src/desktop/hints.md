@@ -1,32 +1,48 @@
 # Hint Assignment
 
 The `hints` module (`daemon-wm/src/hints.rs`) gives every window a one-letter hint: its
-application's key. The windows sharing a key are a family. Typing a key narrows the picker to
-that family, and the switcher's own cycling then moves within it, so one key and the usual
-Alt+Tab motion reach any window of an application however many are open. The same key launches
-the application when no window of it is open (focus-or-launch).
+application's key. Typing a key narrows the picker to that key's family, and the switcher's own
+cycling then moves within it, so one key and the usual Alt+Tab motion reach any window of an
+application however many are open. The same key launches the application when no window of it
+is open (focus-or-launch).
 
 ## Hint Assignment
 
 `assign_app_hints(app_ids, key_bindings, hint_keys)` returns one hint per window, in window
-order: each window's key, resolved with `key_for_app()` (see [Key Selection](#key-selection)).
-Every window of an application shares its key. For a window list of Firefox, Ghostty, Firefox
-the hints are `f`, `g`, `f`.
+order. Every window of an application shares its key.
 
-An application without a key (no binding and no letter in its name) takes the first
-`hint_keys` key that no other application on screen uses. When every pool key is taken, it
-takes the first pool key. With `hint_keys = "asd"`, windows of `alacritty`, `org.x.123`, and
-`org.y.456` receive `a`, `s`, `s`: `a` belongs to alacritty, so both letterless applications
-share the `s` family.
+1. A bound application (one a binding in `key_bindings` covers, see
+   [Key Bindings](#key-bindings)) takes the first covering key in key order.
+2. The key of every binding that can act is reserved, so typing it always means its binding: a
+   binding with a `launch` command (typed with no window open, it stages the launch), or one
+   covering a window on screen. A binding that can do neither (a role whose desktop names no
+   application, a focus-only application that is not open, a key turned off) leaves its key
+   free.
+3. The unbound applications on screen take keys in name order, not window order, so recency
+   never reshuffles them. First each takes the first letter of its name (the last reverse-DNS
+   segment, lowercased) that is not taken: its initial, else its next free letter.
+4. Each application left without a free letter takes the first free `hint_keys` key, else the
+   first pool key, shared.
+
+| Windows | Bindings | Hints |
+| --- | --- | --- |
+| `firefox`, `com.mitchellh.ghostty`, `firefox` | none | `f`, `g`, `f` |
+| `foot` | `f` launches Firefox | `o`: `f` stays Firefox's |
+| `gnome-maps`, `gimp` | none | `n`, `g`: `gimp` sorts first and takes `g` |
+| `calibre` | `c` covers Chromium, no launch, Chromium not open | `c` |
+| `alacritty`, `org.x.123`, `org.y.456` (`hint_keys = "asd"`) | none | `a`, `s`, `d` |
 
 `hint_keys` (default `"asdfghjkl"`) must be a non-empty set: configuration validation reports
 an error for an empty pool or a repeated key.
 
 ## Families
 
-`members(family, hints)` lists the windows the picker shows: the windows whose hint equals the
-family's key (ignoring ASCII case), or every window when the picker is not narrowed, in window
-order. The controller cycles and the renderer draws through this one function, so the rows
+`members(family, app_ids, hints, key_bindings)` is the one definition of a family: the windows
+hinted with the key (ignoring ASCII case) and the windows its binding covers, or every window
+when the picker is not narrowed, in window order. A window hinted with an earlier key is still
+in a later key's family when that key's binding covers it: with the terminal role resolved to
+Ghostty, Ghostty windows show `g` and are both the `g` and the `t` family. The controller
+cycles through these windows and sends them to the overlay as the rows it draws, so the rows
 drawn are the rows cycled and the highlighted row is the window a commit activates.
 
 Window order is recency order with the window you are on last (see
@@ -48,13 +64,10 @@ The modifier release or Enter commits the selection, or the staged launch. With 
 windows open, Alt+Space then `e` narrows to Edge at the most recent one, and each further Tab or
 `e` moves to the next Edge window in recency order.
 
-## Key Selection
+## Key Bindings
 
-`key_for_app(app_id, key_bindings)` resolves the key of each application.
-
-### 1. Key Bindings
-
-The `key_bindings` map in `WmConfig` maps a key to the application ID patterns it covers:
+The `key_bindings` map in `WmConfig` maps a key to the applications it covers and what it
+launches:
 
 ```toml
 [profiles.default.wm.key_bindings.f]
@@ -62,35 +75,87 @@ apps = ["firefox", "org.mozilla.firefox"]
 launch = "firefox"
 ```
 
-A pattern matches an application, ignoring case, when it equals the application ID or the
-application's name (the last reverse-DNS segment: `org.mozilla.firefox` is named `firefox`).
-The first binding with a matching pattern supplies the key.
+A pattern of `apps` covers an application, ignoring case, when it equals the application ID or
+the application's name (`org.mozilla.firefox` is named `firefox`). Every key is exactly one
+character: configuration validation reports an error for any other.
 
-### 2. Mnemonic Key
+### Roles
 
-Without a matching binding, `auto_key_for_app(app_id)` takes the first ASCII letter of the
-application's name, lowercased:
+A binding with a `role` follows the desktop's default application for that role:
 
-- `com.mitchellh.ghostty` -- named `ghostty`, key `g`.
-- `firefox` -- key `f`.
-- `org.x.123` -- no letter, no key: the window takes a `hint_keys` key.
+```toml
+[profiles.default.wm.key_bindings.w]
+role = "web-browser"
+```
+
+daemon-launcher resolves each role ([Default
+Applications](../launch/desktop-entries.md#default-applications)) when an activation starts
+([Snapshot](window-manager.md#snapshot)). The resolved
+application's window app IDs join the binding's `apps`, and its desktop entry becomes the
+`launch` when the binding names none. A role the desktop names no application for leaves the
+binding as configured. The roles are `web-browser`, `files`, `mail`, `music`, `video`,
+`photos`, `calendar`, `terminal`, `text-editor`, `app-store`, `settings`, and
+`system-monitor`.
 
 ### Default Key Bindings
 
-`WmConfig::default()` ships with bindings for common applications:
+The compiled key bindings are the lowest configuration layer:
 
-| Key | Applications | Launch Command |
+| Key | Binding | Launch |
 | --- | --- | --- |
+| `t` | terminal role | the role's application |
+| `n` | files role | the role's application |
+| `x` | text-editor role | the role's application |
+| `w` | web-browser role | the role's application |
+| `m` | mail role | the role's application |
+| `u` | music role, and spotify | the role's application |
+| `p` | video role | the role's application |
+| `i` | photos role | the role's application |
+| `k` | calendar role | the role's application |
+| `a` | app-store role | the role's application |
+| `o` | settings role | the role's application |
+| `r` | system-monitor role | the role's application |
 | `g` | ghostty, com.mitchellh.ghostty | `ghostty` |
 | `f` | firefox, org.mozilla.firefox | `firefox` |
-| `e` | microsoft-edge | `microsoft-edge` |
+| `e` | microsoft-edge, com.microsoft.Edge | `microsoft-edge` |
 | `c` | chromium, google-chrome | -- |
 | `v` | code, Code, cursor, Cursor | `code` |
-| `n` | nautilus, org.gnome.Nautilus | `nautilus` |
 | `s` | slack, Slack | `slack` |
 | `d` | discord, Discord | `discord` |
-| `m` | spotify | `spotify` |
-| `t` | thunderbird | `thunderbird` |
+
+### Stacking
+
+Every layer stacks a key's binding field by field, the compiled bindings as the lowest layer
+and the configuration files over them as every table stacks (see the README's Configuration
+section): a field a layer sets replaces that field below it, and a field it leaves out keeps the
+value below. A key no layer binds keeps its compiled binding; an empty table changes nothing.
+
+```toml
+# w keeps following the web-browser role, but launches Firefox.
+[profiles.default.wm.key_bindings.w]
+launch = "firefox"
+```
+
+TOML has no null, so the two optional fields have a value that clears them, and `enabled` turns
+a key off, freeing it for application initials:
+
+| Field | Clears or turns off |
+| --- | --- |
+| `role` | `role = "none"`: the key follows no role |
+| `launch` | `launch = ""`: the key focuses only |
+| `enabled` | `enabled = false`: the key neither focuses nor launches |
+
+```toml
+# w is Firefox whatever the desktop's default browser.
+[profiles.default.wm.key_bindings.w]
+role = "none"
+apps = ["firefox", "org.mozilla.firefox"]
+launch = "firefox"
+
+# p is free for application initials.
+[profiles.default.wm.key_bindings.p]
+enabled = false
+```
 
 ## Focus-or-Launch
 

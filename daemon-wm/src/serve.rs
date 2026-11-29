@@ -131,6 +131,33 @@ impl Respawns {
     }
 }
 
+/// The application each desktop role resolves to, as daemon-launcher
+/// answers `LaunchDefaultApps` within [`FRESH_WINDOWS_WAIT`]; `None`
+/// (logged) without an answer in time, when the previous resolution
+/// stands.
+async fn default_apps(client: &core_ipc::BusClient) -> Option<Vec<core_types::DefaultApp>> {
+    match client
+        .request(
+            EventKind::LaunchDefaultApps,
+            core_types::SecurityLevel::Internal,
+            FRESH_WINDOWS_WAIT,
+        )
+        .await
+    {
+        Ok(reply) => match reply.payload {
+            EventKind::LaunchDefaultAppsResponse { apps } => Some(apps),
+            other => {
+                tracing::warn!(answer = ?other, "unexpected answer to LaunchDefaultApps");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "default applications unavailable; the previous resolution stands");
+            None
+        }
+    }
+}
+
 /// The controller event and log label (the request's id) for an overlay
 /// activation request.
 fn overlay_activation(payload: &EventKind) -> Option<(Event, &'static str)> {
@@ -334,16 +361,27 @@ impl Runtime {
         Ok(())
     }
 
-    /// Activate the overlay with `event`. A fresh activation (from idle)
-    /// re-reads the theme, so dark/light, accent, and frosted-glass changes
-    /// apply without a restart, and waits briefly for a fresh window list,
-    /// so windows closed since the last poll are not offered.
+    /// Activate the overlay with `event`. Every activation waits briefly
+    /// for a fresh window list, so windows closed since the last poll are
+    /// not offered. A fresh activation (from idle) also re-reads the theme,
+    /// so dark/light, accent, and frosted-glass changes apply without a
+    /// restart, and asks daemon-launcher, within the same wait, for the
+    /// application each desktop role resolves to, so a changed default
+    /// application applies at once.
     async fn activate(&mut self, event: Event) -> anyhow::Result<()> {
+        let fresh_windows = async {
+            if let Some(refresh) = &self.refresh {
+                refresh.fresh(FRESH_WINDOWS_WAIT).await;
+            }
+        };
         if self.controller.is_idle() {
             self.refresh_theme();
-        }
-        if let Some(refresh) = &self.refresh {
-            refresh.fresh(FRESH_WINDOWS_WAIT).await;
+            let (apps, ()) = tokio::join!(default_apps(&self.client), fresh_windows);
+            if let Some(apps) = apps {
+                self.default_apps = apps;
+            }
+        } else {
+            fresh_windows.await;
         }
         self.handle(event).await
     }

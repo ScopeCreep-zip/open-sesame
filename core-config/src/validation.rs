@@ -31,6 +31,7 @@ pub struct ConfigDiagnostic {
 /// - Circular profile inheritance (`extends` chains must be acyclic)
 /// - Referenced profiles in `extends` fields exist
 /// - `wm.hint_keys` is a non-empty set; `wm.overlay_delay_ms` is in range
+/// - Every `wm.key_bindings` key is one character, the key typed
 /// - Key binding tags name defined launch profiles, at most one devshell
 #[must_use]
 pub fn validate(config: &Config) -> Vec<ConfigDiagnostic> {
@@ -132,6 +133,25 @@ fn check_wm_config(config: &Config, diagnostics: &mut Vec<ConfigDiagnostic>) {
                     remediation: Some("remove duplicate characters from wm.hint_keys".into()),
                 });
                 break;
+            }
+        }
+
+        // A binding is reached by typing its key; a key of any other length
+        // can never be typed, and only its first character would be hinted.
+        for key in wm.key_bindings.keys() {
+            if key.chars().count() != 1 {
+                diagnostics.push(ConfigDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    file: None,
+                    line: None,
+                    column: None,
+                    message: format!(
+                        "profile '{name}': wm.key_bindings key '{key}' must be exactly one character"
+                    ),
+                    remediation: Some(format!(
+                        "rename [profiles.{name}.wm.key_bindings.{key}] to the single key that selects it"
+                    )),
+                });
             }
         }
 
@@ -377,6 +397,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_binding_key_must_be_one_character() {
+        let long = wm_diagnostics(|wm| {
+            wm.key_bindings
+                .insert("gh".into(), crate::schema::WmKeyBinding::default());
+        });
+        assert!(
+            long.iter().any(|d| d.severity == DiagnosticSeverity::Error
+                && d.message.contains("'gh' must be exactly one character")),
+            "{long:?}"
+        );
+        let empty = wm_diagnostics(|wm| {
+            wm.key_bindings
+                .insert(String::new(), crate::schema::WmKeyBinding::default());
+        });
+        assert!(
+            empty.iter().any(|d| d.severity == DiagnosticSeverity::Error
+                && d.message.contains("exactly one character")),
+            "{empty:?}"
+        );
+    }
+
+    #[test]
     fn an_extreme_overlay_delay_warns() {
         let diags = wm_diagnostics(|wm| wm.overlay_delay_ms = 5000);
         assert!(
@@ -401,7 +443,7 @@ mod tests {
                 apps: vec!["ghostty".into()],
                 launch: Some("ghostty".into()),
                 tags: vec!["nonexistent".into()],
-                launch_args: Vec::new(),
+                ..Default::default()
             },
         );
         config.profiles.insert("default".into(), pc);
@@ -428,7 +470,7 @@ mod tests {
                 apps: vec!["ghostty".into()],
                 launch: Some("ghostty".into()),
                 tags: vec!["work:corp".into()],
-                launch_args: Vec::new(),
+                ..Default::default()
             },
         );
         config.profiles.insert("default".into(), pc);
@@ -468,7 +510,7 @@ mod tests {
                 apps: vec!["ghostty".into()],
                 launch: Some("ghostty".into()),
                 tags: vec!["a".into(), "b".into()],
-                launch_args: Vec::new(),
+                ..Default::default()
             },
         );
         config.profiles.insert("default".into(), pc);
@@ -501,7 +543,7 @@ mod tests {
                 apps: vec!["ghostty".into()],
                 launch: Some("ghostty".into()),
                 tags: vec!["dev-rust".into()],
-                launch_args: Vec::new(),
+                ..Default::default()
             },
         );
         config.profiles.insert("default".into(), pc);

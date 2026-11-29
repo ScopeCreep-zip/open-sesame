@@ -14,6 +14,7 @@ mod constants;
 mod credential;
 mod crypto;
 mod daemon;
+mod default_apps;
 mod denial;
 mod error;
 mod events;
@@ -37,6 +38,7 @@ pub use constants::*;
 pub use credential::*;
 pub use crypto::*;
 pub use daemon::*;
+pub use default_apps::*;
 pub use denial::*;
 pub use error::*;
 pub use events::*;
@@ -1157,6 +1159,21 @@ mod tests {
                 }
                 other => panic!("wrong variant: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn default_apps_roundtrip_postcard() {
+        let apps = vec![DefaultApp {
+            role: AppRole::WebBrowser,
+            entry_id: "com.microsoft.Edge".into(),
+            window_app_ids: vec!["com.microsoft.Edge".into(), "microsoft-edge".into()],
+        }];
+        let event = EventKind::LaunchDefaultAppsResponse { apps: apps.clone() };
+        let bytes = postcard::to_allocvec(&event).unwrap();
+        match postcard::from_bytes::<EventKind>(&bytes).unwrap() {
+            EventKind::LaunchDefaultAppsResponse { apps: decoded } => assert_eq!(decoded, apps),
+            other => panic!("wrong variant: {other:?}"),
         }
     }
 

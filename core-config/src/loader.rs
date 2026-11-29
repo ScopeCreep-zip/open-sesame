@@ -628,6 +628,67 @@ mod tests {
     }
 
     #[test]
+    fn a_wm_table_without_key_bindings_keeps_the_default_bindings() {
+        let config = merged(&["[profiles.default.wm]\nshow_title = false\n"]);
+        let wm = &config.profiles["default"].wm;
+        assert!(!wm.show_title);
+        assert_eq!(
+            wm.key_bindings,
+            crate::schema::WmConfig::default().key_bindings
+        );
+    }
+
+    #[test]
+    fn a_configured_key_replaces_only_that_default_binding() {
+        let config = merged(&[
+            "[profiles.default.wm.key_bindings.v]\napps = [\"vivaldi\"]\nlaunch = \"vivaldi\"\n",
+        ]);
+        let bindings = &config.profiles["default"].wm.key_bindings;
+        let defaults = crate::schema::WmConfig::default().key_bindings;
+        assert_eq!(bindings["v"].apps, ["vivaldi"]);
+        assert_eq!(bindings["v"].launch.as_deref(), Some("vivaldi"));
+        assert_eq!(bindings.len(), defaults.len());
+        for (key, binding) in &defaults {
+            if key != "v" {
+                assert_eq!(&bindings[key], binding, "default binding {key} kept");
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_false_turns_a_default_key_off_and_an_empty_binding_changes_nothing() {
+        let defaults = crate::schema::WmConfig::default().key_bindings;
+        let config = merged(&["[profiles.default.wm.key_bindings.t]\n"]);
+        assert_eq!(
+            config.profiles["default"].wm.key_bindings["t"],
+            defaults["t"]
+        );
+        let config = merged(&["[profiles.default.wm.key_bindings.t]\nenabled = false\n"]);
+        assert!(!config.profiles["default"].wm.key_bindings["t"].enabled);
+    }
+
+    /// Every layer stacks a binding field by field, the compiled defaults
+    /// included: the user file sets `launch` over the compiled role, a
+    /// drop-in sets `tags`, and each keeps what the others set.
+    #[test]
+    fn bindings_stack_field_by_field_across_every_layer() {
+        let config = merged(&[
+            "[profiles.default.wm.key_bindings.w]\nlaunch = \"firefox\"\n",
+            "[profiles.default.wm.key_bindings.w]\ntags = [\"dev\"]\n",
+        ]);
+        let w = &config.profiles["default"].wm.key_bindings["w"];
+        assert_eq!(w.role, Some(core_types::AppRole::WebBrowser));
+        assert_eq!(w.launch.as_deref(), Some("firefox"));
+        assert_eq!(w.tags, ["dev"]);
+        let cleared = merged(&[
+            "[profiles.default.wm.key_bindings.w]\nlaunch = \"firefox\"\n",
+            "[profiles.default.wm.key_bindings.w]\nlaunch = \"\"\nrole = \"none\"\n",
+        ]);
+        let w = &cleared.profiles["default"].wm.key_bindings["w"];
+        assert_eq!((w.role, w.launch.as_deref()), (None, None));
+    }
+
+    #[test]
     fn merge_overlay_key_binding_overrides_matching_key() {
         let config = merged(&[
             "[profiles.default.wm.key_bindings.f]\napps = [\"firefox\"]\n\

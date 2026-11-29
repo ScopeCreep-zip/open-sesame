@@ -30,6 +30,7 @@ use core_types::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod default_apps;
 mod launch;
 mod scanner;
 
@@ -284,6 +285,24 @@ impl Daemon {
         }
     }
 
+    /// The `LaunchDefaultAppsResponse`: the application every role resolves
+    /// to on this desktop, from its `mimeapps.list` files as they are now
+    /// (`Layout::mimeapps_lists`) and the scanned entries.
+    fn default_apps(&self) -> EventKind {
+        let lists = default_apps::read_lists(&self.layout.mimeapps_lists());
+        let apps = default_apps::resolve_all(&lists, &self.layout.current_desktops(), |id| {
+            self.launcher
+                .cache
+                .get(id)
+                .map(|entry| default_apps::Handler {
+                    startup_wm_class: entry.startup_wm_class.clone(),
+                    terminal: entry.terminal,
+                })
+        });
+        tracing::info!(?apps, "default applications resolved");
+        EventKind::LaunchDefaultAppsResponse { apps }
+    }
+
     /// Answer `msg` when it is a launcher request, correlated to it.
     async fn handle(&mut self, msg: &Message<EventKind>) {
         let response = match &msg.payload {
@@ -305,6 +324,7 @@ impl Daemon {
                 self.keyring_unlock(msg.verified_sender_name.as_deref(), profile)
                     .await
             }
+            EventKind::LaunchDefaultApps => self.default_apps(),
             _ => return,
         };
         core_daemon::reply(&self.client, msg, response).await;

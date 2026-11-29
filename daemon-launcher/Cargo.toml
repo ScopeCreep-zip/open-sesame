@@ -37,3 +37,6 @@ gtk4 = { workspace = true, optional = true }
 # and its activation stream.
 zbus = { workspace = true }
 futures-util = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

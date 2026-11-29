@@ -56,9 +56,11 @@ pub enum Command {
         hints: Vec<char>,
     },
     /// Send `OverlayCmd::UpdatePicker`: the picker narrowed to `family`
-    /// (every window when `None`) with window `selection` selected.
+    /// (every window when `None`), showing the windows `rows`, with window
+    /// `selection` selected.
     UpdatePicker {
         family: Option<char>,
+        rows: Vec<usize>,
         selection: usize,
     },
     /// Send `OverlayCmd::HideAndSync`, wait for the `SurfaceUnmapped` ack.
@@ -262,10 +264,24 @@ impl Snapshot {
     /// `selection`, so the row the overlay highlights is the one a release
     /// or Enter activates.
     fn picker_at(&self, family: Option<char>, selection: usize) -> Vec<Command> {
-        vec![
-            self.show_picker(),
-            Command::UpdatePicker { family, selection },
-        ]
+        vec![self.show_picker(), self.update(family, selection)]
+    }
+
+    /// The command that narrows the shown picker to `family`'s windows with
+    /// window `selection` selected.
+    fn update(&self, family: Option<char>, selection: usize) -> Command {
+        Command::UpdatePicker {
+            family,
+            rows: self.members(family),
+            selection,
+        }
+    }
+
+    /// The windows of `family` (every window when `None`), in display
+    /// order (`hints::members`).
+    fn members(&self, family: Option<char>) -> Vec<usize> {
+        let app_ids: Vec<&str> = self.windows.iter().map(|w| w.app_id.as_str()).collect();
+        hints::members(family, &app_ids, &self.hints, &self.key_bindings)
     }
 
     /// The selection one window on from `selection` in `direction` among
@@ -274,7 +290,7 @@ impl Snapshot {
     /// (backward) window; a family without windows leaves `selection` as
     /// it is.
     fn step(&self, family: Option<char>, selection: usize, direction: Direction) -> usize {
-        let members = hints::members(family, &self.hints);
+        let members = self.members(family);
         match members.iter().position(|&index| index == selection) {
             Some(position) => members[direction.step(position, members.len())],
             None => match direction {
@@ -290,7 +306,7 @@ impl Snapshot {
     /// that is not the origin, else its only window; `None` when no window
     /// of the family is open.
     fn family_entry(&self, key: char) -> Option<usize> {
-        let members = hints::members(Some(key), &self.hints);
+        let members = self.members(Some(key));
         members
             .iter()
             .copied()
@@ -686,10 +702,7 @@ impl OverlayController {
             self.last_ipc_advance = Some(Instant::now());
         }
         let selection = snap.step(family, selection, mode.direction());
-        let cmds = vec![
-            Command::UpdatePicker { family, selection },
-            Command::ResetGrace,
-        ];
+        let cmds = vec![snap.update(family, selection), Command::ResetGrace];
         self.phase = Phase::Picking {
             snap,
             selection,
@@ -886,15 +899,12 @@ impl OverlayController {
         *family = Some(key);
         let staged = launch.as_ref().map(|launch| launch.command.clone());
         *pending_launch = launch;
-        let selection = *selection;
-        tracing::debug!(%key, selection, ?staged, "family selected");
+        let update = snap.update(Some(key), *selection);
+        tracing::debug!(%key, selection = *selection, ?staged, "family selected");
         let mut cmds = if matches!(self.phase, Phase::Armed { .. }) {
             self.transition_armed_to_picking()
         } else {
-            vec![Command::UpdatePicker {
-                family: Some(key),
-                selection,
-            }]
+            vec![update]
         };
         if let Some(command) = staged {
             cmds.push(Command::ShowLaunchStaged { command });
@@ -967,10 +977,7 @@ impl OverlayController {
                 ..
             } => {
                 *selection = snap.step(*family, *selection, direction);
-                vec![Command::UpdatePicker {
-                    family: *family,
-                    selection: *selection,
-                }]
+                vec![snap.update(*family, *selection)]
             }
             _ => Vec::new(),
         }
@@ -1005,14 +1012,11 @@ impl OverlayController {
                 family,
                 selection,
                 pending_launch,
-                ..
+                snap,
             } => {
                 *family = None;
                 *pending_launch = None;
-                vec![Command::UpdatePicker {
-                    family: None,
-                    selection: *selection,
-                }]
+                vec![snap.update(None, *selection)]
             }
             _ => Vec::new(),
         }
@@ -1333,8 +1337,7 @@ mod tests {
                     WmKeyBinding {
                         apps: apps.into_iter().map(String::from).collect(),
                         launch: launch.map(String::from),
-                        tags: Vec::new(),
-                        launch_args: Vec::new(),
+                        ..WmKeyBinding::default()
                     },
                 )
             })
@@ -1796,10 +1799,11 @@ mod tests {
                 c,
                 Command::UpdatePicker {
                     family: Some('e'),
+                    rows,
                     selection: 1
-                }
+                } if rows == &[1, 3, 4]
             )),
-            "the picker is told the family: {cmds:?}"
+            "the picker is told the family and its rows: {cmds:?}"
         );
         assert!(
             !cmds
@@ -1884,8 +1888,9 @@ mod tests {
                 c,
                 Command::UpdatePicker {
                     family: None,
+                    rows,
                     selection: 1
-                }
+                } if rows == &[0, 1, 2, 3, 4]
             )),
             "{cmds:?}"
         );
