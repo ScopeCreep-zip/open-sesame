@@ -25,7 +25,8 @@ pub mod progress;
 pub mod project;
 
 pub use config::{
-    ConfigProvenance, EffectiveWorkspaceConfig, WorkspaceLayout, resolve_workspace_profile,
+    ConfigProvenance, EffectiveWorkspaceConfig, WorkspaceLayout, login_user,
+    resolve_workspace_profile,
 };
 pub use convention::{CloneInput, ParsedPath, RemoteRef, RemoteTarget};
 pub use discover::{DiscoveredWorkspace, Discovery, DiscoveryIssue};
@@ -50,6 +51,11 @@ pub enum WorkspaceError {
     /// The path is not inside the workspace root.
     #[error("path is not inside workspace root: {0}")]
     NotInWorkspace(std::path::PathBuf),
+
+    /// The login user, which names the `{user}` directory, is unknown or
+    /// not a valid directory name.
+    #[error("cannot determine the workspace user: {0}")]
+    LoginUser(String),
 
     /// A git command failed.
     #[error("git command failed: {0}")]
@@ -166,6 +172,7 @@ impl WorkspaceError {
             Self::InvalidUrl(_) => "invalid-url",
             Self::RootNotFound(_) => "root-not-found",
             Self::NotInWorkspace(_) => "not-in-workspace",
+            Self::LoginUser(_) => "login-user",
             Self::GitError(_) => "git",
             Self::CloneFailed { .. } => "clone-failed",
             Self::ConfigError(_) | Self::Config(_) => "config",

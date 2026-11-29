@@ -406,7 +406,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum WorkspaceCmd {
-    /// Create the workspace root and user directory.
+    /// Create the workspace root and the login user's directory in it
+    /// (`<root>/$USER`).
     Init {
         /// Workspace root directory.
         ///
@@ -414,10 +415,6 @@ pub enum WorkspaceCmd {
         /// `workspaces.toml` (default `/workspace`).
         #[arg(long)]
         root: Option<std::path::PathBuf>,
-
-        /// Workspace user (default: $USER).
-        #[arg(long)]
-        user: Option<String>,
     },
 
     /// Clone a repository to its canonical workspace path.
