@@ -71,7 +71,7 @@ mode = "any"
 # --- Window Manager ----------------------------------------------------------
 
 [profiles.default.wm]
-hint_keys = "asdfghjkl" # hint keys for apps without a key binding or a letter in their name
+hint_keys = "asdfghjkl" # keys for apps with no key binding and no free letter in their name
 overlay_delay_ms = 150 # ms before full overlay appears (border-only until then)
 quick_switch_threshold_ms = 250 # Alt+Tab released within this = instant switch
 border_color = "#89b4fa" # card outline
@@ -100,8 +100,11 @@ max_visible_windows = 20
 #   enabled     = false turns the key off (default true)
 #
 # A field set here replaces that field of the key's compiled binding; a
-# field or key left out keeps its compiled value. Apps no key covers take
-# their initial. Full rules: docs/src/desktop/hints.md.
+# field or key left out keeps its compiled value. Every key bound here is
+# reserved, its app open or not. A window's badge shows every key that
+# selects it: an app bound to two keys shows both, and spends both. Apps no
+# key covers take the first free letter of their name, in the order they
+# open, and keep it until they close. Full rules: docs/src/desktop/hints.md.
 
 # Desktop roles: each key follows the desktop's default application for its
 # role (COSMIC Settings > Default Applications, or mimeapps.list).

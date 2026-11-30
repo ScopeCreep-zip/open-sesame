@@ -16,11 +16,12 @@ use core_crypto::SecureVec;
 use core_daemon::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
 use daemon_wm::commands::Runtime;
 use daemon_wm::controller::{Event, OverlayController};
+use daemon_wm::hints::KeyRegistry;
 use daemon_wm::ipc_keys::KeyDeduplicator;
 use daemon_wm::mru::MruStore;
 use daemon_wm::serve::{Local, Respawns, wm_config_of};
 use daemon_wm::surface::wayland::{self, OverlayCmd};
-use daemon_wm::winlist::{self, Refresh, Windows};
+use daemon_wm::winlist::{self, Opened, Refresh, Windows};
 use std::sync::Arc;
 
 const IDENTITY: DaemonIdentity = DaemonIdentity {
@@ -72,11 +73,11 @@ fn main() -> anyhow::Result<()> {
         .block_on(run(layout, config, mru_store))
 }
 
-/// Track the compositor's windows in `windows` and their recency in `mru`
-/// through the compositor backend: the list by polling, recency from the
-/// activations the backend reports (the window focused at connection
-/// first). Without a backend no window is listed or activatable; the
-/// launcher still works.
+/// Track the compositor's windows in `windows`, the order their apps opened
+/// in `opened`, and their recency in `mru` through the compositor backend:
+/// the list by polling, recency from the activations the backend reports
+/// (the window focused at connection first). Without a backend no window
+/// is listed or activatable; the launcher still works.
 ///
 /// # Errors
 ///
@@ -84,6 +85,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 async fn track_windows(
     windows: &Windows,
+    opened: &Opened,
     mru: &MruStore,
 ) -> anyhow::Result<(daemon_wm::commands::Backend, Option<Refresh>)> {
     let (activations, reported) = tokio::sync::mpsc::unbounded_channel();
@@ -98,11 +100,11 @@ async fn track_windows(
     winlist::record_activations(reported, mru.clone());
     let backend: Arc<dyn platform_linux::compositor::CompositorBackend> = Arc::from(backend);
     match backend.list_windows() {
-        Ok(list) => *windows.lock().await = list,
+        Ok(list) => winlist::publish(list, windows, opened).await,
         Err(e) => tracing::warn!(error = %e, "initial window enumeration failed"),
     }
     let poll_backend = Arc::clone(&backend);
-    let refresh = winlist::poll_compositor(move || poll_backend.list_windows(), windows)
+    let refresh = winlist::poll_compositor(move || poll_backend.list_windows(), windows, opened)
         .context("failed to spawn window list poll thread")?;
     Ok((Some(backend), Some(refresh)))
 }
@@ -129,8 +131,9 @@ async fn run(
     core_daemon::announce_started(&client, &IDENTITY).await;
 
     let windows = Windows::default();
+    let opened = Opened::default();
     #[cfg(target_os = "linux")]
-    let (backend, refresh) = track_windows(&windows, &mru_store).await?;
+    let (backend, refresh) = track_windows(&windows, &opened, &mru_store).await?;
     #[cfg(not(target_os = "linux"))]
     let refresh = None;
 
@@ -147,6 +150,8 @@ async fn run(
         config_state: events.application().clone(),
         controller: OverlayController::new(mru_store),
         windows,
+        opened,
+        keys: KeyRegistry::default(),
         refresh,
         wm_config,
         default_apps: Vec::new(),

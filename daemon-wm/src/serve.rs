@@ -542,6 +542,7 @@ mod tests {
         let mut refresh = crate::winlist::poll_compositor(
             || Err(core_types::Error::Platform("compositor gone".into())),
             &windows,
+            &crate::winlist::Opened::default(),
         )
         .unwrap();
         let (_tx, mut rx) = tokio::sync::mpsc::channel(1);

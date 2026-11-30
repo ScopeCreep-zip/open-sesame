@@ -113,9 +113,11 @@ lifecycle:
 3. The origin, the window the compositor reports focused, is moved to the last index. With no
    focused window (an empty workspace) there is no origin, and the most recently used window is
    the quick-switch target.
-4. Hints are assigned with `hints::assign_app_hints` (see [Hints](hints.md)), parallel to the
-   window list, with the overlay rows (`WindowInfo`: `app_id`, `title`), from the key bindings
-   with each role completed from the latest default applications (`WmConfig::with_default_apps`).
+4. Badges are computed with `hints::badges` (see [Hints](hints.md#badges-and-keys)), parallel
+   to the window list, with the overlay rows (`WindowInfo`: `app_id`, `title`), from the key
+   bindings the Runtime passes: each role completed from the latest default applications
+   (`WmConfig::with_default_apps`), and the dynamic keys of the open applications
+   (`hints::KeyRegistry`, in the order the window list poll first saw each open).
 5. Those key bindings are copied for families and focus-or-launch.
 
 The snapshot reads recency and writes none: the MRU stack is the compositor's focus history,
@@ -284,17 +286,18 @@ times the scale, in a shm `SlotPool` resized with the surface.
 `render::Canvas` draws one frame on a transparent `tiny_skia::Pixmap` (tiny-skia zero-fills
 it, so the Armed view draws nothing). Each view returns the card it drew:
 
-- **Picker**: a centered card with one row per window of the picker's `rows`: the hint badge
-  (the matched colors for a narrowed family's rows), the app name column (`show_app_id`), and
-  the title column (`show_title`, ellipsized).
+- **Picker**: a centered card with one row per window of the picker's `rows`: the badge, every
+  key that selects the window (the matched colors for a narrowed family's rows), the app name
+  column (`show_app_id`), and the title column (`show_title`, ellipsized).
   The selected window's row gets the selection wash. The family key shows in a pill below the
   card. A family without windows shows `Launch <command>` for a staged launch.
 - **Messages**: launch status, launch errors, the unlock prompt (one dot per character, at
   most 32), and unlock progress, each on a centered card.
 
 Layout metrics (`render::layout::Layout`) follow a 4-point grid in logical pixels -- padding 20,
-row height 48, row spacing 8, badge 48x32 with radius 8, app column 180, text 16, column gap 16,
-card outline 1 -- scaled by the output scale. Text is shaped and rasterized with cosmic-text
+row height 48, row spacing 8, badge 48x32 with radius 8 (every badge widened to fit the longest
+badge of the rows drawn, plus padding), app column 180, text 16, column gap 16, card outline
+1 -- scaled by the output scale. Text is shaped and rasterized with cosmic-text
 (`FontSystem`, `SwashCache`) in the theme's font family.
 
 `render_frame::present` attaches the ARGB8888 buffer, sets the buffer scale and damage, sets the
@@ -445,7 +448,7 @@ closes.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `hint_keys` | String | `"asdfghjkl"` | Hint keys for apps without a key binding or a letter in their name |
+| `hint_keys` | String | `"asdfghjkl"` | Keys for apps with no key binding and no free letter in their name |
 | `overlay_delay_ms` | u32 | 150 | Launcher dwell bound (the launcher dwell is `min(overlay_delay_ms, 100)`) |
 | `quick_switch_threshold_ms` | u32 | 250 | Release within this time switches instantly; the switcher dwell |
 | `border_color` | String | `"#89b4fa"` | Card outline color |

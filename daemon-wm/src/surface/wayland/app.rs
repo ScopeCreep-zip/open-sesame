@@ -30,13 +30,13 @@ pub(crate) enum View {
     /// The armed overlay: an invisible surface holding keyboard
     /// exclusivity until the picker shows or the modifier is released.
     Border,
-    /// The window picker: every window and its app key, the family it is
+    /// The window picker: every window and its badge, the family it is
     /// narrowed to and the windows shown for it, the selected window, and
     /// the launch a key without windows staged. `rows` and `selection`
     /// index every window.
     Picker {
         windows: Vec<WindowInfo>,
-        hints: Vec<char>,
+        hints: Vec<String>,
         family: Option<char>,
         rows: Vec<usize>,
         selection: usize,

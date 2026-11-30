@@ -1,14 +1,13 @@
-//! App keys and families.
+//! App keys, families, and the hint badges that show them.
 //!
-//! Each window's hint is its app's key. An app a binding in `key_bindings`
-//! covers takes the first such key. An app no binding covers takes the
-//! first letter of its name that no acting binding reserves and no other
-//! unbound app on screen has taken, else a free key of the configured
-//! `hint_keys` pool.
-//! A key's family is every window its binding covers and every window
-//! hinted with it: typing the key narrows the picker to the family, and
-//! cycling then moves within it. The same key launches the app when no
-//! window of it is open (launch-or-focus).
+//! One map binds keys to apps: the static bindings (configuration over the
+//! compiled defaults, roles resolved) and the dynamic ones [`KeyRegistry`]
+//! adds. A window's badge is every key whose binding covers its app, and a
+//! key selects exactly the windows its binding covers, so every key a badge
+//! shows selects that window and every key that selects it is on its badge.
+//! Typing a key narrows the picker to its family; cycling then moves within
+//! it. The same key launches its binding's app when no window of it is open
+//! (launch-or-focus).
 
 use core_config::WmKeyBinding;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,17 +29,8 @@ pub fn covers(binding: &WmKeyBinding, app_id: &str) -> bool {
         })
 }
 
-/// The first key (in key order) whose binding covers `app_id`.
-#[must_use]
-pub fn bound_key(app_id: &str, key_bindings: &BTreeMap<String, WmKeyBinding>) -> Option<char> {
-    key_bindings
-        .iter()
-        .find(|(_, binding)| covers(binding, app_id))
-        .and_then(|(key, _)| key.chars().next())
-}
-
 /// The enabled binding of key `key` (case-insensitive): what typing it
-/// launches when no window of its family is open.
+/// selects and, with no window of its family open, launches.
 #[must_use]
 pub fn binding_for_key(
     key: char,
@@ -51,108 +41,132 @@ pub fn binding_for_key(
         .filter(|binding| binding.enabled)
 }
 
-/// The hint of each window of `app_ids`, in window order.
-///
-/// A bound app takes its [`bound_key`]. The key of every enabled binding
-/// that can act stays reserved, so typing it always means its binding: a
-/// binding with a launch command (typed with no window open, it stages the
-/// launch), or one covering a window on screen. A binding that can do
-/// neither (a role without a resolved application, an app neither open nor
-/// launchable) or is turned off (`enabled = false`) leaves its key free.
-/// The unbound apps on screen then take keys in name order (not window
-/// order, so recency never reshuffles them): first each takes the first
-/// letter of its name, lowercased, that is not taken; then each app left
-/// without a free letter takes the first free `hint_keys` key, else the
-/// first pool key, shared. Every window of an app shares its key.
+/// Every key (in key order) whose binding covers `app_id`: its key and its
+/// aliases.
 #[must_use]
-pub fn assign_app_hints(
-    app_ids: &[&str],
-    key_bindings: &BTreeMap<String, WmKeyBinding>,
-    hint_keys: &str,
-) -> Vec<char> {
-    let mut taken: BTreeSet<char> = key_bindings
+pub fn keys_for_app(app_id: &str, key_bindings: &BTreeMap<String, WmKeyBinding>) -> Vec<char> {
+    key_bindings
         .iter()
-        .filter(|(_, binding)| {
-            binding.enabled
-                && (binding.launch.is_some()
-                    || app_ids.iter().any(|app_id| covers(binding, app_id)))
-        })
+        .filter(|(_, binding)| covers(binding, app_id))
         .filter_map(|(key, _)| key.chars().next())
-        .map(|key| key.to_ascii_lowercase())
-        .collect();
-    let mut unbound: Vec<&str> = app_ids
-        .iter()
-        .copied()
-        .filter(|app_id| bound_key(app_id, key_bindings).is_none())
-        .collect();
-    unbound.sort_by_key(|app_id| (app_name(app_id).to_ascii_lowercase(), *app_id));
-    unbound.dedup();
-    let mut keys: BTreeMap<&str, char> = BTreeMap::new();
-    for &app_id in &unbound {
-        let letter = app_name(app_id)
-            .chars()
-            .filter(char::is_ascii_alphabetic)
-            .map(|c| c.to_ascii_lowercase())
-            .find(|c| !taken.contains(c));
-        if let Some(letter) = letter {
-            taken.insert(letter);
-            keys.insert(app_id, letter);
-        }
-    }
-    for &app_id in &unbound {
-        if keys.contains_key(app_id) {
-            continue;
-        }
-        let pool = hint_keys
-            .chars()
-            .find(|c| !taken.contains(c))
-            .or_else(|| hint_keys.chars().next());
-        if let Some(key) = pool {
-            taken.insert(key);
-            keys.insert(app_id, key);
-        }
-    }
+        .collect()
+}
+
+/// The badge of a window no key selects; it is reached by cycling.
+pub const UNKEYED: &str = "\u{b7}";
+
+/// The badge of each window of `app_ids`, in window order: every key that
+/// selects it ([`keys_for_app`]), else [`UNKEYED`].
+#[must_use]
+pub fn badges(app_ids: &[&str], key_bindings: &BTreeMap<String, WmKeyBinding>) -> Vec<String> {
     app_ids
         .iter()
         .map(|app_id| {
-            bound_key(app_id, key_bindings)
-                .or_else(|| keys.get(app_id).copied())
-                // Only an empty `hint_keys`, which configuration validation
-                // rejects, leaves a letterless app without a key: the window
-                // keeps its row and is reached by cycling.
-                .unwrap_or(UNKEYED)
+            let keys: String = keys_for_app(app_id, key_bindings).into_iter().collect();
+            if keys.is_empty() {
+                UNKEYED.to_owned()
+            } else {
+                keys
+            }
         })
         .collect()
 }
 
-/// The hint of a window no key reaches.
-const UNKEYED: char = '·';
-
-/// The windows of `app_ids` (hinted `hints`, in window order) the picker
-/// shows narrowed to `family`: every window hinted with its key (ignoring
-/// ASCII case) or covered by its binding, or every window when `family` is
-/// `None`. The one definition of a family: the controller cycles through
-/// these windows and sends them to the overlay as the rows it draws.
+/// The windows of `app_ids` (in window order) the picker shows narrowed to
+/// `family`: every window its key's binding covers, or every window when
+/// `family` is `None`. The one definition of a family: the controller cycles
+/// through these windows and sends them to the overlay as the rows it draws.
 #[must_use]
 pub fn members(
     family: Option<char>,
     app_ids: &[&str],
-    hints: &[char],
     key_bindings: &BTreeMap<String, WmKeyBinding>,
 ) -> Vec<usize> {
     let Some(key) = family else {
         return (0..app_ids.len()).collect();
     };
-    let binding = binding_for_key(key, key_bindings);
+    let Some(binding) = binding_for_key(key, key_bindings) else {
+        return Vec::new();
+    };
     app_ids
         .iter()
-        .zip(hints)
         .enumerate()
-        .filter(|(_, (app_id, hint))| {
-            hint.eq_ignore_ascii_case(&key) || binding.is_some_and(|b| covers(b, app_id))
-        })
+        .filter(|(_, app_id)| covers(binding, app_id))
         .map(|(index, _)| index)
         .collect()
+}
+
+/// The dynamic keys of the open apps no static binding covers, held from the
+/// moment each is first seen open until its last window closes.
+///
+/// An app takes the first letter of its name, lowercased, that no enabled
+/// static binding holds (whether or not that binding's app is open) and no
+/// app opened before it holds; without one, the first such key of
+/// `hint_keys`; without one, no key. So with no static `f` or `b`, foo and
+/// bar opened take `f` and `b`; fizz and buzz opened next take `i` and `u`;
+/// bop and fop next take `o` and `p`. A key held stays the app's while it is
+/// open, whatever opens or closes around it; a configuration that binds the
+/// key or the app takes it back, and the app is keyed again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyRegistry {
+    /// Each keyed app's dynamic key.
+    keys: BTreeMap<String, char>,
+}
+
+impl KeyRegistry {
+    /// `static_bindings` with a dynamic binding for each app of `opened`
+    /// (the open apps, in the order each was first seen open) that no static
+    /// binding covers.
+    #[must_use]
+    pub fn bindings(
+        &mut self,
+        opened: &[String],
+        static_bindings: &BTreeMap<String, WmKeyBinding>,
+        hint_keys: &str,
+    ) -> BTreeMap<String, WmKeyBinding> {
+        let reserved: BTreeSet<char> = static_bindings
+            .iter()
+            .filter(|(_, binding)| binding.enabled)
+            .filter_map(|(key, _)| key.chars().next())
+            .map(|key| key.to_ascii_lowercase())
+            .collect();
+        let unbound = |app_id: &str| {
+            !static_bindings
+                .values()
+                .any(|binding| covers(binding, app_id))
+        };
+        self.keys.retain(|app_id, key| {
+            opened.contains(app_id) && unbound(app_id) && !reserved.contains(key)
+        });
+        let mut taken: BTreeSet<char> =
+            reserved.iter().chain(self.keys.values()).copied().collect();
+        for app_id in opened {
+            if self.keys.contains_key(app_id) || !unbound(app_id) {
+                continue;
+            }
+            let key = app_name(app_id)
+                .chars()
+                .filter(char::is_ascii_alphabetic)
+                .map(|c| c.to_ascii_lowercase())
+                .find(|c| !taken.contains(c))
+                .or_else(|| hint_keys.chars().find(|c| !taken.contains(c)));
+            if let Some(key) = key {
+                taken.insert(key);
+                self.keys.insert(app_id.clone(), key);
+            }
+        }
+        let mut bindings = static_bindings.clone();
+        for (app_id, key) in &self.keys {
+            bindings.insert(
+                key.to_string(),
+                WmKeyBinding {
+                    apps: vec![app_id.clone()],
+                    ..WmKeyBinding::default()
+                },
+            );
+        }
+        bindings
+    }
 }
 
 #[cfg(test)]
@@ -168,140 +182,161 @@ mod tests {
         }
     }
 
+    fn opened(apps: &[&str]) -> Vec<String> {
+        apps.iter().map(|&app| app.to_owned()).collect()
+    }
+
+    /// The badges of `apps` under `bindings`.
+    fn badges_of(bindings: &BTreeMap<String, WmKeyBinding>, apps: &[&str]) -> Vec<String> {
+        badges(apps, bindings)
+    }
+
     #[test]
     fn bindings_cover_ids_and_names_ignoring_case() {
         let bindings = BTreeMap::from([("x".to_owned(), binding(&["Firefox"], None))]);
-        assert_eq!(bound_key("org.mozilla.firefox", &bindings), Some('x'));
-        assert_eq!(bound_key("firefox", &bindings), Some('x'));
-        assert_eq!(bound_key("ghostty", &bindings), None);
+        assert_eq!(keys_for_app("org.mozilla.firefox", &bindings), ['x']);
+        assert_eq!(keys_for_app("firefox", &bindings), ['x']);
+        assert!(keys_for_app("ghostty", &bindings).is_empty());
     }
 
+    /// The issue's own sequence: keys follow the order apps are opened, and
+    /// a key held is never taken by an app opened later.
     #[test]
-    fn an_unbound_app_takes_its_initial_and_every_window_shares_it() {
-        let assigned = assign_app_hints(
-            &["firefox", "com.mitchellh.ghostty", "firefox", "firefox"],
-            &BTreeMap::new(),
-            "asd",
+    fn apps_take_the_first_free_letter_of_their_name_in_the_order_opened() {
+        let none = BTreeMap::new();
+        let mut registry = KeyRegistry::default();
+        let first = registry.bindings(&opened(&["foo", "bar"]), &none, "");
+        assert_eq!(badges_of(&first, &["foo", "bar"]), ["f", "b"]);
+        let second = registry.bindings(&opened(&["foo", "bar", "fizz", "buzz"]), &none, "");
+        assert_eq!(badges_of(&second, &["fizz", "buzz"]), ["i", "u"]);
+        let all = ["foo", "bar", "fizz", "buzz", "bop", "fop"];
+        let third = registry.bindings(&opened(&all), &none, "");
+        assert_eq!(badges_of(&third, &all), ["f", "b", "i", "u", "o", "p"]);
+    }
+
+    /// A key stays its app's while the app is open, whatever closes around
+    /// it; a closed app's key is free again.
+    #[test]
+    fn a_key_held_is_kept_until_its_app_closes() {
+        let none = BTreeMap::new();
+        let mut registry = KeyRegistry::default();
+        let _ = registry.bindings(&opened(&["bar", "buzz"]), &none, "");
+        let after_bar_closes = registry.bindings(&opened(&["buzz"]), &none, "");
+        assert_eq!(
+            badges_of(&after_bar_closes, &["buzz"]),
+            ["u"],
+            "buzz keeps u"
         );
-        assert_eq!(assigned, ['f', 'g', 'f', 'f']);
+        let reopened = registry.bindings(&opened(&["buzz", "bar"]), &none, "");
+        assert_eq!(badges_of(&reopened, &["bar"]), ["b"], "b was freed");
     }
 
-    /// A launchable binding's key is reserved even with its app closed:
-    /// the unbound `foot` takes `o`, its first free letter, so `f` keeps
-    /// meaning Firefox.
+    /// Every enabled static key is reserved, its app open or not; a key
+    /// turned off is free.
     #[test]
-    fn a_taken_initial_yields_the_next_free_letter_of_the_name() {
-        let bindings = BTreeMap::from([("f".to_owned(), binding(&["firefox"], Some("firefox")))]);
-        assert_eq!(assign_app_hints(&["foot"], &bindings, "asd"), ['o']);
-    }
-
-    /// A binding that can neither launch nor focus anything on screen (an
-    /// unresolved role, a focus-only app that is not open, a key turned
-    /// off) leaves its key to an unbound app's initial.
-    #[test]
-    fn a_binding_that_cannot_act_leaves_its_key_free() {
+    fn static_keys_are_reserved_and_a_key_turned_off_is_free() {
+        let mut off = binding(&["thunderbird"], None);
+        off.enabled = false;
         let bindings = BTreeMap::from([
+            ("f".to_owned(), binding(&["firefox"], Some("firefox"))),
             ("c".to_owned(), binding(&["chromium"], None)),
-            ("t".to_owned(), WmKeyBinding::default()),
+            ("t".to_owned(), off),
         ]);
-        assert_eq!(
-            assign_app_hints(&["calibre", "org.x.thunar"], &bindings, "asd"),
-            ['c', 't']
-        );
-        assert_eq!(
-            assign_app_hints(&["chromium", "calibre"], &bindings, "asd"),
-            ['c', 'a'],
-            "with chromium open, c is its binding's; calibre takes its next letter"
-        );
+        let mut registry = KeyRegistry::default();
+        let apps = ["foot", "calibre", "thunar"];
+        let keyed = registry.bindings(&opened(&apps), &bindings, "");
+        assert_eq!(badges_of(&keyed, &apps), ["o", "a", "t"]);
     }
 
-    /// A key turned off (`enabled = false`) neither covers, launches, nor
-    /// reserves: its app's windows take their initial, and the key has no
-    /// binding to stage.
+    /// A configuration that comes to bind an app's dynamic key or the app
+    /// itself takes it back.
     #[test]
-    fn a_key_turned_off_is_unbound() {
-        let mut ghostty = binding(&["ghostty"], Some("ghostty"));
-        ghostty.enabled = false;
-        let bindings = BTreeMap::from([("t".to_owned(), ghostty)]);
-        assert_eq!(bound_key("ghostty", &bindings), None);
-        assert_eq!(
-            assign_app_hints(&["ghostty", "thunar"], &bindings, "asd"),
-            ['g', 't']
-        );
-        assert!(binding_for_key('t', &bindings).is_none());
-        assert_eq!(members(Some('t'), &["ghostty"], &['g'], &bindings), [0; 0]);
-    }
-
-    /// Contending unbound apps take keys in name order, so the assignment
-    /// does not follow window (recency) order.
-    #[test]
-    fn contending_apps_take_keys_in_name_order_whatever_the_window_order() {
-        let none = BTreeMap::new();
-        assert_eq!(
-            assign_app_hints(&["gnome-maps", "gimp"], &none, "asd"),
-            ['n', 'g'],
-            "gimp sorts first and takes g; gnome-maps takes n"
-        );
-        assert_eq!(
-            assign_app_hints(&["gimp", "gnome-maps"], &none, "asd"),
-            ['g', 'n']
-        );
+    fn a_static_binding_takes_a_dynamic_key_back() {
+        let mut registry = KeyRegistry::default();
+        let _ = registry.bindings(&opened(&["foot"]), &BTreeMap::new(), "");
+        let f = BTreeMap::from([("f".to_owned(), binding(&["firefox"], None))]);
+        let rebound = registry.bindings(&opened(&["foot"]), &f, "");
+        assert_eq!(badges_of(&rebound, &["foot"]), ["o"]);
+        let z = BTreeMap::from([("z".to_owned(), binding(&["foot"], None))]);
+        let claimed = registry.bindings(&opened(&["foot"]), &z, "");
+        assert_eq!(badges_of(&claimed, &["foot"]), ["z"], "only its static key");
     }
 
     #[test]
-    fn apps_without_a_free_letter_take_a_free_pool_key() {
-        let assigned = assign_app_hints(
-            &["alacritty", "org.x.123", "org.y.456"],
-            &BTreeMap::new(),
-            "asd",
-        );
+    fn apps_without_a_free_letter_take_a_free_pool_key_else_none() {
+        let mut registry = KeyRegistry::default();
+        let apps = ["alacritty", "org.x.123", "org.y.456", "org.z.789"];
+        let keyed = registry.bindings(&opened(&apps), &BTreeMap::new(), "as");
         assert_eq!(
-            assigned,
-            ['a', 's', 'd'],
-            "a belongs to alacritty; the letterless apps take s and d"
+            badges_of(&keyed, &apps),
+            ["a", "s", UNKEYED, UNKEYED],
+            "a is alacritty's; s is the last free pool key"
         );
-        // With every pool key taken, the first is shared.
-        let assigned = assign_app_hints(&["alacritty", "org.x.123"], &BTreeMap::new(), "a");
-        assert_eq!(assigned, ['a', 'a']);
+    }
+
+    /// A badge shows every key that selects the window, and each of those
+    /// keys narrows to it: an app bound twice shows both.
+    #[test]
+    fn a_badge_shows_every_key_that_selects_its_window() {
+        let bindings = BTreeMap::from([
+            (
+                "e".to_owned(),
+                binding(&["microsoft-edge"], Some("microsoft-edge")),
+            ),
+            ("w".to_owned(), binding(&["microsoft-edge"], None)),
+            ("g".to_owned(), binding(&["ghostty"], Some("ghostty"))),
+        ]);
+        let apps = ["microsoft-edge", "ghostty", "microsoft-edge"];
+        let shown = badges(&apps, &bindings);
+        assert_eq!(shown, ["ew", "g", "ew"]);
+        for (index, badge) in shown.iter().enumerate() {
+            for key in badge.chars() {
+                assert!(
+                    members(Some(key), &apps, &bindings).contains(&index),
+                    "{key} selects window {index}"
+                );
+            }
+        }
+        for key in ['e', 'w', 'g', 'z'] {
+            for index in members(Some(key), &apps, &bindings) {
+                assert!(
+                    shown[index].contains(key),
+                    "{key} is on window {index}'s badge"
+                );
+            }
+        }
     }
 
     #[test]
-    fn a_family_is_every_window_of_its_key_in_window_order() {
+    fn a_family_is_every_window_its_key_covers_in_window_order() {
+        let bindings = BTreeMap::from([
+            ("e".to_owned(), binding(&["edge"], None)),
+            ("g".to_owned(), binding(&["ghostty"], None)),
+        ]);
         let apps = ["edge", "ghostty", "edge", "firefox", "edge"];
-        let hints = ['e', 'g', 'e', 'f', 'e'];
-        let none = BTreeMap::new();
-        assert_eq!(members(Some('e'), &apps, &hints, &none), [0, 2, 4]);
+        assert_eq!(members(Some('e'), &apps, &bindings), [0, 2, 4]);
         assert_eq!(
-            members(Some('E'), &apps, &hints, &none),
+            members(Some('E'), &apps, &bindings),
             [0, 2, 4],
             "case-insensitive"
         );
-        assert_eq!(members(Some('g'), &apps, &hints, &none), [1]);
-        assert!(members(Some('z'), &apps, &hints, &none).is_empty());
+        assert_eq!(members(Some('g'), &apps, &bindings), [1]);
+        assert!(members(Some('z'), &apps, &bindings).is_empty());
         assert_eq!(
-            members(None, &apps, &hints, &none),
+            members(None, &apps, &bindings),
             [0, 1, 2, 3, 4],
             "unnarrowed"
         );
     }
 
-    /// A role key's family holds the windows its binding covers even when
-    /// they are hinted with an earlier key: ghostty windows hinted `g` are
-    /// the `t` family when the terminal role resolves to ghostty.
     #[test]
-    fn a_family_includes_the_windows_its_binding_covers() {
-        let bindings = BTreeMap::from([
-            ("g".to_owned(), binding(&["ghostty"], Some("ghostty"))),
-            (
-                "t".to_owned(),
-                binding(&["com.mitchellh.ghostty", "thunderbird"], None),
-            ),
-        ]);
-        let apps = ["com.mitchellh.ghostty", "firefox", "com.mitchellh.ghostty"];
-        let hints = assign_app_hints(&apps, &bindings, "asd");
-        assert_eq!(hints, ['g', 'f', 'g'], "the first covering key is the hint");
-        assert_eq!(members(Some('t'), &apps, &hints, &bindings), [0, 2]);
-        assert_eq!(members(Some('g'), &apps, &hints, &bindings), [0, 2]);
+    fn a_key_turned_off_selects_nothing() {
+        let mut ghostty = binding(&["ghostty"], Some("ghostty"));
+        ghostty.enabled = false;
+        let bindings = BTreeMap::from([("t".to_owned(), ghostty)]);
+        assert!(keys_for_app("ghostty", &bindings).is_empty());
+        assert!(binding_for_key('t', &bindings).is_none());
+        assert!(members(Some('t'), &["ghostty"], &bindings).is_empty());
     }
 
     #[test]
