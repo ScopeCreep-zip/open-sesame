@@ -38,12 +38,7 @@ impl OpenOrder {
             .into_iter()
             .filter(|app| !self.0.iter().any(|known| known == app))
             .collect();
-        new.sort_by_key(|app| {
-            (
-                app.rsplit('.').next().unwrap_or(app).to_ascii_lowercase(),
-                *app,
-            )
-        });
+        new.sort_by_key(|app| (crate::hints::app_name(app).to_ascii_lowercase(), *app));
         self.0.extend(new.into_iter().map(str::to_owned));
     }
 

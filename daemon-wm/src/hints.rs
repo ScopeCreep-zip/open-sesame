@@ -7,15 +7,29 @@
 //! shows selects that window and every key that selects it is on its badge.
 //! Typing a key narrows the picker to its family; cycling then moves within
 //! it. The same key launches its binding's app when no window of it is open
-//! (launch-or-focus).
+//! (launch-or-focus). The rows `?` reveals in the picker are those launches
+//! ([`launch_keys`]), read from the same map by the same family rule, so a
+//! revealed row's badge launches exactly what typing its key stages.
 
 use core_config::WmKeyBinding;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The last reverse-DNS segment of `app_id` (`com.mitchellh.ghostty` →
-/// `ghostty`).
-fn app_name(app_id: &str) -> &str {
+/// An app's name: the last reverse-DNS segment of its id
+/// (`com.mitchellh.ghostty` → `ghostty`). Every rule that reads an app's
+/// name (patterns, dynamic keys, open order, labels) reads it here.
+#[must_use]
+pub fn app_name(app_id: &str) -> &str {
     app_id.rsplit('.').next().unwrap_or(app_id)
+}
+
+/// An app's name as the overlay shows it: [`app_name`], capitalized
+/// (`com.mitchellh.ghostty` → `Ghostty`).
+#[must_use]
+pub fn display_name(app_id: &str) -> String {
+    let mut chars = app_name(app_id).chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// Whether `binding` covers `app_id`: it is enabled and one of its patterns
@@ -93,6 +107,20 @@ pub fn members(
         .enumerate()
         .filter(|(_, app_id)| covers(binding, app_id))
         .map(|(index, _)| index)
+        .collect()
+}
+
+/// Every key (in key order) that launches with the windows of `app_ids`
+/// open: an enabled binding with a launch whose family ([`members`]) has no
+/// window. Typing one stages its launch; a key whose family has a window
+/// narrows to it instead, and a key without a launch does nothing.
+#[must_use]
+pub fn launch_keys(app_ids: &[&str], key_bindings: &BTreeMap<String, WmKeyBinding>) -> Vec<char> {
+    key_bindings
+        .iter()
+        .filter(|(_, binding)| binding.enabled && binding.launch.is_some())
+        .filter_map(|(key, _)| key.chars().next())
+        .filter(|&key| members(Some(key), app_ids, key_bindings).is_empty())
         .collect()
 }
 
@@ -337,6 +365,66 @@ mod tests {
         assert!(keys_for_app("ghostty", &bindings).is_empty());
         assert!(binding_for_key('t', &bindings).is_none());
         assert!(members(Some('t'), &["ghostty"], &bindings).is_empty());
+    }
+
+    #[test]
+    fn display_names_are_the_capitalized_app_name() {
+        assert_eq!(app_name("com.mitchellh.ghostty"), "ghostty");
+        assert_eq!(display_name("com.mitchellh.ghostty"), "Ghostty");
+        assert_eq!(display_name("firefox"), "Firefox");
+        assert_eq!(display_name(""), "");
+    }
+
+    /// The launch keys are the keys with a launch and no open window of
+    /// their family, in key order; a key with an open window, without a
+    /// launch, or turned off is not one.
+    #[test]
+    fn launch_keys_are_the_keys_that_launch_with_these_windows_open() {
+        let mut off = binding(&["slack"], Some("slack"));
+        off.enabled = false;
+        let bindings = BTreeMap::from([
+            (
+                "w".to_owned(),
+                binding(&["com.microsoft.Edge"], Some("com.microsoft.Edge")),
+            ),
+            ("f".to_owned(), binding(&["firefox"], Some("firefox"))),
+            ("c".to_owned(), binding(&["chromium"], None)),
+            ("s".to_owned(), off),
+            ("g".to_owned(), binding(&["ghostty"], Some("ghostty"))),
+        ]);
+        assert_eq!(
+            launch_keys(&["com.microsoft.Edge"], &bindings),
+            ['f', 'g'],
+            "w has a window, c no launch, s is off"
+        );
+        assert_eq!(
+            launch_keys(&[], &bindings),
+            ['f', 'g', 'w'],
+            "with no window open every key with a launch launches"
+        );
+    }
+
+    /// No key is both on an open window's badge and a launch key: a key
+    /// either narrows to its windows or launches.
+    #[test]
+    fn a_key_focuses_or_launches_never_both() {
+        let mut registry = KeyRegistry::default();
+        let statics = BTreeMap::from([
+            (
+                "e".to_owned(),
+                binding(&["microsoft-edge"], Some("microsoft-edge")),
+            ),
+            ("w".to_owned(), binding(&["microsoft-edge"], None)),
+            ("f".to_owned(), binding(&["firefox"], Some("firefox"))),
+        ]);
+        let apps = ["microsoft-edge", "foot"];
+        let bindings = registry.bindings(&opened(&apps), &statics, "");
+        let shown = badges(&apps, &bindings);
+        let launching = launch_keys(&apps, &bindings);
+        assert_eq!(launching, ['f']);
+        for key in shown.iter().flat_map(|badge| badge.chars()) {
+            assert!(!launching.contains(&key), "{key} is on a badge");
+        }
     }
 
     #[test]

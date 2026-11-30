@@ -15,20 +15,25 @@ impl OverlayApp {
                 self.needs_redraw = true;
                 self.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
             }
-            OverlayCmd::ShowFull { windows, hints } => {
+            OverlayCmd::ShowFull {
+                windows,
+                hints,
+                family,
+                rows,
+                selection,
+            } => {
                 // Shown straight from Hidden (launcher mode), the picker
                 // starts its own activation.
                 if !self.activation.started() {
                     self.activation = Activation::now();
                 }
                 self.activation.rearm();
-                let rows = (0..windows.len()).collect();
                 self.show(View::Picker {
                     windows,
                     hints,
-                    family: None,
+                    family,
                     rows,
-                    selection: 0,
+                    selection,
                     staged_launch: None,
                 });
             }

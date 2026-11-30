@@ -281,8 +281,8 @@ struct Row<'r> {
 }
 
 /// The rows `picker` shows: its `rows`, in order. The selected row is the
-/// window at the selection's index among every window, so the highlighted
-/// row is the window a release or Enter activates.
+/// entry at the selection's index among every entry, so the highlighted
+/// row is the one a release or Enter commits.
 fn visible_rows<'v>(picker: &Picker<'v>) -> Vec<Row<'v>> {
     picker
         .rows
@@ -296,6 +296,15 @@ fn visible_rows<'v>(picker: &Picker<'v>) -> Vec<Row<'v>> {
             })
         })
         .collect()
+}
+
+/// The rows of `rows` a card of at most `capacity` rows shows: from the
+/// first row while the selected row fits, else the `capacity` rows ending at
+/// it, so the selected row is always in view.
+fn in_view<'r, 'v>(rows: &'r [Row<'v>], capacity: usize) -> &'r [Row<'v>] {
+    let selected = rows.iter().position(|row| row.selected).unwrap_or(0);
+    let start = (selected + 1).saturating_sub(capacity);
+    &rows[start..rows.len().min(start + capacity)]
 }
 
 /// The message of a failed launch.
@@ -318,16 +327,6 @@ fn unlock_prompt_text(profile: &str, password_len: usize, error: Option<&str>) -
         text.push_str(error);
     }
     text
-}
-
-/// A friendly app name from an app id: the last reverse-DNS segment,
-/// capitalized.
-fn app_name(app_id: &str) -> String {
-    let name = app_id.rsplit('.').next().unwrap_or(app_id);
-    let mut chars = name.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }
 
 /// Convert a tiny-skia RGBA pixel buffer to Wayland ARGB8888 in place.
@@ -437,10 +436,12 @@ impl<'a> Canvas<'a> {
         self.message(&unlock_prompt_text(profile, password_len, error))
     }
 
-    /// The window picker: the visible rows on a card with the family key
-    /// below it, or the staged launch when the family has no window.
+    /// The window picker: the rows on a card with the family key below it,
+    /// scrolled to keep the selected row in view when more rows are shown
+    /// than fit the screen, or the staged launch when the family has no row.
     pub fn picker(&mut self, picker: &Picker<'_>) -> Rect {
         let rows = visible_rows(picker);
+        let rows = in_view(&rows, self.layout.max_rows(self.height));
         if let (true, Some(key)) = (rows.is_empty(), picker.family) {
             return match picker.staged_launch {
                 Some(command) => self.message(&format!("Launch {command}")),
@@ -522,7 +523,7 @@ impl<'a> Canvas<'a> {
         let text_y = y + (layout.row_height - layout.text_size) / 2.0;
         let mut x = badge.x + badge.width + layout.column_gap;
         if columns.app_id {
-            let name = app_name(&row.window.app_id);
+            let name = crate::hints::display_name(&row.window.app_id);
             let name = Text {
                 content: &name,
                 size: layout.text_size,
@@ -596,13 +597,6 @@ mod tests {
             app_id: app_id.into(),
             title: title.into(),
         }
-    }
-
-    #[test]
-    fn app_names_are_the_capitalized_last_segment() {
-        assert_eq!(app_name("com.mitchellh.ghostty"), "Ghostty");
-        assert_eq!(app_name("firefox"), "Firefox");
-        assert_eq!(app_name(""), "");
     }
 
     #[test]
@@ -696,6 +690,40 @@ mod tests {
         let rows = visible_rows(&picker);
         assert_eq!(rows.len(), 4);
         assert!(rows[2].selected && !rows[2].matched);
+    }
+
+    /// The rows a card of `capacity` rows shows keep the selected row in
+    /// view: from the top until it would fall below, then ending at it.
+    #[test]
+    fn a_long_list_scrolls_to_keep_the_selection_in_view() {
+        let windows: Vec<WindowInfo> = (0..6)
+            .map(|index| window("app", &index.to_string()))
+            .collect();
+        let hints = vec!["a".to_owned(); 6];
+        let rows: Vec<usize> = (0..6).collect();
+        let titles = |selection: usize| -> Vec<String> {
+            let picker = Picker {
+                windows: &windows,
+                hints: &hints,
+                family: None,
+                rows: &rows,
+                selection,
+                staged_launch: None,
+                columns: Columns {
+                    app_id: true,
+                    title: true,
+                },
+            };
+            in_view(&visible_rows(&picker), 3)
+                .iter()
+                .map(|row| row.window.title.clone())
+                .collect()
+        };
+        assert_eq!(titles(1), ["0", "1", "2"]);
+        assert_eq!(titles(2), ["0", "1", "2"]);
+        assert_eq!(titles(4), ["2", "3", "4"]);
+        assert_eq!(titles(5), ["3", "4", "5"]);
+        assert_eq!(titles(9), ["0", "1", "2"], "no selected row: the top");
     }
 
     #[test]

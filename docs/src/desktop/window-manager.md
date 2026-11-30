@@ -40,16 +40,16 @@ decisions. `Runtime::handle` feeds it an `Event`, and `Runtime::execute` perform
   Carries `entered_at`, the `Snapshot`, `selection`, `family`, `dwell_ms`, and an optional
   pending `LaunchRequest`.
 - **Picking** -- The picker is visible. The user cycles through the windows or types an app
-  key to narrow them to its family. Carries the `Snapshot`, `selection`, `family`, and an
-  optional pending launch.
+  key to narrow them to its family. Carries the `Snapshot`, `selection`, `family`, an optional
+  pending launch, and `reveal`: while `?` reveals the launches, the selection before it did.
 - **Launching** -- A `LaunchExecute` request is in flight to `daemon-launcher`.
 - **LaunchError** -- A launch failed. The overlay shows the reason; any key dismisses.
 - **Unlocking** -- Vault unlock in progress: `profiles_to_unlock`, `current_index`,
   `password_len`, `unlock_mode` (`Resolving`, `Password`, `Verifying`),
   and the `LaunchRequest` retried after unlock.
 
-In Armed and Picking, `selection` indexes every window of the snapshot and `family` is the app
-key the picker is narrowed to (`None` for every window).
+In Armed and Picking, `selection` indexes every entry of the snapshot (its windows, then its
+launches) and `family` is the app key the picker is narrowed to (`None` for every window).
 
 ### Events
 
@@ -60,7 +60,7 @@ key the picker is narrowed to (`None` for every window).
 | `ActivateLauncher` | IPC `WmActivateOverlayLauncher` | Launcher mode (`[global] launcher_key`, default Alt+Space) |
 | `ActivateLauncherBackward` | IPC `WmActivateOverlayLauncherBackward` | Launcher mode, backward (launcher key with Shift) |
 | `ModifierReleased` | Overlay keyboard or IPC `InputKeyEvent` | The last cycle modifier (Alt, Super, Control) released |
-| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept) |
+| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept), or `?`: reveal or hide the launches |
 | `Backspace` | Overlay or IPC key event | Backspace: widen to every window |
 | `SelectionDown` / `SelectionUp` | Overlay or IPC key event | Arrow navigation |
 | `Confirm` | Overlay or IPC key event | Enter |
@@ -83,6 +83,7 @@ Idle ──Activate──> Armed ──DwellTimeout──> Picking
                      |──Activate──> Picking   |──Activate──> Picking (selection cycles)
                      |                        |
                      |──Char / Selection──> Picking
+                     |                        |──?──> Picking (launches revealed, or hidden)
                      |                        |──ModifierReleased──> Idle (activate selection)
                      |                        |──Confirm──> Idle (activate selection)
                      |                        |──Escape──> Idle
@@ -118,16 +119,21 @@ lifecycle:
    bindings the Runtime passes: each role completed from the latest default applications
    (`WmConfig::with_default_apps`), and the dynamic keys of the open applications
    (`hints::KeyRegistry`, in the order the window list poll first saw each open).
-5. Those key bindings are copied for families and focus-or-launch.
+5. After the windows, one entry per launch a key would stage (`hints::launch_keys`, see
+   [Revealed Launches](hints.md#revealed-launches)), its badge every key that stages it, its
+   overlay row the launch command and the application's name.
+6. Those key bindings are copied for families and focus-or-launch.
 
 The snapshot reads recency and writes none: the MRU stack is the compositor's focus history,
 recorded from its activation reports (see [MRU Stack](#mru-stack)), so the window focused before
 the current one is the quick-switch target however focus moved.
 
-Keyboard actions only update the selection and the family. Every `UpdatePicker` carries the
-family's windows the controller computed (`Snapshot::members`, the [family
-rule](hints.md#families)) as the rows the overlay draws, and the selection, an index into every
-window, so the highlighted row is the one a release or Enter activates.
+Keyboard actions only update the selection, the family, and the revealed launches. Every
+`ShowPicker` and `UpdatePicker` carries the rows the controller computed (`Snapshot::rows`: the
+family's windows by the [family rule](hints.md#families), then, revealed, its launches) as the
+rows the overlay draws, and the selection, an index into every entry, so the highlighted row is
+the one a release or Enter commits (`OverlayController::commit`: the staged launch, then a
+revealed launch row, otherwise the window).
 
 Before every activation, `Runtime::activate` asks the poll thread for a fresh window list,
 waiting up to 200 ms (`FRESH_WINDOWS_WAIT`) so windows closed since the last poll are not
@@ -144,7 +150,9 @@ Typing an app key narrows the picker to that key's family and selects its most r
 other than the origin (`Snapshot::family_entry`). Every later motion -- the same key again, a
 reactivation, `SelectionDown`/`SelectionUp` -- steps within the family the picker is narrowed
 to (`Snapshot::step`), wrapping. Another key switches family; Backspace widens back to every
-window and keeps the selection. [Hints](hints.md#families) lists each input's effect.
+window and keeps the selection. `?` reveals the launches as rows after the windows, which every
+motion then steps through too; `?` again hides them. [Hints](hints.md#families) lists each
+input's effect.
 
 ## Quick-Switch
 
@@ -234,8 +242,8 @@ keyboard), `Picker`, `Launching`, `LaunchError`, `UnlockPrompt`, or `UnlockProgr
 | Command | Effect |
 | --- | --- |
 | `ShowBorder` | Starts an activation, view `Border`, keyboard `Exclusive` |
-| `ShowFull { windows, hints }` | View `Picker`, unnarrowed, first window selected (starts an activation when none is running) |
-| `UpdatePicker { family, rows, selection }` | Picker narrowed to `family`, drawing the windows `rows`, with window `selection` selected; clears the staged launch |
+| `ShowFull { windows, hints, family, rows, selection }` | View `Picker` of every entry (the windows, then the launches) and its badge, narrowed to `family`, drawing the entries `rows`, entry `selection` selected (starts an activation when none is running) |
+| `UpdatePicker { family, rows, selection }` | Picker narrowed to `family`, drawing the entries `rows`, with entry `selection` selected; clears the staged launch |
 | `ShowLaunchStaged { command }` | Picker shows `Launch <command>` when the family has no window |
 | `ShowLaunching` / `ShowLaunchError` | Launch status views |
 | `ShowUnlockPrompt` / `ShowUnlockProgress` | Unlock views (the prompt receives `password_len`, never password bytes) |
@@ -286,11 +294,14 @@ times the scale, in a shm `SlotPool` resized with the surface.
 `render::Canvas` draws one frame on a transparent `tiny_skia::Pixmap` (tiny-skia zero-fills
 it, so the Armed view draws nothing). Each view returns the card it drew:
 
-- **Picker**: a centered card with one row per window of the picker's `rows`: the badge, every
-  key that selects the window (the matched colors for a narrowed family's rows), the app name
-  column (`show_app_id`), and the title column (`show_title`, ellipsized).
-  The selected window's row gets the selection wash. The family key shows in a pill below the
-  card. A family without windows shows `Launch <command>` for a staged launch.
+- **Picker**: a centered card with one row per entry of the picker's `rows`: the badge on the
+  left, every key that selects the window or launches the application (the matched colors for a
+  narrowed family's rows), then the app name column (`show_app_id`) and the title column
+  (`show_title`, ellipsized; a revealed launch's names the application). The selected row gets
+  the selection wash. The card holds at most the rows that fit 80% of the screen height
+  (`Layout::max_rows`); with more, it shows the rows from the first while the selected row fits,
+  else the rows ending at it, so the selection is always in view. The family key shows in a pill
+  below the card. A family without rows shows `Launch <command>` for a staged launch.
 - **Messages**: launch status, launch errors, the unlock prompt (one dot per character, at
   most 32), and unlock progress, each on a centered card.
 

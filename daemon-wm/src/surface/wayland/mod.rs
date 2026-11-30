@@ -24,15 +24,20 @@ use std::sync::mpsc;
 #[derive(Debug)]
 pub enum OverlayCmd {
     ShowBorder,
-    /// Show the picker: every window with its badge (every key that selects
-    /// it), unnarrowed, the first window selected.
+    /// Show the picker: every entry it can show (the windows, then the
+    /// launches `?` reveals) with its badge (every key that selects or
+    /// launches it), narrowed to `family`, showing the entries `rows`, entry
+    /// `selection` selected.
     ShowFull {
         windows: Vec<WindowInfo>,
         hints: Vec<String>,
+        family: Option<char>,
+        rows: Vec<usize>,
+        selection: usize,
     },
     /// Narrow the picker to `family` (every window when `None`), showing
-    /// the windows `rows` the controller computed for it, and select window
-    /// `selection`; both index every window.
+    /// the entries `rows` the controller computed for it, and select entry
+    /// `selection`; both index every entry.
     UpdatePicker {
         family: Option<char>,
         rows: Vec<usize>,
