@@ -30,6 +30,13 @@
 //! the family in recency order. Another key switches family, Backspace
 //! widens back to every window, and a key with no window stages its
 //! binding's launch. The release or Enter commits either way.
+//!
+//! Revealed launches: `?` in the picker shows, after the window rows, a row
+//! for each app a key would launch (no window of its family is open), its
+//! badge every key that launches it; `?` again hides them. The rows are the
+//! same rows: cycling, typing, and the commit treat them as they treat
+//! windows, and committing one launches it. Nothing else of the picker
+//! changes.
 
 use crate::hints;
 use crate::mru::{self, MruStore};
@@ -51,13 +58,18 @@ pub enum Command {
     /// activation timeout (the Wayland compositor will not grant keyboard
     /// focus when zero toplevel windows exist).
     ShowBorder { zero_window_launcher: bool },
-    /// Send `OverlayCmd::ShowFull` with the given data.
+    /// Send `OverlayCmd::ShowFull`: every entry the picker can show (the
+    /// windows, then the launches `?` reveals) with its badge, showing the
+    /// entries `rows` narrowed to `family`, entry `selection` selected.
     ShowPicker {
         windows: Vec<WindowInfo>,
         hints: Vec<String>,
+        family: Option<char>,
+        rows: Vec<usize>,
+        selection: usize,
     },
     /// Send `OverlayCmd::UpdatePicker`: the picker narrowed to `family`
-    /// (every window when `None`), showing the windows `rows`, with window
+    /// (every window when `None`), showing the entries `rows`, with entry
     /// `selection` selected.
     UpdatePicker {
         family: Option<char>,
@@ -183,9 +195,13 @@ pub enum UnlockStatus {
 struct Snapshot {
     /// MRU-reordered, truncated window list.
     windows: Vec<Window>,
-    /// Each window's badge (parallel to windows): every key that selects it.
+    /// The launches `?` reveals, each once: entry `windows.len() + i` is
+    /// `launches[i]`.
+    launches: Vec<LaunchRequest>,
+    /// Each entry's badge (windows, then launches): every key that selects
+    /// the window or launches the app.
     hints: Vec<String>,
-    /// Overlay-ready window info (parallel to windows).
+    /// Each entry as the overlay draws it (windows, then launches).
     overlay_windows: Vec<WindowInfo>,
     /// Index of the origin window in `windows`, if present.
     /// Used to prevent auto-selection of origin on quick-switch.
@@ -232,20 +248,41 @@ impl Snapshot {
     }
 
     /// The snapshot of `windows` in display order, the origin at
-    /// `origin_index`: their badges under `config`'s key bindings (static
-    /// and dynamic, `hints::KeyRegistry`) and overlay rows.
+    /// `origin_index`, under `config`'s key bindings (static and dynamic,
+    /// `hints::KeyRegistry`): the windows' badges, then each launch a key
+    /// would stage (`hints::launch_keys`, the staged launch of
+    /// [`staged_launch`]) once, its badge every key that stages it.
     fn ordered(windows: Vec<Window>, config: &WmConfig, origin_index: Option<usize>) -> Self {
         let app_ids: Vec<&str> = windows.iter().map(|w| w.app_id.as_str()).collect();
-        let hints = hints::badges(&app_ids, &config.key_bindings);
-        let overlay_windows = windows
+        let mut hints = hints::badges(&app_ids, &config.key_bindings);
+        let mut overlay_windows: Vec<WindowInfo> = windows
             .iter()
             .map(|w| WindowInfo {
                 app_id: w.app_id.to_string(),
                 title: w.title.clone(),
             })
             .collect();
+        let mut launches: Vec<LaunchRequest> = Vec::new();
+        for key in hints::launch_keys(&app_ids, &config.key_bindings) {
+            let Some(launch) = staged_launch(key, &config.key_bindings) else {
+                continue;
+            };
+            if let Some(at) = launches.iter().position(|known| *known == launch) {
+                hints[windows.len() + at].push(key);
+            } else {
+                // No window, so no window title: the title column names the
+                // app, which the default columns (title only) then show.
+                hints.push(key.to_string());
+                overlay_windows.push(WindowInfo {
+                    app_id: launch.command.clone(),
+                    title: hints::display_name(&launch.command),
+                });
+                launches.push(launch);
+            }
+        }
         Self {
             windows,
+            launches,
             hints,
             overlay_windows,
             origin_index,
@@ -253,28 +290,25 @@ impl Snapshot {
         }
     }
 
-    /// The command that shows the picker with this snapshot's rows; the
-    /// overlay shows it unnarrowed with the first window selected.
-    fn show_picker(&self) -> Command {
+    /// The command that shows the picker narrowed to `family`, its launches
+    /// revealed when `revealed`, at `selection`, so the row the overlay
+    /// highlights is the one a release or Enter commits.
+    fn show_picker(&self, family: Option<char>, selection: usize, revealed: bool) -> Command {
         Command::ShowPicker {
             windows: self.overlay_windows.clone(),
             hints: self.hints.clone(),
+            family,
+            rows: self.rows(family, revealed),
+            selection,
         }
     }
 
-    /// The commands that show the picker narrowed to `family` at
-    /// `selection`, so the row the overlay highlights is the one a release
-    /// or Enter activates.
-    fn picker_at(&self, family: Option<char>, selection: usize) -> Vec<Command> {
-        vec![self.show_picker(), self.update(family, selection)]
-    }
-
-    /// The command that narrows the shown picker to `family`'s windows with
-    /// window `selection` selected.
-    fn update(&self, family: Option<char>, selection: usize) -> Command {
+    /// The command that narrows the shown picker to `family`'s rows, its
+    /// launches revealed when `revealed`, with entry `selection` selected.
+    fn update(&self, family: Option<char>, selection: usize, revealed: bool) -> Command {
         Command::UpdatePicker {
             family,
-            rows: self.members(family),
+            rows: self.rows(family, revealed),
             selection,
         }
     }
@@ -286,18 +320,53 @@ impl Snapshot {
         hints::members(family, &app_ids, &self.key_bindings)
     }
 
-    /// The selection one window on from `selection` in `direction` among
-    /// `family`'s windows (every window when `None`), wrapping. A
-    /// `selection` outside the family moves to its first (forward) or last
-    /// (backward) window; a family without windows leaves `selection` as
-    /// it is.
-    fn step(&self, family: Option<char>, selection: usize, direction: Direction) -> usize {
-        let members = self.members(family);
-        match members.iter().position(|&index| index == selection) {
-            Some(position) => members[direction.step(position, members.len())],
+    /// The entries the picker shows narrowed to `family`: its windows and,
+    /// when `revealed`, the launches its key stages (every launch when
+    /// `family` is `None`). The rows the overlay draws and selection cycles
+    /// through.
+    fn rows(&self, family: Option<char>, revealed: bool) -> Vec<usize> {
+        let mut rows = self.members(family);
+        if revealed {
+            rows.extend(
+                (self.windows.len()..self.hints.len())
+                    .filter(|&entry| family.is_none_or(|key| self.hints[entry].contains(key))),
+            );
+        }
+        rows
+    }
+
+    /// The revealed launch row of `key`: the entry of the launch it stages.
+    fn launch_row(&self, key: char) -> Option<usize> {
+        (self.windows.len()..self.hints.len()).find(|&entry| self.hints[entry].contains(key))
+    }
+
+    /// The launch of entry `selection` when it is a launch row and the
+    /// launches are `revealed`.
+    fn launch_at(&self, selection: usize, revealed: bool) -> Option<LaunchRequest> {
+        if !revealed {
+            return None;
+        }
+        let at = selection.checked_sub(self.windows.len())?;
+        self.launches.get(at).cloned()
+    }
+
+    /// The selection one row on from `selection` in `direction` among
+    /// `family`'s rows (every row when `None`), wrapping. A `selection`
+    /// outside them moves to the first (forward) or last (backward) row;
+    /// with no rows `selection` stays as it is.
+    fn step(
+        &self,
+        family: Option<char>,
+        selection: usize,
+        direction: Direction,
+        revealed: bool,
+    ) -> usize {
+        let rows = self.rows(family, revealed);
+        match rows.iter().position(|&index| index == selection) {
+            Some(position) => rows[direction.step(position, rows.len())],
             None => match direction {
-                Direction::Forward => members.first(),
-                Direction::Backward => members.last(),
+                Direction::Forward => rows.first(),
+                Direction::Backward => rows.last(),
             }
             .copied()
             .unwrap_or(selection),
@@ -426,7 +495,8 @@ pub enum UnlockMode {
 }
 
 /// The overlay's phase. In Armed and Picking, `selection` indexes every
-/// window of `snap`, and `family` is the key the picker is narrowed to.
+/// entry of `snap` (its windows, then its launches), and `family` is the
+/// key the picker is narrowed to.
 #[derive(Debug)]
 enum Phase {
     Idle,
@@ -443,6 +513,9 @@ enum Phase {
         selection: usize,
         family: Option<char>,
         pending_launch: Option<LaunchRequest>,
+        /// While `?` reveals the launches, the selection before it did,
+        /// which hiding them restores when a launch row is selected.
+        reveal: Option<usize>,
     },
     /// Waiting for `LaunchExecuteResponse` from daemon-launcher.
     Launching,
@@ -496,6 +569,9 @@ impl ActivationMode {
 /// the same physical keystroke from advancing twice (once via IPC
 /// `WmActivateOverlay` and once via the SCTK/IPC keyboard event).
 const REACTIVATION_DEDUP: Duration = Duration::from_millis(100);
+
+/// The key that reveals the launches in the picker, and hides them again.
+const REVEAL: char = '?';
 
 #[derive(Debug)]
 pub struct OverlayController {
@@ -584,6 +660,7 @@ impl OverlayController {
             selection,
             family: None,
             pending_launch: None,
+            reveal: None,
         };
     }
 
@@ -636,8 +713,8 @@ impl OverlayController {
                 pending_launch,
                 ..
             } => {
-                let mut cmds = vec![snap.show_picker()];
-                cmds.extend(self.reactivate(snap, selection, family, pending_launch, mode));
+                let mut cmds = vec![snap.show_picker(family, selection, false)];
+                cmds.extend(self.reactivate(snap, selection, family, pending_launch, None, mode));
                 cmds
             }
             Phase::Picking {
@@ -645,7 +722,8 @@ impl OverlayController {
                 selection,
                 family,
                 pending_launch,
-            } => self.reactivate(snap, selection, family, pending_launch, mode),
+                reveal,
+            } => self.reactivate(snap, selection, family, pending_launch, reveal, mode),
             other @ (Phase::Launching | Phase::LaunchError | Phase::Unlocking { .. }) => {
                 self.phase = other;
                 Vec::new()
@@ -689,7 +767,8 @@ impl OverlayController {
     }
 
     /// Cycle a re-activated overlay's selection in `mode`'s direction within
-    /// `family` and enter Picking. An advance is recorded so the duplicate
+    /// `family`'s rows and enter Picking, the launches revealed as `reveal`
+    /// says. An advance is recorded so the duplicate
     /// `SelectionDown`/`SelectionUp` from the keyboard handler is
     /// suppressed.
     fn reactivate(
@@ -698,18 +777,24 @@ impl OverlayController {
         selection: usize,
         family: Option<char>,
         pending_launch: Option<LaunchRequest>,
+        reveal: Option<usize>,
         mode: ActivationMode,
     ) -> Vec<Command> {
-        if !snap.windows.is_empty() {
+        let revealed = reveal.is_some();
+        if !snap.rows(family, revealed).is_empty() {
             self.last_ipc_advance = Some(Instant::now());
         }
-        let selection = snap.step(family, selection, mode.direction());
-        let cmds = vec![snap.update(family, selection), Command::ResetGrace];
+        let selection = snap.step(family, selection, mode.direction(), revealed);
+        let cmds = vec![
+            snap.update(family, selection, revealed),
+            Command::ResetGrace,
+        ];
         self.phase = Phase::Picking {
             snap,
             selection,
             family,
             pending_launch,
+            reveal,
         };
         cmds
     }
@@ -734,12 +819,13 @@ impl OverlayController {
                 }
 
                 if snap.windows.is_empty() {
-                    let cmds = snap.picker_at(family, selection);
+                    let cmds = vec![snap.show_picker(family, selection, false)];
                     self.phase = Phase::Picking {
                         snap,
                         selection,
                         family,
                         pending_launch: None,
+                        reveal: None,
                     };
                     return cmds;
                 }
@@ -758,23 +844,25 @@ impl OverlayController {
                 snap,
                 pending_launch,
                 family,
+                reveal,
             } => {
-                // Pending launch takes priority over window activation.
-                if let Some(launch) = pending_launch {
-                    return self.launch_staged(launch);
-                }
-
-                if snap.windows.is_empty() {
+                let revealed = reveal.is_some();
+                // With nothing to launch and no window, the release leaves
+                // the picker open.
+                if pending_launch.is_none()
+                    && snap.launch_at(selection, revealed).is_none()
+                    && snap.windows.is_empty()
+                {
                     self.phase = Phase::Picking {
                         snap,
                         selection,
                         family,
-                        pending_launch: None,
+                        pending_launch,
+                        reveal,
                     };
                     return Vec::new();
                 }
-
-                self.activate_index(selection, &snap)
+                self.commit(&snap, selection, pending_launch, revealed)
             }
             other @ (Phase::Idle
             | Phase::Launching
@@ -783,6 +871,23 @@ impl OverlayController {
                 self.phase = other;
                 Vec::new()
             }
+        }
+    }
+
+    /// Commit the picker: `pending_launch` first, then the launch of the
+    /// launch row at `selection` when the launches are `revealed`,
+    /// otherwise the window at `selection`. The one commit rule of the
+    /// release and Enter.
+    fn commit(
+        &mut self,
+        snap: &Snapshot,
+        selection: usize,
+        pending_launch: Option<LaunchRequest>,
+        revealed: bool,
+    ) -> Vec<Command> {
+        match pending_launch.or_else(|| snap.launch_at(selection, revealed)) {
+            Some(launch) => self.launch_staged(launch),
+            None => self.activate_index(selection, snap),
         }
     }
 
@@ -831,10 +936,13 @@ impl OverlayController {
     fn on_char(&mut self, ch: char) -> Vec<Command> {
         match &mut self.phase {
             Phase::Armed { .. } | Phase::Picking { .. } => {
-                // Centralised key filter: app keys are letters and digits.
-                // Every printable character passes through the overlay and
-                // IPC layers; filtering here gives every input path the same
-                // policy.
+                // Centralised key filter: `?` reveals the launches, app keys
+                // are letters and digits. Every printable character passes
+                // through the overlay and IPC layers; filtering here gives
+                // every input path the same policy.
+                if ch == REVEAL {
+                    return self.toggle_reveal();
+                }
                 if !ch.is_alphanumeric() {
                     return Vec::new();
                 }
@@ -865,6 +973,13 @@ impl OverlayController {
     /// user time to see the selection, widen with Backspace, or dismiss
     /// with Escape. From Armed, the picker is shown.
     fn select_family(&mut self, key: char) -> Vec<Command> {
+        let revealed = matches!(
+            self.phase,
+            Phase::Picking {
+                reveal: Some(_),
+                ..
+            }
+        );
         let (Phase::Armed {
             snap,
             selection,
@@ -877,13 +992,14 @@ impl OverlayController {
             selection,
             family,
             pending_launch,
+            ..
         }) = &mut self.phase
         else {
             return Vec::new();
         };
         let launch = match snap.family_entry(key) {
             Some(_) if *family == Some(key) => {
-                *selection = snap.step(*family, *selection, Direction::Forward);
+                *selection = snap.step(*family, *selection, Direction::Forward, revealed);
                 None
             }
             Some(entry) => {
@@ -895,13 +1011,17 @@ impl OverlayController {
                     tracing::debug!(%key, "key names no open window and no launch");
                     return Vec::new();
                 };
+                // Revealed, the key's launch row is the one it selects.
+                if revealed && let Some(row) = snap.launch_row(key) {
+                    *selection = row;
+                }
                 Some(launch)
             }
         };
         *family = Some(key);
         let staged = launch.as_ref().map(|launch| launch.command.clone());
         *pending_launch = launch;
-        let update = snap.update(Some(key), *selection);
+        let update = snap.update(Some(key), *selection, revealed);
         tracing::debug!(%key, selection = *selection, ?staged, "family selected");
         let mut cmds = if matches!(self.phase, Phase::Armed { .. }) {
             self.transition_armed_to_picking()
@@ -925,12 +1045,13 @@ impl OverlayController {
                 pending_launch,
                 ..
             } => {
-                let cmds = snap.picker_at(family, selection);
+                let cmds = vec![snap.show_picker(family, selection, false)];
                 self.phase = Phase::Picking {
                     snap,
                     selection,
                     family,
                     pending_launch,
+                    reveal: None,
                 };
                 cmds
             }
@@ -939,6 +1060,31 @@ impl OverlayController {
                 Vec::new()
             }
         }
+    }
+
+    /// Reveal the launches after the picker's rows, or hide them again. A
+    /// selected launch row hidden returns the selection to where it was
+    /// before they were revealed. From Armed, the picker is shown revealed.
+    fn toggle_reveal(&mut self) -> Vec<Command> {
+        let mut cmds = self.transition_armed_to_picking();
+        let Phase::Picking {
+            snap,
+            selection,
+            family,
+            reveal,
+            ..
+        } = &mut self.phase
+        else {
+            return cmds;
+        };
+        match reveal.take() {
+            Some(before) if *selection >= snap.windows.len() => *selection = before,
+            Some(_) => {}
+            None => *reveal = Some(*selection),
+        }
+        tracing::debug!(revealed = reveal.is_some(), "launches revealed");
+        cmds.push(snap.update(*family, *selection, reveal.is_some()));
+        cmds
     }
 
     // -----------------------------------------------------------------------
@@ -956,7 +1102,7 @@ impl OverlayController {
             .is_some_and(|ts| ts.elapsed() < REACTIVATION_DEDUP)
     }
 
-    /// Move the selection one window in `direction` within the family the
+    /// Move the selection one row in `direction` within the family the
     /// picker is narrowed to; from Armed, the picker is shown.
     fn on_selection(&mut self, direction: Direction) -> Vec<Command> {
         if self.is_reactivation_duplicate() {
@@ -969,17 +1115,19 @@ impl OverlayController {
                 family,
                 ..
             } => {
-                *selection = snap.step(*family, *selection, direction);
+                *selection = snap.step(*family, *selection, direction, false);
                 self.transition_armed_to_picking()
             }
             Phase::Picking {
                 selection,
                 snap,
                 family,
+                reveal,
                 ..
             } => {
-                *selection = snap.step(*family, *selection, direction);
-                vec![snap.update(*family, *selection)]
+                let revealed = reveal.is_some();
+                *selection = snap.step(*family, *selection, direction, revealed);
+                vec![snap.update(*family, *selection, revealed)]
             }
             _ => Vec::new(),
         }
@@ -1015,10 +1163,11 @@ impl OverlayController {
                 selection,
                 pending_launch,
                 snap,
+                reveal,
             } => {
                 *family = None;
                 *pending_launch = None;
-                vec![snap.update(None, *selection)]
+                vec![snap.update(None, *selection, reveal.is_some())]
             }
             _ => Vec::new(),
         }
@@ -1047,22 +1196,20 @@ impl OverlayController {
                 self.phase = unlocking;
                 Vec::new()
             }
-            // Enter commits as the release does: a staged launch first,
-            // otherwise the selection.
+            // Enter commits as the release does.
             Phase::Armed {
-                pending_launch: Some(launch),
+                selection,
+                snap,
+                pending_launch,
                 ..
-            }
-            | Phase::Picking {
-                pending_launch: Some(launch),
+            } => self.commit(&snap, selection, pending_launch, false),
+            Phase::Picking {
+                selection,
+                snap,
+                pending_launch,
+                reveal,
                 ..
-            } => self.launch_staged(launch),
-            Phase::Armed {
-                selection, snap, ..
-            }
-            | Phase::Picking {
-                selection, snap, ..
-            } => self.activate_index(selection, &snap),
+            } => self.commit(&snap, selection, pending_launch, reveal.is_some()),
             Phase::LaunchError => dismissed(),
             Phase::Idle | Phase::Launching => Vec::new(),
         }
@@ -1294,14 +1441,18 @@ mod tests {
         ctrl.handle(Event::ActivateLauncher, &windows, &config);
         let shown = ctrl.handle(Event::DwellTimeout, &windows, &config);
         let Some(Command::ShowPicker {
-            windows: rows,
-            hints: badges,
+            windows: mut rows,
+            hints: mut badges,
+            ..
         }) = shown
             .into_iter()
             .find(|c| matches!(c, Command::ShowPicker { .. }))
         else {
             panic!("the picker is shown");
         };
+        // The window entries; the launches after them are hidden until `?`.
+        rows.truncate(windows.len());
+        badges.truncate(windows.len());
         let badge_of = |app: &str| {
             rows.iter()
                 .zip(&badges)
@@ -1721,13 +1872,234 @@ mod tests {
     // === Dwell timeout ===
 
     /// The selection the overlay displays after `cmds`: the last
-    /// `UpdatePicker`'s; a `ShowPicker` alone resets it to the first row.
+    /// `ShowPicker`'s or `UpdatePicker`'s.
     fn displayed_selection(cmds: &[Command]) -> Option<usize> {
         cmds.iter().fold(None, |shown, cmd| match cmd {
-            Command::ShowPicker { .. } => Some(0),
-            Command::UpdatePicker { selection, .. } => Some(*selection),
+            Command::ShowPicker { selection, .. } | Command::UpdatePicker { selection, .. } => {
+                Some(*selection)
+            }
             _ => shown,
         })
+    }
+
+    /// The rows the overlay displays after `cmds`: the last `ShowPicker`'s
+    /// or `UpdatePicker`'s.
+    fn displayed_rows(cmds: &[Command]) -> Option<Vec<usize>> {
+        cmds.iter().fold(None, |shown, cmd| match cmd {
+            Command::ShowPicker { rows, .. } | Command::UpdatePicker { rows, .. } => {
+                Some(rows.clone())
+            }
+            _ => shown,
+        })
+    }
+
+    // === `?` reveals the launches ===
+
+    /// The test configuration's windows other than firefox: f launches it.
+    fn without_firefox() -> Vec<Window> {
+        vec![test_windows()[0].clone(), test_windows()[2].clone()]
+    }
+
+    #[test]
+    fn question_mark_reveals_the_launches_after_the_windows_and_hides_them() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        let shown = ctrl.handle(Event::DwellTimeout, &windows, &config);
+        assert_eq!(displayed_rows(&shown), Some(vec![0, 1]), "windows only");
+        let Some(Command::ShowPicker {
+            windows: entries,
+            hints,
+            ..
+        }) = shown
+            .iter()
+            .find(|c| matches!(c, Command::ShowPicker { .. }))
+        else {
+            panic!("the picker is shown: {shown:?}");
+        };
+        assert_eq!(entries[2].app_id, "firefox", "the launch entry follows");
+        assert_eq!(entries[2].title, "Firefox", "named in the title column");
+        assert_eq!(hints[2], "f");
+        let revealed = ctrl.handle(Event::Char('?'), &windows, &config);
+        assert_eq!(
+            displayed_rows(&revealed),
+            Some(vec![0, 1, 2]),
+            "{revealed:?}"
+        );
+        let hidden = ctrl.handle(Event::Char('?'), &windows, &config);
+        assert_eq!(displayed_rows(&hidden), Some(vec![0, 1]), "{hidden:?}");
+    }
+
+    #[test]
+    fn question_mark_in_armed_shows_the_picker_revealed() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        ctrl.handle(Event::Activate, &windows, &test_config());
+        let cmds = ctrl.handle(Event::Char('?'), &windows, &test_config());
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::ShowPicker { .. })),
+            "{cmds:?}"
+        );
+        assert_eq!(displayed_rows(&cmds), Some(vec![0, 1, 2]));
+        assert!(matches!(
+            ctrl.phase,
+            Phase::Picking {
+                reveal: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cycling_reaches_a_revealed_launch_and_the_release_launches_it() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            let cmds = ctrl.handle(Event::SelectionDown, &windows, &config);
+            visited.push(displayed_selection(&cmds));
+        }
+        assert_eq!(
+            visited,
+            [Some(1), Some(2), Some(0)],
+            "the launch row is a row"
+        );
+        ctrl.handle(Event::SelectionUp, &windows, &config);
+        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+            ),
+            "{cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Command::ActivateWindow { .. })),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_revealed_launch_launches_it() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        ctrl.handle(Event::SelectionUp, &windows, &config);
+        let cmds = ctrl.handle(Event::Confirm, &windows, &config);
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+            ),
+            "{cmds:?}"
+        );
+    }
+
+    /// Hiding the launches with one selected returns the selection to where
+    /// it was before `?`; a selected window stays selected.
+    #[test]
+    fn hiding_the_launches_restores_a_selection_on_one() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        let before = narrowed(&ctrl).1;
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        ctrl.handle(Event::SelectionUp, &windows, &config);
+        assert_eq!(narrowed(&ctrl).1, 2, "the launch row");
+        let cmds = ctrl.handle(Event::Char('?'), &windows, &config);
+        assert_eq!(displayed_selection(&cmds), Some(before));
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        ctrl.handle(Event::SelectionDown, &windows, &config);
+        let on_window = narrowed(&ctrl).1;
+        assert!(on_window < windows.len());
+        let cmds = ctrl.handle(Event::Char('?'), &windows, &config);
+        assert_eq!(displayed_selection(&cmds), Some(on_window));
+    }
+
+    /// Revealed, a key without a window selects its launch row; the release
+    /// launches it, as it does hidden.
+    #[test]
+    fn a_launch_key_selects_its_revealed_row() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        let cmds = ctrl.handle(Event::Char('f'), &windows, &config);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::UpdatePicker {
+                    family: Some('f'),
+                    rows,
+                    selection: 2
+                } if rows == &[2]
+            )),
+            "{cmds:?}"
+        );
+        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert!(cmds.iter().any(
+            |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+        ));
+    }
+
+    /// Hidden, a launch row is never committed, even when the selection
+    /// indexes one (no windows: entry 0 is the first launch).
+    #[test]
+    fn a_hidden_launch_is_never_committed() {
+        let (_mru, mut ctrl) = test_controller();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &[], &config);
+        ctrl.handle(Event::DwellTimeout, &[], &config);
+        let cmds = ctrl.handle(Event::Confirm, &[], &config);
+        assert!(
+            !cmds.iter().any(|c| matches!(c, Command::LaunchApp(_))),
+            "{cmds:?}"
+        );
+    }
+
+    /// With no window open, `?` reveals every launch and the release
+    /// launches the selected one.
+    #[test]
+    fn with_no_windows_the_revealed_launches_are_the_rows() {
+        let (_mru, mut ctrl) = test_controller();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &[], &config);
+        ctrl.handle(Event::DwellTimeout, &[], &config);
+        let cmds = ctrl.handle(Event::Char('?'), &[], &config);
+        assert_eq!(displayed_rows(&cmds), Some(vec![0, 1, 2]), "e, f, g");
+        ctrl.handle(Event::SelectionDown, &[], &config);
+        let cmds = ctrl.handle(Event::ModifierReleased, &[], &config);
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+            ),
+            "{cmds:?}"
+        );
+    }
+
+    /// A launch two keys stage is one row whose badge shows both keys.
+    #[test]
+    fn keys_that_launch_one_app_share_its_row() {
+        let mut config = test_config();
+        let firefox = config.key_bindings["f"].clone();
+        config.key_bindings.insert("b".into(), firefox);
+        let snap = Snapshot::with_origin(&without_firefox(), &config, None);
+        assert_eq!(snap.launches.len(), 1);
+        assert_eq!(snap.hints[2], "bf");
+        assert_eq!(snap.launch_row('b'), Some(2));
+        assert_eq!(snap.launch_row('f'), Some(2));
     }
 
     #[test]

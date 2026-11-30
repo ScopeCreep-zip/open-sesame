@@ -204,8 +204,20 @@ impl Runtime {
             Command::ShowBorder {
                 zero_window_launcher,
             } => self.show_border(zero_window_launcher).await?,
-            Command::ShowPicker { windows, hints } => {
-                self.overlay(OverlayCmd::ShowFull { windows, hints });
+            Command::ShowPicker {
+                windows,
+                hints,
+                family,
+                rows,
+                selection,
+            } => {
+                self.overlay(OverlayCmd::ShowFull {
+                    windows,
+                    hints,
+                    family,
+                    rows,
+                    selection,
+                });
             }
             Command::UpdatePicker {
                 family,

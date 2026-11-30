@@ -4,7 +4,7 @@ The `hints` module (`daemon-wm/src/hints.rs`) gives every window a badge: every 
 it. Typing a key narrows the picker to that key's family, and the switcher's own cycling then
 moves within it, so one key and the usual Alt+Tab motion reach any window of an application
 however many are open. The same key launches the application when no window of it is open
-(focus-or-launch).
+(focus-or-launch), and `?` in the picker reveals those launches as rows of their own.
 
 ## Badges and Keys
 
@@ -59,12 +59,27 @@ used to the least, the origin last:
 | Shift with the activation, Up | Unchanged | One window back within the family, wrapping |
 | Another key | Narrowed to that key's family | That family's most recent window other than the origin |
 | Backspace | Every window | Unchanged |
-| A key without windows, with a launch | Narrowed; shows `Launch <command>` | Unchanged; the launch is staged |
+| A key without windows, with a launch | Narrowed; shows `Launch <command>` (its row, revealed) | Unchanged (its row, revealed); the launch is staged |
 | A key without windows or launch | Unchanged | Unchanged |
+| `?` | Reveals the launches after the windows; again, hides them | Unchanged; a selected launch row hidden returns to the selection before `?` |
 
 The modifier release or Enter commits the selection, or the staged launch. With twelve Edge
 windows open, Alt+Space then `w` (or `e`, both on the Edge badges) narrows to Edge at the most
 recent one, and each further Space, Tab, or `w` moves to the next Edge window in recency order.
+
+## Revealed Launches
+
+`?` in the picker reveals what the keys imply but the window rows do not show: a row, after the
+windows, for each application a key would launch because no window of its family is open
+(`hints::launch_keys`, the keys with a `launch` whose [family](#families) is empty). Each launch
+is one row; its badge is every key that launches it, and its title column names the
+application. The picker is otherwise unchanged: the rows are cycled, narrowed, and committed as
+windows are, and the release or Enter on a revealed row launches it as its key would
+([Focus-or-Launch](#focus-or-launch)). `?` again hides them.
+
+The revealed rows are read from the same key bindings, by the same family rule, as the badges
+and the keys: a key is on an open window's badge or on a revealed row, never both, and a key
+that does nothing (turned off, or without a launch and without a window) is on neither.
 
 ## Key Bindings
 
@@ -166,7 +181,8 @@ When a typed key has no window, the controller looks it up with
 command:
 
 1. A pending launch is staged with the binding's command, `tags`, and `launch_args`.
-2. The overlay shows the staged intent (`Launch <command>`).
+2. The overlay shows the staged intent (`Launch <command>`), or, with the launches
+   [revealed](#revealed-launches), selects the key's row.
 3. The launch executes on modifier release or Enter (see
    [Staged Launch](window-manager.md#staged-launch)).
 

@@ -23,6 +23,9 @@ const MIN_TITLE_WIDTH: f32 = 200.0;
 const MIN_CARD_WIDTH: f32 = 400.0;
 const MAX_CARD_WIDTH: f32 = 700.0;
 const MAX_CARD_FRACTION: f32 = 0.9;
+/// The card's tallest fraction of the screen, leaving room below it for
+/// the key pill.
+const MAX_CARD_HEIGHT_FRACTION: f32 = 0.8;
 
 /// A rectangle in buffer pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,8 +116,24 @@ impl Layout {
         }
         let max_width = (screen_w * MAX_CARD_FRACTION).min(MAX_CARD_WIDTH);
         let width = content_width.max(MIN_CARD_WIDTH).min(max_width);
-        let height = self.row_y(0.0, rows.max(1)) - self.row_spacing + self.padding;
-        Rect::centered(width, height, screen_w, screen_h)
+        Rect::centered(width, self.height(rows.max(1)), screen_w, screen_h)
+    }
+
+    /// The height of a card of `rows` rows.
+    fn height(&self, rows: usize) -> f32 {
+        self.row_y(0.0, rows) - self.row_spacing + self.padding
+    }
+
+    /// The most rows a card on a screen `screen_h` tall holds, at least one
+    /// and at most `u16::MAX`, where row positions saturate, so zero-height
+    /// rows do not count forever.
+    #[must_use]
+    pub fn max_rows(&self, screen_h: f32) -> usize {
+        let limit = screen_h * MAX_CARD_HEIGHT_FRACTION;
+        (2..=usize::from(u16::MAX))
+            .take_while(|&rows| self.height(rows) <= limit)
+            .last()
+            .unwrap_or(1)
     }
 }
 
@@ -138,6 +157,23 @@ mod tests {
             layout.card(0, 1920.0, 1080.0, BOTH),
             one,
             "an empty card keeps one row"
+        );
+    }
+
+    /// A card of the most rows fits the screen; one more does not.
+    #[test]
+    fn the_tallest_card_fits_the_screen() {
+        let layout = Layout::new(1.0, CORNER_RADIUS);
+        let rows = layout.max_rows(1080.0);
+        assert!(rows > 1);
+        let limit = 1080.0 * MAX_CARD_HEIGHT_FRACTION;
+        assert!(layout.card(rows, 1920.0, 1080.0, BOTH).height <= limit);
+        assert!(layout.card(rows + 1, 1920.0, 1080.0, BOTH).height > limit);
+        assert_eq!(layout.max_rows(10.0), 1, "a card always holds one row");
+        assert_eq!(
+            Layout::new(2.0, CORNER_RADIUS).max_rows(2160.0),
+            rows,
+            "the same at twice the scale"
         );
     }
 
