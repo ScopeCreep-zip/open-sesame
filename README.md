@@ -202,9 +202,10 @@ Type a letter to narrow to that app's windows; Space, Tab, or the letter again c
 window open, releasing Alt launches it with your configured secrets, env vars, and optionally inside a Nix devshell.
 
 Each desktop role has a key following your default application (`t` terminal, `w` web browser, `n` files, `x` text
-editor, ...), other apps take their initial, and `config.toml` can rebind any key (see
-[Hint Assignment](docs/src/desktop/hints.md)). If the app isn't running, the key launches it. Tags compose environment
-from multiple launch profiles, even across trust profile boundaries.
+editor, ...), other apps take the first free letter of their name in the order they open, and `config.toml` can rebind
+any key. Every window's badge shows every key that selects it (see [Hint Assignment](docs/src/desktop/hints.md)). If the
+app isn't running, the key launches it. Tags compose environment from multiple launch profiles, even across trust
+profile boundaries.
 
 </td>
 </tr>

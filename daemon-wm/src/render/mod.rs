@@ -254,14 +254,15 @@ impl Columns {
 // Views
 // ---------------------------------------------------------------------------
 
-/// The window picker as drawn: every window with its app key, the family
-/// the picker is narrowed to, the windows shown for it (`rows`, computed by
-/// the controller, `hints::members`), the selected window, and the launch a
-/// key without windows staged. `rows` and `selection` index every window.
+/// The window picker as drawn: every window with its badge (every key that
+/// selects it, `hints::badges`), the family the picker is narrowed to, the
+/// windows shown for it (`rows`, computed by the controller,
+/// `hints::members`), the selected window, and the launch a key without
+/// windows staged. `rows` and `selection` index every window.
 #[derive(Debug, Clone, Copy)]
 pub struct Picker<'v> {
     pub windows: &'v [WindowInfo],
-    pub hints: &'v [char],
+    pub hints: &'v [String],
     pub family: Option<char>,
     pub rows: &'v [usize],
     pub selection: usize,
@@ -272,7 +273,7 @@ pub struct Picker<'v> {
 /// One picker row as drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Row<'r> {
-    hint: char,
+    hint: &'r str,
     window: &'r WindowInfo,
     selected: bool,
     /// Whether the row belongs to the family the picker is narrowed to.
@@ -288,7 +289,7 @@ fn visible_rows<'v>(picker: &Picker<'v>) -> Vec<Row<'v>> {
         .iter()
         .filter_map(|&index| {
             Some(Row {
-                hint: *picker.hints.get(index)?,
+                hint: picker.hints.get(index)?,
                 window: picker.windows.get(index)?,
                 selected: index == picker.selection,
                 matched: picker.family.is_some(),
@@ -449,6 +450,16 @@ impl<'a> Canvas<'a> {
                 )),
             };
         }
+        // Every badge is as wide as the widest, so an app with aliases shows
+        // all its keys and the columns stay aligned.
+        let widest = rows
+            .iter()
+            .map(|row| {
+                let label = row.hint.to_uppercase();
+                self.badge_text(&label).extent(self.fonts).0
+            })
+            .fold(0.0_f32, f32::max);
+        self.layout.badge_width = self.layout.badge_width.max(widest + self.layout.padding);
         let card = self
             .layout
             .card(rows.len(), self.width, self.height, picker.columns);
@@ -499,13 +510,8 @@ impl<'a> Canvas<'a> {
             layout.badge_radius,
             badge_background,
         );
-        let hint = row.hint.to_uppercase().to_string();
-        let hint = Text {
-            content: &hint,
-            size: layout.text_size,
-            attrs: self.attrs(Weight::SEMIBOLD),
-            fit: Fit::Natural,
-        };
+        let label = row.hint.to_uppercase();
+        let hint = self.badge_text(&label);
         let (hint_w, _) = hint.extent(self.fonts);
         let hint_origin = (
             badge.x + (badge.width - hint_w) / 2.0,
@@ -535,6 +541,19 @@ impl<'a> Canvas<'a> {
                 fit: Fit::Ellipsize(title_width),
             };
             self.text(&title, (x, text_y), theme.text_secondary);
+        }
+    }
+
+    /// A badge's text: `keys` as the badge draws them.
+    fn badge_text<'t>(&self, keys: &'t str) -> Text<'t>
+    where
+        'a: 't,
+    {
+        Text {
+            content: keys,
+            size: self.layout.text_size,
+            attrs: self.attrs(Weight::SEMIBOLD),
+            fit: Fit::Natural,
         }
     }
 
@@ -643,7 +662,7 @@ mod tests {
             window("edge", "Two"),
             window("edge", "Three"),
         ];
-        let hints = ['e', 'g', 'e', 'e'];
+        let hints = ["e", "g", "e", "e"].map(str::to_owned);
         let every = [0, 1, 2, 3];
         let mut picker = Picker {
             windows: &windows,

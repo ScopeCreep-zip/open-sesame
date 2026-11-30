@@ -207,8 +207,8 @@ pub struct LaunchProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WmConfig {
-    /// Hint keys for apps without a mnemonic one (no key binding and no
-    /// letter in their name), taken in order, each at most once.
+    /// Keys for apps with no key binding and no free letter in their name,
+    /// taken in order, each at most once.
     pub hint_keys: String,
     /// Delay (ms) before transitioning from border-only to full overlay.
     pub overlay_delay_ms: u32,

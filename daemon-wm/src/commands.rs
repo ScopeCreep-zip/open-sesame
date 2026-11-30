@@ -7,10 +7,11 @@
 //! [`Runtime::handle`].
 
 use crate::controller::{Command, Event, LaunchRequest, OverlayController};
+use crate::hints::KeyRegistry;
 use crate::ipc_keys::KeyDeduplicator;
 use crate::mru::MruStore;
 use crate::surface::wayland::{OverlayCmd, OverlayEvent};
-use crate::winlist::{Refresh, Windows};
+use crate::winlist::{Opened, Refresh, Windows};
 use anyhow::Context;
 use core_config::WmConfig;
 use core_crypto::SecureVec;
@@ -48,6 +49,10 @@ pub struct Runtime {
     pub controller: OverlayController,
     /// The compositor's window list.
     pub windows: Windows,
+    /// The open apps in the order each was first seen open.
+    pub opened: Opened,
+    /// The dynamic hint keys of the open apps no static binding covers.
+    pub keys: KeyRegistry,
     /// On-demand refresh of `windows`; `None` without a compositor
     /// backend.
     pub refresh: Option<Refresh>,
@@ -55,7 +60,8 @@ pub struct Runtime {
     pub wm_config: WmConfig,
     /// The application each desktop role resolves to, as daemon-launcher
     /// last reported it (`LaunchDefaultApps`); the controller sees
-    /// `wm_config` with its role bindings completed from it.
+    /// `wm_config` with its role bindings completed from it and the dynamic
+    /// keys of `keys` added.
     pub default_apps: Vec<core_types::DefaultApp>,
     /// Key events already handled from the overlay or IPC.
     pub dedup: KeyDeduplicator,
@@ -72,7 +78,11 @@ impl Runtime {
     ///
     /// The [`execute`](Self::execute) errors.
     pub async fn handle(&mut self, event: Event) -> anyhow::Result<()> {
-        let config = self.wm_config.with_default_apps(&self.default_apps);
+        let mut config = self.wm_config.with_default_apps(&self.default_apps);
+        let opened = self.opened.lock().await.apps().to_vec();
+        config.key_bindings = self
+            .keys
+            .bindings(&opened, &config.key_bindings, &config.hint_keys);
         let commands = {
             let windows = self.windows.lock().await;
             self.controller.handle(event, &windows, &config)

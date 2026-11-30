@@ -22,8 +22,9 @@
 //! (an empty workspace) there is no origin, and the most recently used
 //! window is the target.
 //!
-//! Families: every window's hint is its app's key, and the windows sharing
-//! a key are a family. Typing a key narrows the picker to its family and
+//! Families: every window's badge is each key that selects it, and a key's
+//! family is the windows its binding covers. Typing a key narrows the
+//! picker to its family and
 //! selects the family's most recent window other than the origin; from
 //! there the same key, Alt+Tab, Alt+Space, and the arrow keys cycle within
 //! the family in recency order. Another key switches family, Backspace
@@ -53,7 +54,7 @@ pub enum Command {
     /// Send `OverlayCmd::ShowFull` with the given data.
     ShowPicker {
         windows: Vec<WindowInfo>,
-        hints: Vec<char>,
+        hints: Vec<String>,
     },
     /// Send `OverlayCmd::UpdatePicker`: the picker narrowed to `family`
     /// (every window when `None`), showing the windows `rows`, with window
@@ -182,8 +183,8 @@ pub enum UnlockStatus {
 struct Snapshot {
     /// MRU-reordered, truncated window list.
     windows: Vec<Window>,
-    /// Each window's app key (parallel to windows): its family.
-    hints: Vec<char>,
+    /// Each window's badge (parallel to windows): every key that selects it.
+    hints: Vec<String>,
     /// Overlay-ready window info (parallel to windows).
     overlay_windows: Vec<WindowInfo>,
     /// Index of the origin window in `windows`, if present.
@@ -231,10 +232,11 @@ impl Snapshot {
     }
 
     /// The snapshot of `windows` in display order, the origin at
-    /// `origin_index`: their hints and overlay rows.
+    /// `origin_index`: their badges under `config`'s key bindings (static
+    /// and dynamic, `hints::KeyRegistry`) and overlay rows.
     fn ordered(windows: Vec<Window>, config: &WmConfig, origin_index: Option<usize>) -> Self {
         let app_ids: Vec<&str> = windows.iter().map(|w| w.app_id.as_str()).collect();
-        let hints = hints::assign_app_hints(&app_ids, &config.key_bindings, &config.hint_keys);
+        let hints = hints::badges(&app_ids, &config.key_bindings);
         let overlay_windows = windows
             .iter()
             .map(|w| WindowInfo {
@@ -281,7 +283,7 @@ impl Snapshot {
     /// order (`hints::members`).
     fn members(&self, family: Option<char>) -> Vec<usize> {
         let app_ids: Vec<&str> = self.windows.iter().map(|w| w.app_id.as_str()).collect();
-        hints::members(family, &app_ids, &self.hints, &self.key_bindings)
+        hints::members(family, &app_ids, &self.key_bindings)
     }
 
     /// The selection one window on from `selection` in `direction` among
@@ -1219,6 +1221,140 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctrl = OverlayController::new(MruStore::new(dir.path().join("mru")));
         (dir, ctrl)
+    }
+
+    /// The configuration the Runtime gives the controller on a COSMIC
+    /// desktop whose web browser is Edge and terminal Ghostty: the compiled
+    /// bindings, the roles resolved, and the dynamic keys of `apps` (in the
+    /// order opened).
+    fn desktop_config(apps: &[&str]) -> WmConfig {
+        let app = |role, id: &str, windows: &[&str]| core_types::DefaultApp {
+            role,
+            entry_id: id.to_owned(),
+            window_app_ids: windows.iter().map(|&id| id.to_owned()).collect(),
+        };
+        let mut config = WmConfig::default().with_default_apps(&[
+            app(
+                core_types::AppRole::WebBrowser,
+                "com.microsoft.Edge",
+                &["com.microsoft.Edge", "microsoft-edge"],
+            ),
+            app(
+                core_types::AppRole::Terminal,
+                "com.mitchellh.ghostty",
+                &["com.mitchellh.ghostty"],
+            ),
+        ]);
+        let mut opened: Vec<String> = Vec::new();
+        for app in apps {
+            if !opened.iter().any(|known| known == app) {
+                opened.push((*app).to_owned());
+            }
+        }
+        config.key_bindings = hints::KeyRegistry::default().bindings(
+            &opened,
+            &config.key_bindings,
+            &config.hint_keys,
+        );
+        config
+    }
+
+    /// The windows of `apps`, the last focused.
+    fn windows_of(apps: &[&str]) -> Vec<Window> {
+        apps.iter()
+            .enumerate()
+            .map(|(index, &app)| {
+                Window::new(
+                    core_types::WindowId::new(),
+                    core_types::AppId::new(app),
+                    format!("{app} {index}"),
+                    index + 1 == apps.len(),
+                )
+            })
+            .collect()
+    }
+
+    /// Through the controller, with the compiled bindings, the desktop's
+    /// defaults, and dynamic keys: every key a badge shows narrows the
+    /// picker to rows that hold its window, and every row a key narrows to
+    /// shows that key. An app bound twice shows both keys; apps whose
+    /// letters are all held take pool keys.
+    #[test]
+    fn badges_and_keys_agree() {
+        let apps = [
+            "microsoft-edge",
+            "com.mitchellh.ghostty",
+            "com.system76.CosmicTerm",
+            "org.x.foot",
+            "microsoft-edge",
+        ];
+        let config = desktop_config(&apps);
+        let windows = windows_of(&apps);
+        let (_mru, mut ctrl) = test_controller();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        let shown = ctrl.handle(Event::DwellTimeout, &windows, &config);
+        let Some(Command::ShowPicker {
+            windows: rows,
+            hints: badges,
+        }) = shown
+            .into_iter()
+            .find(|c| matches!(c, Command::ShowPicker { .. }))
+        else {
+            panic!("the picker is shown");
+        };
+        let badge_of = |app: &str| {
+            rows.iter()
+                .zip(&badges)
+                .find(|(row, _)| row.app_id == app)
+                .map(|(_, badge)| badge.as_str())
+        };
+        assert_eq!(
+            badge_of("microsoft-edge"),
+            Some("ew"),
+            "e and the web-browser role"
+        );
+        assert_eq!(
+            badge_of("com.mitchellh.ghostty"),
+            Some("gt"),
+            "g and the terminal role"
+        );
+        assert_eq!(
+            badge_of("com.system76.CosmicTerm"),
+            Some("h"),
+            "every letter of cosmicterm is held; h is the first free pool key"
+        );
+        assert_eq!(badge_of("org.x.foot"), Some("j"), "f, o, and t are held");
+        let narrowed = |ctrl: &mut OverlayController, key: char| -> Vec<usize> {
+            let cmds = ctrl.handle(Event::Char(key), &windows, &config);
+            ctrl.handle(Event::Backspace, &windows, &config);
+            cmds.into_iter()
+                .find_map(|c| match c {
+                    Command::UpdatePicker {
+                        family: Some(_),
+                        rows,
+                        ..
+                    } => Some(rows),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        for (index, badge) in badges.iter().enumerate() {
+            for key in badge.chars() {
+                assert!(
+                    narrowed(&mut ctrl, key).contains(&index),
+                    "{key} on {badge:?} selects window {index}"
+                );
+            }
+        }
+        for key in 'a'..='z' {
+            for index in narrowed(&mut ctrl, key) {
+                assert!(
+                    badges[index].contains(key),
+                    "{key} selects window {index}, whose badge is {:?}",
+                    badges[index]
+                );
+            }
+        }
     }
 
     #[test]

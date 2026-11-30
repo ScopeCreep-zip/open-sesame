@@ -8,6 +8,7 @@
 
 use crate::mru::MruStore;
 use core_types::Window;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -16,6 +17,49 @@ use tokio::sync::{Mutex, watch};
 /// The daemon's view of the open windows, shared with the task that
 /// refreshes it.
 pub type Windows = Arc<Mutex<Vec<Window>>>;
+
+/// The open apps in the order each was first seen open, shared with the
+/// task that refreshes the window list.
+pub type Opened = Arc<Mutex<OpenOrder>>;
+
+/// The open apps (by app id) in the order each was first seen open: the
+/// order dynamic hint keys are given in (`hints::KeyRegistry`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenOrder(Vec<String>);
+
+impl OpenOrder {
+    /// Follow the window list `windows`: an app with no window left is
+    /// dropped, and the apps seen for the first time are appended, those
+    /// first seen in the same list in name order.
+    pub fn observe(&mut self, windows: &[Window]) {
+        let live: BTreeSet<&str> = windows.iter().map(|w| w.app_id.as_str()).collect();
+        self.0.retain(|app| live.contains(app.as_str()));
+        let mut new: Vec<&str> = live
+            .into_iter()
+            .filter(|app| !self.0.iter().any(|known| known == app))
+            .collect();
+        new.sort_by_key(|app| {
+            (
+                app.rsplit('.').next().unwrap_or(app).to_ascii_lowercase(),
+                *app,
+            )
+        });
+        self.0.extend(new.into_iter().map(str::to_owned));
+    }
+
+    /// The open apps, first seen first.
+    #[must_use]
+    pub fn apps(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Publish `list` as the window list in `windows`, following it in
+/// `opened`.
+pub async fn publish(list: Vec<Window>, windows: &Windows, opened: &Opened) {
+    opened.lock().await.observe(&list);
+    *windows.lock().await = list;
+}
 
 /// How often the poll thread re-enumerates without a request.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -75,11 +119,12 @@ pub fn record_activations(
     });
 }
 
-/// Track the compositor's windows in `windows` with `list`: a poll thread
-/// enumerates every `POLL_INTERVAL` and on request, and a task publishes
-/// each list. After `MAX_FAILURES` consecutive failures the compositor
-/// connection is dead: the thread reports it through [`Refresh::lost`],
-/// and the event loop stops the daemon.
+/// Track the compositor's windows in `windows`, and the order their apps
+/// opened in `opened`, with `list`: a poll thread enumerates every
+/// `POLL_INTERVAL` and on request, and a task publishes each list. After
+/// `MAX_FAILURES` consecutive failures the compositor connection is dead:
+/// the thread reports it through [`Refresh::lost`], and the event loop
+/// stops the daemon.
 ///
 /// # Errors
 ///
@@ -87,6 +132,7 @@ pub fn record_activations(
 pub fn poll_compositor(
     list: impl FnMut() -> core_types::Result<Vec<Window>> + Send + 'static,
     windows: &Windows,
+    opened: &Opened,
 ) -> std::io::Result<Refresh> {
     let (list_tx, mut list_rx) = tokio::sync::mpsc::channel(1);
     let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
@@ -105,9 +151,10 @@ pub fn poll_compositor(
         })?;
     let (published_tx, published) = watch::channel(0_u64);
     let windows = Arc::clone(windows);
+    let opened = Arc::clone(opened);
     tokio::spawn(async move {
         while let Some(list) = list_rx.recv().await {
-            *windows.lock().await = list;
+            publish(list, &windows, &opened).await;
             published_tx.send_modify(|count| *count += 1);
         }
     });
@@ -208,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn a_refresh_waits_for_the_next_published_list() {
         let windows: Windows = Arc::default();
-        let refresh = poll_compositor(|| Ok(vec![]), &windows).unwrap();
+        let refresh = poll_compositor(|| Ok(vec![]), &windows, &Opened::default()).unwrap();
         let before = *refresh.published.borrow();
         refresh.fresh(Duration::from_secs(5)).await;
         assert!(*refresh.published.borrow() > before, "a list was published");
@@ -251,11 +298,41 @@ mod tests {
         let mut refresh = poll_compositor(
             || Err(core_types::Error::Platform("compositor gone".into())),
             &windows,
+            &Opened::default(),
         )
         .unwrap();
         tokio::time::timeout(Duration::from_mins(1), refresh.lost())
             .await
             .expect("the compositor loss is reported");
+    }
+
+    fn windows_of(apps: &[&str]) -> Vec<Window> {
+        apps.iter()
+            .map(|&app| {
+                Window::new(
+                    core_types::WindowId::new(),
+                    core_types::AppId::new(app),
+                    app.into(),
+                    false,
+                )
+            })
+            .collect()
+    }
+
+    /// Apps keep the order they were first seen open; apps first seen
+    /// together are in name order; a closed app is dropped and, reopened,
+    /// is newest.
+    #[test]
+    fn apps_are_ordered_by_when_they_were_first_seen_open() {
+        let mut order = OpenOrder::default();
+        order.observe(&windows_of(&["org.x.zed", "bar", "foo", "bar"]));
+        assert_eq!(order.apps(), ["bar", "foo", "org.x.zed"]);
+        order.observe(&windows_of(&["fizz", "foo", "bar", "org.x.zed"]));
+        assert_eq!(order.apps(), ["bar", "foo", "org.x.zed", "fizz"]);
+        order.observe(&windows_of(&["fizz", "org.x.zed", "bar"]));
+        assert_eq!(order.apps(), ["bar", "org.x.zed", "fizz"]);
+        order.observe(&windows_of(&["foo", "fizz", "org.x.zed", "bar"]));
+        assert_eq!(order.apps(), ["bar", "org.x.zed", "fizz", "foo"]);
     }
 
     #[test]

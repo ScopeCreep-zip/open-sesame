@@ -1,49 +1,51 @@
 # Hint Assignment
 
-The `hints` module (`daemon-wm/src/hints.rs`) gives every window a one-letter hint: its
-application's key. Typing a key narrows the picker to that key's family, and the switcher's own
-cycling then moves within it, so one key and the usual Alt+Tab motion reach any window of an
-application however many are open. The same key launches the application when no window of it
-is open (focus-or-launch).
+The `hints` module (`daemon-wm/src/hints.rs`) gives every window a badge: every key that selects
+it. Typing a key narrows the picker to that key's family, and the switcher's own cycling then
+moves within it, so one key and the usual Alt+Tab motion reach any window of an application
+however many are open. The same key launches the application when no window of it is open
+(focus-or-launch).
 
-## Hint Assignment
+## Badges and Keys
 
-`assign_app_hints(app_ids, key_bindings, hint_keys)` returns one hint per window, in window
-order. Every window of an application shares its key.
+One map binds keys to applications: the static bindings ([Key Bindings](#key-bindings):
+configuration over the compiled defaults, roles resolved) and the dynamic keys below. A
+window's badge is every key whose binding covers its application (`hints::badges`), and a key
+selects exactly the windows its binding covers (`hints::members`). So every key a badge shows
+selects that window, and every key that selects a window is on its badge. An application bound
+to more than one key shows them all: with the web-browser role resolved to Edge, Edge windows
+show `EW`, and `e` and `w` each narrow to them. Each alias spends a key that no other
+application can have.
 
-1. A bound application (one a binding in `key_bindings` covers, see
-   [Key Bindings](#key-bindings)) takes the first covering key in key order.
-2. The key of every binding that can act is reserved, so typing it always means its binding: a
-   binding with a `launch` command (typed with no window open, it stages the launch), or one
-   covering a window on screen. A binding that can do neither (a role whose desktop names no
-   application, a focus-only application that is not open, a key turned off) leaves its key
-   free.
-3. The unbound applications on screen take keys in name order, not window order, so recency
-   never reshuffles them. First each takes the first letter of its name (the last reverse-DNS
-   segment, lowercased) that is not taken: its initial, else its next free letter.
-4. Each application left without a free letter takes the first free `hint_keys` key, else the
-   first pool key, shared.
+## Dynamic Keys
 
-| Windows | Bindings | Hints |
-| --- | --- | --- |
-| `firefox`, `com.mitchellh.ghostty`, `firefox` | none | `f`, `g`, `f` |
-| `foot` | `f` launches Firefox | `o`: `f` stays Firefox's |
-| `gnome-maps`, `gimp` | none | `n`, `g`: `gimp` sorts first and takes `g` |
-| `calibre` | `c` covers Chromium, no launch, Chromium not open | `c` |
-| `alacritty`, `org.x.123`, `org.y.456` (`hint_keys = "asd"`) | none | `a`, `s`, `d` |
+An application no static binding covers gets a dynamic key when daemon-wm first sees it open
+(`hints::KeyRegistry`), and keeps it until its last window closes:
+
+1. Every enabled static key is reserved, whether or not its application is open; a key turned
+   off (`enabled = false`) is free.
+2. Applications are keyed in the order they were first seen open (`winlist::OpenOrder`, kept
+   from every window list poll); applications first seen in the same poll, such as at daemon
+   start, in name order.
+3. Each takes the first letter of its name (the last reverse-DNS segment, lowercased) that is
+   neither reserved nor held by an application opened before it: its initial, else its next
+   free letter. Without one, it takes the first free `hint_keys` key; without one, it has no
+   key, shows `·`, and is reached by cycling.
+4. A key held is never taken by an application opened later, whatever opens or closes around
+   it. A configuration that comes to bind the key or the application takes it back.
+
+With no static `f` or `b`, foo and bar opened take `f` and `b`; fizz and buzz opened next take
+`i` and `u`; bop and fop opened next take `o` and `p`.
 
 `hint_keys` (default `"asdfghjkl"`) must be a non-empty set: configuration validation reports
 an error for an empty pool or a repeated key.
 
 ## Families
 
-`members(family, app_ids, hints, key_bindings)` is the one definition of a family: the windows
-hinted with the key (ignoring ASCII case) and the windows its binding covers, or every window
-when the picker is not narrowed, in window order. A window hinted with an earlier key is still
-in a later key's family when that key's binding covers it: with the terminal role resolved to
-Ghostty, Ghostty windows show `g` and are both the `g` and the `t` family. The controller
-cycles through these windows and sends them to the overlay as the rows it draws, so the rows
-drawn are the rows cycled and the highlighted row is the window a commit activates.
+`members(family, app_ids, key_bindings)` is the one definition of a family: the windows the
+key's binding covers, or every window when the picker is not narrowed, in window order. The
+controller cycles through these windows and sends them to the overlay as the rows it draws, so
+the rows drawn are the rows cycled and the highlighted row is the window a commit activates.
 
 Window order is recency order with the window you are on last (see
 [Snapshot](window-manager.md#snapshot)), so a family lists its windows from the most recently
@@ -61,8 +63,8 @@ used to the least, the origin last:
 | A key without windows or launch | Unchanged | Unchanged |
 
 The modifier release or Enter commits the selection, or the staged launch. With twelve Edge
-windows open, Alt+Space then `e` narrows to Edge at the most recent one, and each further Tab or
-`e` moves to the next Edge window in recency order.
+windows open, Alt+Space then `w` (or `e`, both on the Edge badges) narrows to Edge at the most
+recent one, and each further Space, Tab, or `w` moves to the next Edge window in recency order.
 
 ## Key Bindings
 
