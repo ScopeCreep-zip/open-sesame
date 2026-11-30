@@ -13,6 +13,8 @@ on:
         default: false
 
 permissions:
+  # Listing and deleting the run's Pages artifact (publish).
+  actions: write
   contents: write
   pages: write
   id-token: write
@@ -424,6 +426,13 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      # The Pages artifact: uploaded, awaited, deployed and, when the job
+      # does not succeed, removed under this one name.
+      PAGES_ARTIFACT: github-pages
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
 
     steps:
       - uses: actions/checkout@v7
@@ -479,18 +488,39 @@ jobs:
           mkdir -p gh-pages/arch
           cp -rL arch-site/. gh-pages/arch/
 
-      - uses: actions/upload-pages-artifact@v5
+      - id: pages-artifact
+        uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ env.PAGES_ARTIFACT }}
           path: gh-pages/
+
+      # deploy-pages resolves the artifact by name from the run's artifact
+      # listing, which shows a finalized artifact only after a delay: deploy
+      # once the listing holds exactly the artifact uploaded above.
+      - name: Await the Pages artifact in the run's listing
+        env:
+          ARTIFACT_NAME: ${{ env.PAGES_ARTIFACT }}
+          ARTIFACT_ID: ${{ steps.pages-artifact.outputs.artifact_id }}
+        run: ./scripts/release/await-pages-artifact.sh
 
       - id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT }}
 
       - name: Verify deployment
         env:
           OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.event.repository.name }}
         run: ./scripts/release/verify-deployment.sh
+
+      # Artifacts belong to the run, not the attempt: a failed or cancelled
+      # attempt's Pages artifact is removed, so a re-run uploads the only one.
+      - name: Remove the Pages artifact from the run
+        if: ${{ !success() }}
+        env:
+          ARTIFACT_NAME: ${{ env.PAGES_ARTIFACT }}
+        run: ./scripts/release/remove-pages-artifact.sh
 
   # ==========================================================================
   # Publish AUR packages
