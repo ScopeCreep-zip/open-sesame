@@ -36,6 +36,19 @@ pub struct LaunchResult {
     pub score: f64,
 }
 
+/// The usage standing of the application a window app id resolves to, for
+/// a query (`LaunchQuery::window_app_ids`): what ranks the application's
+/// windows by the same usage that ranks its launch (`core_fuzzy::Standing`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppStanding {
+    /// The window app id, as asked.
+    pub app_id: String,
+    /// How often the application was chosen for the query (decayed).
+    pub chosen: f64,
+    /// The application's frecency over the profile's highest: 0.0 to 1.0.
+    pub frecency: f64,
+}
+
 /// A desktop action of an entry: its id in `Actions=` and its localized
 /// name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

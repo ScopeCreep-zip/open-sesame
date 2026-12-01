@@ -19,6 +19,7 @@ pub(crate) async fn cmd_launch_search(
         query: query.to_owned(),
         max_results,
         profile,
+        window_app_ids: Vec::new(),
     };
     match rpc(&client, event, SecurityLevel::Internal).await? {
         EventKind::LaunchQueryResponse { results, .. } if results.is_empty() => {
@@ -28,6 +29,7 @@ pub(crate) async fn cmd_launch_search(
             results,
             matched,
             total,
+            ..
         } => {
             let mut table = table(&["Name", "ID", "Actions", "Score"]);
             for r in &results {

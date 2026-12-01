@@ -1,25 +1,17 @@
 //! The search engine: an index of entries ([`crate::index`]) ranked with a
-//! profile's usage ([`crate::frecency`]).
-//!
-//! Matches are ordered by, in turn:
-//!
-//! 1. their [`Tier`]: an exact match ranks above any prefix match, and so
-//!    on;
-//! 2. how often the entry was chosen for this very query (its key:
-//!    the folded words, one space apart);
-//! 3. the rank of the field matched;
-//! 4. the position matched (the index of the field word it starts in);
-//! 5. the match score scaled by frecency: `(score + 1) * (1 + f)`, `f` the
-//!    entry's frecency over the profile's highest (0.0 to 1.0), so frecency
-//!    at most doubles a score and orders entries that match alike;
-//! 6. the entry id.
+//! profile's usage ([`crate::frecency`]), by the index's one order
+//! ([`Index::rank`]): an entry's [`Standing`] is how often it was chosen
+//! for the query (by its key, its folded words one space apart, and every
+//! longer key it begins, as Firefox's adaptive history counts them) and
+//! its frecency over the profile's highest. Entries are given in id order,
+//! so the order's last key is the entry id.
 //!
 //! An empty query matches every entry, ordered by frecency.
 
 use std::collections::HashMap;
 
 use crate::frecency::{FrecencyDb, Scores};
-use crate::index::{Candidate, Entry, Hit, Index, Query};
+use crate::index::{Entry, Hit, Index, Query, Standing};
 use core_types::TrustProfileName;
 
 /// A query's results: the best matches, up to the cap asked for, and how
@@ -60,6 +52,39 @@ impl Usage {
         self.frecency
             .get(id)
             .map_or(0.0, |score| score / self.frecency_max)
+    }
+
+    /// How much each entry was chosen for `query`, by entry id, by
+    /// Firefox's adaptive history rule (`UrlbarProviderInputHistory`): a
+    /// choice made for a query counts for every query its key starts with,
+    /// so a choice made after typing `fire` ranks first for `f` and `fi`
+    /// too; an entry's weight is its highest among those keys, doubled for
+    /// the query's own key. A query of no words has no choices.
+    fn chosen(&self, query: &Query) -> Scores {
+        let typed = query.key();
+        let mut chosen = Scores::new();
+        if typed.is_empty() {
+            return chosen;
+        }
+        for (key, scores) in &self.choices {
+            if !key.starts_with(&typed) {
+                continue;
+            }
+            let exact = if *key == typed { 2.0 } else { 1.0 };
+            for (id, score) in scores {
+                let weight = chosen.entry(id.clone()).or_default();
+                *weight = weight.max(score * exact);
+            }
+        }
+        chosen
+    }
+
+    /// `id`'s standing for a query whose choices are `chosen`.
+    fn standing(&self, chosen: &Scores, id: &str) -> Standing {
+        Standing {
+            chosen: chosen.get(id).copied().unwrap_or(0.0),
+            frecency: self.frecency(id),
+        }
     }
 }
 
@@ -114,40 +139,27 @@ impl SearchEngine {
     #[must_use]
     pub fn query(&self, query: &str, max_results: u32) -> Matches {
         let query = Query::parse(query);
-        let none = Scores::new();
-        let chosen = self.usage.choices.get(&query.key()).unwrap_or(&none);
-        let id = |candidate: &Candidate| self.index.id(candidate.entry);
-        let weighted = |candidate: &Candidate| {
-            (f64::from(candidate.score) + 1.0) * (1.0 + self.usage.frecency(id(candidate)))
-        };
-        let times_chosen =
-            |candidate: &Candidate| chosen.get(id(candidate)).copied().unwrap_or(0.0);
-        let mut candidates = self.index.matches(&query);
-        candidates.sort_by(|a, b| {
-            a.tier
-                .cmp(&b.tier)
-                .then_with(|| times_chosen(b).total_cmp(&times_chosen(a)))
-                .then_with(|| a.rank.cmp(&b.rank))
-                .then_with(|| a.position.cmp(&b.position))
-                .then_with(|| weighted(b).total_cmp(&weighted(a)))
-                .then_with(|| id(a).cmp(id(b)))
-        });
-        let matched = candidates.len();
-        let hits = candidates
-            .into_iter()
-            .take(usize::try_from(max_results).unwrap_or(usize::MAX))
-            .map(|candidate| Hit {
-                id: id(&candidate).to_owned(),
-                tier: candidate.tier,
-                score: weighted(&candidate),
-                highlights: candidate.highlights,
-            })
-            .collect();
+        let chosen = self.usage.chosen(&query);
+        let mut hits = self
+            .index
+            .ranked(&query, |id| self.usage.standing(&chosen, id));
+        let matched = hits.len();
+        hits.truncate(usize::try_from(max_results).unwrap_or(usize::MAX));
         Matches {
             hits,
             matched,
             total: self.index.len(),
         }
+    }
+
+    /// The standing of `entry_id` for `query` (see the module
+    /// documentation): what ranks it among the entries a query matches, and
+    /// what ranks another index's entries of the same application (its
+    /// windows) by the same usage.
+    #[must_use]
+    pub fn standing(&self, query: &str, entry_id: &str) -> Standing {
+        let query = Query::parse(query);
+        self.usage.standing(&self.usage.chosen(&query), entry_id)
     }
 
     /// Search `entries` from now on, in place of every entry searched
@@ -241,8 +253,9 @@ mod tests {
         );
     }
 
-    /// What was chosen for a query ranks first for that query, ahead of
-    /// more frequent use, and only for that query.
+    /// What was chosen for a query ranks first for it and for the shorter
+    /// queries it begins, ahead of more frequent use; a choice for the
+    /// query itself counts double.
     #[test]
     fn a_choice_for_the_query_outranks_frecency() {
         let mut engine = engine(&["Files", "Firefox"]);
@@ -251,7 +264,34 @@ mod tests {
         }
         engine.record_launch("Files.desktop", Some("Fi")).unwrap();
         assert_eq!(ids(&engine, "fi")[0], "Files.desktop", "the same key");
-        assert_eq!(ids(&engine, "f")[0], "Firefox.desktop", "another query");
+        assert_eq!(
+            ids(&engine, "f")[0],
+            "Files.desktop",
+            "a choice for fi counts for f"
+        );
+        engine.record_launch("Firefox.desktop", Some("f")).unwrap();
+        assert_eq!(
+            ids(&engine, "f")[0],
+            "Firefox.desktop",
+            "the query's own choice counts double"
+        );
+        assert_eq!(ids(&engine, "fi")[0], "Files.desktop", "f begins no fi key");
+    }
+
+    /// An entry's standing is what ranks it: its choices for the query's
+    /// key and its frecency over the highest.
+    #[test]
+    fn standings_carry_the_choices_and_frecency_that_rank_an_entry() {
+        let mut engine = engine(&["Files", "Firefox"]);
+        engine.record_launch("Firefox.desktop", None).unwrap();
+        engine.record_launch("Files.desktop", Some("fi")).unwrap();
+        let files = engine.standing(" FI ", "Files.desktop");
+        assert!(files.chosen > 0.99, "{files:?}");
+        assert!((files.frecency - 1.0).abs() < 0.01, "{files:?}");
+        let firefox = engine.standing("fi", "Firefox.desktop");
+        assert!(firefox.chosen.abs() < f64::EPSILON, "{firefox:?}");
+        assert!(firefox.frecency > 0.99);
+        assert_eq!(engine.standing("fi", "absent.desktop"), Standing::default());
     }
 
     #[test]

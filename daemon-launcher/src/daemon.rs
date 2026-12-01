@@ -3,7 +3,10 @@
 //! (`core_fuzzy::SearchEngine`: tiered matching of each entry's name,
 //! program, keywords and generic name, ranked with the per-profile
 //! frecency and query choices), and launches them (`launch`)
-//! over the IPC bus: `LaunchQuery`, `LaunchExecute`, `LaunchDefaultApps`.
+//! over the IPC bus: `LaunchQuery`, `LaunchExecute`, `LaunchChoice`,
+//! `LaunchDefaultApps`. A window's app id stands for the one application
+//! it resolves to (`Catalog::resolve`): its windows rank, and a window
+//! chosen from a search records, by that application's usage.
 //!
 //! A launch, and a keyring unlock, runs as a task of its own, at most
 //! `MAX_TASKS` at a time: it makes progress while the event loop handles
@@ -337,12 +340,16 @@ async fn keyring_unlock(
 impl Daemon {
     /// The `LaunchQueryResponse`: the best matches of `query`, ranked by
     /// `profile`'s frecency when one is named (a failed switch keeps the
-    /// current profile), each described by the catalog.
+    /// current profile), each described by the catalog; and the standing
+    /// for `query` of the application each of `window_app_ids` resolves
+    /// to ([`Self::resolved_entry`]), so its windows rank by the usage its
+    /// launch ranks by.
     fn query(
         &mut self,
         query: &str,
         max_results: u32,
         profile: Option<&TrustProfileName>,
+        window_app_ids: &[String],
     ) -> EventKind {
         if let Some(p) = profile
             && p != self.engine.profile()
@@ -357,13 +364,75 @@ impl Daemon {
             .iter()
             .filter_map(|hit| self.catalog.result(hit))
             .collect();
+        let standings: Vec<core_types::AppStanding> = window_app_ids
+            .iter()
+            .filter_map(|app_id| {
+                let entry = self.resolved_entry(app_id)?;
+                let standing = self.engine.standing(query, &entry);
+                Some(core_types::AppStanding {
+                    app_id: app_id.clone(),
+                    chosen: standing.chosen,
+                    frecency: standing.frecency,
+                })
+            })
+            .collect();
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        tracing::info!(%query, result_count = results.len(), matched = matches.matched, "LaunchQuery complete");
+        // The query is the user's text: counts only.
+        tracing::info!(
+            result_count = results.len(),
+            matched = matches.matched,
+            standings = standings.len(),
+            "LaunchQuery complete"
+        );
         EventKind::LaunchQueryResponse {
             results,
             matched: count(matches.matched),
             total: count(matches.total),
+            standings,
         }
+    }
+
+    /// The entry id of the one application window app id `app_id` resolves
+    /// to in the catalog (`Catalog::resolve`, the resolution of a launch
+    /// name); `None` when it resolves to none or to several: such a window
+    /// is ranked and recorded as no application's.
+    fn resolved_entry(&self, app_id: &str) -> Option<String> {
+        self.catalog
+            .resolve(app_id)
+            .ok()
+            .map(|entry| entry.id().to_owned())
+    }
+
+    /// The `LaunchChoiceResponse`: the application of window app id
+    /// `app_id`, chosen from a search for `query`, recorded as a use and a
+    /// choice under `profile` (the default profile when `None`), as a
+    /// launch from the search is ([`Self::record_use`]).
+    fn choice(
+        &mut self,
+        app_id: &str,
+        query: &str,
+        profile: Option<&TrustProfileName>,
+    ) -> EventKind {
+        let profile = match profile {
+            Some(profile) => Ok(profile.clone()),
+            None => TrustProfileName::try_from(core_types::DEFAULT_PROFILE_NAME),
+        };
+        let recorded = match (self.resolved_entry(app_id), profile) {
+            (Some(entry_id), Ok(profile)) => self.record_use(&launch::Used {
+                entry_id,
+                profile,
+                query: Some(query.to_owned()),
+            }),
+            (None, _) => {
+                tracing::debug!(%app_id, "window choice not recorded: its app id resolves to no one application");
+                false
+            }
+            (_, Err(e)) => {
+                tracing::warn!(error = %e, "window choice not recorded: the default profile name is invalid");
+                false
+            }
+        };
+        EventKind::LaunchChoiceResponse { recorded }
     }
 
     /// Why no further task begins now, if none does.
@@ -421,8 +490,8 @@ impl Daemon {
     /// Record `used` for frecency, and as a choice for the query it was
     /// launched from, under the profile its launch ran under: in the
     /// engine when that is the profile it ranks by, else in that profile's
-    /// own database.
-    fn record_use(&mut self, used: &launch::Used) {
+    /// own database. Whether it was recorded.
+    fn record_use(&mut self, used: &launch::Used) -> bool {
         let launch::Used {
             entry_id,
             profile,
@@ -437,9 +506,10 @@ impl Daemon {
             open_frecency(&self.launcher.layout, profile)
                 .and_then(|db| Ok(db.record_launch(entry_id, query)?))
         };
-        if let Err(e) = recorded {
+        if let Err(e) = &recorded {
             tracing::warn!(%entry_id, %profile, error = %format!("{e:#}"), "frecency record failed");
         }
+        recorded.is_ok()
     }
 
     /// Answer a finished task's request. A launch that started or
@@ -481,7 +551,13 @@ impl Daemon {
                 query,
                 max_results,
                 profile,
-            } => self.query(query, *max_results, profile.as_ref()),
+                window_app_ids,
+            } => self.query(query, *max_results, profile.as_ref(), window_app_ids),
+            EventKind::LaunchChoice {
+                app_id,
+                query,
+                profile,
+            } => self.choice(app_id, query, profile.as_ref()),
             EventKind::LaunchExecute { request } => {
                 let request = request.clone();
                 return self.begin_launch(msg, request).await;

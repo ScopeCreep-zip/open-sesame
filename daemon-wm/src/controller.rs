@@ -40,15 +40,18 @@
 //!
 //! Search: `/` in the picker (Armed or Picking) searches instead
 //! ([`crate::search`]): typed characters make a query, and the picker's
-//! rows are the windows it matches (app name, then title) and then the
+//! rows are the windows it matches (app name, then title), ranked by their
+//! application's usage once daemon-launcher answers, and then the
 //! applications daemon-launcher matches for it, each with its badge and the
 //! characters the query matched. Typing selects the top row; the arrow keys
 //! and Alt+Tab move the selection; Enter, and only Enter, commits the
-//! selected row. A launch committed from a search sends its query, which
-//! ranks the application first for it the next time. The modifier release
-//! commits nothing while searching, so the query is typed with the shortcut
-//! let go. Backspace on an empty query returns to the picker as it was;
-//! Escape dismisses.
+//! selected row, once the latest query is answered. A row committed from a
+//! search records its query: a launch sends it with the launch, a window
+//! sends it with its app id (`LaunchChoice`), and either ranks the
+//! application first for it the next time. The modifier release commits
+//! nothing while searching, so the query is typed with the shortcut let
+//! go. Backspace on an empty query returns to the picker as it was; Escape
+//! dismisses.
 //!
 //! Every picker the overlay draws is one [`PickerView`] of [`PickerRow`]s:
 //! a window's row is `Snapshot::entry_row`, a search shows the same rows
@@ -57,7 +60,7 @@
 
 use crate::hints;
 use crate::mru::{self, MruStore};
-use crate::search::{self, Found, LaunchMatches, Search};
+use crate::search::{self, Found, LaunchMatches, Search, SearchWindow};
 use crate::surface::wayland::{Caption, PickerRow, PickerView};
 use core_config::WmConfig;
 use core_types::{
@@ -82,13 +85,19 @@ pub enum Command {
     /// row the overlay highlights is the one a commit commits.
     ShowPicker(PickerView),
     /// Ask daemon-launcher (`LaunchQuery`) for up to `max_results` launches
-    /// matching `query`; the answer, or its absence, is fed back as
+    /// matching `query`, and the standing for it of the application of
+    /// each of `window_app_ids`; the answer, or its absence, is fed back as
     /// `Event::LaunchMatches` with `serial`.
     SearchLaunches {
         serial: u64,
         query: String,
         max_results: u32,
+        window_app_ids: Vec<String>,
     },
+    /// Tell daemon-launcher (`LaunchChoice`) that the window of `app_id`
+    /// was chosen from a search for `query`, so its application ranks
+    /// first for the query, as a launch chosen from it does.
+    RecordChoice { app_id: String, query: String },
     /// Send `OverlayCmd::HideAndSync`, wait for the `SurfaceUnmapped` ack.
     HideAndSync,
     /// Send `OverlayCmd::Hide` (no sync needed).
@@ -1331,9 +1340,18 @@ impl OverlayController {
         };
         // Matched on the text the rows show, so the matched characters are
         // the characters drawn.
-        let windows: Vec<(String, String)> = (0..snap.windows.len())
-            .filter_map(|index| snap.entry_row(index))
-            .map(|row| (row.app, row.title))
+        let windows: Vec<SearchWindow> = snap
+            .windows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, window)| {
+                let row = snap.entry_row(index)?;
+                Some(SearchWindow {
+                    app_id: window.app_id.as_str().to_owned(),
+                    app: row.app,
+                    title: row.title,
+                })
+            })
             .collect();
         let serial = self.next_serial();
         let search = Search::new(&windows, serial);
@@ -1346,6 +1364,7 @@ impl OverlayController {
                 serial,
                 query: String::new(),
                 max_results: 0,
+                window_app_ids: Vec::new(),
             },
         ];
         self.phase = Phase::Searching {
@@ -1357,8 +1376,8 @@ impl OverlayController {
     }
 
     /// Search for `query` from now on: the windows matched now, the
-    /// launches asked of daemon-launcher (none for a query without words),
-    /// the top row selected.
+    /// launches and the windows' standings asked of daemon-launcher (none
+    /// for a query without words), the top row selected.
     fn search_for(&mut self, query: String) -> Vec<Command> {
         let serial = self.next_serial();
         let Phase::Searching { snap, search, .. } = &mut self.phase else {
@@ -1371,6 +1390,7 @@ impl OverlayController {
                 serial,
                 query: search.query().to_owned(),
                 max_results: search::MAX_LAUNCHES,
+                window_app_ids: search.window_app_ids(),
             });
         }
         cmds
@@ -1413,8 +1433,9 @@ impl OverlayController {
         vec![Command::ShowPicker(search_view(snap, search))]
     }
 
-    /// Commit the search's selected row ([`Target::of_search`]); without a
-    /// row the search stays.
+    /// Commit the search's selected row ([`Target::of_search`]): a window
+    /// chosen for a query is recorded as its application's choice; without
+    /// a row the search stays.
     fn commit_search(&mut self) -> Vec<Command> {
         let Phase::Searching { snap, search, .. } = &self.phase else {
             return Vec::new();
@@ -1422,12 +1443,41 @@ impl OverlayController {
         let Some(target) = Target::of_search(snap, search) else {
             return Vec::new();
         };
+        let choice = match &target {
+            Target::Window(index) if !search.is_blank() => {
+                search
+                    .window_app_id(*index)
+                    .map(|app_id| Command::RecordChoice {
+                        app_id: app_id.to_owned(),
+                        query: search.query().to_owned(),
+                    })
+            }
+            Target::Window(_) | Target::Launch(_) => None,
+        };
         let snap = snap.clone();
-        self.commit(&snap, target)
+        let mut cmds = self.commit(&snap, target);
+        cmds.extend(choice);
+        cmds
+    }
+
+    /// Enter in a search: the selected row is committed now, or, while the
+    /// latest query awaits daemon-launcher's answer, once it is answered
+    /// (`on_launch_matches`).
+    fn confirm_search(&mut self) -> Vec<Command> {
+        let Phase::Searching { search, .. } = &mut self.phase else {
+            return Vec::new();
+        };
+        if search.is_awaiting() {
+            tracing::debug!("commit deferred to the latest query's answer");
+            search.defer_commit();
+            return Vec::new();
+        }
+        self.commit_search()
     }
 
     /// daemon-launcher's answer to launch query `serial`: shown when it
-    /// answers the search's latest query, dropped otherwise.
+    /// answers the search's latest query, dropped otherwise; a commit
+    /// deferred to it commits now.
     fn on_launch_matches(&mut self, serial: u64, matches: Option<LaunchMatches>) -> Vec<Command> {
         let Phase::Searching { snap, search, .. } = &mut self.phase else {
             return Vec::new();
@@ -1435,6 +1485,9 @@ impl OverlayController {
         if !search.answer(serial, matches) {
             tracing::debug!(serial, "stale launch matches dropped");
             return Vec::new();
+        }
+        if search.take_deferred_commit() {
+            return self.commit_search();
         }
         vec![Command::ShowPicker(search_view(snap, search))]
     }
@@ -1554,7 +1607,7 @@ impl OverlayController {
         }
         // Enter commits the search's selected row: a search's one commit.
         if matches!(self.phase, Phase::Searching { .. }) {
-            return self.commit_search();
+            return self.confirm_search();
         }
 
         match std::mem::replace(&mut self.phase, Phase::Idle) {
@@ -2067,7 +2120,24 @@ mod tests {
                 serial,
                 query,
                 max_results,
+                ..
             } => Some((*serial, query.clone(), *max_results)),
+            _ => None,
+        })
+    }
+
+    /// The window app ids whose standings `cmds` ask of daemon-launcher.
+    fn asked_windows(cmds: &[Command]) -> Option<Vec<String>> {
+        cmds.iter().find_map(|c| match c {
+            Command::SearchLaunches { window_app_ids, .. } => Some(window_app_ids.clone()),
+            _ => None,
+        })
+    }
+
+    /// The window choice `cmds` record, as (app id, query).
+    fn recorded_choice(cmds: &[Command]) -> Option<(String, String)> {
+        cmds.iter().find_map(|c| match c {
+            Command::RecordChoice { app_id, query } => Some((app_id.clone(), query.clone())),
             _ => None,
         })
     }
@@ -2109,6 +2179,7 @@ mod tests {
                 results,
                 matched,
                 total: 40,
+                standings: Vec::new(),
             }),
         }
     }
@@ -2190,6 +2261,8 @@ mod tests {
         assert_eq!(shown_query(&cmds).as_deref(), Some("fire"));
         let view = shown(&cmds).expect("typing after the release searches");
         assert_eq!(view.rows[0].title, "Firefox");
+        let serial = asked(&cmds).expect("a launch query").0;
+        ctrl.handle(answer(serial, Vec::new()), &windows, &config);
         let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         assert!(
             cmds.iter()
@@ -2216,8 +2289,18 @@ mod tests {
             "the app name, Microsoft-edge, matched at its word edge"
         );
         assert_eq!(view.selection, Some(0));
-        let (_, query, max_results) = asked(&cmds).expect("a launch query");
+        let (serial, query, max_results) = asked(&cmds).expect("a launch query");
         assert_eq!((query.as_str(), max_results), ("edg", search::MAX_LAUNCHES));
+        assert_eq!(
+            asked_windows(&cmds),
+            Some(vec![
+                "firefox".into(),
+                "microsoft-edge".into(),
+                "com.mitchellh.ghostty".into()
+            ]),
+            "the standing of every window's application is asked, once each"
+        );
+        ctrl.handle(answer(serial, Vec::new()), &windows, &config);
         let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         let Some(Command::ActivateWindow { window }) = cmds
             .iter()
@@ -2226,7 +2309,66 @@ mod tests {
             panic!("the window is activated: {cmds:?}");
         };
         assert_eq!(window.app_id.as_str(), "microsoft-edge");
+        assert_eq!(
+            recorded_choice(&cmds),
+            Some(("microsoft-edge".into(), "edg".into())),
+            "a window chosen for a query is its application's choice"
+        );
         assert!(ctrl.is_idle());
+    }
+
+    /// Enter before the latest query is answered commits on the answer,
+    /// the rows it ranks; an answer to an earlier query commits nothing.
+    #[test]
+    fn enter_before_the_answer_commits_on_the_latest_answer() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        let first = asked(&type_text(&mut ctrl, "e", &windows, &config))
+            .unwrap()
+            .0;
+        assert!(
+            ctrl.handle(Event::Confirm, &windows, &config).is_empty(),
+            "the commit waits for the answer"
+        );
+        let latest = asked(&type_text(&mut ctrl, "dg", &windows, &config))
+            .unwrap()
+            .0;
+        assert!(
+            ctrl.handle(answer(first, Vec::new()), &windows, &config)
+                .is_empty(),
+            "a stale answer commits nothing"
+        );
+        let cmds = ctrl.handle(answer(latest, Vec::new()), &windows, &config);
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::ActivateWindow { window } if window.app_id.as_str() == "microsoft-edge")
+            ),
+            "{cmds:?}"
+        );
+        assert_eq!(
+            recorded_choice(&cmds),
+            Some(("microsoft-edge".into(), "edg".into()))
+        );
+        assert!(ctrl.is_idle());
+    }
+
+    /// A window committed from a blank query is a switch, no choice: there
+    /// is no query to rank it for.
+    #[test]
+    fn a_window_from_a_blank_query_records_no_choice() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        let cmds = ctrl.handle(Event::Confirm, &windows, &config);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::ActivateWindow { .. })),
+            "{cmds:?}"
+        );
+        assert_eq!(recorded_choice(&cmds), None);
     }
 
     /// An answer to a query later typing overtook is dropped; the latest

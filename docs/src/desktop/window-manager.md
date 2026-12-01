@@ -64,7 +64,7 @@ launches) and `family` is the app key the picker is narrowed to (`None` for ever
 | `ActivateLauncher` | IPC `WmActivateOverlayLauncher` | Launcher mode (`[global] launcher_key`, default Alt+Space) |
 | `ActivateLauncherBackward` | IPC `WmActivateOverlayLauncherBackward` | Launcher mode, backward (launcher key with Shift) |
 | `ModifierReleased` | Overlay keyboard or IPC `InputKeyEvent` | The last cycle modifier (Alt, Super, Control) released |
-| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept), `?`: reveal or hide the launches, or `/`: search; while searching, query text |
+| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept), `?`: reveal or hide the launches, or `/`: search; while searching, query text in any script |
 | `LaunchMatches { serial, matches }` | Search executor | daemon-launcher's answer to the launch query `serial`, `None` without one |
 | `Backspace` | Overlay or IPC key event | Backspace: widen to every window; while searching, delete the query's last character, or leave the search |
 | `SelectionDown` / `SelectionUp` | Overlay or IPC key event | Arrow navigation |
@@ -99,8 +99,10 @@ Idle ──Activate──> Armed ──DwellTimeout──> Picking
 
 Searching ──Char / Backspace──> Searching (query changed, top row selected)
 Searching ──Selection / Activate──> Searching (selection moves)
-Searching ──LaunchMatches(latest serial)──> Searching (launches shown)
-Searching ──Confirm──> Idle (activate the row's window) or Launching (its app)
+Searching ──LaunchMatches(latest serial)──> Searching (launches shown, windows re-ranked),
+                                             or the deferred commit
+Searching ──Confirm, latest query answered──> Idle (activate the row's window) or Launching (its app)
+Searching ──Confirm, latest query awaited──> Searching (commit deferred to the answer)
 Searching ──Backspace on an empty query──> Picking (as it was)
 Searching ──ModifierReleased──> Searching (nothing commits)
 Searching ──Escape──> Idle
@@ -179,14 +181,19 @@ input's effect.
 `/` in the picker (Armed or Picking, so also straight after Alt+Tab) searches windows and
 applications by name (`search::Search`):
 
-- **Windows** are matched in daemon-wm by `core_fuzzy::Index` (the tiers of [Desktop
-  Entries](../launch/desktop-entries.md#search), no usage ranking) on two fields: the app name
-  (`hints::display_name`), then the title. Windows that match alike keep the picker's order,
-  most recent first; the origin stays last.
+- **Windows** are matched in daemon-wm on two fields, the app name (`hints::display_name`), then
+  the title, and ranked by `core_fuzzy::Index::rank`: the one order daemon-launcher ranks
+  applications by ([Desktop Entries](../launch/desktop-entries.md#search)), each window's usage
+  the standing of the application its app id resolves to. Until daemon-launcher answers, and
+  for an app id resolving to no one application, a window has no usage. Windows that rank
+  alike keep the picker's order, most recent first; the origin stays last.
 - **Applications** are daemon-launcher's: each query is sent as `LaunchQuery` (up to 50
-  results, `search::MAX_LAUNCHES`, the configured default profile's usage) through
-  `Command::SearchLaunches`. The answer is awaited beside the daemon's other events
-  (`search_pending`, 1-second `SEARCH_REPLY_TIMEOUT`) and fed back as `Event::LaunchMatches`.
+  results, `search::MAX_LAUNCHES`, the configured default profile's usage, and the windows' app
+  ids, each once) through `Command::SearchLaunches`. The answer brings the applications and,
+  for each app id resolving to one application (`Catalog::resolve`), its standing
+  (`AppStanding`: how often it was chosen for the query, its frecency). It is awaited beside
+  the daemon's other events (`search_pending`, 1-second `SEARCH_REPLY_TIMEOUT`) and fed back
+  as `Event::LaunchMatches`; the windows are re-ranked by it.
 - **Rows** are the matched windows, then the matched applications, as pop-launcher and
   cosmic-launcher list them. A window's row is its picker row with the characters the query
   matched; windows are matched on the text those rows show, so the matched characters are the
@@ -199,27 +206,42 @@ applications by name (`search::Search`):
 
 Every launch query carries a serial (`OverlayController::serial`, one per query), and
 `Search::answer` takes only the answer to the latest one asked: an answer that later typing
-overtook is dropped, never drawn. A new query drops the previous query's applications until its
-own answer arrives, so no row is ever an application matched for another query.
+overtook is dropped, never drawn. A new query drops the previous query's applications and
+standings until its own answer arrives, so no row is ever an application matched, or a window
+ranked, for another query.
+
+Typing selects the top row, and an answer that re-ranks the rows keeps the top row selected.
+Once the selection is moved, it stays on its window or application through an answer (zed's tab
+switcher keeps it on its item), and falls back to the row it was at, or the last, when that
+item is gone. Enter while the latest query awaits its answer (`Search::is_awaiting`) is
+deferred and commits when the answer arrives, or when the query goes unanswered at
+`SEARCH_REPLY_TIMEOUT` (zed's picker confirms on the latest matches): a commit never takes a row
+of an earlier query's ranking.
 
 | Input | Effect |
 | --- | --- |
-| Characters, including space, `?`, `/`, and app keys | Appended to the query; the top row is selected |
+| Characters, in any script, including space, `?`, `/`, and app keys | Appended to the query; the top row is selected |
 | Backspace | Deletes the query's last character; on an empty query returns to the picker as it was |
 | Down / Up | Next / previous row, wrapping (the picker's step, `Direction::step`) |
 | Alt+Tab / Alt+Shift+Tab (reactivation) | Next / previous row |
-| Enter | Commits the selected row: a search's one commit |
+| Enter | Commits the selected row, once the latest query is answered: a search's one commit |
 | Escape | Dismisses the overlay |
 | Modifier release | Nothing: the query is typed with the shortcut let go |
 
 A key is query text in a search, never a commit, and no commit depends on a row's position:
-what a row commits is what it shows. Committing a window activates it. Committing an application
-launches its entry with the tags and arguments of the binding that configures its key's launch
-(`hints::launch_binding`: the first, in key order, with a launch that covers its windows), and
-sends its query (`LaunchExecuteRequest.query`): daemon-launcher records the entry as chosen for
-it and ranks it first the next time the same query is typed ([Frecency and Query
-Choices](../launch/desktop-entries.md#frecency-and-query-choices)). Every launch, a key's and a
-search's, is built by one constructor (`launch_request`).
+what a row commits is what it shows. Committing an application launches its entry with the tags
+and arguments of the binding that configures its key's launch (`hints::launch_binding`: the
+first, in key order, with a launch that covers its windows), and sends its query
+(`LaunchExecuteRequest.query`). Committing a window activates it and, for a query with words,
+sends its app id and the query (`Command::RecordChoice`, `LaunchChoice`), an advisory request
+nothing waits for. Either way daemon-launcher records the application as used and as chosen for
+the query, so it ranks first, its windows and its launch alike, the next time the query or a
+shorter query it begins is typed ([Frecency and Query
+Choices](../launch/desktop-entries.md#frecency-and-query-choices)). A window whose app id
+resolves to no one application records nothing, as GNOME Shell saves no usage of a window
+matched to no application. Switching by Alt+Tab or a hint key records no use: as zed's command
+palette counts only what is run from it, usage ranks what is searched for. Every launch, a key's
+and a search's, is built by one constructor (`launch_request`).
 
 ## Quick-Switch
 

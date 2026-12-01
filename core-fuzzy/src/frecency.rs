@@ -4,8 +4,9 @@
 //! `0.5^(age / HALF_LIFE)`, so frequently and recently launched entries
 //! rank highest. A launch chosen from a search also records the query it
 //! was chosen for (by its key: its folded words, one space apart), decayed
-//! alike: what was chosen for a query ranks first the next time the same
-//! query is typed, as fff's query tracker does. A record older than [`RETENTION`]
+//! alike: what was chosen for a query ranks first the next time the query,
+//! or a shorter query it begins, is typed (`crate::SearchEngine`), as
+//! fff's query tracker and Firefox's adaptive history do. A record older than [`RETENTION`]
 //! contributes under 0.1% and is deleted when the database opens.
 //!
 //! Frecency data is plaintext `SQLite` (ADR-LNC-002: usage patterns are not

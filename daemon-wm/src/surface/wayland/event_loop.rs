@@ -1,5 +1,6 @@
 //! The SCTK overlay thread's loop: Wayland dispatch, daemon commands,
-//! modifier polling, and rendering, every `POLL_TIMEOUT` at most.
+//! modifier polling, key repeat, and rendering, every `POLL_TIMEOUT` at
+//! most.
 
 use anyhow::Context;
 use cosmic_text::{FontSystem, SwashCache};
@@ -104,6 +105,7 @@ fn connect(
         view: View::Hidden,
         activation: Activation::default(),
         cycle_held: false,
+        repeat: super::keyboard::Repeat::default(),
         activations: Activations::new(activation),
         keyboards: Vec::new(),
         input_serial: None,
@@ -152,6 +154,7 @@ pub fn run_sctk_overlay(
             }
         }
         app.poll_modifiers();
+        app.poll_repeat();
         if app.needs_redraw {
             app.render_frame();
         }

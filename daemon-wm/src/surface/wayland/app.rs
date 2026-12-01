@@ -88,6 +88,8 @@ pub(crate) struct OverlayApp {
     /// Control): the keys pressed at enter, then the compositor's modifier
     /// state; nothing once focus leaves.
     pub cycle_held: bool,
+    /// The held key's repeat, at the compositor's rate and delay.
+    pub repeat: super::keyboard::Repeat,
 
     // -- Activation tokens --
     pub activations: Activations,
