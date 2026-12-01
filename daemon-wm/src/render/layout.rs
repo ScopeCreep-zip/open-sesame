@@ -12,7 +12,7 @@ const BADGE_RADIUS: f32 = 8.0;
 const APP_COLUMN_WIDTH: f32 = 180.0;
 const TEXT_SIZE: f32 = 16.0;
 const COLUMN_GAP: f32 = 16.0;
-/// The card and input-pill outline.
+/// The card outline.
 const BORDER_WIDTH: f32 = 1.0;
 /// The card corner radius without a desktop theme.
 pub const CORNER_RADIUS: f32 = 16.0;
@@ -23,8 +23,7 @@ const MIN_TITLE_WIDTH: f32 = 200.0;
 const MIN_CARD_WIDTH: f32 = 400.0;
 const MAX_CARD_WIDTH: f32 = 700.0;
 const MAX_CARD_FRACTION: f32 = 0.9;
-/// The card's tallest fraction of the screen, leaving room below it for
-/// the key pill.
+/// The card's tallest fraction of the screen.
 const MAX_CARD_HEIGHT_FRACTION: f32 = 0.8;
 
 /// A rectangle in buffer pixels.

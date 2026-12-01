@@ -1,15 +1,53 @@
 //! Frame rendering: draw the view, then attach, blur, and commit it.
+//!
+//! Every view is the one card (`Canvas::picker`): the picker as the
+//! controller shows it, a launch as its application's row marked
+//! launching, and a failed launch and an unlock as a card whose input line
+//! says what is happening (`state_view`).
 
 use smithay_client_toolkit::{compositor::Region, shell::WaylandSurface};
 use wayland_client::protocol::wl_shm;
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::Capability;
 
+use super::PickerView;
 use super::app::{OverlayApp, View};
 use crate::render::layout::Rect;
 use crate::render::{self, Canvas, whole};
 
-/// The text of the launch-in-progress toast.
-const LAUNCHING: &str = "Launching\u{2026}";
+/// The password field of `password_len` characters: one dot each, at most
+/// 32.
+fn password_dots(password_len: usize) -> String {
+    vec!["\u{25CF}"; password_len.min(32)].join(" ")
+}
+
+/// The card of a view that carries none: a failed launch and its reason,
+/// the password prompt (its dots, and the last attempt's error), unlock
+/// progress; `None` for the views that carry their card (the picker, a
+/// launch) and those that draw nothing.
+fn state_view(view: &View) -> Option<PickerView> {
+    Some(match view {
+        View::Hidden | View::Border | View::Picker(_) | View::Launching(_) => return None,
+        View::LaunchError(reason) => PickerView::notice(
+            "\u{2715}",
+            "Launch failed",
+            "\u{23ce} retry \u{b7} \u{238b} dismiss",
+            reason,
+        ),
+        View::UnlockPrompt {
+            profile,
+            password_len,
+            error,
+        } => PickerView::notice(
+            "Unlock",
+            &password_dots(*password_len),
+            "\u{23ce} unlock",
+            &error
+                .clone()
+                .unwrap_or_else(|| format!("Password for \u{201c}{profile}\u{201d}")),
+        ),
+        View::UnlockProgress(message) => PickerView::notice("\u{22ef}", message, "", ""),
+    })
+}
 
 impl OverlayApp {
     /// Draw the current view and present it: the buffer, and the blur
@@ -32,15 +70,8 @@ impl OverlayApp {
         };
         let card = match &self.view {
             View::Hidden | View::Border => None,
-            View::Picker(view) => Some(canvas.picker(view, self.columns)),
-            View::Launching => Some(canvas.message(LAUNCHING)),
-            View::LaunchError(reason) => Some(canvas.message(&render::launch_error_text(reason))),
-            View::UnlockPrompt {
-                profile,
-                password_len,
-                error,
-            } => Some(canvas.unlock_prompt(profile, *password_len, error.as_deref())),
-            View::UnlockProgress(message) => Some(canvas.message(message)),
+            View::Picker(view) | View::Launching(view) => Some(canvas.picker(view, self.columns)),
+            other => state_view(other).map(|view| canvas.picker(&view, self.columns)),
         };
         let mut pixels = canvas.into_pixels();
         render::convert_rgba_to_argb8888(&mut pixels);
@@ -128,5 +159,43 @@ impl OverlayApp {
             }
             Err(e) => tracing::warn!(error = %e, "failed to create the blur region"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A launch's failure and an unlock are cards whose input line says
+    /// what is happening; the views that carry their card and those that
+    /// draw nothing are not state cards.
+    #[test]
+    fn states_are_cards_with_an_input_line() {
+        let failed = state_view(&View::LaunchError("program 'x' not found".into())).unwrap();
+        assert_eq!(failed.empty, "program 'x' not found");
+        assert!(failed.input.unwrap().status.contains("retry"));
+        let prompt = state_view(&View::UnlockPrompt {
+            profile: "work".into(),
+            password_len: 3,
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            prompt.input.unwrap().text,
+            "\u{25CF} \u{25CF} \u{25CF}",
+            "one dot a character"
+        );
+        assert_eq!(prompt.empty, "Password for \u{201c}work\u{201d}");
+        let wrong = state_view(&View::UnlockPrompt {
+            profile: "work".into(),
+            password_len: 0,
+            error: Some("Wrong password".into()),
+        })
+        .unwrap();
+        assert_eq!(wrong.empty, "Wrong password");
+        assert_eq!(password_dots(100).matches('\u{25CF}').count(), 32);
+        assert!(state_view(&View::Launching(PickerView::notice("", "", "", ""))).is_none());
+        assert!(state_view(&View::Hidden).is_none());
+        assert!(state_view(&View::Border).is_none());
     }
 }

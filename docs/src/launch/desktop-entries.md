@@ -212,16 +212,20 @@ A word takes its best match: the best tier, then the lowest-ranked field, then t
 then the highest score. An entry is as good as its worst word: `lib w` finds LibreOffice Writer
 (two prefixes) above LibreOffice Draw (`w` inside `draw`).
 
-Results are ordered by one order (`core_fuzzy::Index::rank`), the order the picker ranks windows
-by too: by tier; then by how often the entry was chosen for the query ([Frecency and Query
-Choices](#frecency-and-query-choices)); then by field rank; then by the position matched; then by
-the match score scaled by frecency, `(score + 1) * (1 + f)` with `f` the entry's frecency over
-the profile's highest; then by entry ID. An empty query lists every entry by frecency. An entry's
-usage in that order is its standing (`core_fuzzy::Standing`: its choices for the query and its
-frecency, `SearchEngine::standing`).
+Results are ordered by one order, the order of their rank keys (`core_fuzzy::RankKey::order`),
+by which the picker ranks windows and applications together: by tier; then pinned before
+unpinned (the picker's pins, with `pinned_first`; daemon-launcher ranks with none); then by how
+often the entry was chosen for the query ([Frecency and Query Choices](#frecency-and-query-choices));
+then by field rank; then by the position matched; then by the match score scaled by frecency,
+`(score + 1) * (1 + f)` with `f` the entry's frecency over the profile's highest; then by entry
+ID. An empty query lists every entry by frecency, an entry without usage scoring exactly 1. An
+entry's usage in that order is its standing (`core_fuzzy::Standing`: its choices for the query and
+its frecency, `SearchEngine::standing`).
 
 Each `LaunchResult` carries the entry ID, localized name, generic name, comment, icon, desktop
-actions (ID and localized name), window app IDs, the scaled score, and `name_matches`: the byte
+actions (ID and localized name), window app IDs, its rank key (`rank`, a `MatchRank`: the tier's
+number, 0 for an exact match, the choice weight, the field rank, the position, and the scaled
+score), so a picker orders it among its own matches by the same comparator, and `name_matches`: the byte
 ranges of the name the query matched, ascending and on character boundaries, what a picker
 highlights (empty when the query matched another field, or was empty). `LaunchQueryResponse`
 also carries `matched`, every entry the query matched past `max_results`, and `total`, every
@@ -277,8 +281,10 @@ key. Forgetting through the profile the engine ranks by ranks without the record
 
 The launcher logs each window choice (`window choice`: app ID, entry ID, profile, the query's word
 count, whether it was recorded), each usage read and each forget at info level, never a query's
-text; daemon-wm logs each search commit (row, rows, word count, window or launch, whether a
-choice is sent), each deferred commit, and each choice's answer.
+text; daemon-wm logs each search commit (row, rows, word count, window or launch, new instance,
+whether a choice is sent), each deferred commit, each choice's answer, each choice forgotten from
+the picker (Shift+Delete: the word count, then the count forgotten), and each app key committed
+(window or launch: a switch, which records no usage).
 
 Each trust profile has its own database, providing isolation between profiles. When a
 `LaunchQuery` specifies a different profile than the current one, the search engine switches to

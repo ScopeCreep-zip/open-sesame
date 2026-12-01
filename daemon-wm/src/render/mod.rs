@@ -1,16 +1,18 @@
 //! Overlay rendering — pure pixel math on transparent pixmaps.
 //!
-//! One visual state: a centered card on full transparency. The compositor
-//! provides the frosted glass backdrop via `ext_background_effect_v1`.
-//! No screen-edge borders. No intermediate visual phases. The card appears
-//! fully formed or not at all. A fresh pixmap is transparent (tiny-skia
-//! zero-fills it), so the Armed phase draws nothing at all.
+//! One visual state: a centered card on full transparency, whatever the
+//! overlay shows (`PickerView`): its input line at the top, its rows below.
+//! The compositor provides the frosted glass backdrop via
+//! `ext_background_effect_v1`. No screen-edge borders, no second surface,
+//! no pill beside the card. The card appears fully formed or not at all. A
+//! fresh pixmap is transparent (tiny-skia zero-fills it), so the Armed
+//! phase draws nothing at all.
 
 pub mod layout;
 pub mod primitives;
 pub mod text;
 
-use crate::surface::wayland::{Caption, PickerRow, PickerView};
+use crate::surface::wayland::{InputLine, PickerRow, PickerView};
 use cosmic_text::{Attrs, Family, FontSystem, SwashCache, Weight};
 use layout::{Layout, Rect};
 use primitives::{fill_rounded_rect, stroke_rounded_rect};
@@ -278,59 +280,9 @@ fn marked<'t>(ranges: &'t [Range<usize>], attrs: &Attrs<'t>) -> Option<Marks<'t>
     })
 }
 
-/// The label after a row that launches its app rather than focusing a
-/// window: the revealed launches and a search's applications alike.
-const LAUNCH_LABEL: &str = "Launch";
-
-/// How a caption piece is drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tone {
-    Primary,
-    Secondary,
-}
-
-/// What `caption` says, piece by piece: the narrowed family's key; or a
-/// search's `/` and query (what to do while it is empty) and its count,
-/// items matched over items searched.
-fn caption_pieces(caption: &Caption) -> Vec<(String, Tone)> {
-    match caption {
-        Caption::Family(key) => vec![(format!("\u{203a} {}", key.to_uppercase()), Tone::Primary)],
-        Caption::Query {
-            text,
-            matched,
-            total,
-        } => {
-            let mut pieces = vec![(format!("/ {text}"), Tone::Primary)];
-            if text.is_empty() {
-                pieces.push(("Type to search".to_owned(), Tone::Secondary));
-            }
-            pieces.push((format!("{matched}/{total}"), Tone::Secondary));
-            pieces
-        }
-    }
-}
-
-/// The message of a failed launch.
-#[must_use]
-pub fn launch_error_text(reason: &str) -> String {
-    format!("Launch failed\n\n{reason}\n\nPress any key to dismiss")
-}
-
-/// The password prompt's text: the profile, one dot per character (at most
-/// 32), and the error of the last attempt.
-fn unlock_prompt_text(profile: &str, password_len: usize, error: Option<&str>) -> String {
-    let field = if password_len == 0 {
-        "Enter password".to_owned()
-    } else {
-        vec!["\u{25CF}"; password_len.min(32)].join(" ")
-    };
-    let mut text = format!("Unlock \u{201C}{profile}\u{201D}\n\n{field}");
-    if let Some(error) = error {
-        text.push_str("\n\n");
-        text.push_str(error);
-    }
-    text
-}
+/// The mark after a row that launches its app rather than focusing a
+/// window: the assigned hints and a search's applications alike.
+const LAUNCH_LABEL: &str = "\u{2197}";
 
 /// Convert a tiny-skia RGBA pixel buffer to Wayland ARGB8888 in place.
 pub fn convert_rgba_to_argb8888(buffer: &mut [u8]) {
@@ -417,55 +369,23 @@ impl<'a> Canvas<'a> {
         );
     }
 
-    /// Draw `text` at `origin` in `color`.
-    fn text(&mut self, text: &Text<'_>, origin: (f32, f32), color: Color) {
-        text.draw(&mut self.pixmap, self.fonts, self.glyphs, origin, color);
+    /// Draw `text` at `origin` in `color`; its extent.
+    fn text(&mut self, text: &Text<'_>, origin: (f32, f32), color: Color) -> (f32, f32) {
+        text.draw(&mut self.pixmap, self.fonts, self.glyphs, origin, color)
     }
 
-    /// A centered card holding `message`.
-    pub fn message(&mut self, message: &str) -> Rect {
-        let text = Text {
-            content: message,
-            size: self.layout.text_size * 1.2,
-            attrs: self.attrs(Weight::NORMAL),
-            fit: Fit::Wrap((self.width * 0.6).min(500.0)),
-            marks: None,
-        };
-        let (text_w, text_h) = text.extent(self.fonts);
-        let pad = self.layout.padding * 2.0;
-        let rect = Rect::centered(
-            text_w + pad * 2.0,
-            text_h + pad * 2.0,
-            self.width,
-            self.height,
-        );
-        self.card(rect, self.layout.corner_radius);
-        let primary = self.theme.text_primary;
-        self.text(&text, (rect.x + pad, rect.y + pad), primary);
-        rect
-    }
-
-    /// The vault password prompt.
-    pub fn unlock_prompt(
-        &mut self,
-        profile: &str,
-        password_len: usize,
-        error: Option<&str>,
-    ) -> Rect {
-        self.message(&unlock_prompt_text(profile, password_len, error))
-    }
-
-    /// The picker, whatever shows it: its rows on a card, scrolled to keep
-    /// the selected row in view when more rows are shown than fit the
-    /// screen, the view's `empty` text when it has none, and its caption in
-    /// a pill below the card. A family's rows take the matched badge
-    /// colors.
+    /// The card, whatever shows it: its input line in the first row's
+    /// place, then its rows, scrolled to keep the selected row in view when
+    /// more rows are shown than fit the screen, or the view's `empty` text
+    /// when it has none. A family's rows take the matched badge colors.
     pub fn picker(&mut self, view: &PickerView, columns: Columns) -> Rect {
-        let shown = rows_in_view(
-            view.rows.len(),
-            view.selection,
-            self.layout.max_rows(self.height),
-        );
+        let header = usize::from(view.input.is_some());
+        let capacity = self
+            .layout
+            .max_rows(self.height)
+            .saturating_sub(header)
+            .max(1);
+        let shown = rows_in_view(view.rows.len(), view.selection, capacity);
         let rows = &view.rows[shown.clone()];
         // Every badge is as wide as the widest, so an app with aliases shows
         // all its keys and the columns stay aligned.
@@ -479,25 +399,66 @@ impl<'a> Canvas<'a> {
         self.layout.badge_width = self.layout.badge_width.max(widest + self.layout.padding);
         let card = self
             .layout
-            .card(rows.len(), self.width, self.height, columns);
+            .card(rows.len().max(1) + header, self.width, self.height, columns);
         self.card(card, self.layout.corner_radius);
+        if let Some(input) = &view.input {
+            self.input_line(&card, input);
+        }
         if rows.is_empty() {
             let layout = self.layout;
-            let empty = self.line(&view.empty);
-            let y = layout.row_y(card.y, 0) + (layout.row_height - layout.text_size) / 2.0;
+            let empty = Text {
+                fit: Fit::Ellipsize(card.width - layout.padding * 2.0),
+                ..self.line(&view.empty)
+            };
+            let y = layout.row_y(card.y, header) + (layout.row_height - layout.text_size) / 2.0;
             let secondary = self.theme.text_secondary;
             self.text(&empty, (card.x + layout.padding, y), secondary);
         }
-        let narrowed = matches!(view.caption, Some(Caption::Family(_)));
+        let narrowed = view.family.is_some();
         for (offset, row) in rows.iter().enumerate() {
             let selected = view.selection == Some(shown.start + offset);
-            let y = self.layout.row_y(card.y, offset);
+            let y = self.layout.row_y(card.y, header + offset);
             self.row(&card, y, row, (selected, narrowed), columns);
         }
-        if let Some(caption) = &view.caption {
-            self.caption(&card, caption);
-        }
         card
+    }
+
+    /// The input line in the first row of `card`: its mode in the matched
+    /// color, the text typed, the ghost after it dimmed, and the status at
+    /// the card's right; the text and ghost ellipsized to the room left.
+    fn input_line(&mut self, card: &Rect, input: &InputLine) {
+        let layout = self.layout;
+        let theme = self.theme;
+        let y = layout.row_y(card.y, 0) + (layout.row_height - layout.text_size) / 2.0;
+        let right = card.x + card.width - layout.padding;
+        let mut limit = right;
+        if !input.status.is_empty() {
+            let status = self.line(&input.status);
+            let (width, _) = status.extent(self.fonts);
+            self.text(&status, (right - width, y), theme.text_secondary);
+            limit = right - width - layout.column_gap;
+        }
+        let mut x = card.x + layout.padding;
+        let mode = Text {
+            attrs: self.attrs(Weight::SEMIBOLD),
+            ..self.line(&input.mode)
+        };
+        let (mode_w, _) = self.text(&mode, (x, y), theme.text_matched);
+        x += mode_w + layout.column_gap / 2.0;
+        for (content, color) in [
+            (&input.text, theme.text_primary),
+            (&input.ghost, theme.text_secondary),
+        ] {
+            if content.is_empty() || x >= limit {
+                continue;
+            }
+            let piece = Text {
+                fit: Fit::Ellipsize(limit - x),
+                ..self.line(content)
+            };
+            let (width, _) = self.text(&piece, (x, y), color);
+            x += width;
+        }
     }
 
     /// One picker row at `y`: the selection wash when `selected`, the hint
@@ -604,39 +565,6 @@ impl<'a> Canvas<'a> {
             marks: None,
         }
     }
-
-    /// `caption` (`caption_pieces`) in a pill of card material below
-    /// `card`, its pieces a column gap apart.
-    fn caption(&mut self, card: &Rect, caption: &Caption) {
-        let layout = self.layout;
-        let pieces = caption_pieces(caption);
-        let widths: Vec<f32> = pieces
-            .iter()
-            .map(|(content, _)| self.line(content).extent(self.fonts).0)
-            .collect();
-        let gap = layout.column_gap;
-        let content_w = widths.iter().sum::<f32>() + gap * real(pieces.len().saturating_sub(1));
-        let (pad_h, pad_v) = (layout.padding, layout.padding / 2.0);
-        let width = content_w + pad_h * 2.0;
-        let height = layout.text_size + pad_v * 2.0;
-        let pill = Rect {
-            x: card.x + (card.width - width) / 2.0,
-            y: card.y + card.height + layout.padding,
-            width,
-            height,
-        };
-        self.card(pill, height / 2.0);
-        let mut x = pill.x + pad_h;
-        for ((content, tone), w) in pieces.iter().zip(widths) {
-            let color = match tone {
-                Tone::Primary => self.theme.text_primary,
-                Tone::Secondary => self.theme.text_secondary,
-            };
-            let text = self.line(content);
-            self.text(&text, (x, pill.y + pad_v), color);
-            x += w + gap;
-        }
-    }
 }
 
 /// Narrowest title column worth drawing.
@@ -713,35 +641,10 @@ mod tests {
         );
     }
 
+    /// Every view is one card: its input line takes the first row's place,
+    /// and nothing is drawn outside the card (no pill beside it).
     #[test]
-    fn captions_say_the_family_or_the_query_and_its_counts() {
-        assert_eq!(
-            caption_pieces(&Caption::Family('e')),
-            [("\u{203a} E".to_owned(), Tone::Primary)]
-        );
-        let query = |text: &str| Caption::Query {
-            text: text.into(),
-            matched: 3,
-            total: 43,
-        };
-        assert_eq!(
-            caption_pieces(&query("fire")),
-            [
-                ("/ fire".to_owned(), Tone::Primary),
-                ("3/43".to_owned(), Tone::Secondary)
-            ]
-        );
-        assert_eq!(
-            caption_pieces(&query(""))[1],
-            ("Type to search".to_owned(), Tone::Secondary),
-            "an empty query says what to do"
-        );
-    }
-
-    /// Every picker draws its card, rows or none, and its caption, when it
-    /// has one, below it.
-    #[test]
-    fn every_picker_draws_its_card_and_caption() {
+    fn every_view_is_one_card_its_input_line_on_top() {
         let mut fonts = FontSystem::new();
         let mut glyphs = SwashCache::new();
         let theme = OverlayTheme::default();
@@ -757,27 +660,26 @@ mod tests {
             app_id: true,
             title: true,
         };
-        let captions = [
-            None,
-            Some(Caption::Family('f')),
-            Some(Caption::Query {
-                text: "fire".into(),
-                matched: 1,
-                total: 40,
-            }),
-        ];
-        for caption in captions {
-            for rows in [vec![row.clone()], Vec::new()] {
+        let input = InputLine {
+            mode: "/".into(),
+            text: "fire".into(),
+            ghost: "fox".into(),
+            status: "1 of 40".into(),
+        };
+        let mut heights = Vec::new();
+        for input in [None, Some(input)] {
+            for (rows, family) in [(vec![row.clone()], Some('f')), (Vec::new(), None)] {
                 let mut canvas =
                     Canvas::new(1280, 800, 1, &mut fonts, &mut glyphs, &theme).unwrap();
                 let view = PickerView {
                     selection: (!rows.is_empty()).then_some(0),
                     rows,
                     empty: "No matches".into(),
-                    caption: caption.clone(),
+                    family,
+                    input: input.clone(),
                 };
                 let card = canvas.picker(&view, columns);
-                assert!(card.width > 0.0 && card.height > 0.0);
+                heights.push(card.height);
                 let pixels = canvas.into_pixels();
                 let drawn_at = |y: f32| {
                     let y = usize::try_from(whole(y)).unwrap();
@@ -785,27 +687,20 @@ mod tests {
                         .chunks_exact(4)
                         .any(|px| px[3] > 0)
                 };
-                assert_eq!(
-                    drawn_at(card.y + card.height + 30.0),
-                    caption.is_some(),
-                    "the caption pill, under {caption:?}"
+                assert!(drawn_at(card.y + card.height / 2.0));
+                assert!(
+                    !drawn_at(card.y + card.height + 30.0),
+                    "nothing below the card"
                 );
             }
         }
-    }
-
-    #[test]
-    fn the_unlock_prompt_shows_dots_and_the_error() {
-        assert_eq!(
-            unlock_prompt_text("work", 3, Some("Wrong password")),
-            "Unlock \u{201C}work\u{201D}\n\n\u{25CF} \u{25CF} \u{25CF}\n\nWrong password"
+        assert!(
+            (heights[0] - heights[1]).abs() < f32::EPSILON,
+            "an empty card keeps a row"
         );
-        assert!(unlock_prompt_text("work", 0, None).ends_with("Enter password"));
-        assert_eq!(
-            unlock_prompt_text("w", 100, None)
-                .matches('\u{25CF}')
-                .count(),
-            32
+        assert!(
+            heights[2] > heights[0],
+            "the input line is a row of the card"
         );
     }
 

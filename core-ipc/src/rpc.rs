@@ -72,6 +72,7 @@ contracts! {
     LaunchDefaultApps: Launcher, EventKind::LaunchDefaultApps { .. } => EventKind::LaunchDefaultAppsResponse { .. },
     WmListWindows: Wm, EventKind::WmListWindows => EventKind::WmListWindowsResponse { .. },
     WmActivateWindow: Wm, EventKind::WmActivateWindow { .. } => EventKind::WmActivateWindowResponse { .. },
+    WmHints: Wm, EventKind::WmHints => EventKind::WmHintsResponse { .. },
     ClipboardHistory: Clipboard, EventKind::ClipboardHistory { .. } => EventKind::ClipboardHistoryResponse { .. },
     ClipboardClear: Clipboard, EventKind::ClipboardClear { .. } => EventKind::ClipboardClearResponse { .. },
     ClipboardGet: Clipboard, EventKind::ClipboardGet { .. } => EventKind::ClipboardGetResponse { .. },

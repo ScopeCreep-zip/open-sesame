@@ -4,7 +4,7 @@
 
 use crate::commands::Runtime;
 use crate::controller::Event;
-use crate::ipc_keys::{KeyDeduplicator, KeySource, map_ipc_key_to_event};
+use crate::ipc_keys::{KeyDeduplicator, KeySource, key_identity, map_ipc_key_to_event};
 use crate::mru;
 use crate::render::OverlayTheme;
 use crate::surface::wayland::{self, OverlayCmd, OverlayEvent};
@@ -24,10 +24,6 @@ const RESPAWN_WINDOW: Duration = Duration::from_mins(2);
 const RESPAWN_DELAY: Duration = Duration::from_secs(2);
 /// Longest wait for a fresh window list when the overlay activates.
 const FRESH_WINDOWS_WAIT: Duration = Duration::from_millis(200);
-/// The deduplicator key of the cycle's end, whichever modifier was
-/// released last and whichever source (overlay keyboard, IPC) reported it
-/// first: one release, one commit.
-const CYCLE_END: (u32, bool) = (keysym::ALT_L, false);
 
 /// The window-manager settings of the configured default profile; its
 /// compiled defaults when the configuration has no table for it.
@@ -177,23 +173,34 @@ fn overlay_activation(payload: &EventKind) -> Option<(Event, &'static str)> {
     Some((event, request.id()))
 }
 
+/// Whether `event` of `source` is a keystroke `dedup` has not already seen
+/// from the other source (`key_identity`); an event no keystroke makes
+/// always is.
+fn first_copy(event: Event, source: KeySource, dedup: &mut KeyDeduplicator) -> Option<Event> {
+    match key_identity(&event) {
+        Some((keyval, pressed)) => dedup.accept(source, keyval, pressed).then_some(event),
+        None => Some(event),
+    }
+}
+
 /// The controller event for an overlay keyboard event, or `None` when the
 /// overlay event carries none or `dedup` has already seen the key from IPC.
 fn overlay_key_event(event: &OverlayEvent, dedup: &mut KeyDeduplicator) -> Option<Event> {
-    let (keyval, pressed, event) = match *event {
-        OverlayEvent::KeyChar(ch) => (u32::from(ch), true, Event::Char(ch)),
-        OverlayEvent::Backspace => (keysym::BACKSPACE, true, Event::Backspace),
-        OverlayEvent::SelectionDown => (keysym::DOWN, true, Event::SelectionDown),
-        OverlayEvent::SelectionUp => (keysym::UP, true, Event::SelectionUp),
-        OverlayEvent::Confirm => (keysym::RETURN, true, Event::Confirm),
-        OverlayEvent::Escape => (keysym::ESCAPE, true, Event::Escape),
-        OverlayEvent::ModifierReleased => (CYCLE_END.0, CYCLE_END.1, Event::ModifierReleased),
-        OverlayEvent::Dismiss => return Some(Event::Dismiss),
+    let event = match *event {
+        OverlayEvent::KeyChar(ch) => Event::Char(ch),
+        OverlayEvent::Hint(ch) => Event::Hint(ch),
+        OverlayEvent::Backspace => Event::Backspace,
+        OverlayEvent::SelectionDown => Event::SelectionDown,
+        OverlayEvent::SelectionUp => Event::SelectionUp,
+        OverlayEvent::Confirm => Event::Confirm,
+        OverlayEvent::ConfirmNewInstance => Event::ConfirmNewInstance,
+        OverlayEvent::Forget => Event::Forget,
+        OverlayEvent::Escape => Event::Escape,
+        OverlayEvent::ModifierReleased => Event::ModifierReleased,
+        OverlayEvent::Dismiss => Event::Dismiss,
         OverlayEvent::SurfaceUnmapped => return None,
     };
-    dedup
-        .accept(KeySource::Overlay, keyval, pressed)
-        .then_some(event)
+    first_copy(event, KeySource::Overlay, dedup)
 }
 
 /// The controller event of an IPC key event, when it is one the overlay
@@ -207,22 +214,14 @@ fn ipc_key_event(
     modifiers: u32,
     unicode: Option<char>,
 ) -> Option<Event> {
-    if pressed {
-        // The overlay reports a character by its code point, and a keysym
-        // is the code point only within Latin-1: a character's IPC copy is
-        // matched by its code point too. Keys without text keep the keysym.
-        let key = unicode
-            .filter(|ch| !ch.is_control())
-            .map_or(keyval, u32::from);
-        dedup
-            .accept(KeySource::Ipc, key, true)
-            .then(|| map_ipc_key_to_event(keyval, unicode))
-            .flatten()
+    let event = if pressed {
+        map_ipc_key_to_event(keyval, modifiers, unicode)?
+    } else if keysym::ends_cycle(keyval, pressed, modifiers) {
+        Event::ModifierReleased
     } else {
-        (keysym::ends_cycle(keyval, pressed, modifiers)
-            && dedup.accept(KeySource::Ipc, CYCLE_END.0, CYCLE_END.1))
-        .then_some(Event::ModifierReleased)
-    }
+        return None;
+    };
+    first_copy(event, KeySource::Ipc, dedup)
 }
 
 impl Runtime {
@@ -358,6 +357,13 @@ impl Runtime {
                 Some(EventKind::WmActivateWindowResponse {
                     success: self.activate_by_id(window_id).await,
                 })
+            }
+            EventKind::WmHints => {
+                let config = self.controller_config().await;
+                let windows = self.windows.lock().await.clone();
+                let hints = crate::controller::hint_listing(&windows, &config, &self.mru);
+                tracing::info!(rows = hints.len(), "hints listed");
+                Some(EventKind::WmHintsResponse { hints })
             }
             EventKind::InputKeyEvent {
                 keyval,
@@ -501,6 +507,27 @@ mod tests {
         assert!(matches!(
             ipc_key_event(&mut dedup, 0x6c4, true, 0, Some('д')),
             Some(Event::Char('д'))
+        ));
+    }
+
+    /// An app key and a new instance typed once are one keystroke from both
+    /// sources.
+    #[test]
+    fn app_keys_and_new_instances_from_both_sources_count_once() {
+        let mut dedup = KeyDeduplicator::new();
+        assert!(matches!(
+            overlay_key_event(&OverlayEvent::Hint('f'), &mut dedup),
+            Some(Event::Hint('f'))
+        ));
+        assert!(ipc_key_event(&mut dedup, 0x66, true, keysym::CONTROL_MASK, None).is_none());
+        assert!(matches!(
+            ipc_key_event(&mut dedup, keysym::RETURN, true, keysym::CONTROL_MASK, None),
+            Some(Event::ConfirmNewInstance)
+        ));
+        assert!(overlay_key_event(&OverlayEvent::ConfirmNewInstance, &mut dedup).is_none());
+        assert!(matches!(
+            overlay_key_event(&OverlayEvent::Dismiss, &mut dedup),
+            Some(Event::Dismiss)
         ));
     }
 

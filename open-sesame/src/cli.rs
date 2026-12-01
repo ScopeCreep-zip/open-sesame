@@ -821,6 +821,11 @@ pub enum WmCmd {
     /// List windows known to daemon-wm.
     List,
 
+    /// List every assigned hint key, as the picker's `?` shows them: each
+    /// open window with its keys, then each app a statically assigned key
+    /// launches.
+    Hints,
+
     /// Switch to next/previous window in MRU order.
     Switch {
         /// Switch backward (previous) instead of forward.

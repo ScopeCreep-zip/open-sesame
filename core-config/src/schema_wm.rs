@@ -237,6 +237,10 @@ pub struct WmConfig {
     pub show_app_id: bool,
     /// Maximum windows visible in the overlay list.
     pub max_visible_windows: u32,
+    /// Whether the pinned applications (those a key binding launches) rank
+    /// above every other match of their tier in the picker's search, usage
+    /// aside; `false` ranks them as any other application.
+    pub pinned_first: bool,
 }
 
 /// The compiled key bindings, the lowest configuration layer: one key per
@@ -393,6 +397,7 @@ impl Default for WmConfig {
             show_title: true,
             show_app_id: false,
             max_visible_windows: 20,
+            pinned_first: false,
         }
     }
 }

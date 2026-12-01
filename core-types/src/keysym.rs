@@ -19,6 +19,8 @@ pub const ESCAPE: u32 = 0xFF1B;
 pub const UP: u32 = 0xFF52;
 /// `XK_Down`.
 pub const DOWN: u32 = 0xFF54;
+/// `XK_Delete`.
+pub const DELETE: u32 = 0xFFFF;
 /// `XK_Shift_L`.
 pub const SHIFT_L: u32 = 0xFFE1;
 /// `XK_Control_L`.

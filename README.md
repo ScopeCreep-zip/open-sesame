@@ -117,8 +117,11 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Focus-or-launch: type a letter to focus or start an app
 - Arrow key navigation as an alternative to letters
 - App families: a letter narrows to that app's windows, Alt+Tab cycles within them
-- `/` searches open windows and installed apps by name, matches highlighted, with the
-  modifier let go; Enter commits, and an app chosen for a query ranks first for it next time
+- `/` searches open windows and installed apps by name in one ranking, an open app reached as
+  its window, the top match completed in the input line; Enter commits, Ctrl+Enter launches
+  the app again (a new window where the app opens one), and an app chosen for a query ranks
+  first for it next time
+- `?` shows every assigned key, open or not; `??` the help, each command with its CLI twin
 - Configurable key combos, delays, colors, and theming
 - Native Wayland layer-shell overlay with COSMIC theming
 - Sub-200ms activation with staged commit model
@@ -198,11 +201,11 @@ the selection.
 
 ### Alt+Space (Launcher Mode)
 
-Opens the full overlay immediately with all windows and their letter hints, and works like Alt+Tab: Space cycles,
-release commits.
-
-Type a letter to narrow to that app's windows; Space, Tab, or the letter again cycles within them. If the app has no
-window open, releasing Alt launches it with your configured secrets, env vars, and optionally inside a Nix devshell.
+Opens the full overlay immediately with all windows and their letter hints, and an input line naming its commands.
+Held, it works like Alt+Tab: type a letter to narrow to that app's windows; Space, Tab, or the letter again cycles
+within them; release commits. Released before any key, the card stays, and a letter then goes straight to its app:
+focused when open, launched when not, with your configured secrets, env vars, and optionally inside a Nix devshell.
+`/` searches, `?` shows every assigned key, `??` the help.
 
 Each desktop role has a key following your default application (`t` terminal, `w` web browser, `n` files, `x` text
 editor, ...), other apps take the first free letter of their name in the order they open, and `config.toml` can rebind
@@ -218,13 +221,18 @@ profile boundaries.
 
 | Key | Action |
 | --- | --- |
-| Letter key | Narrow to that app's windows at the most recent one, or stage its launch when none is open |
+| Letter key | Narrow to that app's windows at the most recent one, or stage its launch when none is open; with the launcher released, go straight to the app |
+| Ctrl+letter | Go straight to that app, from a search too |
 | Same letter, Tab, Space, Down | Next window (within the narrowed app) |
-| Shift+Tab, Up | Previous window (within the narrowed app) |
-| Backspace | Widen back to every window |
+| Shift+Tab, Up | Previous window (within the narrowed app); Up on an empty search recalls an earlier one |
+| `/` | Search windows and apps by name |
+| `?`, then `?` again | Every assigned key, then the help |
+| Backspace | Widen back to every window; step back out of `?`, help, or an empty search |
 | Enter | Commit the selection or the staged launch |
-| Escape | Cancel and return to origin window |
-| Alt release | Commit the selection or the staged launch |
+| Ctrl+Enter | Launch the selected app again: browsers and terminals open a new window, single-instance apps come forward |
+| Shift+Delete | Forget a search's learned choice |
+| Escape | Clear the search, else cancel and return to origin window |
+| Alt release | Commit the selection or the staged launch (the launcher: only when a key or move chose it) |
 
 Both timing parameters (overlay delay, quick-switch threshold) are configurable per profile. See the
 [WM configuration](#configuration) section below.
@@ -652,6 +660,7 @@ sesame wm switch
 sesame wm switch --backward
 sesame wm focus firefox
 sesame wm list
+sesame wm hints     # every assigned key, as the picker's ? shows them
 ```
 
 ### Application Launcher

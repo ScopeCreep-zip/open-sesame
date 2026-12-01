@@ -21,19 +21,26 @@
 //! word: its tier, rank and position are the worst of its words', its
 //! score their sum.
 //!
-//! Entries are ranked by one order ([`Index::rank`]), with or without
-//! usage ([`Standing`]):
+//! Every match is ranked by one order, its [`RankKey`] ([`RankKey::order`]),
+//! whatever produced it: this index, another index of the same kind of
+//! entries (a picker's windows), or a search engine across a process
+//! boundary. The keys of different sources compare alike, so their matches
+//! merge into one ranking:
 //!
 //! 1. their [`Tier`]: an exact match ranks above any prefix match, and so
 //!    on;
-//! 2. how often the entry was chosen for the query (its standing's
+//! 2. pinned before unpinned, when pinning ranks (its standing's
+//!    `pinned`);
+//! 3. how often the entry was chosen for the query (its standing's
 //!    `chosen`);
-//! 3. the rank of the field matched;
-//! 4. the position matched;
-//! 5. the match score scaled by frecency: `(score + 1) * (1 + f)`, `f` the
+//! 4. the rank of the field matched;
+//! 5. the position matched;
+//! 6. the match score scaled by frecency: `(score + 1) * (1 + f)`, `f` the
 //!    entry's frecency over the highest (0.0 to 1.0), so frecency at most
-//!    doubles a score and orders entries that match alike;
-//! 6. the order the entries were given in.
+//!    doubles a score and orders entries that match alike.
+//!
+//! Within one index, entries whose keys are equal keep the order they were
+//! given in ([`Index::rank`]).
 
 use crate::fold::Folded;
 use frizbee::{CaseMatching, Config, Matcher, Pattern, PatternConfig};
@@ -64,6 +71,67 @@ pub enum Tier {
     Substring,
     Fuzzy,
     Typo,
+}
+
+impl Tier {
+    /// Every tier, best first: its position here is its number
+    /// ([`Tier::number`]).
+    pub const ALL: [Self; 5] = [
+        Self::Exact,
+        Self::Prefix,
+        Self::Substring,
+        Self::Fuzzy,
+        Self::Typo,
+    ];
+
+    /// The tier's number, 0 for the best: what a key carries across a
+    /// process boundary.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Exact => 0,
+            Self::Prefix => 1,
+            Self::Substring => 2,
+            Self::Fuzzy => 3,
+            Self::Typo => 4,
+        }
+    }
+
+    /// The tier numbered `number`; `None` for a number no tier has.
+    #[must_use]
+    pub fn from_number(number: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(number)).copied()
+    }
+}
+
+/// A match's place in the one order (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankKey {
+    pub tier: Tier,
+    /// Whether the entry is pinned and pinning ranks.
+    pub pinned: bool,
+    /// How often the entry was chosen for the query (decayed).
+    pub chosen: f64,
+    /// The rank of the field matched.
+    pub field_rank: u8,
+    /// The index of the field word the match starts in.
+    pub position: usize,
+    /// The match score scaled by frecency.
+    pub score: f64,
+}
+
+impl RankKey {
+    /// How `self` ranks against `other`: `Less` when `self` ranks first.
+    #[must_use]
+    pub fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.tier
+            .cmp(&other.tier)
+            .then_with(|| other.pinned.cmp(&self.pinned))
+            .then_with(|| other.chosen.total_cmp(&self.chosen))
+            .then_with(|| self.field_rank.cmp(&other.field_rank))
+            .then_with(|| self.position.cmp(&other.position))
+            .then_with(|| other.score.total_cmp(&self.score))
+    }
 }
 
 /// A matched span of an entry's field: `range` is a byte range of the
@@ -146,11 +214,13 @@ struct Indexed {
     fields: Vec<IndexedField>,
 }
 
-/// What an entry's usage adds to its rank ([`Index::rank`]): how often it
-/// was chosen for the query searched (decayed), and its frecency over the
-/// highest (0.0 to 1.0). The default is no usage.
+/// What an entry's usage adds to its rank ([`Index::rank`]): whether it
+/// is pinned (and pinning ranks), how often it was chosen for the query
+/// searched (decayed), and its frecency over the highest (0.0 to 1.0). The
+/// default is no usage.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Standing {
+    pub pinned: bool,
     pub chosen: f64,
     pub frecency: f64,
 }
@@ -159,11 +229,9 @@ pub struct Standing {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub id: String,
-    pub tier: Tier,
-    /// The match score scaled by frecency (see the module documentation):
-    /// `(score + 1) * (1 + f)`, frizbee's score summed over the query
-    /// words.
-    pub score: f64,
+    /// Its place in the one order; its score is frizbee's summed over the
+    /// query words, scaled by frecency: `(score + 1) * (1 + f)`.
+    pub key: RankKey,
     /// The matched spans of the entry's fields.
     pub highlights: Vec<Highlight>,
 }
@@ -231,35 +299,29 @@ impl Index {
 
     /// [`Index::rank`] of a parsed query.
     pub(crate) fn ranked(&self, query: &Query, standing: impl Fn(&str) -> Standing) -> Vec<Hit> {
-        let weighted = |candidate: &Candidate, standing: &Standing| {
-            (f64::from(candidate.score) + 1.0) * (1.0 + standing.frecency)
-        };
-        let mut ranked: Vec<(Candidate, Standing)> = self
+        let mut ranked: Vec<(usize, Hit)> = self
             .matches(query)
             .into_iter()
             .map(|candidate| {
                 let usage = standing(self.id(candidate.entry));
-                (candidate, usage)
+                let key = RankKey {
+                    tier: candidate.tier,
+                    pinned: usage.pinned,
+                    chosen: usage.chosen,
+                    field_rank: candidate.rank,
+                    position: candidate.position,
+                    score: (f64::from(candidate.score) + 1.0) * (1.0 + usage.frecency),
+                };
+                let hit = Hit {
+                    id: self.id(candidate.entry).to_owned(),
+                    key,
+                    highlights: candidate.highlights,
+                };
+                (candidate.entry, hit)
             })
             .collect();
-        ranked.sort_by(|(a, usage_a), (b, usage_b)| {
-            a.tier
-                .cmp(&b.tier)
-                .then_with(|| usage_b.chosen.total_cmp(&usage_a.chosen))
-                .then_with(|| a.rank.cmp(&b.rank))
-                .then_with(|| a.position.cmp(&b.position))
-                .then_with(|| weighted(b, usage_b).total_cmp(&weighted(a, usage_a)))
-                .then_with(|| a.entry.cmp(&b.entry))
-        });
-        ranked
-            .into_iter()
-            .map(|(candidate, usage)| Hit {
-                id: self.id(candidate.entry).to_owned(),
-                tier: candidate.tier,
-                score: weighted(&candidate, &usage),
-                highlights: candidate.highlights,
-            })
-            .collect()
+        ranked.sort_by(|(a_at, a), (b_at, b)| a.key.order(&b.key).then_with(|| a_at.cmp(b_at)));
+        ranked.into_iter().map(|(_, hit)| hit).collect()
     }
 
     /// The id of the entry at `entry`.
@@ -594,7 +656,7 @@ mod tests {
         assert_eq!(index.len(), 4);
         let hit = &index.search("fire")[0];
         assert_eq!(
-            (hit.tier, &hit.highlights[..]),
+            (hit.key.tier, &hit.highlights[..]),
             (
                 Tier::Prefix,
                 &[Highlight {
@@ -628,7 +690,7 @@ mod tests {
         );
         let chosen = |id: &str| Standing {
             chosen: f64::from(u8::from(id == "files")),
-            frecency: 0.0,
+            ..Standing::default()
         };
         assert_eq!(
             ids("terminal", &chosen)[..2],
@@ -636,8 +698,8 @@ mod tests {
             "a choice outranks the field"
         );
         let used = |id: &str| Standing {
-            chosen: 0.0,
             frecency: f64::from(u8::from(id == "tex")),
+            ..Standing::default()
         };
         assert_eq!(
             ids("term", &used),
@@ -649,6 +711,42 @@ mod tests {
             ["tex", "term", "files"],
             "an empty query: frecency, then the given order"
         );
+        let pinned = |id: &str| Standing {
+            pinned: id == "files",
+            ..Standing::default()
+        };
+        assert_eq!(
+            ids("term", &pinned),
+            ["files", "term", "tex"],
+            "pinned ranks above field and position within the tier"
+        );
+    }
+
+    /// Keys from different sources compare alike: the order is the key's,
+    /// and a key crosses a process boundary by its tier's number.
+    #[test]
+    fn rank_keys_order_alike_and_tiers_round_trip_by_number() {
+        let key = |tier, chosen, score| RankKey {
+            tier,
+            pinned: false,
+            chosen,
+            field_rank: 0,
+            position: 0,
+            score,
+        };
+        let exact = key(Tier::Exact, 0.0, 1.0);
+        let chosen_prefix = key(Tier::Prefix, 5.0, 1.0);
+        let prefix = key(Tier::Prefix, 0.0, 9.0);
+        assert!(
+            exact.order(&chosen_prefix).is_lt(),
+            "a tier beats any usage"
+        );
+        assert!(chosen_prefix.order(&prefix).is_lt(), "a choice beats score");
+        assert!(prefix.order(&prefix).is_eq());
+        for tier in Tier::ALL {
+            assert_eq!(Tier::from_number(tier.number()), Some(tier));
+        }
+        assert_eq!(Tier::from_number(5), None);
     }
 
     #[cfg(feature = "frecency")]
