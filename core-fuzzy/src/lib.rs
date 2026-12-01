@@ -27,7 +27,7 @@ mod search;
 
 pub use fold::Folded;
 #[cfg(feature = "frecency")]
-pub use frecency::{FrecencyDb, Scores};
+pub use frecency::{Forget, FrecencyDb, Scores};
 pub use index::{Entry, Field, Highlight, Hit, Index, Standing, Tier};
 #[cfg(feature = "frecency")]
-pub use search::{Matches, SearchEngine};
+pub use search::{AppUsage, Matches, SearchEngine, usage_in};

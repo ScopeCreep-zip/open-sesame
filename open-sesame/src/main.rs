@@ -227,7 +227,23 @@ async fn run_launch(layout: &Layout, sub: LaunchCmd) -> anyhow::Result<()> {
             query,
             max_results,
             profile,
-        } => launch::cmd_launch_search(layout, &query, max_results, profile).await,
+            windows,
+        } => launch::cmd_launch_search(layout, &query, max_results, profile, windows).await,
+        LaunchCmd::Usage { query, profile } => {
+            launch::cmd_launch_usage(layout, query, profile).await
+        }
+        LaunchCmd::Forget {
+            name,
+            query,
+            all,
+            profile,
+        } => {
+            let target = match name {
+                Some(name) if !all => core_types::ForgetTarget::App { name, query },
+                _ => core_types::ForgetTarget::All,
+            };
+            launch::cmd_launch_forget(layout, target, profile).await
+        }
         LaunchCmd::Run {
             entry_id,
             files,

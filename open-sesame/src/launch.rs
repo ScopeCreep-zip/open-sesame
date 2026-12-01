@@ -8,52 +8,145 @@ use std::path::Path;
 use crate::helpers::{table, unexpected};
 use crate::ipc::{connect, rpc, rpc_within};
 
+/// `sesame launch search`: the applications `query` matches and, for each
+/// of `windows` (window app ids), the standing that ranks its windows in
+/// the picker's search; an app id without one resolves to no one
+/// application.
 pub(crate) async fn cmd_launch_search(
     layout: &Layout,
     query: &str,
     max_results: u32,
     profile: Option<TrustProfileName>,
+    windows: Vec<String>,
 ) -> anyhow::Result<()> {
     let client = connect(layout).await?;
     let event = EventKind::LaunchQuery {
         query: query.to_owned(),
         max_results,
         profile,
-        window_app_ids: Vec::new(),
+        window_app_ids: windows.clone(),
     };
-    match rpc(&client, event, SecurityLevel::Internal).await? {
-        EventKind::LaunchQueryResponse { results, .. } if results.is_empty() => {
-            println!("{}", "No results.".dimmed());
+    let (results, matched, total, standings) =
+        match rpc(&client, event, SecurityLevel::Internal).await? {
+            EventKind::LaunchQueryResponse {
+                results,
+                matched,
+                total,
+                standings,
+            } => (results, matched, total, standings),
+            other => return Err(unexpected(&other)),
+        };
+    if results.is_empty() {
+        println!("{}", "No results.".dimmed());
+    } else {
+        let mut table = table(&["Name", "ID", "Actions", "Score"]);
+        for r in &results {
+            let actions: Vec<&str> = r.actions.iter().map(|a| a.id.as_str()).collect();
+            table.add_row(vec![
+                r.name.clone(),
+                r.entry_id.clone(),
+                actions.join(", "),
+                format!("{:.2}", r.score),
+            ]);
         }
-        EventKind::LaunchQueryResponse {
-            results,
-            matched,
-            total,
-            ..
-        } => {
-            let mut table = table(&["Name", "ID", "Actions", "Score"]);
-            for r in &results {
-                let actions: Vec<&str> = r.actions.iter().map(|a| a.id.as_str()).collect();
-                table.add_row(vec![
-                    r.name.clone(),
-                    r.entry_id.clone(),
-                    actions.join(", "),
-                    format!("{:.2}", r.score),
-                ]);
-            }
-            println!("{table}");
-            println!(
-                "{}",
-                format!(
-                    "{} shown of {matched} matched, {total} searched",
-                    results.len()
-                )
-                .dimmed()
-            );
+        println!("{table}");
+        println!(
+            "{}",
+            format!(
+                "{} shown of {matched} matched, {total} searched",
+                results.len()
+            )
+            .dimmed()
+        );
+    }
+    if !windows.is_empty() {
+        let mut table = table(&["Window app id", "Chosen", "Frecency"]);
+        for app_id in &windows {
+            let standing = standings.iter().find(|standing| &standing.app_id == app_id);
+            table.add_row(match standing {
+                Some(standing) => vec![
+                    app_id.clone(),
+                    format!("{:.2}", standing.chosen),
+                    format!("{:.2}", standing.frecency),
+                ],
+                None => vec![
+                    app_id.clone(),
+                    "no one application".to_owned(),
+                    String::new(),
+                ],
+            });
         }
-        other => return Err(unexpected(&other)),
+        println!("{table}");
     }
     Ok(())
+}
+
+/// `sesame launch usage`: the usage `profile` ranks by, each application's
+/// standing for `query`.
+pub(crate) async fn cmd_launch_usage(
+    layout: &Layout,
+    query: Option<String>,
+    profile: Option<TrustProfileName>,
+) -> anyhow::Result<()> {
+    let client = connect(layout).await?;
+    let event = EventKind::LaunchUsage {
+        profile,
+        query: query.clone(),
+    };
+    let (profile, usage) = match rpc(&client, event, SecurityLevel::Internal).await? {
+        EventKind::LaunchUsageResponse { profile, usage } => (profile, usage),
+        other => return Err(unexpected(&other)),
+    };
+    let usage =
+        usage.map_err(|reason| anyhow::anyhow!("usage of {profile} unreadable: {reason}"))?;
+    if usage.is_empty() {
+        println!("{}", format!("No usage recorded in {profile}.").dimmed());
+        return Ok(());
+    }
+    let headers: &[&str] = if query.is_some() {
+        &["ID", "Chosen", "Frecency"]
+    } else {
+        &["ID", "Frecency"]
+    };
+    let mut table = table(headers);
+    for entry in &usage {
+        let mut row = vec![entry.entry_id.clone()];
+        if query.is_some() {
+            row.push(format!("{:.2}", entry.chosen));
+        }
+        row.push(format!("{:.2}", entry.frecency));
+        table.add_row(row);
+    }
+    println!("{table}");
+    println!(
+        "{}",
+        format!("{} applications with usage in {profile}", usage.len()).dimmed()
+    );
+    Ok(())
+}
+
+/// `sesame launch forget`: `target` forgotten in `profile`'s usage.
+pub(crate) async fn cmd_launch_forget(
+    layout: &Layout,
+    target: core_types::ForgetTarget,
+    profile: Option<TrustProfileName>,
+) -> anyhow::Result<()> {
+    let client = connect(layout).await?;
+    let event = EventKind::LaunchForget { profile, target };
+    match rpc(&client, event, SecurityLevel::Internal).await? {
+        EventKind::LaunchForgetResponse {
+            profile,
+            forgotten: Ok(count),
+        } => {
+            println!("Forgot {count} records in {profile}");
+            Ok(())
+        }
+        EventKind::LaunchForgetResponse {
+            profile,
+            forgotten: Err(reason),
+        } => anyhow::bail!("nothing forgotten in {profile}: {reason}"),
+        other => Err(unexpected(&other)),
+    }
 }
 
 /// What `sesame launch run` launches.

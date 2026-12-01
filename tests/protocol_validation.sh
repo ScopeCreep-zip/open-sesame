@@ -732,6 +732,23 @@ for mode in main action; do
         fail "L-10: $mode application wrote its execution record" "$OUT"
     fi
 done
+# The fixture's two launches are its usage: inspected, ranked for a window
+# app id that resolves to it (and none for one that resolves to no
+# application), then forgotten.
+UNKNOWN_APP=sesame-lifecycle-none-$$
+sesame_run launch usage
+expect_match "L-11: daemon-launcher reports the launches as usage" "$FIXTURE_ID .*1\\.00"
+sesame_run launch search "$FIXTURE_ID" --window "$FIXTURE_ID" --window "$UNKNOWN_APP"
+expect_match "L-11: a window app id stands as the application it resolves to" "$FIXTURE_ID .*0\\.00 .*1\\.00"
+expect_match "L-11: a window app id resolving to no application has no standing" "$UNKNOWN_APP .*no one application"
+sesame_run launch usage --query "$FIXTURE_ID"
+expect_match "L-11: usage for a query shows each application's choices" "Chosen"
+sesame_run launch forget "$UNKNOWN_APP"
+expect_match "L-11: forgetting a name no application answers to forgets nothing" "nothing forgotten" 1
+sesame_run launch forget "$FIXTURE_ID"
+expect_match "L-11: forgetting the application deletes its launches" "^Forgot 2 records in $PROFILE$"
+sesame_run launch usage
+expect_match "L-11: forgotten usage is gone" "No usage recorded in $PROFILE"
 if [[ $MODE == desktop ]]; then
     sesame_run clipboard history -p "$PROFILE"
     expect_match "L-07: daemon-clipboard answers history" "."

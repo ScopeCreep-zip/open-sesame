@@ -254,7 +254,31 @@ An entry chosen after typing `fire` therefore ranks above the other entries of i
 A window chosen from the picker's search records the same use and choice for the application its
 app ID resolves to (`LaunchChoice`, answered `LaunchChoiceResponse { recorded }`), under the
 request's profile, else the default profile; an app ID resolving to no application, or to
-several, records nothing.
+several, records nothing. Only daemon-wm, by its bus-verified name, may record a window choice
+([Sandbox Model](../architecture/sandbox-model.md)): another sender is refused, `recorded: false`.
+
+### Inspecting and Forgetting Usage
+
+`LaunchUsage { profile, query }` answers a profile's usage (`LaunchUsageResponse`): every
+application with launches or choices, its frecency over the profile's highest, and, for a query,
+its choice weight by the prefix rule above; the applications chosen for the query first, then by
+frecency. `LaunchForget { profile, target }` deletes usage (`LaunchForgetResponse` with the count,
+or why nothing was): every record (`ForgetTarget::All`), or an application's
+(`ForgetTarget::App { name, query }`, the name resolved as a launch name is, [Name
+Resolution](#name-resolution)): all its launches and choices, or only its choices for `query`'s
+key. Forgetting through the profile the engine ranks by ranks without the records at once.
+
+| Command | Effect |
+| --- | --- |
+| `sesame launch search <query> --window <app_id>` | The applications matched, and the standing each window app ID resolves to (none: `no one application`) |
+| `sesame launch usage [--query Q] [-p P]` | The usage `P` ranks by, each application's choices for `Q` |
+| `sesame launch forget <name> [--query Q] [-p P]` | An application's usage, or its choices for `Q` |
+| `sesame launch forget --all [-p P]` | Every launch and choice of `P` |
+
+The launcher logs each window choice (`window choice`: app ID, entry ID, profile, the query's word
+count, whether it was recorded), each usage read and each forget at info level, never a query's
+text; daemon-wm logs each search commit (row, rows, word count, window or launch, whether a
+choice is sent), each deferred commit, and each choice's answer.
 
 Each trust profile has its own database, providing isolation between profiles. When a
 `LaunchQuery` specifies a different profile than the current one, the search engine switches to

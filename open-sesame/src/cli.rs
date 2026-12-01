@@ -872,6 +872,46 @@ pub enum LaunchCmd {
         /// Profile context for scoped frecency ranking.
         #[arg(short, long, value_parser = profile_name)]
         profile: Option<TrustProfileName>,
+
+        /// A window app id (as `sesame wm list` shows it) whose standing
+        /// for the query to show: the usage that ranks its windows in the
+        /// picker's search (repeatable).
+        #[arg(short, long = "window")]
+        windows: Vec<String>,
+    },
+
+    /// Show the recorded usage a profile ranks by: each application's
+    /// frecency and, for a query, how often it was chosen for it.
+    Usage {
+        /// The query whose choices to show (a choice for a longer query
+        /// it begins counts too, as the search counts it).
+        #[arg(short, long)]
+        query: Option<String>,
+
+        /// Profile whose usage to show (default: the default profile).
+        #[arg(short, long, value_parser = profile_name)]
+        profile: Option<TrustProfileName>,
+    },
+
+    /// Forget recorded usage: an application's launches and choices, its
+    /// choices for one query, or everything.
+    #[command(group(clap::ArgGroup::new("forgotten").required(true).args(["name", "all"])))]
+    Forget {
+        /// The application: an entry ID or a name one entry answers to, as
+        /// `sesame launch run` takes it.
+        name: Option<String>,
+
+        /// Forget only the application's choices for this query.
+        #[arg(short, long, requires = "name")]
+        query: Option<String>,
+
+        /// Forget every launch and choice of the profile.
+        #[arg(long)]
+        all: bool,
+
+        /// Profile whose usage to forget (default: the default profile).
+        #[arg(short, long, value_parser = profile_name)]
+        profile: Option<TrustProfileName>,
     },
 
     /// Launch an application by its desktop entry ID, optionally opening

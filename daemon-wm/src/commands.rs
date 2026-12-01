@@ -446,7 +446,7 @@ impl Runtime {
             let reply = client
                 .request(
                     EventKind::LaunchChoice {
-                        app_id,
+                        app_id: app_id.clone(),
                         query,
                         profile,
                     },
@@ -456,10 +456,10 @@ impl Runtime {
                 .await;
             match reply.map(|msg| msg.payload) {
                 Ok(EventKind::LaunchChoiceResponse { recorded }) => {
-                    tracing::debug!(recorded, "window choice sent");
+                    tracing::info!(%app_id, recorded, "window choice sent");
                 }
                 Ok(other) => tracing::warn!(answer = ?other, "unexpected answer to LaunchChoice"),
-                Err(e) => tracing::warn!(error = %e, "window choice not recorded"),
+                Err(e) => tracing::warn!(%app_id, error = %e, "window choice not recorded"),
             }
         });
     }

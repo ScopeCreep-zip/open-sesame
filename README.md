@@ -661,6 +661,11 @@ sesame launch search firefox
 sesame launch search "visual studio" -n 5
 sesame launch run org.mozilla.firefox
 sesame launch run org.mozilla.firefox -p work
+sesame launch search fire --window firefox   # the standing that ranks firefox's windows
+sesame launch usage                          # the usage a profile ranks by
+sesame launch usage --query fi               # each application's choices for a query
+sesame launch forget org.mozilla.firefox --query fi
+sesame launch forget --all -p work
 ```
 
 ### Profiles
