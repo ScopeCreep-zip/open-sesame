@@ -14,8 +14,8 @@ use crate::ids::{
 use crate::oci::OciReference;
 use crate::profile::TrustProfileName;
 use crate::rpc::{
-    AppStanding, ClipboardEntry, InputLayerInfo, LaunchExecuteRequest, LaunchResult,
-    ProfileSummary, SnippetInfo,
+    AppStanding, ClipboardEntry, ForgetTarget, InputLayerInfo, LaunchExecuteRequest, LaunchResult,
+    ProfileSummary, SnippetInfo, UsageEntry,
 };
 use crate::security::{
     AgentType, AttestationType, CapabilitySet, InstallationId, OrganizationNamespace,
@@ -420,10 +420,34 @@ pub enum EventKind {
         query: String,
         profile: Option<TrustProfileName>,
     },
-    /// Whether the `LaunchChoice` was recorded: `false` when its app id
-    /// resolves to no application, or to several, or the record failed.
+    /// Whether the `LaunchChoice` was recorded: `false` when its sender is
+    /// not daemon-wm, its app id resolves to no application or to several,
+    /// or the record failed.
     LaunchChoiceResponse {
         recorded: bool,
+    },
+    /// The recorded usage of `profile` (the default profile when `None`),
+    /// each application's standing for `query` when one is given.
+    LaunchUsage {
+        profile: Option<TrustProfileName>,
+        query: Option<String>,
+    },
+    /// The profile's usage, the applications chosen for the query first,
+    /// then by frecency; or why it could not be read.
+    LaunchUsageResponse {
+        profile: TrustProfileName,
+        usage: Result<Vec<UsageEntry>, String>,
+    },
+    /// Forget `target` in the usage of `profile` (the default profile when
+    /// `None`).
+    LaunchForget {
+        profile: Option<TrustProfileName>,
+        target: ForgetTarget,
+    },
+    /// How many records were forgotten; or why nothing was.
+    LaunchForgetResponse {
+        profile: TrustProfileName,
+        forgotten: Result<u32, String>,
     },
     LaunchExecute {
         request: LaunchExecuteRequest,
@@ -787,6 +811,10 @@ impl_event_debug! {
         LaunchQueryResponse { results, matched, total, standings },
         LaunchChoice { app_id, query, profile },
         LaunchChoiceResponse { recorded },
+        LaunchUsage { profile, query },
+        LaunchUsageResponse { profile, usage },
+        LaunchForget { profile, target },
+        LaunchForgetResponse { profile, forgotten },
         LaunchExecute { request },
         LaunchExecuteResponse { outcome },
         ClipboardHistory { profile, limit },

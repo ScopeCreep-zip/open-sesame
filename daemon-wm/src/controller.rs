@@ -1454,6 +1454,15 @@ impl OverlayController {
             }
             Target::Window(_) | Target::Launch(_) => None,
         };
+        // Counts and kinds only: the query is the user's text.
+        tracing::info!(
+            row = search.selection(),
+            rows = search.len(),
+            query_words = search.query().split_whitespace().count(),
+            window = matches!(target, Target::Window(_)),
+            choice_recorded = choice.is_some(),
+            "search committed"
+        );
         let snap = snap.clone();
         let mut cmds = self.commit(&snap, target);
         cmds.extend(choice);
@@ -1468,7 +1477,7 @@ impl OverlayController {
             return Vec::new();
         };
         if search.is_awaiting() {
-            tracing::debug!("commit deferred to the latest query's answer");
+            tracing::info!("search commit deferred to the latest query's answer");
             search.defer_commit();
             return Vec::new();
         }
@@ -1482,10 +1491,19 @@ impl OverlayController {
         let Phase::Searching { snap, search, .. } = &mut self.phase else {
             return Vec::new();
         };
+        let standings = matches.as_ref().map(|matches| matches.standings.len());
         if !search.answer(serial, matches) {
             tracing::debug!(serial, "stale launch matches dropped");
             return Vec::new();
         }
+        tracing::debug!(
+            serial,
+            answered = standings.is_some(),
+            standings,
+            rows = search.len(),
+            selection = search.selection(),
+            "search answer taken"
+        );
         if search.take_deferred_commit() {
             return self.commit_search();
         }

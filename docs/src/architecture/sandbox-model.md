@@ -155,7 +155,14 @@ manager's environment, limits and namespaces, and nothing of the launcher's unit
 [Process Management](../launch/process-management.md)).
 
 It is also the broker of the platform keyring factor for daemon-wm, serving `KeyringUnlockRequest`
-only from the bus-verified sender `daemon-wm`: the request unlocks a vault without the user.
+only from the bus-verified sender `daemon-wm`: the request unlocks a vault without the user. The
+bus clears every client to send any request (an unregistered key, the CLI's, at the highest
+clearance), so a request that acts for the user without them is the responder's to authorize, by
+the bus-verified sender name (`wm_only_refusal`). A window choice (`LaunchChoice`) raises an
+application's ranking and is recorded for `daemon-wm` alone; any other sender is answered
+`recorded: false`. Reading usage (`LaunchUsage`, `LaunchQuery` standings) shows the user's own
+records, and forgetting it (`LaunchForget`) only reduces what ranks: any client of the user may
+ask. No launcher log records a query's text, only its word count.
 
 ## seccomp-bpf
 

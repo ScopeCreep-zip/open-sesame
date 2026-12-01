@@ -31,7 +31,10 @@ The lifecycle task builds the workspace binaries before exercising them. Its iso
 exercises both ordinary execution and a desktop action through CLI → IPC → launcher → systemd →
 execution helper. Application records verify the reported PID, GIO PID, cgroup, working directory,
 both URI arguments and `NoNewPrivs=0`. A completion marker prevents partial records from satisfying
-the assertions. Fixture units join the harness cleanup list.
+the assertions. Fixture units join the harness cleanup list. The two launches are then the
+fixture's usage (L-11): `sesame launch usage` reports it, `sesame launch search --window` shows the
+standing of the fixture's window app ID and none for an app ID no application answers to, and
+`sesame launch forget` deletes exactly the two launches, after which no usage is reported.
 
 For retained diagnostics, build the binaries and run `bash tests/protocol_validation.sh --keep`. The
 harness prints the isolated root containing application records and daemon journals. Clipboard

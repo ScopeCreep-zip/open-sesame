@@ -91,18 +91,39 @@ fn is_factor_answer(payload: &EventKind) -> bool {
     )
 }
 
-/// Why a `KeyringUnlockRequest` from `sender` (the bus-verified name) is
-/// refused; `None` for daemon-wm, the one daemon it is brokered for. The
-/// request unlocks a vault without the user, so it is not offered to every
-/// bus client.
-fn keyring_unlock_refusal(sender: Option<&str>) -> Option<String> {
+/// Why a request of daemon-wm's only (`what`) from `sender` (the
+/// bus-verified name) is refused; `None` for daemon-wm. The bus clears
+/// every client to send any request, an unregistered one (the CLI) at the
+/// highest clearance, so a request that acts for the user without them
+/// is answered for daemon-wm alone: a keyring unlock opens a vault, a
+/// window choice raises an application's ranking.
+fn wm_only_refusal(what: &str, sender: Option<&str>) -> Option<String> {
     (sender != Some(core_types::Daemon::Wm.name())).then(|| {
         format!(
-            "keyring unlocks are brokered for {} only, not for {}",
+            "{what} are brokered for {} only, not for {}",
             core_types::Daemon::Wm,
             sender.unwrap_or("an unverified sender")
         )
     })
+}
+
+/// Why a `KeyringUnlockRequest` from `sender` is refused
+/// ([`wm_only_refusal`]).
+fn keyring_unlock_refusal(sender: Option<&str>) -> Option<String> {
+    wm_only_refusal("keyring unlocks", sender)
+}
+
+/// `profile`, else the default profile.
+fn profile_or_default(profile: Option<&TrustProfileName>) -> core_types::Result<TrustProfileName> {
+    match profile {
+        Some(profile) => Ok(profile.clone()),
+        None => TrustProfileName::try_from(core_types::DEFAULT_PROFILE_NAME),
+    }
+}
+
+/// How many words a query has: what logs record of it, never its text.
+fn query_words(query: &str) -> usize {
+    query.split_whitespace().count()
 }
 
 const IDENTITY: DaemonIdentity = DaemonIdentity {
@@ -406,25 +427,32 @@ impl Daemon {
     /// The `LaunchChoiceResponse`: the application of window app id
     /// `app_id`, chosen from a search for `query`, recorded as a use and a
     /// choice under `profile` (the default profile when `None`), as a
-    /// launch from the search is ([`Self::record_use`]).
+    /// launch from the search is ([`Self::record_use`]); refused for any
+    /// `sender` but daemon-wm ([`wm_only_refusal`]).
     fn choice(
         &mut self,
+        sender: Option<&str>,
         app_id: &str,
         query: &str,
         profile: Option<&TrustProfileName>,
     ) -> EventKind {
-        let profile = match profile {
-            Some(profile) => Ok(profile.clone()),
-            None => TrustProfileName::try_from(core_types::DEFAULT_PROFILE_NAME),
-        };
-        let recorded = match (self.resolved_entry(app_id), profile) {
-            (Some(entry_id), Ok(profile)) => self.record_use(&launch::Used {
-                entry_id,
-                profile,
-                query: Some(query.to_owned()),
-            }),
+        if let Some(refusal) = wm_only_refusal("window choices", sender) {
+            tracing::warn!(%app_id, %refusal, "window choice refused");
+            return EventKind::LaunchChoiceResponse { recorded: false };
+        }
+        let words = query_words(query);
+        let recorded = match (self.resolved_entry(app_id), profile_or_default(profile)) {
+            (Some(entry_id), Ok(profile)) => {
+                let recorded = self.record_use(&launch::Used {
+                    entry_id: entry_id.clone(),
+                    profile: profile.clone(),
+                    query: Some(query.to_owned()),
+                });
+                tracing::info!(%app_id, %entry_id, %profile, query_words = words, recorded, "window choice");
+                recorded
+            }
             (None, _) => {
-                tracing::debug!(%app_id, "window choice not recorded: its app id resolves to no one application");
+                tracing::info!(%app_id, query_words = words, recorded = false, "window choice: its app id resolves to no one application");
                 false
             }
             (_, Err(e)) => {
@@ -433,6 +461,110 @@ impl Daemon {
             }
         };
         EventKind::LaunchChoiceResponse { recorded }
+    }
+
+    /// The `LaunchUsageResponse`: `profile`'s recorded usage (the engine's
+    /// when it is the profile it ranks by, else read from that profile's
+    /// database), each application's standing for `query`.
+    fn usage(&self, profile: Option<&TrustProfileName>, query: Option<&str>) -> EventKind {
+        let profile = match profile_or_default(profile) {
+            Ok(profile) => profile,
+            Err(e) => {
+                return EventKind::LaunchUsageResponse {
+                    profile: self.engine.profile().clone(),
+                    usage: Err(format!("the default profile name is invalid: {e}")),
+                };
+            }
+        };
+        let usage = if &profile == self.engine.profile() {
+            Ok(self.engine.usage(query))
+        } else {
+            open_frecency(&self.launcher.layout, &profile)
+                .and_then(|db| Ok(core_fuzzy::usage_in(&db, query)?))
+                .map_err(|e| format!("{e:#}"))
+        };
+        let usage = usage.map(|usage| {
+            usage
+                .into_iter()
+                .map(|usage| core_types::UsageEntry {
+                    entry_id: usage.entry_id,
+                    chosen: usage.standing.chosen,
+                    frecency: usage.standing.frecency,
+                })
+                .collect::<Vec<_>>()
+        });
+        tracing::info!(
+            %profile,
+            query_words = query.map(query_words),
+            entries = usage.as_ref().map_or(0, Vec::len),
+            ok = usage.is_ok(),
+            "usage read"
+        );
+        EventKind::LaunchUsageResponse { profile, usage }
+    }
+
+    /// The `LaunchForgetResponse`: `target` forgotten in `profile`'s usage
+    /// (through the engine when it is the profile it ranks by, so ranking
+    /// follows at once). An application is named as a launch names it
+    /// (`Catalog::resolve`); a name resolving to none, or to several,
+    /// forgets nothing. Forgetting only reduces what ranks, so any client
+    /// may ask.
+    fn forget(
+        &mut self,
+        profile: Option<&TrustProfileName>,
+        target: &core_types::ForgetTarget,
+    ) -> EventKind {
+        let profile = match profile_or_default(profile) {
+            Ok(profile) => profile,
+            Err(e) => {
+                return EventKind::LaunchForgetResponse {
+                    profile: self.engine.profile().clone(),
+                    forgotten: Err(format!("the default profile name is invalid: {e}")),
+                };
+            }
+        };
+        let forgotten = self.forget_in(&profile, target);
+        match &forgotten {
+            Ok(count) => tracing::info!(%profile, forgotten = count, "usage forgotten"),
+            Err(reason) => tracing::warn!(%profile, %reason, "usage not forgotten"),
+        }
+        EventKind::LaunchForgetResponse { profile, forgotten }
+    }
+
+    /// [`Self::forget`] in `profile`: how many records were deleted, or why
+    /// none was.
+    fn forget_in(
+        &mut self,
+        profile: &TrustProfileName,
+        target: &core_types::ForgetTarget,
+    ) -> Result<u32, String> {
+        let entry_id = match target {
+            core_types::ForgetTarget::All => None,
+            core_types::ForgetTarget::App { name, .. } => Some(
+                self.catalog
+                    .resolve(name)
+                    .map(|entry| entry.id().to_owned())
+                    .map_err(|denial| format!("{name}: {denial}"))?,
+            ),
+        };
+        let forget = match (target, entry_id.as_deref()) {
+            (
+                core_types::ForgetTarget::App {
+                    query: Some(query), ..
+                },
+                Some(entry_id),
+            ) => core_fuzzy::Forget::Choice { entry_id, query },
+            (_, Some(entry_id)) => core_fuzzy::Forget::Entry(entry_id),
+            (_, None) => core_fuzzy::Forget::All,
+        };
+        let deleted = if profile == self.engine.profile() {
+            self.engine.forget(forget).map_err(|e| e.to_string())?
+        } else {
+            open_frecency(&self.launcher.layout, profile)
+                .and_then(|db| Ok(db.forget(forget)?))
+                .map_err(|e| format!("{e:#}"))?
+        };
+        Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
     }
 
     /// Why no further task begins now, if none does.
@@ -557,7 +689,16 @@ impl Daemon {
                 app_id,
                 query,
                 profile,
-            } => self.choice(app_id, query, profile.as_ref()),
+            } => self.choice(
+                msg.verified_sender_name.as_deref(),
+                app_id,
+                query,
+                profile.as_ref(),
+            ),
+            EventKind::LaunchUsage { profile, query } => {
+                self.usage(profile.as_ref(), query.as_deref())
+            }
+            EventKind::LaunchForget { profile, target } => self.forget(profile.as_ref(), target),
             EventKind::LaunchExecute { request } => {
                 let request = request.clone();
                 return self.begin_launch(msg, request).await;
@@ -848,6 +989,13 @@ mod tests {
 
     #[test]
     fn keyring_unlocks_are_brokered_for_daemon_wm_only() {
+        assert_eq!(wm_only_refusal("window choices", Some("daemon-wm")), None);
+        let cli = wm_only_refusal("window choices", None).expect("refused");
+        assert!(
+            cli.starts_with("window choices are brokered for daemon-wm only"),
+            "{cli}"
+        );
+        assert_eq!(query_words("  fire fox "), 2);
         assert_eq!(keyring_unlock_refusal(Some("daemon-wm")), None);
         let other = keyring_unlock_refusal(Some("daemon-clipboard")).expect("refused");
         assert!(other.contains("daemon-clipboard"), "{other}");

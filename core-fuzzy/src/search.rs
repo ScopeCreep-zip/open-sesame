@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use crate::frecency::{FrecencyDb, Scores};
+use crate::frecency::{Forget, FrecencyDb, Scores};
 use crate::index::{Entry, Hit, Index, Query, Standing};
 use core_types::TrustProfileName;
 
@@ -86,6 +86,48 @@ impl Usage {
             frecency: self.frecency(id),
         }
     }
+
+    /// Every entry with usage, and its standing for `query` (no choices
+    /// without one): the entries chosen for the query first, then by
+    /// frecency, then by id.
+    fn report(&self, query: Option<&str>) -> Vec<AppUsage> {
+        let chosen = query.map_or_else(Scores::new, |query| self.chosen(&Query::parse(query)));
+        let mut ids: Vec<&String> = self.frecency.keys().chain(chosen.keys()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut usage: Vec<AppUsage> = ids
+            .into_iter()
+            .map(|id| AppUsage {
+                entry_id: id.clone(),
+                standing: self.standing(&chosen, id),
+            })
+            .collect();
+        usage.sort_by(|a, b| {
+            b.standing
+                .chosen
+                .total_cmp(&a.standing.chosen)
+                .then_with(|| b.standing.frecency.total_cmp(&a.standing.frecency))
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        });
+        usage
+    }
+}
+
+/// An entry's recorded usage: its standing for a query, what ranks it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppUsage {
+    pub entry_id: String,
+    pub standing: Standing,
+}
+
+/// The usage recorded in `db` ([`SearchEngine::usage`] for a profile the
+/// engine does not rank by).
+///
+/// # Errors
+///
+/// The [`FrecencyDb::scores`] and [`FrecencyDb::choices`] errors.
+pub fn usage_in(db: &FrecencyDb, query: Option<&str>) -> core_types::Result<Vec<AppUsage>> {
+    Ok(Usage::read(db)?.report(query))
 }
 
 /// Entries searched and ranked by the active profile's usage.
@@ -160,6 +202,26 @@ impl SearchEngine {
     pub fn standing(&self, query: &str, entry_id: &str) -> Standing {
         let query = Query::parse(query);
         self.usage.standing(&self.usage.chosen(&query), entry_id)
+    }
+
+    /// Every entry with usage in the active profile and its standing for
+    /// `query`, the entries chosen for it first, then by frecency.
+    #[must_use]
+    pub fn usage(&self, query: Option<&str>) -> Vec<AppUsage> {
+        self.usage.report(query)
+    }
+
+    /// Forget what `forget` names in the active profile and rank without it
+    /// from now on, returning how many records were deleted.
+    ///
+    /// # Errors
+    ///
+    /// The [`FrecencyDb::forget`], [`FrecencyDb::scores`] and
+    /// [`FrecencyDb::choices`] errors.
+    pub fn forget(&mut self, forget: Forget<'_>) -> core_types::Result<usize> {
+        let deleted = self.db.forget(forget)?;
+        self.usage = Usage::read(&self.db)?;
+        Ok(deleted)
     }
 
     /// Search `entries` from now on, in place of every entry searched
@@ -292,6 +354,43 @@ mod tests {
         assert!(firefox.chosen.abs() < f64::EPSILON, "{firefox:?}");
         assert!(firefox.frecency > 0.99);
         assert_eq!(engine.standing("fi", "absent.desktop"), Standing::default());
+    }
+
+    /// The usage report lists what a query's choices rank first, then by
+    /// frecency; forgetting through the engine ranks without it at once.
+    #[test]
+    fn usage_is_reported_and_forgetting_ranks_without_it() {
+        let mut engine = engine(&["Files", "Firefox"]);
+        engine.record_launch("Firefox.desktop", None).unwrap();
+        engine.record_launch("Firefox.desktop", None).unwrap();
+        engine.record_launch("Files.desktop", Some("fil")).unwrap();
+        let listed = |usage: Vec<AppUsage>| -> Vec<String> {
+            usage.into_iter().map(|usage| usage.entry_id).collect()
+        };
+        assert_eq!(
+            listed(engine.usage(None)),
+            ["Firefox.desktop", "Files.desktop"],
+            "by frecency"
+        );
+        assert_eq!(
+            listed(engine.usage(Some("fi"))),
+            ["Files.desktop", "Firefox.desktop"],
+            "the choice for fil counts for fi"
+        );
+        assert_eq!(ids(&engine, "fi"), ["Files.desktop", "Firefox.desktop"]);
+        let choice = Forget::Choice {
+            entry_id: "Files.desktop",
+            query: "fil",
+        };
+        assert_eq!(engine.forget(choice).unwrap(), 1);
+        assert_eq!(
+            ids(&engine, "fi"),
+            ["Firefox.desktop", "Files.desktop"],
+            "ranked without the forgotten choice at once"
+        );
+        let db = FrecencyDb::open_in_memory().unwrap();
+        db.record_launch("Files.desktop", None).unwrap();
+        assert_eq!(listed(usage_in(&db, None).unwrap()), ["Files.desktop"]);
     }
 
     #[test]

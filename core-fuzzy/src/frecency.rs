@@ -58,6 +58,19 @@ DROP TABLE launches_v0;";
 /// Decayed counts by entry id.
 pub type Scores = HashMap<String, f64>;
 
+/// What [`FrecencyDb::forget`] deletes, as zed's command palette, rofi's
+/// history and KDE's activity statistics let a user forget usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forget<'a> {
+    /// Every launch and choice.
+    All,
+    /// Every launch and choice of the entry.
+    Entry(&'a str),
+    /// The entry's choices for `query` (by its key), as Firefox forgets a
+    /// result's input history for the search it was dismissed from.
+    Choice { entry_id: &'a str, query: &'a str },
+}
+
 /// `SQLite`-backed frecency index of one profile.
 pub struct FrecencyDb {
     conn: Connection,
@@ -153,6 +166,40 @@ impl FrecencyDb {
             .map_err(|e| failed("record", e))?;
         }
         tx.commit().map_err(|e| failed("record", e))
+    }
+
+    /// Delete what `forget` names, returning how many records were deleted.
+    ///
+    /// # Errors
+    ///
+    /// `core_types::Error::Platform` when a delete fails; nothing is
+    /// deleted then.
+    pub fn forget(&self, forget: Forget<'_>) -> core_types::Result<usize> {
+        let fail = |e| failed("forget", e);
+        let tx = self.conn.unchecked_transaction().map_err(fail)?;
+        let deleted = match forget {
+            Forget::All => {
+                tx.execute("DELETE FROM launches", []).map_err(fail)?
+                    + tx.execute("DELETE FROM choices", []).map_err(fail)?
+            }
+            Forget::Entry(entry_id) => {
+                tx.execute(
+                    "DELETE FROM launches WHERE entry_id = ?1",
+                    params![entry_id],
+                )
+                .map_err(fail)?
+                    + tx.execute("DELETE FROM choices WHERE entry_id = ?1", params![entry_id])
+                        .map_err(fail)?
+            }
+            Forget::Choice { entry_id, query } => tx
+                .execute(
+                    "DELETE FROM choices WHERE entry_id = ?1 AND query = ?2",
+                    params![entry_id, Query::parse(query).key()],
+                )
+                .map_err(fail)?,
+        };
+        tx.commit().map_err(fail)?;
+        Ok(deleted)
     }
 
     /// The frecency of every launched entry.
@@ -330,6 +377,30 @@ mod tests {
             FrecencyDb::open(&path).unwrap().scores().unwrap()["kept"] > 0.99,
             "reopening at the current version migrates nothing again"
         );
+    }
+
+    /// Forgetting deletes an entry's choice for one query, every record of
+    /// an entry, or everything, and counts what it deleted.
+    #[test]
+    fn forgetting_deletes_what_it_names() {
+        let db = FrecencyDb::open_in_memory().unwrap();
+        db.record_launch("files", Some("fi")).unwrap();
+        db.record_launch("files", Some("fil")).unwrap();
+        db.record_launch("firefox", Some("fi")).unwrap();
+        let choice = Forget::Choice {
+            entry_id: "files",
+            query: " FI ",
+        };
+        assert_eq!(db.forget(choice).unwrap(), 1, "by the query's key");
+        let choices = db.choices().unwrap();
+        assert!(!choices["fi"].contains_key("files"));
+        assert!(choices["fil"].contains_key("files"), "another query kept");
+        assert_eq!(db.scores().unwrap().len(), 2, "launches kept");
+        assert_eq!(db.forget(Forget::Entry("files")).unwrap(), 3);
+        assert!(!db.scores().unwrap().contains_key("files"));
+        assert_eq!(db.forget(Forget::All).unwrap(), 2);
+        assert!(db.scores().unwrap().is_empty());
+        assert!(db.choices().unwrap().is_empty());
     }
 
     #[test]

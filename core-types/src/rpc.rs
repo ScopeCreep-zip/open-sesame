@@ -49,6 +49,27 @@ pub struct AppStanding {
     pub frecency: f64,
 }
 
+/// An application's recorded usage in a profile (`LaunchUsage`): how
+/// often it was chosen for the query asked (decayed, by the prefix rule of
+/// the search), and its frecency over the profile's highest (0.0 to 1.0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageEntry {
+    pub entry_id: String,
+    pub chosen: f64,
+    pub frecency: f64,
+}
+
+/// What a `LaunchForget` forgets in a profile's usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForgetTarget {
+    /// Every launch and choice.
+    All,
+    /// The application `name` resolves to (an entry ID, or a name one
+    /// entry answers to, as a launch resolves it): every launch and choice
+    /// of it, or only its choices for `query` when one is given.
+    App { name: String, query: Option<String> },
+}
+
 /// A desktop action of an entry: its id in `Actions=` and its localized
 /// name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
