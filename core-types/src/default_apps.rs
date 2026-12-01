@@ -79,6 +79,19 @@ pub struct DefaultApp {
     pub window_app_ids: Vec<String>,
 }
 
+/// What daemon-launcher resolves for a requester's key bindings
+/// (`LaunchDefaultAppsResponse`): the one form the answer has on the bus
+/// and at its consumer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedApps {
+    /// The application of each desktop role that resolves to an installed
+    /// one; a role without one is absent.
+    pub roles: Vec<DefaultApp>,
+    /// The application of each launch name that resolves to one entry; a
+    /// name that resolves to none, or to several, is absent.
+    pub launches: Vec<crate::rpc::LaunchApp>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -88,7 +88,6 @@ pub struct AuditEntry {
 
 /// Auditable profile actions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum AuditAction {
     ProfileActivated {
         target: ProfileId,

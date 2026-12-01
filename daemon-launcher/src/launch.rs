@@ -1,26 +1,77 @@
-//! Application launch execution pipeline.
+//! A launch, end to end. One plan, whatever then carries it out, decided
+//! within `core_types::LAUNCH_DEADLINE` of its beginning:
 //!
-//! Resolves desktop entry IDs, composes environment from launch profile tags,
-//! fetches secrets via IPC, wraps in devshell if configured, and spawns via
-//! systemd-run scope with zombie reaping.
+//! 1. The target resolves in the catalog (`Catalog::resolve`) and its
+//!    desktop action, when one is named, is one the entry declares.
+//! 2. The launch profiles its tags name compose, and the working
+//!    directory is the launch profile's, else the entry's `Path`. The
+//!    entry is decided launchable now: shown on this desktop, its
+//!    `TryExec` installed in the search path its program resolves in (the
+//!    launch profile's `PATH`, else the service manager's).
+//! 3. A `DBusActivatable=true` entry is activated on its bus name
+//!    (`org.freedesktop.Application`) when the launch composes nothing an
+//!    activation cannot carry: no launch profile and no launch arguments.
+//!    An activation carries no environment. Any other launch builds its
+//!    command lines now (`crate::exec`: one per file for an entry taking
+//!    one at a time) and, for `Terminal=true`, chooses its terminal
+//!    (`crate::terminal`): what is wrong with either is a denial before
+//!    any secret is asked for.
+//! 4. The launch profiles' secrets are fetched.
+//! 5. The activation is made. One the bus could start no process for runs
+//!    the entry's `Exec` instead; one of unknown completion is
+//!    `LaunchFailure::Unconfirmed`, never repeated another way.
+//! 6. Each command line starts as a process (`crate::spawn`), in order,
+//!    with the environment the launch decides (`crate::environment`). A
+//!    launch profile's devshell and the terminal are a wrapper the
+//!    application runs inside. The first start that does not produce its
+//!    process ends the launch: the ones before it run
+//!    (`LaunchOutcome::PartiallyLaunched`), the ones after it are not
+//!    attempted.
+//!
+//! A launch owns what it reads (the catalog it resolved in, its request),
+//! so it runs as a task of its own while the daemon serves other requests.
 
-use crate::scanner;
+use crate::catalog::{Catalog, Entry};
+use crate::default_apps;
+use crate::{environment, exec, gpu, spawn, terminal};
 use anyhow::Context;
-use core_ipc::BusClient;
-use core_types::{EventKind, LaunchDenial, SecretDenialReason, SecurityLevel, TrustProfileName};
-use std::collections::{BTreeMap, HashMap};
+use core_ipc::RequestHandle;
+use core_layout::Layout;
+use core_types::{
+    AppRole, EventKind, LAUNCH_DEADLINE, LaunchDenial, LaunchExecuteRequest, LaunchFailure,
+    LaunchOutcome, LaunchTarget, LaunchedProcess, SecretDenialReason, SecurityLevel,
+    TrustProfileName,
+};
+use platform_linux::application::{self, Activation, ActivationError};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
+
+/// How long daemon-secrets may take to answer one secret.
+const SECRET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long switcheroo-control may take to list the GPUs; past it the
+/// default GPU is used.
+const GPU_DEADLINE: Duration = Duration::from_secs(2);
 
 /// A launched process's composed environment. Every value zeroizes on
 /// drop, on every path: secret values live among the static ones.
 type Env = BTreeMap<String, Zeroizing<String>>;
 
-/// Structured launch error — carries machine-readable denial for the WM.
-pub(crate) enum LaunchError {
-    /// A structured denial the WM can act on (e.g. prompt for vault unlock).
+/// Why a launch did not happen: a [`LaunchFailure`] whose `Failed` still
+/// holds its error and context, so `?` carries any step's error; it
+/// becomes the `LaunchFailure` when the launch ends.
+enum LaunchError {
+    /// A structured denial the requester can act on (prompt for a vault
+    /// unlock, name the missing program): nothing started.
     Denial(LaunchDenial),
-    /// An unstructured error (spawn failure, IPC error, etc.).
+    /// Whether anything started is unknown.
+    Unconfirmed(String),
+    /// Any other failure: nothing started.
     Other(anyhow::Error),
 }
 
@@ -36,83 +87,133 @@ impl From<LaunchDenial> for LaunchError {
     }
 }
 
-/// Resolve a desktop entry ID against the cache.
-///
-/// An exact id match wins. Otherwise the loose candidates are every entry
-/// whose full id, or last dot-separated segment, equals `entry_id`
-/// case-insensitively ("firefox" matches "org.mozilla.firefox"). Exactly
-/// one candidate resolves; none is `EntryNotFound`; several is
-/// `EntryAmbiguous` listing them sorted, never an arbitrary pick.
-pub(crate) fn resolve_entry<'a>(
-    entry_id: &str,
-    cache: &'a HashMap<String, scanner::CachedEntry>,
-) -> Result<&'a scanner::CachedEntry, LaunchDenial> {
-    if let Some(entry) = cache.get(entry_id) {
-        return Ok(entry);
-    }
-
-    let lower = entry_id.to_lowercase();
-    let mut candidates: Vec<&scanner::CachedEntry> = cache
-        .values()
-        .filter(|e| {
-            e.id.to_lowercase() == lower
-                || e.id
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|seg| seg.to_lowercase() == lower)
-        })
-        .collect();
-    candidates.sort_by(|a, b| a.id.cmp(&b.id));
-
-    match candidates.as_slice() {
-        [] => Err(LaunchDenial::EntryNotFound),
-        [entry] => {
-            tracing::info!(entry_id, resolved_id = %entry.id, "resolved via case-insensitive match");
-            Ok(entry)
+impl From<LaunchFailure> for LaunchError {
+    fn from(failure: LaunchFailure) -> Self {
+        match failure {
+            LaunchFailure::Denied(denial) => LaunchError::Denial(denial),
+            LaunchFailure::Failed(reason) => LaunchError::Other(anyhow::anyhow!(reason)),
+            LaunchFailure::Unconfirmed(reason) => LaunchError::Unconfirmed(reason),
         }
-        many => Err(LaunchDenial::EntryAmbiguous {
-            candidates: many.iter().map(|e| e.id.clone()).collect(),
-        }),
     }
 }
 
-/// Everything a spawned application receives besides its program and
-/// arguments: the launch arguments, the composed environment and working
-/// directory, and the `SESAME_*` identity.
-struct LaunchContext<'a> {
-    launch_args: &'a [String],
-    composition: &'a Composition,
-    profile: &'a str,
-    app_id: &'a str,
-    bus_socket: &'a Path,
-}
-
-impl LaunchContext<'_> {
-    /// Apply the launch arguments, the composed environment, the `SESAME_*`
-    /// variables (set last, so profiles cannot override them), the working
-    /// directory, and the standard streams to `cmd`.
-    fn configure(&self, cmd: &mut std::process::Command) {
-        cmd.args(self.launch_args);
-        cmd.envs(self.composition.env.iter().map(|(k, v)| (k, v.as_str())));
-        cmd.env("SESAME_PROFILE", self.profile);
-        cmd.env("SESAME_APP_ID", self.app_id);
-        cmd.env("SESAME_SOCKET", self.bus_socket);
-        if let Some(dir) = &self.composition.cwd {
-            cmd.current_dir(dir);
+impl From<LaunchError> for LaunchFailure {
+    fn from(error: LaunchError) -> Self {
+        match error {
+            LaunchError::Denial(denial) => Self::Denied(denial),
+            LaunchError::Unconfirmed(reason) => Self::Unconfirmed(reason),
+            LaunchError::Other(e) => Self::Failed(format!("{e:#}")),
         }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit());
     }
 }
 
-/// What every launch draws on for the daemon's lifetime: the desktop entry
-/// cache (scanned before the sandbox), the live configuration, and the bus
-/// endpoint children reach through `SESAME_SOCKET`.
-pub(crate) struct Launcher {
-    pub(crate) cache: HashMap<String, scanner::CachedEntry>,
-    pub(crate) config_state: core_daemon::ConfigApplicationState,
-    pub(crate) bus_socket: std::path::PathBuf,
+/// What every launch draws on for the daemon's lifetime.
+pub struct Launcher {
+    pub layout: Layout,
+    pub config_state: core_daemon::ConfigApplicationState,
+    /// The bus endpoint applications reach through `SESAME_SOCKET`.
+    pub bus_socket: String,
+    /// The session bus: D-Bus activation and the user's service manager.
+    /// `None` without one.
+    pub session: Option<zbus::Connection>,
+    /// The system bus: switcheroo-control's GPUs. `None` without one.
+    pub system: Option<zbus::Connection>,
+    /// The helper each application process starts as: this binary
+    /// (`spawn::helper_path`).
+    pub helper: String,
+    /// The service manager, connected by the first launch that needs it
+    /// and by each one after a failed connection.
+    starter: tokio::sync::OnceCell<spawn::Starter>,
+}
+
+impl std::fmt::Debug for Launcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launcher")
+            .field("bus_socket", &self.bus_socket)
+            .field("session", &self.session.is_some())
+            .field("system", &self.system.is_some())
+            .field("helper", &self.helper)
+            .field("starter", &self.starter.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Launcher {
+    /// A launcher whose service manager is connected by its first launch.
+    #[must_use]
+    pub fn new(
+        layout: Layout,
+        config_state: core_daemon::ConfigApplicationState,
+        bus_socket: String,
+        session: Option<zbus::Connection>,
+        system: Option<zbus::Connection>,
+        helper: String,
+    ) -> Self {
+        Self {
+            layout,
+            config_state,
+            bus_socket,
+            session,
+            system,
+            helper,
+            starter: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The session's service manager.
+    async fn starter(&self) -> Result<&spawn::Starter, LaunchDenial> {
+        let unavailable = |reason: String| LaunchDenial::ServiceManagerUnavailable { reason };
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| unavailable("no session bus".to_owned()))?;
+        let proc_root = self
+            .layout
+            .proc_root()
+            .ok_or_else(|| unavailable("no process information filesystem".to_owned()))?;
+        self.starter
+            .get_or_try_init(|| {
+                spawn::Starter::connect(session, self.helper.clone(), proc_root.to_path_buf())
+            })
+            .await
+            .map_err(unavailable)
+    }
+
+    /// The search path a launched program resolves in when the launch
+    /// sets no `PATH`: the service manager's now (its services start with
+    /// it), else, without a manager to ask, this daemon's own.
+    async fn search_path(&self) -> Option<OsString> {
+        let managers = match self.starter().await {
+            Ok(starter) => starter.search_path().await,
+            Err(_) => None,
+        };
+        managers.or_else(|| self.layout.executable_search_path().map(ToOwned::to_owned))
+    }
+
+    /// Stop every application unit whose start is not confirmed: the
+    /// starts abandoned when the daemon stops.
+    pub async fn stop_unconfirmed(&self) {
+        if let Some(starter) = self.starter.get() {
+            starter.stop_unconfirmed().await;
+        }
+    }
+}
+
+/// A launch carried out.
+#[derive(Debug)]
+pub struct Completed {
+    pub outcome: LaunchOutcome,
+    /// What the launch started or activated, in whole or in part. `None`
+    /// when nothing was, or when whether anything was is unknown.
+    pub used: Option<Used>,
+}
+
+/// A use of an application, as frecency records it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Used {
+    pub entry_id: String,
+    /// The trust profile the launch ran under.
+    pub profile: TrustProfileName,
 }
 
 /// What a launch's tags compose. For every key the last tag naming it
@@ -125,6 +226,16 @@ struct Composition {
     secrets: BTreeMap<String, (String, TrustProfileName)>,
     devshell: Option<String>,
     cwd: Option<String>,
+}
+
+impl Composition {
+    /// Whether the composition adds anything to a launch.
+    fn is_empty(&self) -> bool {
+        self.env.is_empty()
+            && self.secrets.is_empty()
+            && self.devshell.is_none()
+            && self.cwd.is_none()
+    }
 }
 
 /// Compose the launch profiles `tags` name. A tag is `name` (in
@@ -177,7 +288,7 @@ fn compose(
 /// before any is returned, so the WM can prompt for every locked vault at
 /// once; locked vaults take precedence over missing secrets.
 async fn fetch_secrets(
-    client: &BusClient,
+    client: &RequestHandle,
     secrets: &BTreeMap<String, (String, TrustProfileName)>,
     env: &mut Env,
 ) -> Result<(), LaunchError> {
@@ -191,7 +302,7 @@ async fn fetch_secrets(
                     key: secret_name.clone(),
                 },
                 SecurityLevel::Internal,
-                std::time::Duration::from_secs(5),
+                SECRET_TIMEOUT,
             )
             .await
             .with_context(|| format!("secret '{secret_name}' fetch failed"))?;
@@ -238,22 +349,13 @@ async fn fetch_secrets(
     Ok(())
 }
 
-/// `program args`, inside `nix develop <devshell> -c` when a devshell is
-/// set.
-fn command(program: String, args: Vec<String>, devshell: Option<&str>) -> (String, Vec<String>) {
-    match devshell {
-        Some(devshell) => {
-            let mut wrapped = vec![
-                "develop".to_owned(),
-                devshell.to_owned(),
-                "-c".to_owned(),
-                program,
-            ];
-            wrapped.extend(args);
-            ("nix".to_owned(), wrapped)
-        }
-        None => (program, args),
-    }
+/// The command line a command runs after to run inside `devshell`:
+/// `nix develop <devshell> -c`. `nix` is resolved by the process that
+/// starts (`crate::spawn`).
+fn devshell_prefix(devshell: &str) -> Vec<String> {
+    ["nix", "develop", devshell, "-c"]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 /// A launch profile cwd must name an existing absolute directory.
@@ -273,133 +375,413 @@ fn validate_cwd(cwd: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spawn `program args` with `context` in its own transient systemd scope
-/// (`systemd-run --user --scope`): its own cgroup, no inherited
-/// `MemoryMax`, no mount namespace restrictions, survives launcher
-/// restarts, per-app accounting in systemd-cgtop. The scope inherits the
-/// systemd user manager's environment (`WAYLAND_DISPLAY`, `DISPLAY`, ...
-/// the session imported with `systemctl --user import-environment`).
-///
-/// The scope name is unique per launch (microsecond timestamp), so a
-/// relaunch never collides with an existing scope unit. The process is
-/// spawned directly only when systemd-run is not installed; any other
-/// systemd-run spawn error fails the launch. Returns the child and whether
-/// it runs in a scope.
-fn spawn(
-    entry_id: &str,
-    program: &str,
-    args: &[String],
-    context: &LaunchContext<'_>,
-) -> anyhow::Result<(std::process::Child, bool)> {
-    let launch_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_micros();
-    let scope_name = format!(
-        "app-open-sesame-{}-{launch_id}.scope",
-        sanitize_unit_name(entry_id)
-    );
-    tracing::info!(entry_id, %program, arg_count = args.len(), %scope_name, "spawning process");
+/// A launch resolved and composed (steps 1 and 2 of the module
+/// documentation): what the remaining steps act on.
+struct Plan<'a> {
+    entry: &'a Entry,
+    /// The entry's file (`GIO_LAUNCHED_DESKTOP_FILE`, the unit's source).
+    desktop_file: &'a str,
+    /// The declared desktop action to run.
+    action: Option<&'a str>,
+    /// The trust profile the launch runs under (`SESAME_PROFILE`).
+    profile: &'a str,
+    composition: Composition,
+    working_dir: Option<String>,
+    /// The search path the launch's program resolves in.
+    search_path: Option<OsString>,
+    /// When the launch is decided.
+    deadline: Instant,
+}
 
-    let mut scope_cmd = std::process::Command::new("systemd-run");
-    scope_cmd
-        .arg("--user")
-        .arg("--scope")
-        .arg(format!("--unit={scope_name}"))
-        .arg("--")
-        .arg(program)
-        .args(args);
-    context.configure(&mut scope_cmd);
-    match scope_cmd.spawn() {
-        Ok(child) => Ok((child, true)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!(error = %e, "systemd-run not installed, spawning directly");
-            let mut cmd = std::process::Command::new(program);
-            cmd.args(args);
-            context.configure(&mut cmd);
-            Ok((cmd.spawn().context("failed to spawn process")?, false))
-        }
-        Err(e) => Err(anyhow::Error::new(e).context("failed to spawn systemd-run")),
+/// The command lines of a launch (step 3).
+struct Commands {
+    invocations: Vec<exec::Invocation>,
+    /// The command line the application runs after: the terminal's, then
+    /// the devshell's. Empty without either.
+    wrapper: Vec<String>,
+    /// Whether the wrapper is a terminal: the process creating the window.
+    in_terminal: bool,
+}
+
+/// The trust profile `request` runs under: the one it names, else the
+/// default profile. It is the launch's `SESAME_PROFILE`, the profile its
+/// unqualified tags are read in, and the profile its use is recorded
+/// under.
+fn profile_of(request: &LaunchExecuteRequest) -> anyhow::Result<TrustProfileName> {
+    match &request.profile {
+        Some(profile) => Ok(profile.clone()),
+        None => TrustProfileName::try_from(core_types::DEFAULT_PROFILE_NAME)
+            .context("the default profile name is invalid"),
     }
 }
 
-/// Reap `child` (the systemd-run wrapper or the direct child) on a
-/// blocking thread, so it never lingers as a zombie.
-fn reap(mut child: std::process::Child, entry_id: &str, via_scope: bool) {
-    let pid = child.id();
-    let entry_id = entry_id.to_owned();
-    tokio::task::spawn_blocking(move || match child.wait() {
-        Ok(status) => {
-            tracing::debug!(pid, %entry_id, %status, via_scope, "child reaped");
+/// Carry out `request` in `catalog` (see the module documentation).
+pub async fn launch(
+    launcher: Arc<Launcher>,
+    catalog: Arc<Catalog>,
+    secrets: RequestHandle,
+    request: LaunchExecuteRequest,
+) -> Completed {
+    let requested = request.target.entry_id();
+    let outcome = match run(&launcher, &catalog, &secrets, &request).await {
+        Ok((outcome, used)) => {
+            return Completed {
+                outcome,
+                used: Some(used),
+            };
         }
-        Err(e) => {
-            tracing::warn!(pid, %entry_id, error = %e, "child wait failed");
+        Err(error) => {
+            let failure = LaunchFailure::from(error);
+            tracing::error!(entry_id = %requested, ?failure, "launch not carried out");
+            LaunchOutcome::NotLaunched(failure)
         }
-    });
+    };
+    Completed {
+        outcome,
+        used: None,
+    }
 }
 
-/// Launch `entry_id` with the launch profiles `tags` compose (see
-/// [`compose`]) and their secrets; returns the process id.
-pub(crate) async fn launch_entry(
+/// The outcome of a launch that started or activated something, and the
+/// use to record. Every step is bounded by the launch's one deadline:
+/// nothing has started while steps 1 to 4 run, so their deadline is a
+/// failure; past it, an activation or a start is of unknown completion.
+async fn run(
     launcher: &Launcher,
-    client: &BusClient,
-    entry_id: &str,
-    profile: Option<&str>,
-    tags: &[String],
-    launch_args: &[String],
-) -> Result<u32, LaunchError> {
-    let cached = resolve_entry(entry_id, &launcher.cache)?;
-    tracing::info!(entry_id, resolved_id = %cached.id, "entry resolved");
-    let mut parts = scanner::tokenize_exec(&scanner::strip_field_codes(&cached.exec)).into_iter();
-    let Some(exec_program) = parts.next() else {
-        return Err(anyhow::anyhow!("empty Exec line for '{entry_id}'").into());
+    catalog: &Catalog,
+    secrets: &RequestHandle,
+    request: &LaunchExecuteRequest,
+) -> Result<(LaunchOutcome, Used), LaunchError> {
+    let deadline = Instant::now() + LAUNCH_DEADLINE;
+    let profile = profile_of(request)?;
+    let (plan, commands) = tokio::time::timeout_at(
+        deadline,
+        planned(launcher, catalog, secrets, request, &profile, deadline),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("launch not prepared within its {LAUNCH_DEADLINE:?}"))??;
+    let used = Used {
+        entry_id: plan.entry.id().to_owned(),
+        profile: profile.clone(),
     };
+    let commands = match (commands, activation_of(launcher, request, &plan)) {
+        (Some(commands), _) => commands,
+        (None, Some((session, activation))) => {
+            if let Some(outcome) = activate(session, activation, request, &plan).await? {
+                return Ok((outcome, used));
+            }
+            command_lines(launcher, catalog, request, &plan)?
+        }
+        (None, None) => command_lines(launcher, catalog, request, &plan)?,
+    };
+    let outcome = start(launcher, catalog, request, &plan, commands).await?;
+    Ok((outcome, used))
+}
 
-    let default_profile = profile.unwrap_or(core_types::DEFAULT_PROFILE_NAME);
-    let mut composition = {
+/// Steps 1 to 4: the plan, its secrets fetched, and its command lines
+/// unless the launch is an activation.
+async fn planned<'a>(
+    launcher: &Launcher,
+    catalog: &'a Catalog,
+    secrets: &RequestHandle,
+    request: &'a LaunchExecuteRequest,
+    profile: &'a TrustProfileName,
+    deadline: Instant,
+) -> Result<(Plan<'a>, Option<Commands>), LaunchError> {
+    let mut plan = prepare(launcher, catalog, request, profile, deadline).await?;
+    let commands = match activation_of(launcher, request, &plan) {
+        Some(_) => None,
+        None => Some(command_lines(launcher, catalog, request, &plan)?),
+    };
+    fetch_secrets(
+        secrets,
+        &plan.composition.secrets,
+        &mut plan.composition.env,
+    )
+    .await?;
+    Ok((plan, commands))
+}
+
+/// Steps 1 and 2: the target resolved, its action validated, its launch
+/// profiles composed, its working directory, and the entry decided
+/// launchable in the search path its program resolves in.
+async fn prepare<'a>(
+    launcher: &Launcher,
+    catalog: &'a Catalog,
+    request: &'a LaunchExecuteRequest,
+    profile: &'a TrustProfileName,
+    deadline: Instant,
+) -> Result<Plan<'a>, LaunchError> {
+    let entry = catalog.resolve(request.target.entry_id())?;
+    let action = match &request.target {
+        LaunchTarget::Entry { .. } => None,
+        LaunchTarget::Action { action, .. } => Some(action.as_str()),
+    };
+    if let Some(action) = action
+        && !exec::declares_action(&entry.desktop, action)
+    {
+        return Err(LaunchDenial::ActionNotFound {
+            action: action.to_owned(),
+        }
+        .into());
+    }
+    let desktop_file = entry
+        .desktop
+        .path
+        .to_str()
+        .ok_or_else(|| LaunchDenial::ExecInvalid {
+            reason: "the entry's file path is not UTF-8".to_owned(),
+        })?;
+    tracing::info!(
+        requested = request.target.entry_id(),
+        entry = entry.id(),
+        ?action,
+        "entry resolved"
+    );
+    let profile: &str = profile.as_ref();
+    let composition = {
         let config = launcher
             .config_state
             .snapshot()
             .map_err(|e| anyhow::anyhow!("config state lock poisoned: {e}"))?;
-        compose(&config.config, tags, default_profile)?
+        compose(&config.config, &request.tags, profile)?
     };
-    tracing::info!(
-        entry_id,
-        tag_count = tags.len(),
-        secret_count = composition.secrets.len(),
-        "launch profiles composed"
-    );
-    fetch_secrets(client, &composition.secrets, &mut composition.env).await?;
     validate_cwd(composition.cwd.as_deref())?;
-
-    let (program, args) = command(
-        exec_program,
-        parts.collect(),
-        composition.devshell.as_deref(),
-    );
-    let context = LaunchContext {
-        launch_args,
-        composition: &composition,
-        profile: default_profile,
-        app_id: &cached.id,
-        bus_socket: &launcher.bus_socket,
+    let working_dir = composition.cwd.clone().or_else(|| entry.working_dir());
+    let search_path = match composition.env.get("PATH") {
+        Some(path) => Some(OsString::from(path.as_str())),
+        None => launcher.search_path().await,
     };
-    let (child, via_scope) = spawn(entry_id, &program, &args, &context)?;
-    let pid = child.id();
-    reap(child, entry_id, via_scope);
+    entry.launchable(&launcher.layout.current_desktops(), search_path.as_deref())?;
+    Ok(Plan {
+        entry,
+        desktop_file,
+        action,
+        profile,
+        composition,
+        working_dir,
+        search_path,
+        deadline,
+    })
+}
 
-    tracing::info!(
-        entry_id,
-        pid,
-        %program,
-        ?tags,
-        devshell = ?composition.devshell,
-        env_count = composition.env.len(),
-        secret_count = composition.secrets.len(),
-        via_scope,
-        "launched"
-    );
-    Ok(pid)
+/// The D-Bus activation that carries out `request`, and the bus it is
+/// made on; `None` when the launch runs a command line (step 3).
+fn activation_of<'a>(
+    launcher: &'a Launcher,
+    request: &'a LaunchExecuteRequest,
+    plan: &Plan<'a>,
+) -> Option<(&'a zbus::Connection, Activation<'a>)> {
+    let session = launcher.session.as_ref()?;
+    if !plan.entry.desktop.dbus_activatable()
+        || !plan.composition.is_empty()
+        || !request.launch_args.is_empty()
+    {
+        return None;
+    }
+    let activation = match (plan.action, request.uris.as_slice()) {
+        (Some(action), _) => Activation::Action(action),
+        (None, []) => Activation::Activate,
+        (None, uris) => Activation::Open(uris),
+    };
+    Some((session, activation))
+}
+
+/// Step 5: the entry activated on its bus name; `None` when the bus
+/// started no process for it and the entry has an `Exec` to run instead.
+async fn activate(
+    session: &zbus::Connection,
+    activation: Activation<'_>,
+    request: &LaunchExecuteRequest,
+    plan: &Plan<'_>,
+) -> Result<Option<LaunchOutcome>, LaunchError> {
+    let entry = plan.entry;
+    let activated = tokio::time::timeout_at(
+        plan.deadline,
+        application::activate(
+            session,
+            entry.id(),
+            activation,
+            request.activation_token.as_deref(),
+        ),
+    )
+    .await;
+    match activated {
+        Ok(Ok(())) => {
+            tracing::info!(entry = entry.id(), "activated over D-Bus");
+            Ok(Some(LaunchOutcome::Activated {
+                bus_name: entry.id().to_owned(),
+            }))
+        }
+        Ok(Err(ActivationError::NotStarted(e))) if entry.desktop.exec().is_some() => {
+            tracing::warn!(entry = entry.id(), error = %e, "D-Bus activation started nothing, running Exec");
+            Ok(None)
+        }
+        Ok(Err(ActivationError::NotStarted(e))) => Err(anyhow::Error::new(e)
+            .context("D-Bus activation started nothing, and the entry has no Exec")
+            .into()),
+        Ok(Err(ActivationError::Unknown(e))) => Err(LaunchError::Unconfirmed(format!(
+            "D-Bus activation of {}: {e}",
+            entry.id()
+        ))),
+        Err(_) => Err(LaunchError::Unconfirmed(format!(
+            "D-Bus activation of {} unanswered within the launch's {LAUNCH_DEADLINE:?}",
+            entry.id()
+        ))),
+    }
+}
+
+/// Step 3: the command lines, and the wrapper they run inside: for
+/// `Terminal=true` a terminal's command line, then the launch profile's
+/// devshell.
+fn command_lines(
+    launcher: &Launcher,
+    catalog: &Catalog,
+    request: &LaunchExecuteRequest,
+    plan: &Plan<'_>,
+) -> Result<Commands, LaunchError> {
+    let entry = plan.entry;
+    let invocations = exec::invocations(
+        &entry.desktop,
+        plan.action,
+        &request.uris,
+        &request.launch_args,
+        catalog.locales(),
+    )?;
+    let in_terminal = entry.desktop.terminal();
+    let mut wrapper = if in_terminal {
+        let layout = &launcher.layout;
+        let role = default_apps::role_entry(AppRole::Terminal, layout, catalog);
+        let xdg_terminals =
+            default_apps::read_present(&layout.xdg_terminals_lists(), str::to_owned);
+        terminal::prefix(&terminal::Choice {
+            catalog,
+            role,
+            xdg_terminals: &xdg_terminals,
+            search_path: plan.search_path.as_deref(),
+        })?
+    } else {
+        Vec::new()
+    };
+    if let Some(devshell) = &plan.composition.devshell {
+        wrapper.extend(devshell_prefix(devshell));
+    }
+    Ok(Commands {
+        invocations,
+        wrapper,
+        in_terminal,
+    })
+}
+
+/// Step 6: each invocation started in order (`crate::spawn`) with the
+/// environment the launch decides (`crate::environment`). The activation
+/// token is the terminal's when the application runs in one.
+async fn start(
+    launcher: &Launcher,
+    catalog: &Catalog,
+    request: &LaunchExecuteRequest,
+    plan: &Plan<'_>,
+    commands: Commands,
+) -> Result<LaunchOutcome, LaunchError> {
+    let entry = plan.entry;
+    // Nothing has started yet: past the deadline here is a failure.
+    let starter = tokio::time::timeout_at(plan.deadline, launcher.starter())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("no service manager within the launch's {LAUNCH_DEADLINE:?}")
+        })??;
+    let gpu_env = non_default_gpu(launcher, entry).await;
+    let token = request.activation_token.as_deref();
+    let set = environment::set(&environment::Launch {
+        activation_token: token.filter(|_| !commands.in_terminal),
+        desktop_file: plan.desktop_file,
+        gpu: &gpu_env,
+        profile_env: &plan.composition.env,
+        sesame_profile: plan.profile,
+        sesame_app_id: entry.id(),
+        sesame_socket: &launcher.bus_socket,
+    });
+    let wrapper_set = environment::activation(token.filter(|_| commands.in_terminal));
+    let description = entry.name(catalog.locales());
+    let mut processes = Vec::with_capacity(commands.invocations.len());
+    for invocation in commands.invocations {
+        let outcome = starter
+            .start(
+                &spawn::Start {
+                    entry_id: entry.id(),
+                    description: &description,
+                    desktop_file: plan.desktop_file,
+                    argv: &invocation.argv,
+                    set: &set,
+                    working_dir: plan.working_dir.as_deref(),
+                    wrapper: (!commands.wrapper.is_empty()).then_some(spawn::Wrapper {
+                        prefix: &commands.wrapper,
+                        set: &wrapper_set,
+                    }),
+                },
+                plan.deadline,
+            )
+            .await;
+        match outcome {
+            Ok(process) => {
+                tracing::info!(
+                    entry = entry.id(),
+                    source = ?entry.source,
+                    pid = process.pid,
+                    unit = %process.unit,
+                    state = ?process.state,
+                    program = %invocation.argv[0],
+                    wrapped = !commands.wrapper.is_empty(),
+                    files = invocation.uris.len(),
+                    tag_count = request.tags.len(),
+                    secret_count = plan.composition.secrets.len(),
+                    gpu = !gpu_env.is_empty(),
+                    "launched"
+                );
+                processes.push(LaunchedProcess {
+                    pid: process.pid,
+                    unit: process.unit,
+                    uris: invocation.uris,
+                    state: process.state,
+                });
+            }
+            Err(failure) if processes.is_empty() => return Err(failure.into()),
+            Err(failure) => {
+                tracing::error!(
+                    entry = entry.id(),
+                    started = processes.len(),
+                    %failure,
+                    "launch ended after its first processes"
+                );
+                return Ok(LaunchOutcome::PartiallyLaunched { processes, failure });
+            }
+        }
+    }
+    Ok(LaunchOutcome::Launched { processes })
+}
+
+/// The variables selecting the GPU a `PrefersNonDefaultGPU=true` entry
+/// runs on (`crate::gpu`); none for any other entry, without
+/// switcheroo-control, or when it does not answer within [`GPU_DEADLINE`].
+async fn non_default_gpu(launcher: &Launcher, entry: &Entry) -> Vec<(String, String)> {
+    let Some(system) = launcher
+        .system
+        .as_ref()
+        .filter(|_| entry.desktop.prefers_non_default_gpu())
+    else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(GPU_DEADLINE, platform_linux::switcheroo::gpus(system)).await {
+        Ok(Ok(gpus)) => gpu::non_default_environment(&gpus),
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "switcheroo-control unavailable: the default GPU");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(deadline = ?GPU_DEADLINE, "switcheroo-control did not answer: the default GPU");
+            Vec::new()
+        }
+    }
 }
 
 /// Split a tag into its trust profile and launch profile names.
@@ -421,47 +803,9 @@ fn secret_env_var(name: &str) -> Result<String, LaunchDenial> {
     Ok(variable)
 }
 
-/// Sanitize a string for use as a systemd unit name component.
-/// Replaces non-alphanumeric characters with dashes, collapses runs.
-fn sanitize_unit_name(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut prev_dash = false;
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            result.push(ch);
-            prev_dash = false;
-        } else if !prev_dash {
-            result.push('-');
-            prev_dash = true;
-        }
-    }
-    result.trim_matches('-').to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn entry(id: &str, exec: &str) -> (String, scanner::CachedEntry) {
-        (
-            id.into(),
-            scanner::CachedEntry {
-                id: id.into(),
-                exec: exec.into(),
-                startup_wm_class: None,
-                terminal: false,
-            },
-        )
-    }
-
-    fn test_cache() -> HashMap<String, scanner::CachedEntry> {
-        [
-            entry("org.mozilla.firefox", "firefox"),
-            entry("com.mitchellh.ghostty", "ghostty"),
-            entry("Alacritty", "alacritty"),
-        ]
-        .into()
-    }
 
     fn launch_profile(env: &[(&str, &str)], secrets: &[&str]) -> core_config::LaunchProfile {
         core_config::LaunchProfile {
@@ -489,59 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_exact_match() {
-        let cache = test_cache();
-        let entry = resolve_entry("org.mozilla.firefox", &cache).unwrap();
-        assert_eq!(entry.id, "org.mozilla.firefox");
-    }
-
-    #[test]
-    fn resolve_ambiguous_segment_lists_candidates() {
-        let mut cache = test_cache();
-        cache.extend([
-            entry("org.gnome.Terminal", "term"),
-            entry("org.kde.terminal", "term"),
-        ]);
-        // Every iteration order must yield the same error, never a pick.
-        for _ in 0..16 {
-            assert_eq!(
-                resolve_entry("terminal", &cache).unwrap_err(),
-                LaunchDenial::EntryAmbiguous {
-                    candidates: vec!["org.gnome.Terminal".into(), "org.kde.terminal".into()],
-                }
-            );
-        }
-        // An exact id still resolves despite loose ambiguity.
-        assert_eq!(
-            resolve_entry("org.kde.terminal", &cache).unwrap().id,
-            "org.kde.terminal"
-        );
-    }
-
-    #[test]
-    fn resolve_last_segment_match() {
-        let cache = test_cache();
-        let entry = resolve_entry("firefox", &cache).unwrap();
-        assert_eq!(entry.id, "org.mozilla.firefox");
-    }
-
-    #[test]
-    fn resolve_case_insensitive_match() {
-        let cache = test_cache();
-        let entry = resolve_entry("alacritty", &cache).unwrap();
-        assert_eq!(entry.id, "Alacritty");
-    }
-
-    #[test]
-    fn resolve_no_match() {
-        let cache = test_cache();
-        assert_eq!(
-            resolve_entry("nonexistent", &cache).unwrap_err(),
-            LaunchDenial::EntryNotFound
-        );
-    }
-
-    #[test]
     fn the_last_tag_wins_for_environment_and_secrets() {
         let config = config(&[
             (
@@ -562,6 +853,8 @@ mod tests {
         let (name, owner) = &composition.secrets["API_TOKEN"];
         assert_eq!(name, "api-token");
         assert_eq!(owner.as_ref(), "work");
+        assert!(!composition.is_empty());
+        assert!(compose(&config, &[], "default").ok().unwrap().is_empty());
     }
 
     #[test]
@@ -569,6 +862,7 @@ mod tests {
         let config = config(&[("default", "base", launch_profile(&[], &[]))]);
         let denial = |tag: &str| match compose(&config, &[tag.to_owned()], "default") {
             Err(LaunchError::Denial(denial)) => denial,
+            Err(LaunchError::Unconfirmed(reason)) => panic!("expected a denial, got {reason}"),
             Err(LaunchError::Other(e)) => panic!("expected a denial, got {e:#}"),
             Ok(_) => panic!("expected a denial for {tag}"),
         };
@@ -588,21 +882,32 @@ mod tests {
     }
 
     #[test]
-    fn devshells_wrap_the_command() {
-        let args = || vec!["--flag".to_owned()];
+    fn a_devshell_is_a_command_line_the_command_runs_after() {
         assert_eq!(
-            command("app".to_owned(), args(), None),
-            ("app".to_owned(), vec!["--flag".to_owned()])
+            devshell_prefix("/p#rust"),
+            ["nix", "develop", "/p#rust", "-c"]
         );
-        assert_eq!(
-            command("app".to_owned(), args(), Some("/p#rust")),
-            (
-                "nix".to_owned(),
-                ["develop", "/p#rust", "-c", "app", "--flag"]
-                    .map(str::to_owned)
-                    .to_vec()
-            )
-        );
+    }
+
+    /// What a start reports becomes the launch's outcome kind: only a
+    /// start of unknown completion is unconfirmed.
+    #[test]
+    fn start_failures_keep_what_they_establish() {
+        let denied = LaunchFailure::Denied(LaunchDenial::ProgramNotFound {
+            program: "absent".into(),
+        });
+        assert!(matches!(
+            LaunchError::from(denied),
+            LaunchError::Denial(LaunchDenial::ProgramNotFound { .. })
+        ));
+        assert!(matches!(
+            LaunchError::from(LaunchFailure::Failed("no such directory".into())),
+            LaunchError::Other(_)
+        ));
+        assert!(matches!(
+            LaunchError::from(LaunchFailure::Unconfirmed("no report".into())),
+            LaunchError::Unconfirmed(_)
+        ));
     }
 
     #[test]
@@ -622,12 +927,10 @@ mod tests {
     #[test]
     fn protected_secret_variables_refuse_the_launch() {
         for name in ["ld-preload", "sesame-socket", "path"] {
+            let variable = secret_env_var(name);
             assert!(
-                matches!(
-                    secret_env_var(name),
-                    Err(LaunchDenial::ProtectedVariable { .. })
-                ),
-                "{name}"
+                matches!(variable, Err(LaunchDenial::ProtectedVariable { .. })),
+                "{name}: {variable:?}"
             );
         }
     }
@@ -636,41 +939,5 @@ mod tests {
     fn tags_split_into_profile_and_launch_profile() {
         assert_eq!(parse_tag("dev-rust", "default"), ("default", "dev-rust"));
         assert_eq!(parse_tag("work:corp", "default"), ("work", "corp"));
-    }
-
-    #[test]
-    fn launch_context_sesame_vars_override_profile_env() {
-        let composition = Composition {
-            env: [
-                (
-                    "SESAME_PROFILE".to_owned(),
-                    Zeroizing::new("spoofed".to_owned()),
-                ),
-                ("EDITOR".to_owned(), Zeroizing::new("hx".to_owned())),
-            ]
-            .into(),
-            cwd: Some("/tmp".to_owned()),
-            ..Composition::default()
-        };
-        let launch_args = ["--new-window".to_owned()];
-        let context = LaunchContext {
-            launch_args: &launch_args,
-            composition: &composition,
-            profile: "work",
-            app_id: "org.mozilla.firefox",
-            bus_socket: Path::new("/r/runtime/pds/bus.sock"),
-        };
-        let mut cmd = std::process::Command::new("firefox");
-        context.configure(&mut cmd);
-        let envs: HashMap<_, _> = cmd
-            .get_envs()
-            .map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)))
-            .collect();
-        let get = |k: &str| envs.get(std::ffi::OsStr::new(k)).cloned().flatten();
-        assert_eq!(get("SESAME_PROFILE"), Some("work".into()));
-        assert_eq!(get("EDITOR"), Some("hx".into()));
-        assert_eq!(get("SESAME_SOCKET"), Some("/r/runtime/pds/bus.sock".into()));
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--new-window"]);
-        assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp")));
     }
 }

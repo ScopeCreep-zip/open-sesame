@@ -10,10 +10,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-# GTK4 launcher UI.
-gtk = ["dep:gtk4"]
-
 [dependencies]
 core-types = { workspace = true }
 # The platform keyring factor of daemon-wm's inline unlock (KeyringUnlockRequest).
@@ -29,14 +25,23 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 zeroize = { workspace = true }
 freedesktop-desktop-entry = { workspace = true }
+# The launch spec the `exec` helper receives on its report socket.
+serde = { workspace = true }
+postcard = { workspace = true }
+# The random instance of each application unit and report socket name.
+uuid = { workspace = true }
 
+# The crate's code is Linux only (`#![cfg(target_os = "linux")]`).
 [target.'cfg(target_os = "linux")'.dependencies]
 platform-linux = { workspace = true }
-gtk4 = { workspace = true, optional = true }
-# The session bus connection holding the GlobalShortcuts portal session,
-# and its activation stream.
+# The session bus: the GlobalShortcuts portal session, D-Bus activation,
+# and the user's service manager.
 zbus = { workspace = true }
+# The portal's activation stream.
 futures-util = { workspace = true }
+# fs: whether this process may execute a program (faccessat, AT_EACCESS).
+# process: this process's user, to refuse another user's report connection.
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

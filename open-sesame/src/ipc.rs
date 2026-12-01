@@ -70,7 +70,22 @@ pub(crate) async fn rpc(
     event: EventKind,
     security_level: SecurityLevel,
 ) -> anyhow::Result<EventKind> {
-    let response = client.request(event, security_level, RPC_TIMEOUT).await?;
+    rpc_within(client, event, security_level, RPC_TIMEOUT).await
+}
+
+/// [`rpc`], waiting `timeout` for the response: for a request whose
+/// responder has a longer deadline of its own.
+///
+/// # Errors
+///
+/// The [`rpc`] errors, the timeout being `timeout`.
+pub(crate) async fn rpc_within(
+    client: &BusClient,
+    event: EventKind,
+    security_level: SecurityLevel,
+    timeout: Duration,
+) -> anyhow::Result<EventKind> {
+    let response = client.request(event, security_level, timeout).await?;
     if let EventKind::AccessDenied { reason } = &response.payload {
         anyhow::bail!("access denied: {reason}");
     }

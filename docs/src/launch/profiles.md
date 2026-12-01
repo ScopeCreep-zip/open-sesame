@@ -72,8 +72,9 @@ When multiple tags are specified, they are processed sequentially. The compositi
 - **Devshell**: last tag with a non-`None` devshell wins.
 - **Working directory**: last tag with a non-`None` `cwd` wins.
 
-This is implemented in `daemon-launcher/src/launch.rs` in the `launch_entry` function. The composed
-environment is applied to the child process after secret fetching completes.
+This is implemented in `daemon-launcher/src/launch.rs` (`compose`). The secrets are fetched once
+the launch's command lines are known to be valid, and the composed environment is applied by the
+process that becomes the application (see [Process Management](process-management.md)).
 
 ## Configuration Schema
 

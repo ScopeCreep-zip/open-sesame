@@ -5,16 +5,16 @@ configurable between JSON and human-readable formats, with journald integration 
 
 ## Tracing Integration
 
-Every daemon initializes a `tracing-subscriber` stack at startup. The two supported output
-formats are:
+Every daemon initializes a `tracing-subscriber` stack at startup. The two supported output formats
+are:
 
-- **JSON** (`--log-format json`, default for daemon-profile): machine-parseable structured JSON,
-  one object per line. Enabled via `tracing_subscriber::fmt().json().init()`.
+- **JSON** (`--log-format json`, default for daemon-profile): machine-parseable structured JSON, one
+  object per line. Enabled via `tracing_subscriber::fmt().json().init()`.
 - **Pretty** (`--log-format pretty`): human-readable colored output via
   `tracing_subscriber::fmt().init()`.
 
-The format is selected via the `--log-format` CLI flag or the `PDS_LOG_FORMAT` environment
-variable. The implementation is in `daemon-profile/src/sandbox.rs` (`init_logging`).
+The format is selected via the `--log-format` CLI flag or the `PDS_LOG_FORMAT` environment variable.
+The implementation is in `daemon-profile/src/sandbox.rs` (`init_logging`).
 
 ## RUST_LOG and Log Levels
 
@@ -27,9 +27,9 @@ Standard tracing levels are used throughout:
 | Level | Usage |
 | --- | --- |
 | `error` | IPC failures, secret fetch denials, audit chain verification failures, sandbox application failures. |
-| `warn` | Non-fatal issues: systemd-run fallback, corrupt audit tail entry, HTTP git URL detected. |
+| `warn` | Non-fatal issues: a D-Bus activation falling back to `Exec`, a catalog rescan held back, corrupt audit tail entry, HTTP git URL detected. |
 | `info` | Daemon lifecycle (starting, ready, shutting down), launch execution, watchdog ticks, config reloads, key rotation, audit chain verification on startup. |
-| `debug` | Child reaping status, context engine debounce suppression. |
+| `debug` | Context engine debounce suppression, activation token requests. |
 
 ## journald Integration
 
@@ -44,20 +44,18 @@ journalctl --user -u daemon-profile.service
 
 ## Structured Fields
 
-Tracing spans and events use structured key-value fields throughout the codebase. Notable
-patterns:
+Tracing spans and events use structured key-value fields throughout the codebase. Notable patterns:
 
-- **Launch execution**: `entry_id`, `program`, `arg_count`, `scope_name`, `tags`, `devshell`,
-  `env_count`, `secret_count`, `via_scope`, `pid` are attached to launch log lines in
-  `daemon-launcher/src/launch.rs`.
+- **Launch execution**: `entry`, `source`, `pid`, `unit`, `state`, `program`, `wrapped`, `files`,
+  `tag_count`, `secret_count`, and `gpu` are attached to the `launched` log line in
+  `daemon-launcher/src/launch.rs`. No environment value is logged.
 - **Secret fetching**: `secret_count` and per-secret `reason` fields on denial.
 - **Watchdog**: `watchdog_tick_count` tracks event loop health in `daemon-profile/src/main.rs`.
 - **IPC messages**: `sender` and `msg_id` identify message origin.
 - **Audit**: `path`, `sequence`, `entries` track audit log state at startup.
 - **Security posture**: sandbox `status` is logged after Landlock and seccomp application.
 - **Key rotation**: `daemon_name`, `generation`, `clearance` fields on rotation events.
-- **Desktop entry resolution**: `entry_id`, `resolved_id` logged with the resolution strategy
-  used.
+- **Desktop entry resolution**: `entry_id`, `resolved_id` logged with the resolution strategy used.
 
 ## Daemon Startup Logging Sequence
 

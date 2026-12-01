@@ -281,7 +281,8 @@ impl Reconciliation {
 
 /// The directory to watch for `dir`: `dir` itself when it exists, otherwise
 /// its nearest existing ancestor, whose entries announce `dir`'s creation.
-fn watch_target(dir: &Path) -> Option<PathBuf> {
+#[must_use]
+pub fn watch_target(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find(|d| d.is_dir()).map(Path::to_path_buf)
 }
 
@@ -372,8 +373,11 @@ impl Arming {
     }
 }
 
-/// Reading configuration must not generate another reconciliation.
-fn wakes_reconciliation(event: &notify::Event) -> bool {
+/// Whether `event` may have changed what a watched directory holds: not a
+/// read or an access-time update (reading the watched files would
+/// otherwise announce itself), or a rescan the backend asks for.
+#[must_use]
+pub fn is_content_event(event: &notify::Event) -> bool {
     use notify::event::{MetadataKind, ModifyKind};
     event.need_rescan()
         || !(event.kind.is_access()
@@ -386,7 +390,7 @@ fn wakes_reconciliation(event: &notify::Event) -> bool {
 fn native_watcher(wake: SyncSender<Wake>) -> notify::Result<RecommendedWatcher> {
     notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
         match res {
-            Ok(event) if !wakes_reconciliation(&event) => return,
+            Ok(event) if !is_content_event(&event) => return,
             Ok(_) => {}
             Err(e) => warn!(error = %e, "filesystem watcher error; registrations will be renewed"),
         }
@@ -529,8 +533,8 @@ mod tests {
             notify::EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)),
         ] {
             let event = notify::Event::new(kind);
-            assert!(!wakes_reconciliation(&event));
-            assert!(wakes_reconciliation(&event.set_flag(Flag::Rescan)));
+            assert!(!is_content_event(&event));
+            assert!(is_content_event(&event.set_flag(Flag::Rescan)));
         }
     }
 

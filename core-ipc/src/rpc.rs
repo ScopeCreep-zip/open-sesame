@@ -66,7 +66,7 @@ contracts! {
     LaunchQuery: Launcher, EventKind::LaunchQuery { .. } => EventKind::LaunchQueryResponse { .. },
     LaunchExecute: Launcher, EventKind::LaunchExecute { .. } => EventKind::LaunchExecuteResponse { .. },
     KeyringUnlock: Launcher, EventKind::KeyringUnlockRequest { .. } => EventKind::FactorResponse { .. } | EventKind::UnlockRejected { .. } | EventKind::KeyringUnlockFailed { .. },
-    LaunchDefaultApps: Launcher, EventKind::LaunchDefaultApps => EventKind::LaunchDefaultAppsResponse { .. },
+    LaunchDefaultApps: Launcher, EventKind::LaunchDefaultApps { .. } => EventKind::LaunchDefaultAppsResponse { .. },
     WmListWindows: Wm, EventKind::WmListWindows => EventKind::WmListWindowsResponse { .. },
     WmActivateWindow: Wm, EventKind::WmActivateWindow { .. } => EventKind::WmActivateWindowResponse { .. },
     ClipboardHistory: Clipboard, EventKind::ClipboardHistory { .. } => EventKind::ClipboardHistoryResponse { .. },

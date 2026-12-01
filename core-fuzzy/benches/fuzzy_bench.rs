@@ -15,7 +15,6 @@ fn index() -> Vec<MatchItem> {
             id: format!("org.example.app{i}"),
             name: format!("Application {i}"),
             extra: format!("category-{} keyword-{}", i % 97, i % 1009),
-            icon: None,
         })
         .collect()
 }

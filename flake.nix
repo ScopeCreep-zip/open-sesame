@@ -340,11 +340,6 @@
               fontconfig
               pcsclite
               libseccomp
-
-              # GTK4 (daemon-launcher `gtk` feature; built by the lefthook
-              # pre-commit `cargo clippy --all-targets --all-features` gate)
-              glib
-              gtk4
             ];
 
             # pkg-config needs to find .pc files from buildInputs
@@ -358,8 +353,6 @@
                 fontconfig.dev
                 pcsclite.dev
                 libseccomp.dev
-                glib.dev
-                gtk4.dev
               ]
             );
 
@@ -374,8 +367,6 @@
                 fontconfig
                 wayland
                 libxkbcommon
-                glib
-                gtk4
               ]
             );
 
@@ -391,8 +382,6 @@
                 fontconfig
                 wayland
                 libxkbcommon
-                glib
-                gtk4
               ]
             );
 

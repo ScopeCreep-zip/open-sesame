@@ -1,6 +1,5 @@
 /// Error type for the core-types crate and downstream consumers.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum Error {
     #[error("IPC error: {0}")]
     Ipc(String),

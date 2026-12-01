@@ -42,7 +42,9 @@ use crate::hints;
 use crate::mru::{self, MruStore};
 use crate::surface::wayland::WindowInfo;
 use core_config::WmConfig;
-use core_types::{EventKind, LaunchDenial, LaunchOutcome, SecurityLevel, TrustProfileName, Window};
+use core_types::{
+    EventKind, LaunchDenial, LaunchFailure, LaunchOutcome, SecurityLevel, TrustProfileName, Window,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -150,7 +152,7 @@ pub enum Event {
     /// The dwell timer expired (main loop polls `next_deadline()`).
     DwellTimeout,
     /// The outcome of `request`. Fed back from the executor; a request that
-    /// got no answer from daemon-launcher is `LaunchOutcome::Failed`.
+    /// got no answer from daemon-launcher is `LaunchFailure::Unconfirmed`.
     LaunchResult {
         request: LaunchRequest,
         outcome: LaunchOutcome,
@@ -1238,14 +1240,16 @@ impl OverlayController {
         }
 
         let message = match outcome {
-            LaunchOutcome::Launched { .. } => {
+            // Started, or activated over D-Bus: the application presents
+            // its window.
+            LaunchOutcome::Launched { .. } | LaunchOutcome::Activated { .. } => {
                 self.phase = Phase::Idle;
                 return dismissed();
             }
             // Locked vaults: unlock them inline, then retry the launch.
-            LaunchOutcome::Denied(LaunchDenial::VaultsLocked { locked_profiles })
-                if !locked_profiles.is_empty() =>
-            {
+            LaunchOutcome::NotLaunched(LaunchFailure::Denied(LaunchDenial::VaultsLocked {
+                locked_profiles,
+            })) if !locked_profiles.is_empty() => {
                 let profile = locked_profiles[0].clone();
                 self.phase = Phase::Unlocking {
                     profiles_to_unlock: locked_profiles,
@@ -1256,9 +1260,19 @@ impl OverlayController {
                 };
                 return vec![Command::ResolveUnlock { profile }];
             }
-            LaunchOutcome::Denied(denial) => denial.to_string(),
-            LaunchOutcome::Failed { reason } => reason,
-            other => format!("launch failed: {other:?}"),
+            LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(reason)) => {
+                format!("launch not confirmed: {reason}")
+            }
+            LaunchOutcome::NotLaunched(failure) => failure.to_string(),
+            // Some of it runs: the rest is what the user is told.
+            LaunchOutcome::PartiallyLaunched { processes, failure } => {
+                let noun = if processes.len() == 1 {
+                    "process"
+                } else {
+                    "processes"
+                };
+                format!("started {} {noun}, then: {failure}", processes.len())
+            }
         };
         self.phase = Phase::LaunchError;
         vec![Command::ShowLaunchError { message }]
@@ -1380,18 +1394,21 @@ mod tests {
             entry_id: id.to_owned(),
             window_app_ids: windows.iter().map(|&id| id.to_owned()).collect(),
         };
-        let mut config = WmConfig::default().with_default_apps(&[
-            app(
-                core_types::AppRole::WebBrowser,
-                "com.microsoft.Edge",
-                &["com.microsoft.Edge", "microsoft-edge"],
-            ),
-            app(
-                core_types::AppRole::Terminal,
-                "com.mitchellh.ghostty",
-                &["com.mitchellh.ghostty"],
-            ),
-        ]);
+        let mut config = WmConfig::default().with_resolved(&core_types::ResolvedApps {
+            roles: vec![
+                app(
+                    core_types::AppRole::WebBrowser,
+                    "com.microsoft.Edge",
+                    &["com.microsoft.Edge", "microsoft-edge"],
+                ),
+                app(
+                    core_types::AppRole::Terminal,
+                    "com.mitchellh.ghostty",
+                    &["com.mitchellh.ghostty"],
+                ),
+            ],
+            launches: Vec::new(),
+        });
         let mut opened: Vec<String> = Vec::new();
         for app in apps {
             if !opened.iter().any(|known| known == app) {
@@ -3121,12 +3138,14 @@ mod tests {
     fn vaults_locked_event(profiles: &[&str]) -> Event {
         Event::LaunchResult {
             request: ghostty_request(),
-            outcome: LaunchOutcome::Denied(LaunchDenial::VaultsLocked {
-                locked_profiles: profiles
-                    .iter()
-                    .map(|p| TrustProfileName::try_from(*p).unwrap())
-                    .collect(),
-            }),
+            outcome: LaunchOutcome::NotLaunched(LaunchFailure::Denied(
+                LaunchDenial::VaultsLocked {
+                    locked_profiles: profiles
+                        .iter()
+                        .map(|p| TrustProfileName::try_from(*p).unwrap())
+                        .collect(),
+                },
+            )),
         }
     }
 
@@ -3472,9 +3491,9 @@ mod tests {
         let cmds = ctrl.handle(
             Event::LaunchResult {
                 request: ghostty_request(),
-                outcome: LaunchOutcome::Failed {
-                    reason: "failed to spawn ghostty: No such file".into(),
-                },
+                outcome: LaunchOutcome::NotLaunched(LaunchFailure::Failed(
+                    "failed to spawn ghostty: No such file".into(),
+                )),
             },
             &windows,
             &config,
@@ -3488,23 +3507,93 @@ mod tests {
         );
     }
 
+    fn ghostty_process() -> core_types::LaunchedProcess {
+        core_types::LaunchedProcess {
+            pid: Some(42),
+            unit: "app-sesame-com.mitchellh.ghostty@1a.service".into(),
+            uris: Vec::new(),
+            state: core_types::ProcessState::Running,
+        }
+    }
+
+    /// A launch that started only in part, and one whose start is not
+    /// known, are told to the user: the overlay stays with the reason.
+    #[test]
+    fn partial_and_unconfirmed_launches_show_what_is_known() {
+        let config = test_config();
+        let windows = test_windows();
+        for (outcome, shown) in [
+            (
+                LaunchOutcome::PartiallyLaunched {
+                    processes: vec![ghostty_process()],
+                    failure: LaunchFailure::Denied(LaunchDenial::ProgramNotFound {
+                        program: "viewer".into(),
+                    }),
+                },
+                "started 1 process, then: program 'viewer' not found",
+            ),
+            (
+                LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
+                    "no application report; its unit is stopped".into(),
+                )),
+                "launch not confirmed: no application report; its unit is stopped",
+            ),
+        ] {
+            let (_mru, mut ctrl) = test_controller();
+            drive_to_launching(&mut ctrl, &config);
+            let cmds = ctrl.handle(
+                Event::LaunchResult {
+                    request: ghostty_request(),
+                    outcome,
+                },
+                &windows,
+                &config,
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, Command::ShowLaunchError { message } if message == shown)),
+                "{shown}: {cmds:?}"
+            );
+            assert!(matches!(ctrl.phase, Phase::LaunchError));
+        }
+    }
+
+    /// A started process and a D-Bus activation are both a launch: the
+    /// overlay is dismissed, no error shown.
     #[test]
     fn successful_launch_dismisses() {
-        let (_mru, mut ctrl) = test_controller();
-        let windows = test_windows();
         let config = test_config();
-
-        drive_to_launching(&mut ctrl, &config);
-        let cmds = ctrl.handle(
-            Event::LaunchResult {
-                request: ghostty_request(),
-                outcome: LaunchOutcome::Launched { pid: 42 },
+        let windows = test_windows();
+        for outcome in [
+            LaunchOutcome::Launched {
+                processes: vec![ghostty_process()],
             },
-            &windows,
-            &config,
-        );
-        assert!(cmds.iter().any(|c| matches!(c, Command::Hide)));
-        assert!(ctrl.is_idle());
+            LaunchOutcome::Activated {
+                bus_name: "com.mitchellh.ghostty".into(),
+            },
+        ] {
+            let (_mru, mut ctrl) = test_controller();
+            drive_to_launching(&mut ctrl, &config);
+            let cmds = ctrl.handle(
+                Event::LaunchResult {
+                    request: ghostty_request(),
+                    outcome: outcome.clone(),
+                },
+                &windows,
+                &config,
+            );
+            assert!(
+                cmds.iter().any(|c| matches!(c, Command::Hide)),
+                "{outcome:?}"
+            );
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, Command::ShowLaunchError { .. })),
+                "{outcome:?}: {cmds:?}"
+            );
+            assert!(ctrl.is_idle());
+        }
     }
 
     #[test]

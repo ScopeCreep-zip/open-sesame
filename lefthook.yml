@@ -60,7 +60,7 @@ pre-commit:
 
     markdown-links:
       glob: "*.md"
-      run: lychee --offline {staged_files}
+      run: lychee --config lychee.toml --offline {staged_files}
       tags: [docs, links]
       skip:
         - merge
@@ -138,7 +138,7 @@ pre-push:
         Run: mise run qa:deps
 
     link-check:
-      run: mise exec -- lychee --offline '**/*.md'
+      run: mise exec -- lychee --config lychee.toml --offline '**/*.md'
       tags: [docs, links]
       only:
         - ref: main

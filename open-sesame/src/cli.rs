@@ -874,12 +874,31 @@ pub enum LaunchCmd {
         profile: Option<TrustProfileName>,
     },
 
-    /// Launch an application by its desktop entry ID.
+    /// Launch an application by its desktop entry ID, optionally opening
+    /// files or URLs with it.
     ///
-    /// Use `sesame launch search <query>` to find entry IDs.
+    /// Use `sesame launch search <query>` to find entry IDs and their
+    /// actions. A file is given as a path (relative to the current
+    /// directory) or a URI.
+    ///
+    /// Usage: `sesame launch run org.mozilla.firefox --action new-private-window https://example.org`
     Run {
-        /// Desktop entry ID (e.g., "org.mozilla.firefox").
+        /// Desktop entry ID (e.g., "org.mozilla.firefox"), or a name only
+        /// one entry answers to: its window class, the last segment of its
+        /// ID, or the program its Exec runs (e.g., "code").
         entry_id: String,
+
+        /// Files or URIs to open.
+        files: Vec<String>,
+
+        /// Desktop action to run (an ID `sesame launch search` lists).
+        #[arg(short, long)]
+        action: Option<String>,
+
+        /// Launch profile to compose into the environment (repeatable;
+        /// "name" or "profile:name").
+        #[arg(short, long = "tag")]
+        tags: Vec<String>,
 
         /// Profile context for secrets and frecency.
         #[arg(short, long, value_parser = profile_name)]

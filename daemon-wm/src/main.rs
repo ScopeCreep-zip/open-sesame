@@ -14,7 +14,7 @@ use clap::Parser;
 use core_config::Config;
 use core_crypto::SecureVec;
 use core_daemon::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
-use daemon_wm::commands::Runtime;
+use daemon_wm::commands::{PendingLaunch, Runtime};
 use daemon_wm::controller::{Event, OverlayController};
 use daemon_wm::hints::KeyRegistry;
 use daemon_wm::ipc_keys::KeyDeduplicator;
@@ -154,26 +154,37 @@ async fn run(
         keys: KeyRegistry::default(),
         refresh,
         wm_config,
-        default_apps: Vec::new(),
+        resolved: core_types::ResolvedApps::default(),
         dedup: KeyDeduplicator::new(),
         ipc_keyboard_confirmed: false,
         // Pre-allocated and mlock'd so password bytes are neither swapped
         // nor in core dumps; the render thread receives only dot counts.
         password_buffer: SecureVec::for_password(),
+        launch_pending: PendingLaunch::default(),
     };
-    let mut respawns = Respawns::default();
     rt.reconfigure(events.candidate()?).await?;
 
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
     tracing::info!("daemon-wm ready, entering event loop");
+    serve(events, rt).await
+}
 
+/// Route events until shutdown, then release the overlay and announce departure.
+async fn serve(mut events: EventLoop, mut rt: Runtime) -> anyhow::Result<()> {
+    let mut respawns = Respawns::default();
     loop {
-        let local = respawns.next(
+        let overlay = respawns.next(
             &mut rt.overlay_event_rx,
             rt.controller.next_deadline(),
             rt.refresh.as_mut(),
         );
+        let local = async {
+            tokio::select! {
+                event = overlay => event,
+                event = rt.launch_pending.next() => Local::Launch(event),
+            }
+        };
         match events.next(&mut rt.client, local).await? {
             Wake::Own(Local::Overlay(Some(event))) => rt.overlay_event(event).await?,
             Wake::Own(Local::Overlay(None)) => rt.overlay_died(&mut respawns).await?,
@@ -196,6 +207,7 @@ async fn run(
                 anyhow::bail!("the compositor connection is dead");
             }
             Wake::Own(Local::Deadline) => rt.handle(Event::DwellTimeout).await?,
+            Wake::Own(Local::Launch(event)) => rt.handle(event).await?,
             Wake::Message(msg) => rt.message(&msg).await?,
             Wake::ConfigReloaded(reload) => {
                 if respawns.pending() {

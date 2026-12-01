@@ -12,18 +12,11 @@
 //! revealed row's badge launches exactly what typing its key stages.
 
 use core_config::WmKeyBinding;
+use core_types::{app_is_named, app_name};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// An app's name: the last reverse-DNS segment of its id
-/// (`com.mitchellh.ghostty` → `ghostty`). Every rule that reads an app's
-/// name (patterns, dynamic keys, open order, labels) reads it here.
-#[must_use]
-pub fn app_name(app_id: &str) -> &str {
-    app_id.rsplit('.').next().unwrap_or(app_id)
-}
-
-/// An app's name as the overlay shows it: [`app_name`], capitalized
-/// (`com.mitchellh.ghostty` → `Ghostty`).
+/// An app's name as the overlay shows it: `core_types::app_name`,
+/// capitalized (`com.mitchellh.ghostty` → `Ghostty`).
 #[must_use]
 pub fn display_name(app_id: &str) -> String {
     let mut chars = app_name(app_id).chars();
@@ -33,14 +26,16 @@ pub fn display_name(app_id: &str) -> String {
 }
 
 /// Whether `binding` covers `app_id`: it is enabled and one of its patterns
-/// equals the app id or its name, ignoring ASCII case.
+/// names the app (`core_types::app_is_named`: the app id or its name,
+/// ignoring ASCII case), the rule daemon-launcher resolves a binding's
+/// launch name by.
 #[must_use]
 pub fn covers(binding: &WmKeyBinding, app_id: &str) -> bool {
-    let name = app_name(app_id);
     binding.enabled
-        && binding.apps.iter().any(|pattern| {
-            pattern.eq_ignore_ascii_case(app_id) || pattern.eq_ignore_ascii_case(name)
-        })
+        && binding
+            .apps
+            .iter()
+            .any(|pattern| app_is_named(app_id, pattern))
 }
 
 /// The enabled binding of key `key` (case-insensitive): what typing it

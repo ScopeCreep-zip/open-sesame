@@ -221,7 +221,8 @@ impl BusClient {
         }
     }
 
-    /// Send a request and wait for a correlated response.
+    /// Send a request and wait for a correlated response
+    /// ([`RequestHandle::request`]).
     ///
     /// # Errors
     ///
@@ -233,28 +234,21 @@ impl BusClient {
         security_level: SecurityLevel,
         timeout: Duration,
     ) -> core_types::Result<Message<EventKind>> {
-        let msg =
-            Message::new(&self.msg_ctx, event, security_level, self.epoch).expecting_response();
-        let msg_id = msg.msg_id;
+        self.request_handle()
+            .request(event, security_level, timeout)
+            .await
+    }
 
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(msg_id, tx);
-
-        self.send(&msg).await?;
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => {
-                self.pending.lock().await.remove(&msg_id);
-                Err(core_types::Error::Ipc("response channel dropped".into()))
-            }
-            Err(_) => {
-                self.pending.lock().await.remove(&msg_id);
-                Err(core_types::Error::Timeout {
-                    operation: "request".into(),
-                    after: timeout,
-                })
-            }
+    /// The request half of this client, as the client is identified now:
+    /// requests made through it run while `recv()` is awaited elsewhere
+    /// (the I/O task routes each response to its waiter).
+    #[must_use]
+    pub fn request_handle(&self) -> RequestHandle {
+        RequestHandle {
+            msg_ctx: self.msg_ctx.clone(),
+            outbound_tx: self.outbound_tx.clone(),
+            pending: Arc::clone(&self.pending),
+            epoch: self.epoch,
         }
     }
 
@@ -289,6 +283,86 @@ impl BusClient {
             // The I/O task panicked or was cancelled; frames still queued
             // in it were not delivered.
             tracing::error!(error = %e, "IPC client I/O task did not finish cleanly");
+        }
+    }
+}
+
+/// The request half of a [`BusClient`] ([`BusClient::request_handle`]):
+/// request and correlated response, which [`BusClient::request`] makes
+/// through it.
+#[derive(Clone)]
+pub struct RequestHandle {
+    msg_ctx: MessageContext,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    pending: Pending,
+    epoch: Instant,
+}
+
+impl RequestHandle {
+    /// Send a request and wait for a correlated response.
+    ///
+    /// # Errors
+    ///
+    /// `core_types::Error::Timeout` when no response arrives within
+    /// `timeout`; `core_types::Error::Ipc` on send failure.
+    pub async fn request(
+        &self,
+        event: EventKind,
+        security_level: SecurityLevel,
+        timeout: Duration,
+    ) -> core_types::Result<Message<EventKind>> {
+        let msg =
+            Message::new(&self.msg_ctx, event, security_level, self.epoch).expecting_response();
+        let msg_id = msg.msg_id;
+
+        let payload = encode_frame(&msg)?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(msg_id, tx);
+        // The waiter is registered for as long as this guard lives: every
+        // way out of this function, its future being dropped among them,
+        // removes it.
+        let _registered = Registered {
+            pending: Arc::clone(&self.pending),
+            msg_id,
+        };
+        // One deadline for queueing the request and for its response.
+        let exchange = async {
+            self.outbound_tx
+                .send(payload)
+                .await
+                .map_err(|_| core_types::Error::Ipc("outbound channel closed".into()))?;
+            rx.await
+                .map_err(|_| core_types::Error::Ipc("response channel dropped".into()))
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| core_types::Error::Timeout {
+                operation: "request".into(),
+                after: timeout,
+            })?
+    }
+}
+
+/// A request's waiter in the pending map, removed when dropped.
+struct Registered {
+    pending: Pending,
+    msg_id: Uuid,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.try_lock() {
+            pending.remove(&self.msg_id);
+            return;
+        }
+        // The map is in use (a response being routed): remove once it is
+        // free. Without a runtime the client's I/O task is gone too, and
+        // the map with it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (pending, msg_id) = (Arc::clone(&self.pending), self.msg_id);
+            runtime.spawn(async move {
+                pending.lock().await.remove(&msg_id);
+            });
         }
     }
 }
@@ -508,6 +582,71 @@ mod tests {
         let valid = message(None);
         let decoded = decode_inbound(&encode_frame(&valid).unwrap()).unwrap();
         assert_eq!(decoded.msg_id, valid.msg_id);
+    }
+
+    /// A request handle over channels no server answers.
+    fn unanswered() -> (RequestHandle, mpsc::Receiver<Vec<u8>>) {
+        let (outbound_tx, outbound_rx) = mpsc::channel(1);
+        let handle = RequestHandle {
+            msg_ctx: MessageContext::new(DaemonId::new()),
+            outbound_tx,
+            pending: Pending::default(),
+            epoch: Instant::now(),
+        };
+        (handle, outbound_rx)
+    }
+
+    /// However a request ends without its response (its own timeout, its
+    /// future dropped by a caller's deadline, a closed bus), no waiter
+    /// stays registered.
+    #[tokio::test]
+    async fn a_request_without_a_response_leaves_no_waiter() {
+        let (handle, mut outbound) = unanswered();
+        let timed_out = handle
+            .request(
+                EventKind::StatusRequest,
+                SecurityLevel::Internal,
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(matches!(timed_out, Err(core_types::Error::Timeout { .. })));
+        assert!(outbound.recv().await.is_some(), "the request was sent");
+        assert!(handle.pending.lock().await.is_empty(), "after a timeout");
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(20),
+            handle.request(
+                EventKind::StatusRequest,
+                SecurityLevel::Internal,
+                Duration::from_mins(1),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the caller's deadline dropped it");
+        assert!(handle.pending.lock().await.is_empty(), "after a drop");
+
+        // The outbound queue (capacity 1) is full: the timeout bounds the
+        // wait to queue the request too.
+        let queued = handle
+            .request(
+                EventKind::StatusRequest,
+                SecurityLevel::Internal,
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(matches!(queued, Err(core_types::Error::Timeout { .. })));
+        assert!(handle.pending.lock().await.is_empty(), "queue full");
+
+        drop(outbound);
+        let closed = handle
+            .request(
+                EventKind::StatusRequest,
+                SecurityLevel::Internal,
+                Duration::from_mins(1),
+            )
+            .await;
+        assert!(matches!(closed, Err(core_types::Error::Ipc(_))));
+        assert!(handle.pending.lock().await.is_empty(), "after a closed bus");
     }
 
     #[tokio::test]

@@ -16,8 +16,10 @@ use smithay_client_toolkit::{
     shm::{Shm, slot::SlotPool},
 };
 use wayland_client::QueueHandle;
+use wayland_client::protocol::{wl_keyboard::WlKeyboard, wl_seat::WlSeat};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
+use super::activation::{Activations, InputSerial};
 use super::poll::Activation;
 use super::{OverlayEvent, WindowInfo};
 
@@ -97,6 +99,14 @@ pub(crate) struct OverlayApp {
     /// state; nothing once focus leaves.
     pub cycle_held: bool,
 
+    // -- Activation tokens --
+    pub activations: Activations,
+    /// Each seat's keyboard, as the overlay bound it.
+    pub keyboards: Vec<(WlKeyboard, WlSeat)>,
+    /// The serial of the latest keyboard event, and the seat of the
+    /// keyboard that delivered it.
+    pub input_serial: Option<InputSerial>,
+
     // -- Communication --
     pub event_tx: tokio::sync::mpsc::Sender<OverlayEvent>,
 
@@ -125,6 +135,7 @@ impl OverlayApp {
     /// Hide the overlay: clear every view and activation, release the
     /// keyboard and input region, and remove the blur.
     pub fn hide(&mut self) {
+        self.activations.purge();
         self.view = View::Hidden;
         self.activation = Activation::default();
         self.needs_redraw = true;
@@ -180,6 +191,30 @@ impl OverlayApp {
             }
         };
         self.layer_surface = Some(layer_surface);
+    }
+
+    /// Record `serial`, of an event `keyboard` delivered, as the latest
+    /// input an activation token cites, with that keyboard's seat. An
+    /// event of a keyboard the overlay did not bind is not recorded.
+    pub fn record_serial(&mut self, keyboard: &WlKeyboard, serial: u32) {
+        if let Some((_, seat)) = self.keyboards.iter().find(|(known, _)| known == keyboard) {
+            self.input_serial = Some(InputSerial {
+                seat: seat.clone(),
+                serial,
+            });
+        }
+    }
+
+    /// Forget `seat`'s keyboard: its serials are cited no more.
+    pub fn forget_seat(&mut self, seat: &WlSeat) {
+        self.keyboards.retain(|(_, known)| known != seat);
+        if self
+            .input_serial
+            .as_ref()
+            .is_some_and(|input| &input.seat == seat)
+        {
+            self.input_serial = None;
+        }
     }
 
     pub fn set_keyboard_interactivity(&self, mode: KeyboardInteractivity) {

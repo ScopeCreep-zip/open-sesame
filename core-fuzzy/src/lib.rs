@@ -15,4 +15,4 @@ mod search;
 
 pub use frecency::FrecencyDb;
 pub use matcher::{FuzzyMatcher, MatchItem, inject_items};
-pub use search::SearchEngine;
+pub use search::{Ranked, SearchEngine};

@@ -147,7 +147,11 @@ role = "settings"
 [profiles.default.wm.key_bindings.r]
 role = "system-monitor"
 
-# Applications.
+# Applications: `launch` names a desktop entry by its ID, or by a window
+# class, last ID segment or program name that only one shown entry has. The
+# key covers the windows of the application it launches; `apps` adds further
+# app ids (or their last segments) for windows no installed entry accounts
+# for.
 
 [profiles.default.wm.key_bindings.g]
 apps = ["ghostty", "com.mitchellh.ghostty"]
@@ -167,7 +171,7 @@ apps = ["chromium", "google-chrome"]
 # launch = "chromium"   # launch it when no window is open
 
 [profiles.default.wm.key_bindings.v]
-apps = ["code", "Code", "cursor", "Cursor"]
+apps = ["com.microsoft.VSCode", "code", "Code", "cursor", "Cursor"]
 launch = "code"
 
 [profiles.default.wm.key_bindings.s]
@@ -187,8 +191,7 @@ launch = "discord"
 # apps = ["firefox", "org.mozilla.firefox"]
 # launch = "firefox"
 #
-# # Add a key for an app the defaults do not cover, launching through the
-# # "dev" launch profile below.
+# # Add a key for an app, launching through the "dev" launch profile below.
 # [profiles.default.wm.key_bindings.z]
 # apps = ["zed", "dev.zed.Zed"]
 # launch = "zed-editor"

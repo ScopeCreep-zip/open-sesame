@@ -12,7 +12,7 @@ use crate::winlist::Refresh;
 use anyhow::Context;
 use core_config::{Config, WmConfig};
 use core_ipc::Message;
-use core_types::{EventKind, keysym};
+use core_types::{EventKind, ResolvedApps, keysym};
 use std::time::{Duration, Instant};
 
 /// Most overlay thread respawns within [`RESPAWN_WINDOW`] before the
@@ -42,6 +42,8 @@ pub fn wm_config_of(config: &Config) -> WmConfig {
 /// What the daemon's own sources produced.
 #[derive(Debug)]
 pub enum Local {
+    /// The awaited launch's outcome, as a controller event.
+    Launch(Event),
     /// The overlay thread sent an event; `None` when it has died.
     Overlay(Option<OverlayEvent>),
     /// The controller's dwell or activation deadline passed.
@@ -131,21 +133,24 @@ impl Respawns {
     }
 }
 
-/// The application each desktop role resolves to, as daemon-launcher
-/// answers `LaunchDefaultApps` within [`FRESH_WINDOWS_WAIT`]; `None`
-/// (logged) without an answer in time, when the previous resolution
-/// stands.
-async fn default_apps(client: &core_ipc::BusClient) -> Option<Vec<core_types::DefaultApp>> {
+/// The application each desktop role and each of `launch_names` resolves
+/// to, as daemon-launcher answers `LaunchDefaultApps` within
+/// [`FRESH_WINDOWS_WAIT`]; `None` (logged) without an answer in time, when
+/// the previous resolution stands.
+async fn resolved_apps(
+    client: &core_ipc::BusClient,
+    launch_names: Vec<String>,
+) -> Option<ResolvedApps> {
     match client
         .request(
-            EventKind::LaunchDefaultApps,
+            EventKind::LaunchDefaultApps { launch_names },
             core_types::SecurityLevel::Internal,
             FRESH_WINDOWS_WAIT,
         )
         .await
     {
         Ok(reply) => match reply.payload {
-            EventKind::LaunchDefaultAppsResponse { apps } => Some(apps),
+            EventKind::LaunchDefaultAppsResponse { resolved } => Some(resolved),
             other => {
                 tracing::warn!(answer = ?other, "unexpected answer to LaunchDefaultApps");
                 None
@@ -238,6 +243,7 @@ impl Runtime {
             .resource_lost("overlay thread exited".into());
         respawns.schedule()?;
         self.controller.force_idle();
+        self.launch_pending.discard();
         self.password_buffer.clear();
         self.ipc_keyboard_confirmed = false;
         self.dedup = KeyDeduplicator::new();
@@ -366,8 +372,9 @@ impl Runtime {
     /// not offered. A fresh activation (from idle) also re-reads the theme,
     /// so dark/light, accent, and frosted-glass changes apply without a
     /// restart, and asks daemon-launcher, within the same wait, for the
-    /// application each desktop role resolves to, so a changed default
-    /// application applies at once.
+    /// application each desktop role and each binding's launch name
+    /// resolves to, so a changed default application, or an application
+    /// installed since, applies at once.
     async fn activate(&mut self, event: Event) -> anyhow::Result<()> {
         let fresh_windows = async {
             if let Some(refresh) = &self.refresh {
@@ -376,9 +383,11 @@ impl Runtime {
         };
         if self.controller.is_idle() {
             self.refresh_theme();
-            let (apps, ()) = tokio::join!(default_apps(&self.client), fresh_windows);
-            if let Some(apps) = apps {
-                self.default_apps = apps;
+            let launch_names = self.wm_config.launch_names();
+            let (resolved, ()) =
+                tokio::join!(resolved_apps(&self.client, launch_names), fresh_windows);
+            if let Some(resolved) = resolved {
+                self.resolved = resolved;
             }
         } else {
             fresh_windows.await;

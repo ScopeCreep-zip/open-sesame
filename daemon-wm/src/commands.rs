@@ -17,18 +17,49 @@ use core_config::WmConfig;
 use core_crypto::SecureVec;
 use core_ipc::BusClient;
 use core_layout::Layout;
-use core_types::{EventKind, LaunchOutcome, SecurityLevel, Window};
+use core_types::{
+    EventKind, LaunchExecuteRequest, LaunchFailure, LaunchOutcome, LaunchTarget, SecurityLevel,
+    Window,
+};
 use std::sync::Arc;
 
 /// Longest wait for the overlay to unmap before a window is activated.
 const UNMAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long daemon-launcher may take to answer a launch.
-const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the compositor may take to issue a launch's activation token;
+/// past it the launch goes ahead without one.
+const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The compositor backend, when one was detected.
 #[cfg(target_os = "linux")]
 pub type Backend = Option<Arc<dyn platform_linux::compositor::CompositorBackend>>;
+
+/// The launch whose outcome is awaited, if one is: the event loop polls
+/// it beside its other sources, so keys, bus messages and reloads are
+/// served while daemon-launcher decides.
+#[derive(Default)]
+pub struct PendingLaunch {
+    result: Option<std::pin::Pin<Box<dyn Future<Output = Event> + Send>>>,
+}
+
+impl PendingLaunch {
+    /// The awaited launch's outcome as a controller event, once; never
+    /// when no launch is awaited.
+    pub async fn next(&mut self) -> Event {
+        let event = match self.result.as_mut() {
+            Some(result) => result.await,
+            None => std::future::pending().await,
+        };
+        self.result = None;
+        event
+    }
+
+    /// Stop awaiting the outcome. The request stays with daemon-launcher,
+    /// which carries it out.
+    pub fn discard(&mut self) {
+        self.result = None;
+    }
+}
 
 /// The daemon's side-effect endpoints and the controller they serve.
 pub struct Runtime {
@@ -58,17 +89,19 @@ pub struct Runtime {
     pub refresh: Option<Refresh>,
     /// The default profile's window-manager settings.
     pub wm_config: WmConfig,
-    /// The application each desktop role resolves to, as daemon-launcher
-    /// last reported it (`LaunchDefaultApps`); the controller sees
-    /// `wm_config` with its role bindings completed from it and the dynamic
-    /// keys of `keys` added.
-    pub default_apps: Vec<core_types::DefaultApp>,
+    /// The application each desktop role, and each binding's launch name,
+    /// resolves to, as daemon-launcher last reported it
+    /// (`LaunchDefaultApps`); the controller sees `wm_config` with its
+    /// bindings completed from it and the dynamic keys of `keys` added.
+    pub resolved: core_types::ResolvedApps,
     /// Key events already handled from the overlay or IPC.
     pub dedup: KeyDeduplicator,
     /// Whether keyboard input arrived over IPC this activation cycle.
     pub ipc_keyboard_confirmed: bool,
     /// The inline-unlock password, mlock'd; never leaves this thread.
     pub password_buffer: SecureVec,
+    /// The launch whose outcome is awaited.
+    pub launch_pending: PendingLaunch,
 }
 
 impl Runtime {
@@ -78,7 +111,7 @@ impl Runtime {
     ///
     /// The [`execute`](Self::execute) errors.
     pub async fn handle(&mut self, event: Event) -> anyhow::Result<()> {
-        let mut config = self.wm_config.with_default_apps(&self.default_apps);
+        let mut config = self.wm_config.with_resolved(&self.resolved);
         let opened = self.opened.lock().await.apps().to_vec();
         config.key_bindings = self
             .keys
@@ -87,6 +120,9 @@ impl Runtime {
             let windows = self.windows.lock().await;
             self.controller.handle(event, &windows, &config)
         };
+        if self.controller.is_idle() {
+            self.launch_pending.discard();
+        }
         self.execute(commands).await
     }
 
@@ -323,14 +359,45 @@ impl Runtime {
         Ok(())
     }
 
-    /// Launch `request` and feed its outcome to the controller. Key
-    /// forwarding stops first; the "Launching…" toast stays visible during
-    /// the request.
+    /// Begin launching `request`; its outcome reaches the controller
+    /// through [`PendingLaunch::next`]. The activation token is requested
+    /// first, while the overlay still holds the keyboard
+    /// (`surface::wayland::activation`); key forwarding stops next; the
+    /// "Launching…" toast stays visible while the outcome is awaited.
     async fn launch_app(&mut self, request: LaunchRequest) -> anyhow::Result<()> {
         tracing::info!(command = %request.command, tags = ?request.tags, launch_args = ?request.launch_args, "launch-or-focus: launching app");
+        let token = self.activation_token().await;
         self.release_grab().await?;
-        let outcome = self.launch(&request).await;
-        Box::pin(self.handle(Event::LaunchResult { request, outcome })).await
+        let client = self.client.request_handle();
+        let profile = self
+            .config_state
+            .snapshot()
+            .map(|snapshot| snapshot.config.global.default_profile.clone())
+            .map_err(|error| format!("configuration state unavailable: {error}"));
+        self.launch_pending.result = Some(Box::pin(async move {
+            let outcome = Self::launch(&client, &request, profile, token).await;
+            Event::LaunchResult { request, outcome }
+        }));
+        Ok(())
+    }
+
+    /// An activation token for the application being launched, from the
+    /// overlay thread; `None` (logged) without one within [`TOKEN_TIMEOUT`].
+    async fn activation_token(&self) -> Option<String> {
+        let (reply, token) = tokio::sync::oneshot::channel();
+        self.overlay(OverlayCmd::ActivationToken { reply });
+        match tokio::time::timeout(TOKEN_TIMEOUT, token).await {
+            Ok(Ok(token)) => {
+                tracing::debug!(issued = token.is_some(), "activation token");
+                token
+            }
+            // The overlay thread exited with the request unanswered.
+            Ok(Err(_)) => None,
+            Err(_) => {
+                tracing::warn!(timeout = ?TOKEN_TIMEOUT, "no activation token issued in time: launching without one");
+                None
+            }
+        }
     }
 
     /// Show an empty password prompt for `profile`, taking the keyboard
@@ -356,39 +423,83 @@ impl Runtime {
     }
 
     /// Ask daemon-launcher to launch `request` under the configured default
-    /// profile. A request daemon-launcher does not answer is `Failed`.
-    async fn launch(&self, request: &LaunchRequest) -> LaunchOutcome {
-        let profile = match self.config_state.snapshot() {
-            Ok(snapshot) => snapshot.config.global.default_profile.clone(),
-            Err(e) => {
-                return LaunchOutcome::Failed {
-                    reason: format!("configuration state unavailable: {e}"),
-                };
-            }
+    /// profile, its first window presented with `activation_token`. The
+    /// wait is `core_types::LAUNCH_REPLY_TIMEOUT`, past the launcher's own
+    /// deadline for deciding a launch. Without a `profile` nothing is sent:
+    /// `Failed`. Any exchange that ends without the launcher's outcome is
+    /// `Unconfirmed`: the request may have been delivered, and the
+    /// launcher may have started the application.
+    async fn launch(
+        client: &core_ipc::RequestHandle,
+        request: &LaunchRequest,
+        profile: Result<core_types::TrustProfileName, String>,
+        activation_token: Option<String>,
+    ) -> LaunchOutcome {
+        let unconfirmed =
+            |reason: String| LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(reason));
+        let profile = match profile {
+            Ok(profile) => profile,
+            Err(reason) => return LaunchOutcome::NotLaunched(LaunchFailure::Failed(reason)),
         };
-        let reply = self
-            .client
+        let reply = client
             .request(
                 EventKind::LaunchExecute {
-                    entry_id: request.command.clone(),
-                    profile: Some(profile),
-                    tags: request.tags.clone(),
-                    launch_args: request.launch_args.clone(),
+                    request: LaunchExecuteRequest {
+                        target: LaunchTarget::Entry {
+                            id: request.command.clone(),
+                        },
+                        profile: Some(profile),
+                        tags: request.tags.clone(),
+                        launch_args: request.launch_args.clone(),
+                        uris: Vec::new(),
+                        activation_token,
+                    },
                 },
                 SecurityLevel::Internal,
-                LAUNCH_TIMEOUT,
+                core_types::LAUNCH_REPLY_TIMEOUT,
             )
             .await;
         match reply {
             Ok(msg) => match msg.payload {
                 EventKind::LaunchExecuteResponse { outcome } => outcome,
-                other => LaunchOutcome::Failed {
-                    reason: format!("unexpected response from daemon-launcher: {other:?}"),
-                },
+                other => unconfirmed(format!(
+                    "unexpected response from daemon-launcher: {other:?}"
+                )),
             },
-            Err(e) => LaunchOutcome::Failed {
-                reason: format!("launch request failed: {e}"),
-            },
+            Err(e @ core_types::Error::Timeout { .. }) => {
+                unconfirmed(format!("daemon-launcher did not answer: {e}"))
+            }
+            Err(e) => unconfirmed(format!("launch exchange failed; delivery is unknown: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_launch_waiter_does_not_prevent_other_events_and_can_be_discarded() {
+        let (reply, received) = tokio::sync::oneshot::channel::<Event>();
+        let mut pending = PendingLaunch {
+            result: Some(Box::pin(
+                async move { received.await.expect("reply sender") },
+            )),
+        };
+        tokio::select! {
+            _ = pending.next() => panic!("the launch has not answered"),
+            () = std::future::ready(()) => {}
+        }
+        pending.discard();
+        assert!(
+            reply.send(Event::Dismiss).is_err(),
+            "stale reply has no receiver"
+        );
+        pending.result = Some(Box::pin(std::future::ready(Event::Dismiss)));
+        assert!(matches!(pending.next().await, Event::Dismiss));
+        assert!(
+            pending.result.is_none(),
+            "a completion is delivered only once"
+        );
     }
 }

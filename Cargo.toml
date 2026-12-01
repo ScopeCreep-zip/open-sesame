@@ -205,9 +205,6 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 # replaces the pin (and its nix outputHashes entry).
 cosmic-text = { git = "https://github.com/pop-os/cosmic-text", rev = "b07cb90a872cb9fec7fea1c72d734f81907fe3ad" }
 
-# -- Linux UI (GTK4, daemon-launcher `gtk` feature) --
-gtk4 = { version = "0.11", features = ["v4_14"] }
-
 # -- Daemon-specific --
 freedesktop-desktop-entry = "0.8"
 

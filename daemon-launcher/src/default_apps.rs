@@ -10,13 +10,15 @@
 //! which overrides the system lists. Within a file the role's MIME types are
 //! taken in order, and within a MIME type its listed entries in order.
 //!
-//! An application is eligible when its desktop entry is installed (not
-//! `Hidden`, with an `Exec`) and is not a terminal application: the windows
-//! of a `Terminal=true` entry belong to the terminal it runs in.
+//! An application is eligible when the catalog holds its entry launchable
+//! on this desktop (`crate::catalog`) and it is not a terminal application:
+//! the windows of a `Terminal=true` entry belong to the terminal it runs in.
 
-use core_types::{AppRole, DefaultApp};
+use crate::catalog::{Catalog, Entry};
+use core_layout::Layout;
+use core_types::{AppRole, DefaultApp, LaunchApp};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The MIME types whose default names `role`'s application, primary first:
 /// the types COSMIC Settings' Default Applications page reads and writes for
@@ -67,16 +69,6 @@ pub const fn shipped_app(desktop: &str, role: AppRole) -> Option<&'static str> {
     }
 }
 
-/// What resolution needs of an installed desktop entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Handler {
-    /// The entry's `StartupWMClass`, the class its windows carry when it
-    /// differs from the desktop-file ID.
-    pub startup_wm_class: Option<String>,
-    /// `Terminal=true`: the entry runs inside a terminal.
-    pub terminal: bool,
-}
-
 /// The `[Default Applications]` of one `mimeapps.list`: for each MIME type,
 /// the desktop-file IDs (without `.desktop`) in their listed order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,63 +106,57 @@ impl DefaultApplications {
         Self(defaults)
     }
 
-    /// The defaults of the file at `path`; `None` when it does not exist.
-    ///
-    /// # Errors
-    ///
-    /// When the file exists but cannot be read.
-    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(Self::parse(&text))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The desktop-file IDs listed for `mime`, in order.
-    fn for_mime(&self, mime: &str) -> &[String] {
+    /// The desktop-file IDs listed for MIME type `mime`, in order.
+    pub(crate) fn listed(&self, mime: &str) -> &[String] {
         self.0.get(mime).map_or(&[], Vec::as_slice)
     }
 }
 
-/// The defaults of every file of `paths` that exists, in their order. A
-/// file that exists but cannot be read is skipped and logged: the layers
-/// below it still resolve.
+/// The text of every file of `paths` that exists, in their order, each read
+/// as `parse` reads it. A file that exists but cannot be read is skipped
+/// and logged, and the layers below it decide: an unreadable higher list
+/// is treated as an absent one. `mimeapps.list` and `xdg-terminals.list`
+/// files are read through it.
 #[must_use]
-pub fn read_lists(paths: &[PathBuf]) -> Vec<DefaultApplications> {
+pub fn read_present<T>(paths: &[PathBuf], parse: impl Fn(&str) -> T) -> Vec<T> {
     paths
         .iter()
-        .filter_map(|path| match DefaultApplications::read(path) {
-            Ok(list) => list,
+        .filter_map(|path| match std::fs::read_to_string(path) {
+            Ok(text) => Some(parse(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "mimeapps.list unreadable, skipped");
+                tracing::warn!(path = %path.display(), error = %e, "list unreadable, skipped");
                 None
             }
         })
         .collect()
 }
 
-/// The application `role` resolves to: the first eligible entry the
-/// `lists` (highest precedence first) name for the role's MIME types, else
-/// the eligible application the first of `desktops` that ships one ships.
-/// `handler` is the installed entry of a desktop-file ID.
-pub fn resolve(
+/// The defaults of every file of `paths` that exists ([`read_present`]).
+#[must_use]
+fn read_lists(paths: &[PathBuf]) -> Vec<DefaultApplications> {
+    read_present(paths, DefaultApplications::parse)
+}
+
+/// The entry `role` resolves to: the first eligible entry the `lists`
+/// (highest precedence first) name for the role's MIME types, else the
+/// eligible application the first of `desktops` that ships one ships.
+/// `entry` is the catalog's entry of a desktop-file ID.
+pub fn resolve_entry<'a>(
     role: AppRole,
     lists: &[DefaultApplications],
     desktops: &[String],
-    handler: impl Fn(&str) -> Option<Handler>,
-) -> Option<DefaultApp> {
-    let eligible = |id: &str| -> Option<DefaultApp> {
-        handler(id)
-            .filter(|handler| !handler.terminal)
-            .map(|handler| default_app(role, id, handler.startup_wm_class))
+    entry: impl Fn(&str) -> Option<&'a Entry>,
+) -> Option<&'a Entry> {
+    let eligible = |id: &str| -> Option<&'a Entry> {
+        entry(id).filter(|entry| entry.unavailable.is_none() && !entry.desktop.terminal())
     };
     lists
         .iter()
         .flat_map(|list| {
             mime_types(role)
                 .iter()
-                .flat_map(move |mime| list.for_mime(mime))
+                .flat_map(move |mime| list.listed(mime))
         })
         .find_map(|id| eligible(id.as_str()))
         .or_else(|| {
@@ -181,52 +167,134 @@ pub fn resolve(
         })
 }
 
-/// Every role that resolves (see [`resolve`]), in role order.
-pub fn resolve_all(
+/// Every role that resolves (see [`resolve_entry`]), in role order: the
+/// entry and the app ids its windows report.
+pub fn resolve_all<'a>(
     lists: &[DefaultApplications],
     desktops: &[String],
-    handler: impl Fn(&str) -> Option<Handler>,
+    entry: impl Fn(&str) -> Option<&'a Entry>,
 ) -> Vec<DefaultApp> {
     AppRole::ALL
         .into_iter()
-        .filter_map(|role| resolve(role, lists, desktops, &handler))
+        .filter_map(|role| {
+            resolve_entry(role, lists, desktops, &entry).map(|resolved| DefaultApp {
+                role,
+                entry_id: resolved.id().to_owned(),
+                window_app_ids: resolved.window_app_ids(),
+            })
+        })
         .collect()
 }
 
-/// `role`'s application `id`: its windows carry the ID and, when it names a
-/// different one, its window class.
-fn default_app(role: AppRole, id: &str, startup_wm_class: Option<String>) -> DefaultApp {
-    let mut window_app_ids = vec![id.to_owned()];
-    window_app_ids.extend(startup_wm_class.filter(|class| !class.eq_ignore_ascii_case(id)));
-    DefaultApp {
-        role,
-        entry_id: id.to_owned(),
-        window_app_ids,
+/// The entry `role` resolves to on `layout`'s desktop, from its
+/// `mimeapps.list` files as they are now ([`resolve_entry`]).
+#[must_use]
+pub fn role_entry<'a>(role: AppRole, layout: &Layout, catalog: &'a Catalog) -> Option<&'a Entry> {
+    let lists = read_lists(&layout.mimeapps_lists());
+    resolve_entry(role, &lists, &layout.current_desktops(), |id| {
+        catalog.get(id)
+    })
+}
+
+/// The application every role resolves to on `layout`'s desktop, from its
+/// `mimeapps.list` files as they are now ([`resolve_all`]).
+#[must_use]
+pub fn role_apps(layout: &Layout, catalog: &Catalog) -> Vec<DefaultApp> {
+    let lists = read_lists(&layout.mimeapps_lists());
+    resolve_all(&lists, &layout.current_desktops(), |id| catalog.get(id))
+}
+
+/// The application each of `names` resolves to in `catalog`
+/// (`Catalog::resolve`, the resolution a launch of the name makes), each
+/// name once, in the order given. A name that resolves to no entry, or to
+/// several, is absent: launching it is denied with the reason.
+#[must_use]
+pub fn resolve_launches(names: &[String], catalog: &Catalog) -> Vec<LaunchApp> {
+    let mut launches: Vec<LaunchApp> = Vec::new();
+    for name in names {
+        if launches.iter().any(|known| &known.name == name) {
+            continue;
+        }
+        if let Ok(entry) = catalog.resolve(name) {
+            launches.push(LaunchApp {
+                name: name.clone(),
+                entry_id: entry.id().to_owned(),
+                window_app_ids: entry.window_app_ids(),
+            });
+        }
     }
+    launches
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::catalog::tests::{app, catalog_of};
 
-    fn installed(entries: &[(&str, Option<&str>, bool)]) -> HashMap<String, Handler> {
-        entries
-            .iter()
-            .map(|&(id, class, terminal)| {
-                (
-                    id.to_owned(),
-                    Handler {
-                        startup_wm_class: class.map(str::to_owned),
-                        terminal,
-                    },
-                )
-            })
-            .collect()
+    /// A launch name's application is the entry a launch of it starts,
+    /// with the app ids its windows report; unresolvable names are left
+    /// out.
+    #[test]
+    fn launch_names_resolve_to_their_entries_and_window_ids() {
+        let (_dir, catalog) = catalog_of(&[
+            (
+                "chromium_chromium.desktop",
+                &app(
+                    "Chromium",
+                    "/snap/bin/chromium %U",
+                    "StartupWMClass=chromium\nX-SnapAppName=chromium\n",
+                ),
+            ),
+            ("org.gnome.Terminal.desktop", &app("T", "t", "")),
+            ("org.kde.terminal.desktop", &app("T", "t", "")),
+        ]);
+        let names = ["chromium", "absent", "terminal", "chromium"].map(str::to_owned);
+        assert_eq!(
+            resolve_launches(&names, &catalog),
+            [LaunchApp {
+                name: "chromium".into(),
+                entry_id: "chromium_chromium".into(),
+                window_app_ids: vec!["chromium_chromium".into(), "chromium".into()],
+            }],
+            "once; the absent and the ambiguous name are left out"
+        );
     }
 
-    fn lookup(entries: &HashMap<String, Handler>) -> impl Fn(&str) -> Option<Handler> + '_ {
-        |id| entries.get(id).cloned()
+    /// The catalog of entries `(id, StartupWMClass, Terminal)`.
+    fn installed(entries: &[(&str, Option<&str>, bool)]) -> (tempfile::TempDir, Catalog) {
+        let files: Vec<(String, String)> = entries
+            .iter()
+            .map(|&(id, class, terminal)| {
+                let mut extra = format!("Terminal={terminal}\n");
+                if let Some(class) = class {
+                    extra += "StartupWMClass=";
+                    extra += class;
+                    extra += "\n";
+                }
+                (format!("{id}.desktop"), app(id, id, &extra))
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        catalog_of(&files)
+    }
+
+    fn lookup<'a>(catalog: &'a Catalog) -> impl Fn(&str) -> Option<&'a Entry> + 'a {
+        move |id| catalog.get(id)
+    }
+
+    /// `role`'s resolution as [`resolve_all`] reports it.
+    fn resolve<'a>(
+        role: AppRole,
+        lists: &[DefaultApplications],
+        desktops: &[String],
+        entry: impl Fn(&str) -> Option<&'a Entry>,
+    ) -> Option<DefaultApp> {
+        resolve_all(lists, desktops, entry)
+            .into_iter()
+            .find(|app| app.role == role)
     }
 
     #[test]
@@ -240,9 +308,9 @@ mod tests {
              x-scheme-handler/http=no-suffix;c.desktop\n\
              not a pair\n",
         );
-        assert_eq!(list.for_mime("text/html"), ["a", "b"]);
-        assert_eq!(list.for_mime("x-scheme-handler/http"), ["c"]);
-        assert!(list.for_mime("image/png").is_empty());
+        assert_eq!(list.listed("text/html"), ["a", "b"]);
+        assert_eq!(list.listed("x-scheme-handler/http"), ["c"]);
+        assert!(list.listed("image/png").is_empty());
     }
 
     /// The user's desktop-specific list overrides their generic one, which
@@ -257,7 +325,7 @@ mod tests {
                 "[Default Applications]\nx-scheme-handler/terminal=com.system76.CosmicTerm.desktop\n",
             ),
         ];
-        let entries = installed(&[
+        let (_dir, entries) = installed(&[
             (
                 "com.mitchellh.ghostty",
                 Some("com.mitchellh.ghostty"),
@@ -284,7 +352,7 @@ mod tests {
                 "[Default Applications]\nx-scheme-handler/http=firefox.desktop\n",
             ),
         ];
-        let entries = installed(&[
+        let (_dir, entries) = installed(&[
             ("edge", Some("microsoft-edge"), false),
             ("firefox", Some("firefox"), false),
         ]);
@@ -305,7 +373,7 @@ mod tests {
                 "[Default Applications]\ntext/plain=com.system76.CosmicEdit.desktop\n",
             ),
         ];
-        let entries = installed(&[
+        let (_dir, entries) = installed(&[
             ("nvim", None, true),
             ("com.system76.CosmicEdit", None, false),
         ]);
@@ -315,7 +383,7 @@ mod tests {
 
     #[test]
     fn the_shipped_app_is_the_last_resort() {
-        let entries = installed(&[("com.system76.CosmicSettings", None, false)]);
+        let (_dir, entries) = installed(&[("com.system76.CosmicSettings", None, false)]);
         let cosmic = ["cosmic".to_owned()];
         assert_eq!(
             resolve(AppRole::Settings, &[], &cosmic, lookup(&entries))
@@ -345,7 +413,7 @@ mod tests {
             "[Default Applications]\nx-scheme-handler/mailto=thunderbird.desktop\n\
              inode/directory=com.system76.CosmicFiles.desktop\n",
         )];
-        let entries = installed(&[
+        let (_dir, entries) = installed(&[
             ("thunderbird", Some("thunderbird-esr"), false),
             ("com.system76.CosmicFiles", None, false),
         ]);
@@ -363,6 +431,6 @@ mod tests {
         std::fs::write(&present, "[Default Applications]\ntext/plain=a.desktop\n").unwrap();
         let lists = read_lists(&[dir.path().join("absent.list"), present]);
         assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].for_mime("text/plain"), ["a"]);
+        assert_eq!(lists[0].listed("text/plain"), ["a"]);
     }
 }

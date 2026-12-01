@@ -13,11 +13,13 @@ use uuid::Uuid;
 /// Fields in positional order: `wire_version`, `msg_id`, `correlation_id`,
 /// `sender`, `timestamp`, `payload`, `security_level`,
 /// `verified_sender_name`, `origin_installation`, `agent_id`,
-/// `trust_snapshot` (v3), `expects_response` (v4).
+/// `trust_snapshot`, `expects_response`. The payload's own fields count:
+/// a change to any `EventKind` variant or to a type one carries is a new
+/// version.
 ///
 /// Every binary on a bus is built from one compilation unit and deployed
 /// together; there is no decode path for other versions.
-pub const WIRE_VERSION: u8 = 5;
+pub const WIRE_VERSION: u8 = 6;
 
 /// The IPC bus message envelope wrapping any payload type.
 ///
@@ -169,7 +171,7 @@ mod tests {
     fn message_new_sets_wire_version() {
         let msg = make_test_message();
         assert_eq!(msg.wire_version, WIRE_VERSION);
-        assert_eq!(msg.wire_version, 5);
+        assert_eq!(msg.wire_version, 6);
     }
 
     #[test]

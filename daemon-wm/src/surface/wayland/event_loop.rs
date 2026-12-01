@@ -4,6 +4,7 @@
 use anyhow::Context;
 use cosmic_text::{FontSystem, SwashCache};
 use smithay_client_toolkit::{
+    activation::ActivationState,
     background_effect::BackgroundEffectState,
     compositor::{CompositorState, Region},
     output::OutputState,
@@ -15,6 +16,7 @@ use smithay_client_toolkit::{
 use std::sync::mpsc::{self, TryRecvError};
 use wayland_client::{Connection, EventQueue, globals::registry_queue_init};
 
+use super::activation::Activations;
 use super::app::{OverlayApp, View};
 use super::poll::Activation;
 use super::{OverlayCmd, OverlayEvent};
@@ -68,6 +70,18 @@ fn connect(
         tracing::info!("ext_background_effect_v1 manager bound");
     }
 
+    // Optional: without xdg_activation_v1 launches carry no token.
+    let activation = match ActivationState::bind(&globals, &qh) {
+        Ok(state) => {
+            tracing::info!("xdg_activation_v1 bound");
+            Some(state)
+        }
+        Err(e) => {
+            tracing::info!(error = %e, "xdg_activation_v1 not offered: launched applications get no activation token");
+            None
+        }
+    };
+
     let mut app = OverlayApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -90,6 +104,9 @@ fn connect(
         view: View::Hidden,
         activation: Activation::default(),
         cycle_held: false,
+        activations: Activations::new(activation),
+        keyboards: Vec::new(),
+        input_serial: None,
         event_tx,
         running: true,
         needs_redraw: false,
@@ -118,6 +135,7 @@ pub fn run_sctk_overlay(
             return;
         }
     };
+    let qh = event_queue.handle();
     while app.running {
         if let Err(e) = pump(&conn, &mut event_queue, &mut app) {
             tracing::error!(error = %format!("{e:#}"), "Wayland connection failed, overlay thread exiting");
@@ -125,7 +143,7 @@ pub fn run_sctk_overlay(
         }
         loop {
             match cmd_rx.try_recv() {
-                Ok(cmd) => app.process_command(cmd),
+                Ok(cmd) => app.process_command(cmd, &qh),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     app.running = false;
@@ -196,6 +214,11 @@ fn run_stub_loop(
                 continue;
             }
             OverlayCmd::Quit => break,
+            // No surface to request a token from.
+            OverlayCmd::ActivationToken { reply } => {
+                let _ = reply.send(None);
+                continue;
+            }
             OverlayCmd::HideAndSync => OverlayEvent::SurfaceUnmapped,
             OverlayCmd::ShowBorder | OverlayCmd::ShowFull { .. } => {
                 if !warned {

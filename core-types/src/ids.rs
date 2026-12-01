@@ -82,29 +82,27 @@ impl AppId {
         Self(id.into())
     }
 
-    /// Extract the last segment of a reverse-DNS app ID.
-    /// `"com.mitchellh.ghostty"` -> `"ghostty"`
-    /// `"firefox"` -> `"firefox"`
-    #[must_use]
-    pub fn last_segment(&self) -> &str {
-        self.0.rsplit('.').next().unwrap_or(&self.0)
-    }
-
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
 
-    /// Case-insensitive match against another `AppId` or fragment.
-    #[must_use]
-    pub fn matches(&self, other: &str) -> bool {
-        self.0.eq_ignore_ascii_case(other)
-            || self.last_segment().eq_ignore_ascii_case(other)
-            || other
-                .rsplit('.')
-                .next()
-                .is_some_and(|seg| self.last_segment().eq_ignore_ascii_case(seg))
-    }
+/// An app's name: the last dot-separated segment of its id
+/// (`com.mitchellh.ghostty` → `ghostty`, `firefox` → `firefox`).
+#[must_use]
+pub fn app_name(app_id: &str) -> &str {
+    app_id.rsplit('.').next().unwrap_or(app_id)
+}
+
+/// Whether `name` names the app `app_id`: it equals the id or the id's
+/// name ([`app_name`]), ignoring ASCII case. A configured name (a key
+/// binding's `apps` pattern, a launch name) denotes an app id by this rule
+/// in daemon-wm (`hints::covers`) and in daemon-launcher
+/// (`Catalog::resolve`).
+#[must_use]
+pub fn app_is_named(app_id: &str, name: &str) -> bool {
+    name.eq_ignore_ascii_case(app_id) || name.eq_ignore_ascii_case(app_name(app_id))
 }
 
 impl fmt::Display for AppId {

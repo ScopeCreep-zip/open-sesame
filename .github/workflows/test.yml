@@ -133,11 +133,16 @@ jobs:
           nix develop --accept-flake-config -c mise run test:nix
 
   lifecycle:
-    name: Lifecycle (shipped units under systemd)
+    name: Session (${{ matrix.mode }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [headless, desktop]
     env:
       # The repository's .mise.toml is trusted in its own checkout.
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+      SESAME_TEST_MODE: ${{ matrix.mode }}
     steps:
       - uses: actions/checkout@v7
 
@@ -168,6 +173,7 @@ jobs:
       # daemon-wm and daemon-clipboard need a compositor: sway's headless
       # backend offers the wlr toplevel and data-control protocols.
       - name: Start a headless Wayland compositor
+        if: matrix.mode == 'desktop'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends sway
@@ -179,8 +185,8 @@ jobs:
           done
           compgen -G "$XDG_RUNTIME_DIR/wayland-*" || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
 
-      - name: Run the lifecycle validation in the devshell
-        run: nix develop --accept-flake-config -c mise run test:lifecycle
+      - name: Run real-systemd tests and selected lifecycle in the devshell
+        run: nix develop --accept-flake-config -c mise run test:session
 
   lint-pkgbuild:
     name: Lint PKGBUILDs (namcap)
