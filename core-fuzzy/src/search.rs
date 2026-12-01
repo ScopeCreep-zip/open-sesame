@@ -18,8 +18,8 @@ use core_types::TrustProfileName;
 /// many entries matched and were searched.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Matches {
-    /// The best matches, best first; each [`Hit::score`] is scaled by
-    /// frecency (see the module documentation).
+    /// The best matches, best first; each hit's [`Hit::key`] score is
+    /// scaled by frecency (see the module documentation).
     pub hits: Vec<Hit>,
     /// Every entry the query matched, the cap aside.
     pub matched: usize,
@@ -82,6 +82,8 @@ impl Usage {
     /// `id`'s standing for a query whose choices are `chosen`.
     fn standing(&self, chosen: &Scores, id: &str) -> Standing {
         Standing {
+            // Pins are the picker's: the engine ranks without them.
+            pinned: false,
             chosen: chosen.get(id).copied().unwrap_or(0.0),
             frecency: self.frecency(id),
         }

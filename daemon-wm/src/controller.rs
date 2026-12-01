@@ -23,45 +23,59 @@
 //! window is the target.
 //!
 //! Families: every window's badge is each key that selects it, and a key's
-//! family is the windows its binding covers. Typing a key narrows the
-//! picker to its family and
-//! selects the family's most recent window other than the origin; from
-//! there the same key, Alt+Tab, Alt+Space, and the arrow keys cycle within
-//! the family in recency order. Another key switches family, Backspace
-//! widens back to every window, and a key with no window stages its
-//! binding's launch. The release or Enter commits either way.
+//! family is the windows its binding covers. Typing a key while the
+//! shortcut is held narrows the picker to its family and selects the
+//! family's most recent window other than the origin; from there the same
+//! key, Alt+Tab, Alt+Space, and the arrow keys cycle within the family in
+//! recency order. Another key switches family, Backspace widens back to
+//! every window, and a key with no window stages its binding's launch. The
+//! release or Enter commits either way.
 //!
-//! Revealed launches: `?` in the picker shows, after the window rows, a row
-//! for each app a key would launch (no window of its family is open), its
-//! badge every key that launches it; `?` again hides them. The rows are the
-//! same rows: cycling, typing, and the commit treat them as they treat
-//! windows, and committing one launches it. Nothing else of the picker
-//! changes.
+//! The launcher (Alt+Space) is the same card with an input line, a command
+//! line rather than a text field. Its release commits only what was chosen
+//! while it was held (a key, a move); released untouched, the card stays,
+//! and from then on a key goes straight to its app, focused or launched,
+//! in one commit (`Snapshot::hint_target`). With Control held, a key goes
+//! straight to its app anywhere, a search included, even when the query
+//! has filtered it out.
+//!
+//! Assigned hints: `?` shows, after the window rows, a row for each app a
+//! statically assigned key launches (no window of its family is open), its
+//! badge every key that launches it. The rows are the same rows: cycling,
+//! typing, and the commit treat them as they treat windows, and committing
+//! one launches it. `?` again opens Open Sesame's help (`??`); Backspace
+//! steps back one level. The same rows answer `WmHints` ([`hint_listing`]),
+//! `sesame wm hints`.
 //!
 //! Search: `/` in the picker (Armed or Picking) searches instead
-//! ([`crate::search`]): typed characters make a query, and the picker's
-//! rows are the windows it matches (app name, then title), ranked by their
-//! application's usage once daemon-launcher answers, and then the
-//! applications daemon-launcher matches for it, each with its badge and the
-//! characters the query matched. Typing selects the top row; the arrow keys
-//! and Alt+Tab move the selection; Enter, and only Enter, commits the
-//! selected row, once the latest query is answered. A row committed from a
-//! search records its query: a launch sends it with the launch, a window
-//! sends it with its app id (`LaunchChoice`), and either ranks the
-//! application first for it the next time. The modifier release commits
+//! ([`crate::search`]): typed characters make a query, and the rows are the
+//! windows and the applications it matches in one ranking, each with its
+//! badge and the characters the query matched; an empty query lists the
+//! windows, then the applications with usage. Typing selects the top row,
+//! whose name the input line completes; the arrow keys and Alt+Tab move
+//! the selection; Enter commits the selected row and Control+Enter starts
+//! a new instance of its application, once the latest query is answered.
+//! A row committed from a search records its query: a launch sends it with
+//! the launch, a window sends it with its app id (`LaunchChoice`), and
+//! either ranks the application first for it the next time. Shift+Delete
+//! forgets the selected row's choice for the query (`LaunchForget`); ↑ on
+//! an empty query recalls earlier queries. The modifier release commits
 //! nothing while searching, so the query is typed with the shortcut let
-//! go. Backspace on an empty query returns to the picker as it was; Escape
-//! dismisses.
+//! go. Escape clears the query, then dismisses; Backspace on an empty query
+//! returns to the picker as it was.
 //!
-//! Every picker the overlay draws is one [`PickerView`] of [`PickerRow`]s:
+//! Window switching records no usage: only a search's commit and a launch
+//! teach the ranking.
+//!
+//! Every card the overlay draws is one [`PickerView`] of [`PickerRow`]s:
 //! a window's row is `Snapshot::entry_row`, a search shows the same rows
 //! with the characters it matched, and a row commits through one rule
 //! (`Target`).
 
 use crate::hints;
 use crate::mru::{self, MruStore};
-use crate::search::{self, Found, LaunchMatches, Search, SearchWindow};
-use crate::surface::wayland::{Caption, PickerRow, PickerView};
+use crate::search::{self, Commit, Completion, Found, LaunchMatches, Pins, Search, SearchWindow};
+use crate::surface::wayland::{InputLine, PickerRow, PickerView};
 use core_config::WmConfig;
 use core_types::{
     EventKind, LaunchDenial, LaunchFailure, LaunchOutcome, SecurityLevel, TrustProfileName, Window,
@@ -98,6 +112,10 @@ pub enum Command {
     /// was chosen from a search for `query`, so its application ranks
     /// first for the query, as a launch chosen from it does.
     RecordChoice { app_id: String, query: String },
+    /// Tell daemon-launcher (`LaunchForget`) to forget the choices of the
+    /// application `name` (an app id or entry id) for `query`; the
+    /// commands after it run once it is answered.
+    ForgetChoice { name: String, query: String },
     /// Send `OverlayCmd::HideAndSync`, wait for the `SurfaceUnmapped` ack.
     HideAndSync,
     /// Send `OverlayCmd::Hide` (no sync needed).
@@ -108,8 +126,9 @@ pub enum Command {
     LaunchApp(LaunchRequest),
     /// Show a launch error toast in the overlay.
     ShowLaunchError { message: String },
-    /// Show "Launching..." spinner/status in the overlay (launch in progress).
-    ShowLaunching,
+    /// Send `OverlayCmd::ShowLaunching`: the card of the launch in
+    /// progress, its application's row marked launching (`launching_view`).
+    ShowLaunching(PickerView),
     /// Reset the overlay's modifier-poll grace timer. Sent on IPC
     /// re-activation to prove Alt is still held and prevent premature commit.
     ResetGrace,
@@ -154,6 +173,8 @@ pub enum Event {
     ModifierReleased,
     /// Character typed.
     Char(char),
+    /// A letter or digit typed with Control held: the app key it names.
+    Hint(char),
     /// daemon-launcher's answer to the `SearchLaunches` of `serial`;
     /// `None` when it gave none.
     LaunchMatches {
@@ -168,6 +189,10 @@ pub enum Event {
     SelectionUp,
     /// Enter.
     Confirm,
+    /// Control+Enter: a new instance of the selected row's application.
+    ConfirmNewInstance,
+    /// Shift+Delete: forget the selected row's learned choice.
+    Forget,
     /// Escape.
     Escape,
     /// Stale activation timeout — overlay was visible too long with no
@@ -232,6 +257,38 @@ struct Snapshot {
     origin_index: Option<usize>,
     /// Key bindings snapshot for launch-or-focus.
     key_bindings: BTreeMap<String, core_config::WmKeyBinding>,
+    /// Whether the activation is the launcher (Alt+Space): the card shows
+    /// its input line, and its release commits only what was chosen.
+    launcher: bool,
+    /// The applications that rank first in a search (`pins_of`).
+    pins: Pins,
+}
+
+/// What the launcher's input line says while nothing is typed: the
+/// commands it takes.
+const LAUNCHER_PROMPT: &str = "hint \u{b7} / search \u{b7} ? hints \u{b7} ?? help";
+
+/// What the `?` view's input line says.
+const HINTS_PROMPT: &str = "every assigned hint \u{b7} ? help \u{b7} \u{232b} back";
+
+/// What a search's input line says while its query is empty.
+const SEARCH_PROMPT: &str =
+    "type to search \u{b7} \u{2303}<key> go \u{b7} \u{2191} earlier \u{b7} \u{238b} close";
+
+/// The pins of `config`: the apps every enabled binding with a launch
+/// covers, when `pinned_first` ranks them; none otherwise.
+fn pins_of(config: &WmConfig) -> Pins {
+    if !config.pinned_first {
+        return Pins::default();
+    }
+    Pins::new(
+        config
+            .key_bindings
+            .values()
+            .filter(|binding| binding.enabled && binding.launch.is_some())
+            .flat_map(|binding| binding.apps.iter().cloned())
+            .collect(),
+    )
 }
 
 impl Snapshot {
@@ -297,6 +354,8 @@ impl Snapshot {
             hints,
             origin_index,
             key_bindings: config.key_bindings.clone(),
+            launcher: false,
+            pins: pins_of(config),
         }
     }
 
@@ -352,8 +411,64 @@ impl Snapshot {
                 (None, Some(key)) => format!("No \u{2018}{}\u{2019} windows", key.to_uppercase()),
                 (None, None) => "No windows".to_owned(),
             },
-            caption: family.map(Caption::Family),
+            family,
+            input: self.input_line(family, revealed),
         })
+    }
+
+    /// The picker's input line: the assigned hints' when `revealed`, else
+    /// the launcher's command line (the key narrowed to, or its prompt);
+    /// none in the Alt+Tab picker.
+    fn input_line(&self, family: Option<char>, revealed: bool) -> Option<InputLine> {
+        let key: String = family
+            .map(|key| key.to_uppercase().collect())
+            .unwrap_or_default();
+        let (mode, ghost) = if revealed {
+            ("?", HINTS_PROMPT)
+        } else if self.launcher {
+            (
+                "\u{203a}",
+                if family.is_some() {
+                    ""
+                } else {
+                    LAUNCHER_PROMPT
+                },
+            )
+        } else {
+            return None;
+        };
+        Some(InputLine {
+            mode: mode.to_owned(),
+            text: key,
+            ghost: ghost.to_owned(),
+            status: String::new(),
+        })
+    }
+
+    /// What app key `key` reaches in one commit, whatever is shown: its
+    /// family's most recent window other than the origin, else the launch
+    /// of its binding; `None` for a key with neither.
+    fn hint_target(&self, key: char) -> Option<Target> {
+        let key = key.to_lowercase().next().unwrap_or(key);
+        self.family_entry(key)
+            .map(Target::Window)
+            .or_else(|| staged_launch(key, &self.key_bindings).map(Target::Launch))
+    }
+
+    /// A new instance of the application of the window at `index`: the
+    /// launch of the binding that launches it (`hints::launch_binding`),
+    /// else its app id, which daemon-launcher resolves; chosen for `query`
+    /// when it was chosen from a search. The application decides what a
+    /// second launch does: one that opens windows (a browser, a terminal)
+    /// opens another, a single-instance one brings its window forward.
+    fn new_instance(&self, index: usize, query: Option<String>) -> Option<LaunchRequest> {
+        let app_id = self.windows.get(index)?.app_id.as_str();
+        let binding = hints::launch_binding(&[app_id], &self.key_bindings);
+        let command = binding
+            .and_then(|binding| binding.launch.clone())
+            .unwrap_or_else(|| app_id.to_owned());
+        let hint = hints::badge(&[app_id], &self.key_bindings);
+        Some(launch_request(command, binding, query, hint))
     }
 
     /// The windows of `family` (every window when `None`), in display
@@ -466,15 +581,104 @@ impl Snapshot {
     }
 }
 
+/// The rows the picker's `?` shows, as `WmHints` answers them: every
+/// window of `windows` (ordered as an activation orders them, by `store`),
+/// then every application a statically assigned key of `config` launches,
+/// each with its badge.
+#[must_use]
+pub fn hint_listing(
+    windows: &[Window],
+    config: &WmConfig,
+    store: &MruStore,
+) -> Vec<core_types::HintEntry> {
+    let snap = Snapshot::build(windows, config, store);
+    snap.rows(None, true)
+        .into_iter()
+        .filter_map(|entry| snap.entry_row(entry))
+        .map(|row| core_types::HintEntry {
+            keys: row.hint,
+            app: row.app,
+            title: if row.launch { String::new() } else { row.title },
+            open: !row.launch,
+        })
+        .collect()
+}
+
+/// The rows of Open Sesame's help (`??`): each command's keys, what it
+/// does, and its command-line twin.
+const HELP: &[(&str, &str, &str)] = &[
+    (
+        "<key>",
+        "go to the app the key names, open or not",
+        "sesame wm hints",
+    ),
+    ("/", "search apps and windows", "sesame launch search"),
+    ("?", "every assigned hint, open or not", "sesame wm hints"),
+    (
+        "\u{2303}<key>",
+        "go to the app the key names, from a search too",
+        "",
+    ),
+    (
+        "\u{2303}\u{23ce}",
+        "launch the selected app again: a new window where it opens one",
+        "sesame launch run",
+    ),
+    (
+        "\u{21e7}\u{2326}",
+        "forget a learned choice",
+        "sesame launch forget",
+    ),
+    ("\u{2191}", "an earlier search", ""),
+    ("\u{238b}", "clear the search, then close", ""),
+];
+
+/// Open Sesame's help (`??`): a row for each command of [`HELP`], its keys
+/// in the badge, what it does and its command-line twin in the title.
+fn help_view() -> PickerView {
+    PickerView {
+        rows: HELP
+            .iter()
+            .map(|&(keys, what, twin)| {
+                let title = if twin.is_empty() {
+                    what.to_owned()
+                } else {
+                    format!("{what} \u{b7} {twin}")
+                };
+                PickerRow {
+                    hint: keys.to_owned(),
+                    app: what.to_owned(),
+                    title,
+                    app_matches: Vec::new(),
+                    title_matches: Vec::new(),
+                    launch: false,
+                }
+            })
+            .collect(),
+        selection: None,
+        empty: String::new(),
+        family: None,
+        input: Some(InputLine {
+            mode: "??".to_owned(),
+            text: String::new(),
+            ghost: "Open Sesame help \u{b7} \u{232b} back".to_owned(),
+            status: String::new(),
+        }),
+    }
+}
+
 /// A launch of `command` configured by `binding` (its tags and arguments;
-/// none without one), chosen for `query` when it was chosen from a search.
-/// The one constructor of a launch, a key's and a search's alike.
+/// none without one), chosen for `query` when it was chosen from a search,
+/// its row's badge `hint`. The one constructor of a launch, a key's and a
+/// search's alike.
 fn launch_request(
     command: String,
     binding: Option<&core_config::WmKeyBinding>,
     query: Option<String>,
+    hint: String,
 ) -> LaunchRequest {
     LaunchRequest {
+        hint,
         command,
         tags: binding.map(|b| b.tags.clone()).unwrap_or_default(),
         launch_args: binding.map(|b| b.launch_args.clone()).unwrap_or_default(),
@@ -490,7 +694,29 @@ fn staged_launch(
     key_bindings: &BTreeMap<String, core_config::WmKeyBinding>,
 ) -> Option<LaunchRequest> {
     let binding = hints::binding_for_key(key, key_bindings)?;
-    Some(launch_request(binding.launch.clone()?, Some(binding), None))
+    let command = binding.launch.clone()?;
+    let hint = hints::badge(&[command.as_str()], key_bindings);
+    Some(launch_request(command, Some(binding), None, hint))
+}
+
+/// The card of a launch in progress: the launched application's row, its
+/// badge and name, marked launching.
+fn launching_view(launch: &LaunchRequest) -> PickerView {
+    let name = hints::display_name(&launch.command);
+    PickerView {
+        rows: vec![PickerRow {
+            hint: launch.hint.clone(),
+            title: format!("{name} \u{b7} \u{27f3} launching\u{2026}"),
+            app: name,
+            app_matches: Vec::new(),
+            title_matches: Vec::new(),
+            launch: true,
+        }],
+        selection: Some(0),
+        empty: String::new(),
+        family: None,
+        input: None,
+    }
 }
 
 /// The app ids of the windows of an application a search found.
@@ -510,14 +736,17 @@ fn search_launch(
         found.entry_id.clone(),
         hints::launch_binding(&found_ids(found), key_bindings),
         Some(query.to_owned()),
+        hints::badge(&found_ids(found), key_bindings),
     )
 }
 
-/// The search as the picker shows it: a window's row is its picker row
+/// The search as the card shows it: a window's row is its picker row
 /// ([`Snapshot::entry_row`]) with the characters the query matched; an
 /// application's shows its badge (`hints::badge` of its windows' ids), its
-/// app name, and its name with the characters matched; below the card, the
-/// query and its counts.
+/// app name, and its name with the characters matched. Its input line
+/// holds the query, the top row's completion (the rest of its name, or its
+/// name beside the query), and the counts, marked while the latest query
+/// awaits its answer; with no row, the card says nothing matches.
 fn search_view(snap: &Snapshot, search: &Search) -> PickerView {
     let rows = search
         .rows()
@@ -542,14 +771,34 @@ fn search_view(snap: &Snapshot, search: &Search) -> PickerView {
         })
         .collect();
     let (matched, total) = search.counts();
+    let ghost = match search.completion() {
+        Some(Completion::Tail(rest)) => rest,
+        Some(Completion::Name(name)) => format!("  \u{2014} {name}"),
+        None if search.is_blank() => SEARCH_PROMPT.to_owned(),
+        None => String::new(),
+    };
+    let pending = if search.is_awaiting() {
+        "\u{22ef} "
+    } else {
+        ""
+    };
     PickerView {
         selection: (!search.is_empty()).then(|| search.selection()),
         rows,
-        empty: "No matches".to_owned(),
-        caption: Some(Caption::Query {
+        empty: if search.is_blank() {
+            "No windows or apps".to_owned()
+        } else {
+            format!(
+                "No apps or windows match \u{201c}{}\u{201d} \u{b7} \u{232b} back",
+                search.query().trim()
+            )
+        },
+        family: None,
+        input: Some(InputLine {
+            mode: "/".to_owned(),
             text: search.query().to_owned(),
-            matched,
-            total,
+            ghost,
+            status: format!("{pending}{matched} of {total}"),
         }),
     }
 }
@@ -590,6 +839,17 @@ impl Target {
             )),
         })
     }
+
+    /// This commit as a new instance of its application: a window's
+    /// application launched (chosen for `query` when one is given), a
+    /// launch as it is; `None` for a window whose application cannot be
+    /// named.
+    fn new_instance(self, snap: &Snapshot, query: Option<String>) -> Option<Self> {
+        match self {
+            Self::Window(index) => snap.new_instance(index, query).map(Self::Launch),
+            launch @ Self::Launch(_) => Some(launch),
+        }
+    }
 }
 
 /// The commands that dismiss the overlay without activating a window.
@@ -626,25 +886,30 @@ impl Direction {
 // ---------------------------------------------------------------------------
 
 /// One launch: the desktop entry, the launch profile tags composed into its
-/// environment, its extra arguments, and the search query it was chosen
-/// from (`None` for a key's launch). Staged in Armed/Picking until Alt
-/// release, sent as `Command::LaunchApp`, and kept through an inline unlock
-/// for the retry.
+/// environment, its extra arguments, the search query it was chosen from
+/// (`None` for a key's launch), and the badge of its application's row
+/// (every key that launches it), which its progress shows. Staged in
+/// Armed/Picking until Alt release, sent as `Command::LaunchApp`, and kept
+/// through an inline unlock and a failure for the retry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
+    pub hint: String,
     pub command: String,
     pub tags: Vec<String>,
     pub launch_args: Vec<String>,
     pub query: Option<String>,
 }
 
-/// The picker a search was entered from, restored when it is left: its
-/// selection, the family it was narrowed to, and its reveal.
+/// The picker a search or help was entered from, restored when it is left:
+/// its selection, the family it was narrowed to, its reveal, whether the
+/// shortcut is still held, and whether a row was chosen while it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PickerState {
     selection: usize,
     family: Option<char>,
     reveal: Option<usize>,
+    held: bool,
+    engaged: bool,
 }
 
 /// Sub-mode within the vault unlock flow.
@@ -681,19 +946,34 @@ enum Phase {
         /// While `?` reveals the launches, the selection before it did,
         /// which hiding them restores when a launch row is selected.
         reveal: Option<usize>,
+        /// Whether the shortcut's modifier is still held: its release is
+        /// still to come.
+        held: bool,
+        /// Whether a row was chosen (a key, a move) while it was held: the
+        /// launcher's release commits only then.
+        engaged: bool,
     },
-    /// The picker's search (`/`): the query, its rows and selection, and
-    /// the picker it returns to.
+    /// The picker's search (`/`): the query, its rows and selection, the
+    /// picker it returns to, and the earlier query recalled (`↑`), by its
+    /// index in the history.
     Searching {
         snap: Snapshot,
         search: Search,
         picker: PickerState,
+        recall: Option<usize>,
+    },
+    /// Open Sesame's help (`??`), and the picker it returns to.
+    Help {
+        snap: Snapshot,
+        picker: PickerState,
     },
     /// Waiting for `LaunchExecuteResponse` from daemon-launcher.
     Launching,
-    /// Launch failed — showing error toast. Any key dismisses.
-    /// Error details are already forwarded to the overlay via `ShowLaunchError`.
-    LaunchError,
+    /// The launch `retry` failed; the overlay shows why
+    /// (`ShowLaunchError`). Enter retries it; any other key dismisses.
+    LaunchError {
+        retry: LaunchRequest,
+    },
     /// Vault unlock in progress — waiting for auth or password input.
     Unlocking {
         /// All profiles that need unlocking.
@@ -742,8 +1022,12 @@ impl ActivationMode {
 /// `WmActivateOverlay` and once via the SCTK/IPC keyboard event).
 const REACTIVATION_DEDUP: Duration = Duration::from_millis(100);
 
-/// The key that reveals the launches in the picker, and hides them again.
+/// The key that shows the assigned hints in the picker, and from them Open
+/// Sesame's help.
 const REVEAL: char = '?';
+
+/// The most earlier queries ↑ recalls.
+const HISTORY: usize = 50;
 
 /// The key that starts a search in the picker.
 const SEARCH: char = '/';
@@ -761,6 +1045,9 @@ pub struct OverlayController {
     last_ipc_advance: Option<Instant>,
     /// The MRU stack activation snapshots are ordered by.
     mru: MruStore,
+    /// The queries committed from searches, oldest first, each once, at
+    /// most [`HISTORY`]: what ↑ recalls.
+    history: Vec<String>,
 }
 
 impl OverlayController {
@@ -772,6 +1059,22 @@ impl OverlayController {
             serial: 0,
             last_ipc_advance: None,
             mru,
+            history: Vec::new(),
+        }
+    }
+
+    /// Remember `query`, committed from a search, as the latest earlier
+    /// query: once, its older place dropped, the oldest forgotten past
+    /// [`HISTORY`].
+    fn remember(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        self.history.retain(|known| known != query);
+        self.history.push(query.to_owned());
+        if self.history.len() > HISTORY {
+            self.history.remove(0);
         }
     }
 
@@ -830,7 +1133,8 @@ impl OverlayController {
         };
     }
 
-    /// Test-only: enter Picking phase with a pre-built snapshot.
+    /// Test-only: enter Picking phase with a pre-built snapshot, the
+    /// shortcut held.
     #[cfg(test)]
     fn pick_with_snapshot(&mut self, snap: Snapshot) {
         let selection = snap.initial_forward();
@@ -840,6 +1144,8 @@ impl OverlayController {
             family: None,
             pending_launch: None,
             reveal: None,
+            held: true,
+            engaged: false,
         };
     }
 
@@ -854,12 +1160,16 @@ impl OverlayController {
             }
             Event::ModifierReleased => self.on_modifier_released(),
             Event::Char(ch) => self.on_char(ch),
+            Event::Hint(key) => self.on_hint(key),
             Event::LaunchMatches { serial, matches } => self.on_launch_matches(serial, matches),
             Event::Backspace => self.on_backspace(),
             Event::SelectionDown => self.on_selection(Direction::Forward),
             Event::SelectionUp => self.on_selection(Direction::Backward),
             Event::Confirm => self.on_confirm(),
-            Event::Escape | Event::Dismiss => self.on_escape(),
+            Event::ConfirmNewInstance => self.on_new_instance(),
+            Event::Forget => self.on_forget(),
+            Event::Escape => self.on_escape(),
+            Event::Dismiss => self.dismiss(),
             Event::DwellTimeout => self.on_dwell_timeout(),
             Event::LaunchResult { request, outcome } => self.on_launch_result(request, outcome),
             Event::UnlockStatus { profile, status } => self.on_unlock_status(&profile, status),
@@ -903,6 +1213,7 @@ impl OverlayController {
                 family,
                 pending_launch,
                 reveal,
+                ..
             } => self.reactivate(snap, selection, family, pending_launch, reveal, mode),
             // Re-activation while searching moves the search's selection.
             searching @ Phase::Searching { .. } => {
@@ -914,7 +1225,10 @@ impl OverlayController {
                 cmds.push(Command::ResetGrace);
                 cmds
             }
-            other @ (Phase::Launching | Phase::LaunchError | Phase::Unlocking { .. }) => {
+            other @ (Phase::Help { .. }
+            | Phase::Launching
+            | Phase::LaunchError { .. }
+            | Phase::Unlocking { .. }) => {
                 self.phase = other;
                 Vec::new()
             }
@@ -929,11 +1243,12 @@ impl OverlayController {
     /// before the user's first keypress (`on_char` works in Armed, so fast
     /// typists are handled; `DwellTimeout` then transitions to Picking).
     /// The switcher modes require at least one target.
-    fn arm(&mut self, snap: Snapshot, config: &WmConfig, mode: ActivationMode) -> Vec<Command> {
+    fn arm(&mut self, mut snap: Snapshot, config: &WmConfig, mode: ActivationMode) -> Vec<Command> {
         let launcher = mode.is_launcher();
         if !launcher && !snap.has_targets() {
             return Vec::new();
         }
+        snap.launcher = launcher;
         let zero_window_launcher = launcher && !snap.has_targets();
         let dwell_ms = if launcher {
             config.overlay_delay_ms.min(100)
@@ -958,9 +1273,9 @@ impl OverlayController {
 
     /// Cycle a re-activated overlay's selection in `mode`'s direction within
     /// `family`'s rows and enter Picking, the launches revealed as `reveal`
-    /// says. An advance is recorded so the duplicate
-    /// `SelectionDown`/`SelectionUp` from the keyboard handler is
-    /// suppressed.
+    /// says: the shortcut is held, and the move chose a row. An advance is
+    /// recorded so the duplicate `SelectionDown`/`SelectionUp` from the
+    /// keyboard handler is suppressed.
     fn reactivate(
         &mut self,
         snap: Snapshot,
@@ -985,6 +1300,8 @@ impl OverlayController {
             family,
             pending_launch,
             reveal,
+            held: true,
+            engaged: true,
         };
         cmds
     }
@@ -1008,7 +1325,9 @@ impl OverlayController {
                     return self.launch_staged(launch);
                 }
 
-                if snap.windows.is_empty() {
+                // The launcher released untouched, or with no window to
+                // switch to, keeps its card: a key now goes to its app.
+                if snap.launcher || snap.windows.is_empty() {
                     let cmds = vec![snap.show(family, selection, false, None)];
                     self.phase = Phase::Picking {
                         snap,
@@ -1016,6 +1335,8 @@ impl OverlayController {
                         family,
                         pending_launch: None,
                         reveal: None,
+                        held: false,
+                        engaged: false,
                     };
                     return cmds;
                 }
@@ -1035,13 +1356,18 @@ impl OverlayController {
                 pending_launch,
                 family,
                 reveal,
+                held,
+                engaged,
             } => {
                 let revealed = reveal.is_some();
-                // With nothing to launch and no window, the release leaves
-                // the picker open.
-                if pending_launch.is_none()
-                    && snap.launch_at(selection, revealed).is_none()
-                    && snap.windows.is_empty()
+                // The release already came; the launcher released
+                // untouched; nothing to launch and no window: the card
+                // stays, its release spent.
+                if !held
+                    || (snap.launcher && !engaged)
+                    || (pending_launch.is_none()
+                        && snap.launch_at(selection, revealed).is_none()
+                        && snap.windows.is_empty())
                 {
                     self.phase = Phase::Picking {
                         snap,
@@ -1049,18 +1375,40 @@ impl OverlayController {
                         family,
                         pending_launch,
                         reveal,
+                        held: false,
+                        engaged,
                     };
                     return Vec::new();
                 }
                 let target = Target::of_picker(&snap, selection, pending_launch, revealed);
                 self.commit(&snap, target)
             }
-            // A search is typed with the shortcut let go: the release
-            // commits nothing.
+            // A search, and help, are read with the shortcut let go: the
+            // release commits nothing, and the picker they return to is
+            // released.
+            Phase::Searching {
+                snap,
+                search,
+                mut picker,
+                recall,
+            } => {
+                picker.held = false;
+                self.phase = Phase::Searching {
+                    snap,
+                    search,
+                    picker,
+                    recall,
+                };
+                Vec::new()
+            }
+            Phase::Help { snap, mut picker } => {
+                picker.held = false;
+                self.phase = Phase::Help { snap, picker };
+                Vec::new()
+            }
             other @ (Phase::Idle
-            | Phase::Searching { .. }
             | Phase::Launching
-            | Phase::LaunchError
+            | Phase::LaunchError { .. }
             | Phase::Unlocking { .. }) => {
                 self.phase = other;
                 Vec::new()
@@ -1069,7 +1417,8 @@ impl OverlayController {
     }
 
     /// Commit `target`: activate its window of `snap`, or launch. The one
-    /// commit of the release and Enter, in the picker and in a search.
+    /// commit of the release, Enter and an app key, in the picker and in a
+    /// search.
     fn commit(&mut self, snap: &Snapshot, target: Target) -> Vec<Command> {
         match target {
             Target::Window(index) => self.activate_index(index, snap),
@@ -1107,7 +1456,10 @@ impl OverlayController {
     fn launch_staged(&mut self, launch: LaunchRequest) -> Vec<Command> {
         self.phase = Phase::Launching;
         self.last_ipc_advance = None;
-        vec![Command::ShowLaunching, Command::LaunchApp(launch)]
+        vec![
+            Command::ShowLaunching(launching_view(&launch)),
+            Command::LaunchApp(launch),
+        ]
     }
 
     // -----------------------------------------------------------------------
@@ -1115,7 +1467,7 @@ impl OverlayController {
     // -----------------------------------------------------------------------
 
     fn on_dwell_timeout(&mut self) -> Vec<Command> {
-        self.transition_armed_to_picking()
+        self.transition_armed_to_picking(false)
     }
 
     // -----------------------------------------------------------------------
@@ -1125,12 +1477,13 @@ impl OverlayController {
     fn on_char(&mut self, ch: char) -> Vec<Command> {
         match &mut self.phase {
             Phase::Armed { .. } | Phase::Picking { .. } => {
-                // Centralised key filter: `?` reveals the launches, app keys
-                // are letters and digits. Every printable character passes
-                // through the overlay and IPC layers; filtering here gives
-                // every input path the same policy.
+                // Centralised key filter: `?` shows the assigned hints (and
+                // from them help), `/` searches, app keys are letters and
+                // digits. Every printable character passes through the
+                // overlay and IPC layers; filtering here gives every input
+                // path the same policy.
                 if ch == REVEAL {
-                    return self.toggle_reveal();
+                    return self.on_reveal();
                 }
                 if ch == SEARCH {
                     return self.enter_search();
@@ -1138,14 +1491,25 @@ impl OverlayController {
                 if !ch.is_alphanumeric() {
                     return Vec::new();
                 }
-                self.select_family(ch.to_ascii_lowercase())
+                let key = ch.to_lowercase().next().unwrap_or(ch);
+                // Released, the card is a command line: a key goes to its
+                // app at once.
+                if matches!(self.phase, Phase::Picking { held: false, .. }) {
+                    return self.commit_hint(key);
+                }
+                self.select_family(key)
             }
             // Every character the input paths pass is query text.
-            Phase::Searching { search, .. } => {
+            Phase::Searching { search, recall, .. } => {
+                *recall = None;
                 let mut query = search.query().to_owned();
                 query.push(ch);
                 self.search_for(query)
             }
+            // Help is left by `?` (or Backspace); an app key goes to its
+            // app.
+            Phase::Help { .. } if ch == REVEAL => self.leave_help(),
+            Phase::Help { .. } if ch.is_alphanumeric() => self.commit_hint(ch),
             Phase::Unlocking {
                 unlock_mode: UnlockMode::Password,
                 password_len,
@@ -1154,12 +1518,48 @@ impl OverlayController {
                 *password_len += 1;
                 vec![Command::PasswordChar(ch)]
             }
-            Phase::LaunchError => {
+            Phase::LaunchError { .. } => {
                 self.phase = Phase::Idle;
                 dismissed()
             }
-            Phase::Idle | Phase::Launching | Phase::Unlocking { .. } => Vec::new(),
+            Phase::Help { .. } | Phase::Idle | Phase::Launching | Phase::Unlocking { .. } => {
+                Vec::new()
+            }
         }
+    }
+
+    /// An app key typed with Control held: as the key alone in the picker
+    /// (held, it narrows; released, it goes to its app), and straight to its
+    /// app from a search or help, whatever the query shows.
+    fn on_hint(&mut self, key: char) -> Vec<Command> {
+        match self.phase {
+            Phase::Armed { .. } | Phase::Picking { .. } => self.on_char(key),
+            Phase::Searching { .. } | Phase::Help { .. } => self.commit_hint(key),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Go to the app `key` names in one commit (`Snapshot::hint_target`): a
+    /// switch, which teaches no usage; a key with no window and no launch
+    /// changes nothing.
+    fn commit_hint(&mut self, key: char) -> Vec<Command> {
+        let (Phase::Armed { snap, .. }
+        | Phase::Picking { snap, .. }
+        | Phase::Searching { snap, .. }
+        | Phase::Help { snap, .. }) = &self.phase
+        else {
+            return Vec::new();
+        };
+        let Some(target) = snap.hint_target(key) else {
+            tracing::debug!(%key, "key names no open window and no launch");
+            return Vec::new();
+        };
+        tracing::info!(
+            window = matches!(target, Target::Window(_)),
+            "app key committed"
+        );
+        let snap = snap.clone();
+        self.commit(&snap, target)
     }
 
     /// Narrow the picker to `key`'s family. The first press selects the
@@ -1169,7 +1569,8 @@ impl OverlayController {
     /// binding's launch; a key with neither changes nothing. Nothing
     /// commits here: the modifier release or Enter does, which leaves the
     /// user time to see the selection, widen with Backspace, or dismiss
-    /// with Escape. From Armed, the picker is shown.
+    /// with Escape. The key chose a row: the launcher's release commits it.
+    /// From Armed, the picker is shown.
     fn select_family(&mut self, key: char) -> Vec<Command> {
         let revealed = matches!(
             self.phase,
@@ -1225,16 +1626,18 @@ impl OverlayController {
             staged = ?pending_launch.as_ref().map(|launch| &launch.command),
             "family selected"
         );
-        if matches!(self.phase, Phase::Armed { .. }) {
-            self.transition_armed_to_picking()
-        } else {
+        if let Phase::Picking { engaged, .. } = &mut self.phase {
+            *engaged = true;
             vec![update]
+        } else {
+            self.transition_armed_to_picking(true)
         }
     }
 
     /// Show the armed overlay's picker at its family and selection and
-    /// enter Picking; any other phase is left as it is.
-    fn transition_armed_to_picking(&mut self) -> Vec<Command> {
+    /// enter Picking, the shortcut held, `engaged` when a row was chosen;
+    /// any other phase is left as it is.
+    fn transition_armed_to_picking(&mut self, engaged: bool) -> Vec<Command> {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Armed {
                 snap,
@@ -1250,6 +1653,8 @@ impl OverlayController {
                     family,
                     pending_launch,
                     reveal: None,
+                    held: true,
+                    engaged,
                 };
                 cmds
             }
@@ -1260,33 +1665,126 @@ impl OverlayController {
         }
     }
 
-    /// Reveal the launches after the picker's rows, or hide them again. A
-    /// selected launch row hidden returns the selection to where it was
-    /// before they were revealed. From Armed, the picker is shown revealed.
-    fn toggle_reveal(&mut self) -> Vec<Command> {
-        let mut cmds = self.transition_armed_to_picking();
+    /// `?`: the assigned hints after the picker's rows; with them shown,
+    /// Open Sesame's help. From Armed, the picker is shown with them.
+    fn on_reveal(&mut self) -> Vec<Command> {
+        if matches!(
+            self.phase,
+            Phase::Picking {
+                reveal: Some(_),
+                ..
+            }
+        ) {
+            return self.enter_help();
+        }
+        let mut cmds = self.transition_armed_to_picking(false);
         let Phase::Picking {
             snap,
             selection,
             family,
             reveal,
             pending_launch,
+            ..
         } = &mut self.phase
         else {
             return cmds;
         };
-        match reveal.take() {
-            Some(before) if *selection >= snap.windows.len() => *selection = before,
-            Some(_) => {}
-            None => *reveal = Some(*selection),
+        *reveal = Some(*selection);
+        tracing::debug!("assigned hints shown");
+        cmds.push(snap.show(*family, *selection, true, pending_launch.as_ref()));
+        cmds
+    }
+
+    /// Hide the assigned hints: a selected launch row returns the selection
+    /// to where it was before they were shown.
+    fn hide_reveal(&mut self) -> Vec<Command> {
+        let Phase::Picking {
+            snap,
+            selection,
+            family,
+            reveal,
+            pending_launch,
+            ..
+        } = &mut self.phase
+        else {
+            return Vec::new();
+        };
+        if let Some(before) = reveal.take()
+            && *selection >= snap.windows.len()
+        {
+            *selection = before;
         }
-        tracing::debug!(revealed = reveal.is_some(), "launches revealed");
-        cmds.push(snap.show(
-            *family,
-            *selection,
-            reveal.is_some(),
-            pending_launch.as_ref(),
-        ));
+        tracing::debug!("assigned hints hidden");
+        vec![snap.show(*family, *selection, false, pending_launch.as_ref())]
+    }
+
+    /// Open Sesame's help (`??`), from the picker showing the assigned
+    /// hints, which it returns to.
+    fn enter_help(&mut self) -> Vec<Command> {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Picking {
+                snap,
+                selection,
+                family,
+                reveal,
+                held,
+                engaged,
+                ..
+            } => {
+                tracing::debug!("help shown");
+                self.phase = Phase::Help {
+                    snap,
+                    picker: PickerState {
+                        selection,
+                        family,
+                        reveal,
+                        held,
+                        engaged,
+                    },
+                };
+                vec![Command::ShowPicker(help_view())]
+            }
+            other => {
+                self.phase = other;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Leave help for the picker it was entered from, as it was.
+    fn leave_help(&mut self) -> Vec<Command> {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Help { snap, picker } => {
+                tracing::debug!("help left");
+                self.restore_picker(snap, picker)
+            }
+            other => {
+                self.phase = other;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Enter Picking as `picker` was, showing it: what leaving a search or
+    /// help returns to.
+    fn restore_picker(&mut self, snap: Snapshot, picker: PickerState) -> Vec<Command> {
+        let PickerState {
+            selection,
+            family,
+            reveal,
+            held,
+            engaged,
+        } = picker;
+        let cmds = vec![snap.show(family, selection, reveal.is_some(), None)];
+        self.phase = Phase::Picking {
+            snap,
+            selection,
+            family,
+            pending_launch: None,
+            reveal,
+            held,
+            engaged,
+        };
         cmds
     }
 
@@ -1301,9 +1799,9 @@ impl OverlayController {
     }
 
     /// Start a search from the armed overlay or the picker: an empty
-    /// query, every window in the picker's order, and the launch count
-    /// asked of daemon-launcher. A staged launch is dropped; the picker as
-    /// it stands is restored when the search is left.
+    /// query, every window in the picker's order, and the applications with
+    /// usage asked of daemon-launcher. A staged launch is dropped; the
+    /// picker as it stands is restored when the search is left.
     fn enter_search(&mut self) -> Vec<Command> {
         let (snap, picker) = match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Armed {
@@ -1317,6 +1815,8 @@ impl OverlayController {
                     selection,
                     family,
                     reveal: None,
+                    held: true,
+                    engaged: false,
                 },
             ),
             Phase::Picking {
@@ -1324,6 +1824,8 @@ impl OverlayController {
                 selection,
                 family,
                 reveal,
+                held,
+                engaged,
                 ..
             } => (
                 snap,
@@ -1331,6 +1833,8 @@ impl OverlayController {
                     selection,
                     family,
                     reveal,
+                    held,
+                    engaged,
                 },
             ),
             other => {
@@ -1354,73 +1858,76 @@ impl OverlayController {
             })
             .collect();
         let serial = self.next_serial();
-        let search = Search::new(&windows, serial);
+        let search = Search::new(&windows, snap.pins.clone(), serial);
         tracing::debug!("search started");
         let cmds = vec![
             Command::ShowPicker(search_view(&snap, &search)),
-            // No launch is shown for an empty query: the answer brings the
-            // count of entries searched.
             Command::SearchLaunches {
                 serial,
                 query: String::new(),
-                max_results: 0,
-                window_app_ids: Vec::new(),
+                max_results: search::MAX_LAUNCHES,
+                window_app_ids: search.window_app_ids(),
             },
         ];
         self.phase = Phase::Searching {
             snap,
             search,
             picker,
+            recall: None,
         };
         cmds
     }
 
     /// Search for `query` from now on: the windows matched now, the
-    /// launches and the windows' standings asked of daemon-launcher (none
-    /// for a query without words), the top row selected.
+    /// applications and the windows' standings asked of daemon-launcher
+    /// (for an empty query, the applications with usage), the top row
+    /// selected.
     fn search_for(&mut self, query: String) -> Vec<Command> {
         let serial = self.next_serial();
         let Phase::Searching { snap, search, .. } = &mut self.phase else {
             return Vec::new();
         };
         search.set_query(query, serial);
-        let mut cmds = vec![Command::ShowPicker(search_view(snap, search))];
-        if !search.is_blank() {
-            cmds.push(Command::SearchLaunches {
+        vec![
+            Command::ShowPicker(search_view(snap, search)),
+            Command::SearchLaunches {
                 serial,
                 query: search.query().to_owned(),
                 max_results: search::MAX_LAUNCHES,
                 window_app_ids: search.window_app_ids(),
-            });
-        }
-        cmds
+            },
+        ]
     }
 
     /// Leave the search for the picker it was entered from, as it was.
     fn leave_search(&mut self) -> Vec<Command> {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Searching { snap, picker, .. } => {
-                let PickerState {
-                    selection,
-                    family,
-                    reveal,
-                } = picker;
                 tracing::debug!("search left");
-                let cmds = vec![snap.show(family, selection, reveal.is_some(), None)];
-                self.phase = Phase::Picking {
-                    snap,
-                    selection,
-                    family,
-                    pending_launch: None,
-                    reveal,
-                };
-                cmds
+                self.restore_picker(snap, picker)
             }
             other => {
                 self.phase = other;
                 Vec::new()
             }
         }
+    }
+
+    /// ↑ in a search with an empty query, or one recalled: the query before
+    /// the one recalled (the latest first), searched; `None` when there is
+    /// none to recall, and ↑ moves the selection instead.
+    fn recall_earlier(&mut self) -> Option<Vec<Command>> {
+        let Phase::Searching { search, recall, .. } = &mut self.phase else {
+            return None;
+        };
+        if self.history.is_empty() || (recall.is_none() && !search.is_blank()) {
+            return None;
+        }
+        let at = recall.map_or(self.history.len() - 1, |at| at.saturating_sub(1));
+        *recall = Some(at);
+        let query = self.history[at].clone();
+        tracing::debug!(at, "earlier query recalled");
+        Some(self.search_for(query))
     }
 
     /// Move the search's selection one row in `direction`, wrapping, by the
@@ -1433,15 +1940,25 @@ impl OverlayController {
         vec![Command::ShowPicker(search_view(snap, search))]
     }
 
-    /// Commit the search's selected row ([`Target::of_search`]): a window
-    /// chosen for a query is recorded as its application's choice; without
-    /// a row the search stays.
-    fn commit_search(&mut self) -> Vec<Command> {
+    /// Commit the search's selected row ([`Target::of_search`]), as it is
+    /// or as a new instance of its application (`commit`): a window chosen
+    /// for a query is recorded as its application's choice, a launch
+    /// carries the query; the query is remembered for ↑. Without a row the
+    /// search stays.
+    fn commit_search(&mut self, commit: Commit) -> Vec<Command> {
         let Phase::Searching { snap, search, .. } = &self.phase else {
             return Vec::new();
         };
         let Some(target) = Target::of_search(snap, search) else {
             return Vec::new();
+        };
+        let query = (!search.is_blank()).then(|| search.query().to_owned());
+        let target = match commit {
+            Commit::Selected => target,
+            Commit::NewInstance => match target.new_instance(snap, query.clone()) {
+                Some(target) => target,
+                None => return Vec::new(),
+            },
         };
         let choice = match &target {
             Target::Window(index) if !search.is_blank() => {
@@ -1460,28 +1977,58 @@ impl OverlayController {
             rows = search.len(),
             query_words = search.query().split_whitespace().count(),
             window = matches!(target, Target::Window(_)),
+            new_instance = commit == Commit::NewInstance,
             choice_recorded = choice.is_some(),
             "search committed"
         );
         let snap = snap.clone();
+        if let Some(query) = &query {
+            self.remember(query);
+        }
         let mut cmds = self.commit(&snap, target);
         cmds.extend(choice);
         cmds
     }
 
-    /// Enter in a search: the selected row is committed now, or, while the
-    /// latest query awaits daemon-launcher's answer, once it is answered
-    /// (`on_launch_matches`).
-    fn confirm_search(&mut self) -> Vec<Command> {
+    /// Enter (or Control+Enter, `commit`) in a search: the selected row is
+    /// committed now, or, while the latest query awaits daemon-launcher's
+    /// answer, once it is answered (`on_launch_matches`).
+    fn confirm_search(&mut self, commit: Commit) -> Vec<Command> {
         let Phase::Searching { search, .. } = &mut self.phase else {
             return Vec::new();
         };
         if search.is_awaiting() {
             tracing::info!("search commit deferred to the latest query's answer");
-            search.defer_commit();
+            search.defer_commit(commit);
             return Vec::new();
         }
-        self.commit_search()
+        self.commit_search(commit)
+    }
+
+    /// Shift+Delete in a search: forget the selected row's application's
+    /// choices for the query, then search it again, the ranking without
+    /// them; nothing for an empty query or without a row.
+    fn on_forget(&mut self) -> Vec<Command> {
+        let Phase::Searching { search, .. } = &self.phase else {
+            return Vec::new();
+        };
+        if search.is_blank() {
+            return Vec::new();
+        }
+        let Some(name) = search.selected_app().map(str::to_owned) else {
+            return Vec::new();
+        };
+        let query = search.query().to_owned();
+        tracing::info!(
+            query_words = query.split_whitespace().count(),
+            "choice forgotten"
+        );
+        let mut cmds = vec![Command::ForgetChoice {
+            name,
+            query: query.clone(),
+        }];
+        cmds.extend(self.search_for(query));
+        cmds
     }
 
     /// daemon-launcher's answer to launch query `serial`: shown when it
@@ -1504,8 +2051,8 @@ impl OverlayController {
             selection = search.selection(),
             "search answer taken"
         );
-        if search.take_deferred_commit() {
-            return self.commit_search();
+        if let Some(commit) = search.take_deferred_commit() {
+            return self.commit_search(commit);
         }
         vec![Command::ShowPicker(search_view(snap, search))]
     }
@@ -1526,7 +2073,9 @@ impl OverlayController {
     }
 
     /// Move the selection one row in `direction` within the family the
-    /// picker is narrowed to; from Armed, the picker is shown.
+    /// picker is narrowed to, a row chosen; from Armed, the picker is
+    /// shown. In a search, ↑ on an empty or recalled query recalls an
+    /// earlier one ([`Self::recall_earlier`]).
     fn on_selection(&mut self, direction: Direction) -> Vec<Command> {
         if self.is_reactivation_duplicate() {
             return Vec::new();
@@ -1539,7 +2088,7 @@ impl OverlayController {
                 ..
             } => {
                 *selection = snap.step(*family, *selection, direction, false);
-                self.transition_armed_to_picking()
+                self.transition_armed_to_picking(true)
             }
             Phase::Picking {
                 selection,
@@ -1547,12 +2096,25 @@ impl OverlayController {
                 family,
                 reveal,
                 pending_launch,
+                engaged,
+                ..
             } => {
                 let revealed = reveal.is_some();
                 *selection = snap.step(*family, *selection, direction, revealed);
+                *engaged = true;
                 vec![snap.show(*family, *selection, revealed, pending_launch.as_ref())]
             }
-            Phase::Searching { .. } => self.step_search(direction),
+            Phase::Searching { .. } => {
+                if direction == Direction::Backward
+                    && let Some(cmds) = self.recall_earlier()
+                {
+                    return cmds;
+                }
+                if let Phase::Searching { recall, .. } = &mut self.phase {
+                    *recall = None;
+                }
+                self.step_search(direction)
+            }
             _ => Vec::new(),
         }
     }
@@ -1582,12 +2144,19 @@ impl OverlayController {
                 *pending_launch = None;
                 Vec::new()
             }
+            // Unnarrowed, Backspace hides the assigned hints.
+            Phase::Picking {
+                family: None,
+                reveal: Some(_),
+                ..
+            } => self.hide_reveal(),
             Phase::Picking {
                 family,
                 selection,
                 pending_launch,
                 snap,
                 reveal,
+                ..
             } => {
                 *family = None;
                 *pending_launch = None;
@@ -1595,7 +2164,8 @@ impl OverlayController {
             }
             // Backspace deletes the query's last character; on an empty
             // query it leaves the search.
-            Phase::Searching { search, .. } => {
+            Phase::Searching { search, recall, .. } => {
+                *recall = None;
                 let mut query = search.query().to_owned();
                 if query.pop().is_some() {
                     self.search_for(query)
@@ -1603,6 +2173,7 @@ impl OverlayController {
                     self.leave_search()
                 }
             }
+            Phase::Help { .. } => self.leave_help(),
             _ => Vec::new(),
         }
     }
@@ -1625,12 +2196,13 @@ impl OverlayController {
         }
         // Enter commits the search's selected row: a search's one commit.
         if matches!(self.phase, Phase::Searching { .. }) {
-            return self.confirm_search();
+            return self.confirm_search(Commit::Selected);
         }
 
         match std::mem::replace(&mut self.phase, Phase::Idle) {
-            other @ (Phase::Unlocking { .. } | Phase::Searching { .. }) => {
-                // Confirm during non-Password unlock modes is a no-op.
+            // Confirm during non-Password unlock modes, and in help, is a
+            // no-op.
+            other @ (Phase::Unlocking { .. } | Phase::Searching { .. } | Phase::Help { .. }) => {
                 self.phase = other;
                 Vec::new()
             }
@@ -1654,12 +2226,69 @@ impl OverlayController {
                 let target = Target::of_picker(&snap, selection, pending_launch, reveal.is_some());
                 self.commit(&snap, target)
             }
-            Phase::LaunchError => dismissed(),
+            // Enter retries the failed launch.
+            Phase::LaunchError { retry } => {
+                tracing::info!(entry = %retry.command, "launch retried");
+                self.launch_staged(retry)
+            }
             Phase::Idle | Phase::Launching => Vec::new(),
         }
     }
 
+    /// Control+Enter: a new instance of the selected row's application, in
+    /// the picker (a window's application launched) and in a search (once
+    /// the latest query is answered).
+    fn on_new_instance(&mut self) -> Vec<Command> {
+        if matches!(self.phase, Phase::Searching { .. }) {
+            return self.confirm_search(Commit::NewInstance);
+        }
+        let (Phase::Armed {
+            snap,
+            selection,
+            pending_launch,
+            ..
+        }
+        | Phase::Picking {
+            snap,
+            selection,
+            pending_launch,
+            ..
+        }) = &self.phase
+        else {
+            return Vec::new();
+        };
+        let revealed = matches!(
+            self.phase,
+            Phase::Picking {
+                reveal: Some(_),
+                ..
+            }
+        );
+        let target = Target::of_picker(snap, *selection, pending_launch.clone(), revealed);
+        let Some(target) = target.new_instance(snap, None) else {
+            return Vec::new();
+        };
+        let snap = snap.clone();
+        self.commit(&snap, target)
+    }
+
+    /// Escape: a search's query cleared first, help left for the picker;
+    /// otherwise the overlay dismissed.
     fn on_escape(&mut self) -> Vec<Command> {
+        match &mut self.phase {
+            Phase::Searching { search, recall, .. } if !search.query().is_empty() => {
+                *recall = None;
+                tracing::debug!("search cleared");
+                self.search_for(String::new())
+            }
+            Phase::Help { .. } => self.leave_help(),
+            _ => self.dismiss(),
+        }
+    }
+
+    /// Dismiss the overlay without activating a window, whatever it shows;
+    /// an unlock's password is cleared.
+    fn dismiss(&mut self) -> Vec<Command> {
         self.last_ipc_advance = None;
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Idle => Vec::new(),
@@ -1716,7 +2345,7 @@ impl OverlayController {
                 format!("started {} {noun}, then: {failure}", processes.len())
             }
         };
-        self.phase = Phase::LaunchError;
+        self.phase = Phase::LaunchError { retry: request };
         vec![Command::ShowLaunchError { message }]
     }
 
@@ -1758,7 +2387,12 @@ impl OverlayController {
                 cmds
             }
             UnlockStatus::Failed { message } => {
-                self.phase = Phase::LaunchError;
+                let Phase::Unlocking { retry, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Idle)
+                else {
+                    return Vec::new();
+                };
+                self.phase = Phase::LaunchError { retry };
                 vec![
                     Command::ClearPasswordBuffer,
                     Command::ShowLaunchError { message },
@@ -1793,7 +2427,7 @@ impl OverlayController {
                 } else {
                     // All profiles unlocked — activate them, then retry the launch.
                     self.phase = Phase::Launching;
-                    cmds.push(Command::ShowLaunching);
+                    cmds.push(Command::ShowLaunching(launching_view(&retry)));
                     cmds.push(Command::ActivateProfiles {
                         profiles: profiles_to_unlock,
                     });
@@ -1935,7 +2569,7 @@ mod tests {
             let cmds = ctrl.handle(Event::Char(key), &windows, &config);
             ctrl.handle(Event::Backspace, &windows, &config);
             shown(&cmds)
-                .filter(|view| view.caption == Some(Caption::Family(key)))
+                .filter(|view| view.family == Some(key))
                 .map(|view| view.rows.into_iter().map(|row| row.title).collect())
                 .unwrap_or_default()
         };
@@ -2121,12 +2755,16 @@ mod tests {
         shown(cmds).map(|view| view.rows.into_iter().map(|row| row.title).collect())
     }
 
+    /// The input line of the card `cmds` show.
+    fn shown_input(cmds: &[Command]) -> Option<InputLine> {
+        shown(cmds)?.input
+    }
+
     /// The query a search shown by `cmds` shows.
     fn shown_query(cmds: &[Command]) -> Option<String> {
-        match shown(cmds)?.caption? {
-            Caption::Query { text, .. } => Some(text),
-            Caption::Family(_) => None,
-        }
+        shown_input(cmds)
+            .filter(|input| input.mode == "/")
+            .map(|input| input.text)
     }
 
     // === Search ===
@@ -2185,7 +2823,13 @@ mod tests {
             actions: Vec::new(),
             window_app_ids: vec![id.into()],
             name_matches: vec![0..2],
-            score: 1.0,
+            rank: core_types::MatchRank {
+                tier: core_fuzzy::Tier::Prefix.number(),
+                chosen: 0.0,
+                field_rank: 0,
+                position: 0,
+                score: 1.0,
+            },
         }
     }
 
@@ -2203,10 +2847,11 @@ mod tests {
     }
 
     /// `/` in the launcher's picker searches: every window in the picker's
-    /// order (the origin last), and the count of entries asked of
-    /// daemon-launcher, no launch shown.
+    /// order (the origin last), then the applications with usage
+    /// daemon-launcher answers for the empty query; the input line holds
+    /// the query and its counts.
     #[test]
-    fn slash_starts_a_search_over_every_window() {
+    fn slash_starts_a_search_over_every_window_and_the_used_apps() {
         let (_mru, mut ctrl) = test_controller();
         let (windows, config) = (test_windows(), test_config());
         ctrl.handle(Event::ActivateLauncher, &windows, &config);
@@ -2218,28 +2863,34 @@ mod tests {
         );
         let picker = shown(&cmds).expect("the picker is shown");
         assert_eq!(picker.rows[0].hint, "f", "a window keeps its badge");
-        assert_eq!(
-            picker.caption,
-            Some(Caption::Query {
-                text: String::new(),
-                matched: 3,
-                total: 3
-            })
-        );
+        let input = picker.input.expect("the input line");
+        assert_eq!((input.mode.as_str(), input.text.as_str()), ("/", ""));
+        assert_eq!(input.status, "3 of 3");
+        assert_eq!(input.ghost, SEARCH_PROMPT, "an empty query says what to do");
         let (serial, query, max_results) = asked(&cmds).expect("a launch query");
-        assert_eq!((query.as_str(), max_results), ("", 0), "the count only");
+        assert_eq!((query.as_str(), max_results), ("", search::MAX_LAUNCHES));
+        let used = core_types::LaunchResult {
+            rank: core_types::MatchRank {
+                score: 2.0,
+                ..found("disks", "Disks").rank
+            },
+            ..found("disks", "Disks")
+        };
         let cmds = ctrl.handle(
-            answer(serial, vec![found("files", "Files")]),
+            answer(serial, vec![found("files", "Files"), used]),
             &windows,
             &config,
         );
         let view = shown(&cmds).expect("the answer is shown");
-        assert_eq!(view.rows.len(), 3, "no launch for an empty query");
-        assert!(
-            matches!(view.caption, Some(Caption::Query { total: 43, .. })),
-            "the windows and the entries searched: {:?}",
-            view.caption
+        assert_eq!(
+            view.rows
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Firefox", "Edge", "Terminal", "Disks"],
+            "the used application after the windows; the unused one not"
         );
+        assert_eq!(view.input.unwrap().status, "4 of 43");
     }
 
     /// A search shows the picker's own rows: a window's row in a search is
@@ -2390,13 +3041,13 @@ mod tests {
     }
 
     /// An answer to a query later typing overtook is dropped; the latest
-    /// answer's launches follow the windows, with the badge of the keys
-    /// that cover them, and Enter on one launches its entry with the query
-    /// and the configuration of the binding that covers it.
+    /// answer's applications (none open) are rows with the badge of the
+    /// keys that cover them, and Enter on one launches its entry with the
+    /// query and the configuration of the binding that covers it.
     #[test]
     fn stale_answers_are_dropped_and_enter_launches_with_the_query() {
         let (_mru, mut ctrl) = test_controller();
-        let (windows, mut config) = (test_windows(), test_config());
+        let (windows, mut config) = (without_firefox(), test_config());
         config.key_bindings.get_mut("f").unwrap().tags = vec!["web".into()];
         ctrl.handle(Event::Activate, &windows, &config);
         ctrl.handle(Event::Char('/'), &windows, &config);
@@ -2449,6 +3100,7 @@ mod tests {
         assert_eq!(
             *request,
             LaunchRequest {
+                hint: "f".into(),
                 command: "org.mozilla.firefox".into(),
                 tags: vec!["web".into()],
                 launch_args: Vec::new(),
@@ -2507,7 +3159,11 @@ mod tests {
         assert_eq!(shown_query(&cmds), Some(String::new()));
         let cmds = ctrl.handle(Event::Backspace, &windows, &config);
         let picker = shown(&cmds).expect("the picker is shown");
-        assert_eq!(picker.caption, None, "the picker as it was");
+        assert_eq!(
+            picker.input.map(|input| input.mode),
+            Some("\u{203a}".to_owned()),
+            "the launcher's command line, as it was"
+        );
         assert_eq!(picker.selection, Some(1), "the selection before the search");
         assert!(matches!(ctrl.phase, Phase::Picking { .. }));
         assert!(
@@ -2767,8 +3423,11 @@ mod tests {
         vec![test_windows()[0].clone(), test_windows()[2].clone()]
     }
 
+    /// `?` shows the assigned hints after the windows; `?` again opens help,
+    /// whose rows name each command and its command-line twin; Backspace
+    /// steps back one level at a time.
     #[test]
-    fn question_mark_reveals_the_launches_after_the_windows_and_hides_them() {
+    fn question_mark_shows_the_hints_then_help_and_backspace_steps_back() {
         let (_mru, mut ctrl) = test_controller();
         let windows = without_firefox();
         let config = test_config();
@@ -2794,11 +3453,51 @@ mod tests {
             ("f", "Firefox", true),
             "the launch row: its key, named in the title column, launching"
         );
-        let hidden = ctrl.handle(Event::Char('?'), &windows, &config);
+        assert_eq!(shown_input(&revealed).unwrap().mode, "?");
+        let help = shown(&ctrl.handle(Event::Char('?'), &windows, &config)).unwrap();
+        assert_eq!(help.input.unwrap().mode, "??");
+        assert!(
+            help.rows
+                .iter()
+                .any(|row| row.hint == "/" && row.title.contains("sesame launch search")),
+            "a command and its twin: {:?}",
+            help.rows
+        );
+        assert!(ctrl.handle(Event::Confirm, &windows, &config).is_empty());
+        let back = ctrl.handle(Event::Backspace, &windows, &config);
+        assert_eq!(
+            displayed_titles(&back),
+            titles(&["Edge", "Terminal", "Firefox"]),
+            "back to the hints"
+        );
+        let hidden = ctrl.handle(Event::Backspace, &windows, &config);
         assert_eq!(
             displayed_titles(&hidden),
             titles(&["Edge", "Terminal"]),
             "{hidden:?}"
+        );
+    }
+
+    /// In help, an app key still goes to its app; Escape returns to the
+    /// picker.
+    #[test]
+    fn help_keeps_app_keys_and_escape_returns() {
+        let (_mru, mut ctrl) = test_controller();
+        let windows = without_firefox();
+        let config = test_config();
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        let back = ctrl.handle(Event::Escape, &windows, &config);
+        assert_eq!(shown_input(&back).unwrap().mode, "?", "back to the hints");
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        let cmds = ctrl.handle(Event::Char('f'), &windows, &config);
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+            ),
+            "{cmds:?}"
         );
     }
 
@@ -2887,13 +3586,13 @@ mod tests {
         ctrl.handle(Event::Char('?'), &windows, &config);
         ctrl.handle(Event::SelectionUp, &windows, &config);
         assert_eq!(narrowed(&ctrl).1, 2, "the launch row");
-        let cmds = ctrl.handle(Event::Char('?'), &windows, &config);
+        let cmds = ctrl.handle(Event::Backspace, &windows, &config);
         assert_eq!(displayed_selection(&cmds), Some(before));
         ctrl.handle(Event::Char('?'), &windows, &config);
         ctrl.handle(Event::SelectionDown, &windows, &config);
         let on_window = narrowed(&ctrl).1;
         assert!(on_window < windows.len());
-        let cmds = ctrl.handle(Event::Char('?'), &windows, &config);
+        let cmds = ctrl.handle(Event::Backspace, &windows, &config);
         assert_eq!(displayed_selection(&cmds), Some(on_window));
     }
 
@@ -2909,7 +3608,7 @@ mod tests {
         ctrl.handle(Event::Char('?'), &windows, &config);
         let cmds = ctrl.handle(Event::Char('f'), &windows, &config);
         let view = shown(&cmds).expect("the picker is shown");
-        assert_eq!(view.caption, Some(Caption::Family('f')));
+        assert_eq!(view.family, Some('f'));
         assert_eq!(displayed_titles(&cmds), Some(vec!["Firefox".into()]));
         assert_eq!(view.selection, Some(0), "its launch row: {cmds:?}");
         let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
@@ -3175,7 +3874,7 @@ mod tests {
         let cmds = ctrl.handle(Event::Char('E'), &windows, &test_config());
         assert_eq!(narrowed(&ctrl), (Some('e'), 1), "edge \"Two\"");
         let view = shown(&cmds).expect("the picker is shown");
-        assert_eq!(view.caption, Some(Caption::Family('e')));
+        assert_eq!(view.family, Some('e'));
         assert_eq!(
             displayed_titles(&cmds),
             Some(vec!["Two".into(), "Three".into(), "One".into()]),
@@ -3265,7 +3964,8 @@ mod tests {
         let cmds = ctrl.handle(Event::Backspace, &windows, &test_config());
         assert_eq!(narrowed(&ctrl), (None, 1), "widened, selection kept");
         let view = shown(&cmds).expect("the picker is shown");
-        assert_eq!(view.caption, None);
+        assert_eq!(view.family, None);
+        assert_eq!(view.input, None, "the Alt+Tab picker has no input line");
         assert_eq!(view.rows.len(), 5, "{cmds:?}");
         assert_eq!(view.selection, Some(1));
         ctrl.handle(Event::SelectionDown, &windows, &test_config());
@@ -3977,6 +4677,7 @@ mod tests {
     /// The launch `drive_to_launching` stages.
     fn ghostty_request() -> LaunchRequest {
         LaunchRequest {
+            hint: hints::UNKEYED.into(),
             command: "ghostty".into(),
             tags: vec!["dev".into()],
             launch_args: vec![],
@@ -4291,7 +4992,7 @@ mod tests {
             ),
             "got: {cmds:?}"
         );
-        assert!(matches!(ctrl.phase, Phase::LaunchError));
+        assert!(matches!(ctrl.phase, Phase::LaunchError { .. }));
     }
 
     #[test]
@@ -4328,7 +5029,7 @@ mod tests {
                 .any(|c| matches!(c, Command::ShowLaunchError { .. })),
             "VaultsLocked naming no profile has nothing to unlock, got: {cmds:?}"
         );
-        assert!(matches!(ctrl.phase, Phase::LaunchError));
+        assert!(matches!(ctrl.phase, Phase::LaunchError { .. }));
     }
 
     #[test]
@@ -4404,7 +5105,7 @@ mod tests {
                     .any(|c| matches!(c, Command::ShowLaunchError { message } if message == shown)),
                 "{shown}: {cmds:?}"
             );
-            assert!(matches!(ctrl.phase, Phase::LaunchError));
+            assert!(matches!(ctrl.phase, Phase::LaunchError { .. }));
         }
     }
 
@@ -4629,18 +5330,260 @@ mod tests {
         );
     }
 
+    /// The activated window, when `cmds` activate one.
+    fn activated(cmds: &[Command]) -> Option<String> {
+        cmds.iter().find_map(|c| match c {
+            Command::ActivateWindow { window } => Some(window.app_id.as_str().to_owned()),
+            _ => None,
+        })
+    }
+
+    /// The launched command, when `cmds` launch one.
+    fn launched(cmds: &[Command]) -> Option<LaunchRequest> {
+        cmds.iter().find_map(|c| match c {
+            Command::LaunchApp(request) => Some(request.clone()),
+            _ => None,
+        })
+    }
+
+    /// Alt+Space released untouched keeps its card, a command line: the
+    /// release commits nothing, and a key then goes straight to its app in
+    /// one commit, focused when open, launched when not; a later release
+    /// commits nothing more.
     #[test]
-    fn launcher_with_windows_alt_release_activates() {
+    fn the_launcher_released_untouched_keeps_its_card_and_a_key_goes_to_its_app() {
         let (_mru, mut ctrl) = test_controller();
-        let windows = test_windows();
-        ctrl.handle(Event::ActivateLauncher, &windows, &test_config());
-        ctrl.handle(Event::DwellTimeout, &windows, &test_config());
-        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &test_config());
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, Command::ActivateWindow { .. })),
-            "Alt release with windows should activate, got: {cmds:?}"
+        let (windows, config) = (without_firefox(), test_config());
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        let card = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert_eq!(
+            shown_input(&card).map(|input| input.ghost),
+            Some(LAUNCHER_PROMPT.to_owned()),
+            "the card stays, its input line naming its commands"
         );
+        assert!(activated(&card).is_none() && launched(&card).is_none());
+        assert!(
+            ctrl.handle(Event::ModifierReleased, &windows, &config)
+                .is_empty(),
+            "the release is spent"
+        );
+        let cmds = ctrl.handle(Event::Char('E'), &windows, &config);
+        assert_eq!(activated(&cmds).as_deref(), Some("microsoft-edge"));
+        assert!(ctrl.is_idle(), "one commit");
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        assert!(
+            ctrl.handle(Event::ModifierReleased, &windows, &config)
+                .is_empty()
+        );
+        let cmds = ctrl.handle(Event::Char('f'), &windows, &config);
+        assert_eq!(
+            launched(&cmds).map(|launch| launch.command).as_deref(),
+            Some("firefox")
+        );
+    }
+
+    /// With the launcher's shortcut held, a key narrows and the release
+    /// commits it: one commit either way.
+    #[test]
+    fn the_launcher_held_commits_its_key_on_the_release() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        let narrowed = ctrl.handle(Event::Char('e'), &windows, &config);
+        assert!(activated(&narrowed).is_none(), "held: the key narrows");
+        assert_eq!(shown_input(&narrowed).unwrap().text, "E");
+        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert_eq!(activated(&cmds).as_deref(), Some("microsoft-edge"));
+    }
+
+    /// Control with a key goes straight to its app from a search, though
+    /// the query has filtered it out, and teaches nothing: a switch is no
+    /// usage.
+    #[test]
+    fn a_control_key_in_a_search_goes_to_its_app_and_records_no_choice() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        let typed = type_text(&mut ctrl, "edg", &windows, &config);
+        assert_eq!(displayed_titles(&typed), Some(vec!["Edge".into()]));
+        let cmds = ctrl.handle(Event::Hint('g'), &windows, &config);
+        assert_eq!(activated(&cmds).as_deref(), Some("com.mitchellh.ghostty"));
+        assert_eq!(recorded_choice(&cmds), None);
+    }
+
+    /// Escape clears a search's query first, the card staying; on an empty
+    /// query it dismisses.
+    #[test]
+    fn escape_clears_the_query_then_dismisses() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        type_text(&mut ctrl, "edg", &windows, &config);
+        let cleared = ctrl.handle(Event::Escape, &windows, &config);
+        assert_eq!(shown_query(&cleared).as_deref(), Some(""));
+        assert!(!cleared.iter().any(|c| matches!(c, Command::Hide)));
+        let dismissed = ctrl.handle(Event::Escape, &windows, &config);
+        assert!(dismissed.iter().any(|c| matches!(c, Command::Hide)));
         assert!(ctrl.is_idle());
+    }
+
+    /// Control+Enter launches a new instance of the selected window's
+    /// application, by the binding that launches it; from a search it waits
+    /// for the latest answer and carries the query.
+    #[test]
+    fn control_enter_launches_a_new_instance_of_the_selected_app() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        let cmds = ctrl.handle(Event::ConfirmNewInstance, &windows, &config);
+        assert_eq!(
+            launched(&cmds),
+            Some(LaunchRequest {
+                hint: "f".into(),
+                command: "firefox".into(),
+                tags: Vec::new(),
+                launch_args: Vec::new(),
+                query: None,
+            }),
+            "the selected window is Firefox's: f launches it"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::ShowLaunching(view)
+                    if view.rows[0].hint == "f" && view.rows[0].title.contains("launching")
+            )),
+            "the launch's progress is its application's row: {cmds:?}"
+        );
+        let (_mru, mut ctrl) = test_controller();
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        let serial = asked(&type_text(&mut ctrl, "edg", &windows, &config))
+            .unwrap()
+            .0;
+        assert!(
+            ctrl.handle(Event::ConfirmNewInstance, &windows, &config)
+                .is_empty(),
+            "deferred to the answer"
+        );
+        let cmds = ctrl.handle(answer(serial, Vec::new()), &windows, &config);
+        let launch = launched(&cmds).expect("a new instance");
+        assert_eq!(
+            (launch.command.as_str(), launch.query.as_deref()),
+            ("microsoft-edge", Some("edg"))
+        );
+        assert_eq!(recorded_choice(&cmds), None, "the launch carries the query");
+    }
+
+    /// Shift+Delete forgets the selected row's choice for the query, then
+    /// asks the query again; on an empty query it does nothing.
+    #[test]
+    fn shift_delete_forgets_the_choice_and_searches_again() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        assert!(ctrl.handle(Event::Forget, &windows, &config).is_empty());
+        type_text(&mut ctrl, "edg", &windows, &config);
+        let cmds = ctrl.handle(Event::Forget, &windows, &config);
+        assert!(matches!(
+            &cmds[0],
+            Command::ForgetChoice { name, query } if name == "microsoft-edge" && query == "edg"
+        ));
+        assert_eq!(
+            asked(&cmds).map(|(_, query, _)| query).as_deref(),
+            Some("edg"),
+            "the ranking asked again"
+        );
+    }
+
+    /// ↑ on an empty query recalls the queries committed, the latest first;
+    /// typing ends the recall, and with no history ↑ moves the selection.
+    #[test]
+    fn up_on_an_empty_query_recalls_earlier_queries() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        for query in ["fire", "edg"] {
+            ctrl.handle(Event::Activate, &windows, &config);
+            ctrl.handle(Event::Char('/'), &windows, &config);
+            let serial = asked(&type_text(&mut ctrl, query, &windows, &config))
+                .unwrap()
+                .0;
+            ctrl.handle(answer(serial, Vec::new()), &windows, &config);
+            ctrl.handle(Event::Confirm, &windows, &config);
+            assert!(ctrl.is_idle());
+        }
+        ctrl.handle(Event::Activate, &windows, &config);
+        ctrl.handle(Event::Char('/'), &windows, &config);
+        let latest = ctrl.handle(Event::SelectionUp, &windows, &config);
+        assert_eq!(shown_query(&latest).as_deref(), Some("edg"));
+        let earlier = ctrl.handle(Event::SelectionUp, &windows, &config);
+        assert_eq!(shown_query(&earlier).as_deref(), Some("fire"));
+        let typed = ctrl.handle(Event::Char('f'), &windows, &config);
+        assert_eq!(shown_query(&typed).as_deref(), Some("firef"));
+        let moved = ctrl.handle(Event::SelectionUp, &windows, &config);
+        assert_eq!(shown_query(&moved).as_deref(), Some("firef"), "a move");
+    }
+
+    /// A failed launch's card retries it on Enter.
+    #[test]
+    fn enter_retries_a_failed_launch() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (test_windows(), test_config());
+        drive_to_launching(&mut ctrl, &config);
+        ctrl.handle(
+            Event::LaunchResult {
+                request: ghostty_request(),
+                outcome: LaunchOutcome::NotLaunched(LaunchFailure::Failed("spawn failed".into())),
+            },
+            &windows,
+            &config,
+        );
+        let cmds = ctrl.handle(Event::Confirm, &windows, &config);
+        assert_eq!(launched(&cmds), Some(ghostty_request()));
+        assert!(matches!(ctrl.phase, Phase::Launching));
+    }
+
+    /// The `WmHints` rows are the `?` rows: the windows, then the apps the
+    /// assigned keys launch, each with its keys.
+    #[test]
+    fn the_hint_listing_is_the_question_mark_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MruStore::new(dir.path().join("mru"));
+        let listing = hint_listing(&without_firefox(), &test_config(), &store);
+        let rows: Vec<(&str, &str, bool)> = listing
+            .iter()
+            .map(|entry| (entry.keys.as_str(), entry.app.as_str(), entry.open))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("e", "Microsoft-edge", true),
+                ("g", "Ghostty", true),
+                ("f", "Firefox", false),
+            ]
+        );
+        assert_eq!(listing[2].title, "", "an app not open has no title");
+    }
+
+    /// `pinned_first` pins the apps the keys launch; without it nothing is
+    /// pinned.
+    #[test]
+    fn pinned_first_pins_the_apps_the_keys_launch() {
+        let mut config = test_config();
+        assert_eq!(pins_of(&config), Pins::default());
+        config.pinned_first = true;
+        assert_eq!(
+            pins_of(&config),
+            Pins::new(vec![
+                "microsoft-edge".into(),
+                "firefox".into(),
+                "com.mitchellh.ghostty".into()
+            ])
+        );
     }
 }

@@ -34,8 +34,8 @@ pub(crate) enum View {
     Border,
     /// The picker, as the controller last showed it.
     Picker(PickerView),
-    /// A launch in progress.
-    Launching,
+    /// A launch in progress: its application's row, marked launching.
+    Launching(PickerView),
     /// A failed launch and its reason.
     LaunchError(String),
     /// The vault password prompt.
@@ -88,6 +88,9 @@ pub(crate) struct OverlayApp {
     /// Control): the keys pressed at enter, then the compositor's modifier
     /// state; nothing once focus leaves.
     pub cycle_held: bool,
+    /// The modifiers the compositor reports held: what a key press means
+    /// (`keyboard::pressed`).
+    pub modifiers: smithay_client_toolkit::seat::keyboard::Modifiers,
     /// The held key's repeat, at the compositor's rate and delay.
     pub repeat: super::keyboard::Repeat,
 

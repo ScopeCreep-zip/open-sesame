@@ -14,8 +14,8 @@ use crate::ids::{
 use crate::oci::OciReference;
 use crate::profile::TrustProfileName;
 use crate::rpc::{
-    AppStanding, ClipboardEntry, ForgetTarget, InputLayerInfo, LaunchExecuteRequest, LaunchResult,
-    ProfileSummary, SnippetInfo, UsageEntry,
+    AppStanding, ClipboardEntry, ForgetTarget, HintEntry, InputLayerInfo, LaunchExecuteRequest,
+    LaunchResult, ProfileSummary, SnippetInfo, UsageEntry,
 };
 use crate::security::{
     AgentType, AttestationType, CapabilitySet, InstallationId, OrganizationNamespace,
@@ -377,6 +377,12 @@ pub enum EventKind {
     },
     WmActivateWindowResponse {
         success: bool,
+    },
+    /// The rows the picker's `?` shows: every open window, then every
+    /// application a statically assigned key launches.
+    WmHints,
+    WmHintsResponse {
+        hints: Vec<HintEntry>,
     },
     /// Trigger the window switcher overlay (forward direction).
     WmActivateOverlay,
@@ -801,6 +807,8 @@ impl_event_debug! {
         WmListWindowsResponse { windows },
         WmActivateWindow { window_id },
         WmActivateWindowResponse { success },
+        WmHints,
+        WmHintsResponse { hints },
         WmActivateOverlay,
         WmActivateOverlayBackward,
         WmActivateOverlayLauncher,

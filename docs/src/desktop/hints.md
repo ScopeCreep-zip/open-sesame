@@ -4,7 +4,8 @@ The `hints` module (`daemon-wm/src/hints.rs`) gives every window a badge: every 
 it. Typing a key narrows the picker to that key's family, and the switcher's own cycling then
 moves within it, so one key and the usual Alt+Tab motion reach any window of an application
 however many are open. The same key launches the application when no window of it is open
-(focus-or-launch), and `?` in the picker reveals those launches as rows of their own.
+(focus-or-launch), and `?` in the picker shows every assigned hint, those launches as rows of
+their own after the windows. Open or not, a key reaches its application by the same keystrokes.
 
 ## Badges and Keys
 
@@ -59,28 +60,36 @@ used to the least, the origin last:
 | Shift with the activation, Up | Unchanged | One window back within the family, wrapping |
 | Another key | Narrowed to that key's family | That family's most recent window other than the origin |
 | Backspace | Every window | Unchanged |
-| A key without windows, with a launch | Narrowed; shows `Launch <command>` (its row, revealed) | Unchanged (its row, revealed); the launch is staged |
+| A key without windows, with a launch | Narrowed; shows `Launch <command>` (its row, with `?`) | Unchanged (its row, with `?`); the launch is staged |
 | A key without windows or launch | Unchanged | Unchanged |
-| `?` | Reveals the launches after the windows; again, hides them | Unchanged; a selected launch row hidden returns to the selection before `?` |
+| `?` | Shows the assigned hints after the windows; again, Open Sesame's help | Unchanged |
+| Backspace, the hints shown and not narrowed | Hides the assigned hints | A selected launch row returns to the selection before `?` |
 | `/` | Searches windows and applications by name ([Search](window-manager.md#search)); Backspace on an empty query returns here | The top match |
 
 The modifier release or Enter commits the selection, or the staged launch. With twelve Edge
 windows open, Alt+Space then `w` (or `e`, both on the Edge badges) narrows to Edge at the most
 recent one, and each further Space, Tab, or `w` moves to the next Edge window in recency order.
 
-## Revealed Launches
+The launcher released before any key is a command line: a key then goes straight to its
+application, its most recent window other than the origin when one is open, its launch
+otherwise, in one commit ([Launcher Command Line](window-manager.md#launcher-command-line)).
+Control with a key does the same from a search, whatever the query shows. An app key's commit
+is a switch: it records no usage.
 
-`?` in the picker reveals what the keys imply but the window rows do not show: a row, after the
-windows, for each application a key would launch because no window of its family is open
-(`hints::launch_keys`, the keys with a `launch` whose [family](#families) is empty). Each launch
-is one row; its badge is every key that launches it, and its title column names the
-application. The picker is otherwise unchanged: the rows are cycled, narrowed, and committed as
-windows are, and the release or Enter on a revealed row launches it as its key would
-([Focus-or-Launch](#focus-or-launch)). `?` again hides them.
+## Assigned Hints
 
-The revealed rows are read from the same key bindings, by the same family rule, as the badges
-and the keys: a key is on an open window's badge or on a revealed row, never both, and a key
-that does nothing (turned off, or without a launch and without a window) is on neither.
+`?` in the picker shows what the keys imply but the window rows do not: a row, after the
+windows, for each application a statically assigned key would launch because no window of its
+family is open (`hints::launch_keys`, the keys with a `launch` whose [family](#families) is
+empty). Each launch is one row; its badge is every key that launches it, and its title column
+names the application. The picker is otherwise unchanged: the rows are cycled, narrowed, and
+committed as windows are, and the release or Enter on a launch row launches it as its key would
+([Focus-or-Launch](#focus-or-launch)). Backspace hides them; `?` again opens Open Sesame's help
+([Help](window-manager.md#help)). `sesame wm hints` lists the same rows (`WmHints`).
+
+The rows are read from the same key bindings, by the same family rule, as the badges and the
+keys: a key is on an open window's badge or on a launch row, never both, and a key that does
+nothing (turned off, or without a launch and without a window) is on neither.
 
 ## Key Bindings
 
@@ -193,8 +202,8 @@ When a typed key has no window, the controller looks it up with
 command:
 
 1. A pending launch is staged with the binding's command, `tags`, and `launch_args`.
-2. The overlay shows the staged intent (`Launch <command>`), or, with the launches
-   [revealed](#revealed-launches), selects the key's row.
+2. The overlay shows the staged intent (`Launch <command>`), or, with the [assigned
+   hints](#assigned-hints) shown, selects the key's row.
 3. The launch executes on modifier release or Enter (see
    [Staged Launch](window-manager.md#staged-launch)).
 
@@ -221,3 +230,11 @@ launch_args = ["--working-directory=/workspace"]
 An application launched from the picker's [search](window-manager.md#search) takes the `tags`
 and `launch_args` of the first binding (in key order) with a launch that covers its windows, so
 a search finds what its key launches, configured alike.
+
+## Pinned Applications
+
+With `pinned_first = true` in the profile's `wm` table, the applications a key binding launches
+(every enabled binding with a `launch`, the applications its `apps` name) are pinned: in a
+search they rank above every other match of their tier, whatever the usage, and on an empty
+query they come first among the windows and among the applications. With `false` (the default)
+they rank as any other application.

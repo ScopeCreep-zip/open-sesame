@@ -688,6 +688,10 @@ if [[ $MODE == desktop ]]; then
     sesame_run wm list
     # A headless compositor can legitimately have no application windows.
     expect_match "L-07: daemon-wm lists the compositor's windows" 'ID|^No windows tracked\.$'
+    # The compiled bindings assign keys that launch (f, g, e, ...): the
+    # picker's `?` rows are never empty.
+    sesame_run wm hints
+    expect_match "L-07: daemon-wm lists every assigned hint" 'Keys .*App .*Title'
 fi
 sesame_run launch search a
 expect_match "L-07: daemon-launcher searches desktop entries" "Name|No "

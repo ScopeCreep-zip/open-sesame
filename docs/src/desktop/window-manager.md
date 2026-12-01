@@ -11,7 +11,7 @@ application launching, and inline vault unlock. It runs a single-threaded tokio 
 
 | Wake | Source | Handling |
 | --- | --- | --- |
-| `Wake::Message` | IPC bus | `Runtime::message`: overlay activations, `InputKeyEvent`, `WmListWindows`, `WmActivateWindow` |
+| `Wake::Message` | IPC bus | `Runtime::message`: overlay activations, `InputKeyEvent`, `WmListWindows`, `WmActivateWindow`, `WmHints` |
 | `Wake::Own(Local::Overlay(Some(event)))` | Overlay thread | `Runtime::overlay_event`: keyboard events, dismissal |
 | `Wake::Own(Local::Overlay(None))` | Overlay thread exited | `Runtime::overlay_died`: discard the activation, release the keyboard, schedule a respawn |
 | `Wake::Own(Local::Respawn)` | Respawn timer (2 s) | `Runtime::respawn_overlay`: a new overlay thread |
@@ -42,12 +42,17 @@ decisions. `Runtime::handle` feeds it an `Event`, and `Runtime::execute` perform
   pending `LaunchRequest`.
 - **Picking** -- The picker is visible. The user cycles through the windows or types an app
   key to narrow them to its family. Carries the `Snapshot`, `selection`, `family`, an optional
-  pending launch, and `reveal`: while `?` reveals the launches, the selection before it did.
+  pending launch, `reveal` (while `?` shows the assigned hints, the selection before it did),
+  `held` (the shortcut's modifier is still held: its release is still to come), and `engaged`
+  (a row was chosen, by a key or a move, while it was held).
 - **Searching** -- `/` was typed: the picker searches ([Search](#search)). Carries the
-  `Snapshot`, the `search::Search` (query, matched windows, answered launches, selection, launch
-  query serial), and the picker state it returns to (`PickerState`: selection, family, reveal).
+  `Snapshot`, the `search::Search` (query, merged rows, answered applications, selection,
+  launch query serial, deferred commit), the picker state it returns to (`PickerState`:
+  selection, family, reveal, held, engaged), and `recall`, the earlier query ↑ recalled.
+- **Help** -- `??`: Open Sesame's help ([Help](#help)), and the `PickerState` it returns to.
 - **Launching** -- A `LaunchExecute` request is in flight to `daemon-launcher`.
-- **LaunchError** -- A launch failed. The overlay shows the reason; any key dismisses.
+- **LaunchError** -- A launch failed. The overlay shows the reason; Enter retries the
+  `LaunchRequest` it keeps, any other key dismisses.
 - **Unlocking** -- Vault unlock in progress: `profiles_to_unlock`, `current_index`,
   `password_len`, `unlock_mode` (`Resolving`, `Password`, `Verifying`),
   and the `LaunchRequest` retried after unlock.
@@ -64,12 +69,16 @@ launches) and `family` is the app key the picker is narrowed to (`None` for ever
 | `ActivateLauncher` | IPC `WmActivateOverlayLauncher` | Launcher mode (`[global] launcher_key`, default Alt+Space) |
 | `ActivateLauncherBackward` | IPC `WmActivateOverlayLauncherBackward` | Launcher mode, backward (launcher key with Shift) |
 | `ModifierReleased` | Overlay keyboard or IPC `InputKeyEvent` | The last cycle modifier (Alt, Super, Control) released |
-| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept), `?`: reveal or hide the launches, or `/`: search; while searching, query text in any script |
+| `Char(char)` | Overlay or IPC key event | An app key typed (alphanumeric characters are kept), `?`: the assigned hints, then help, or `/`: search; while searching, query text in any script |
+| `Hint(char)` | Overlay or IPC key event with Control | An app key typed with Control: as the key in the picker, straight to its app from a search or help |
 | `LaunchMatches { serial, matches }` | Search executor | daemon-launcher's answer to the launch query `serial`, `None` without one |
-| `Backspace` | Overlay or IPC key event | Backspace: widen to every window; while searching, delete the query's last character, or leave the search |
-| `SelectionDown` / `SelectionUp` | Overlay or IPC key event | Arrow navigation |
+| `Backspace` | Overlay or IPC key event | Backspace: widen to every window, then hide the assigned hints; while searching, delete the query's last character, or leave the search; in help, back |
+| `SelectionDown` / `SelectionUp` | Overlay or IPC key event | Arrow navigation; ↑ on an empty search recalls an earlier query |
 | `Confirm` | Overlay or IPC key event | Enter |
-| `Escape` / `Dismiss` | Overlay or IPC key event / stale activation | Cancel |
+| `ConfirmNewInstance` | Overlay or IPC key event with Control | Control+Enter: the selected row's application launched again ([New Instance](#new-instance)) |
+| `Forget` | Overlay or IPC key event with Shift | Shift+Delete: forget the selected row's choice for the query |
+| `Escape` | Overlay or IPC key event | Clear a search's query, leave help, else dismiss |
+| `Dismiss` | Stale activation, lost focus | Dismiss whatever is shown |
 | `DwellTimeout` | Controller deadline | Dwell expired |
 | `LaunchResult` | Launch executor | The `LaunchOutcome` of a request |
 | `UnlockStatus` | Unlock executor | Where a vault's unlock stands: `Unlocked`, `NeedsPassword { error }`, or `Failed { message }` |
@@ -83,33 +92,44 @@ Platform](../platform/linux.md#overlay-shortcuts)).
 ### Transitions
 
 ```text
-Idle ──Activate──> Armed ──DwellTimeout──> Picking
+Idle ──Activate──> Armed ──DwellTimeout──> Picking (held)
                      |                        |
-                     |──Activate──> Picking   |──Activate──> Picking (selection cycles)
+                     |──Activate──> Picking   |──Activate──> Picking (selection cycles, engaged)
                      |                        |
-                     |──Char / Selection──> Picking
-                     |                        |──?──> Picking (launches revealed, or hidden)
+                     |──Char / Selection──> Picking (engaged)
+                     |                        |──?──> Picking (assigned hints) ──?──> Help
                      |──/──> Searching        |──/──> Searching
-                     |                        |──ModifierReleased──> Idle (activate selection)
+                     |                        |──ModifierReleased──> Idle (activate selection),
+                     |                        |    or, the launcher not engaged, Picking (released)
                      |                        |──Confirm──> Idle (activate selection)
+                     |                        |──ConfirmNewInstance──> Launching (new instance)
                      |                        |──Escape──> Idle
                      |
-                     |──ModifierReleased──> Idle (quick-switch or selection)
+                     |──ModifierReleased──> Idle (quick-switch or selection),
+                     |    or, the launcher, Picking (released)
                      +──staged launch + ModifierReleased / Confirm──> Launching
 
+Picking (released) ──app key──> Idle (its window) or Launching (its app): one commit
+
 Searching ──Char / Backspace──> Searching (query changed, top row selected)
-Searching ──Selection / Activate──> Searching (selection moves)
-Searching ──LaunchMatches(latest serial)──> Searching (launches shown, windows re-ranked),
-                                             or the deferred commit
-Searching ──Confirm, latest query answered──> Idle (activate the row's window) or Launching (its app)
-Searching ──Confirm, latest query awaited──> Searching (commit deferred to the answer)
+Searching ──Selection / Activate──> Searching (selection moves; ↑ on an empty query recalls)
+Searching ──LaunchMatches(latest serial)──> Searching (rows merged again), or the deferred commit
+Searching ──Confirm / ConfirmNewInstance, latest query answered──> Idle (the row's window)
+                                                                  or Launching (its app)
+Searching ──Confirm / ConfirmNewInstance, latest query awaited──> Searching (deferred)
+Searching ──Hint──> Idle or Launching (the app the key names)
+Searching ──Forget──> Searching (the choice forgotten, the query asked again)
 Searching ──Backspace on an empty query──> Picking (as it was)
 Searching ──ModifierReleased──> Searching (nothing commits)
-Searching ──Escape──> Idle
+Searching ──Escape──> Searching (query cleared), on an empty query Idle
+
+Help ──? / Backspace / Escape──> Picking (as it was)
+Help ──app key, Hint──> Idle or Launching (the app the key names)
 
 Launching ──LaunchResult(Launched)──> Idle
 Launching ──LaunchResult(VaultsLocked)──> Unlocking
-Launching ──LaunchResult(other)──> LaunchError ──any key──> Idle
+Launching ──LaunchResult(other)──> LaunchError ──Confirm──> Launching (retry)
+                                               ──any other key──> Idle
 
 Unlocking ──UnlockStatus(Unlocked)──> next profile or Launching (retry)
 Unlocking ──UnlockStatus(NeedsPassword)──> password prompt (with the error, if any)
@@ -117,7 +137,7 @@ Unlocking ──UnlockStatus(Failed)──> LaunchError
 Unlocking ──Escape──> Idle
 ```
 
-An activation in Launching, LaunchError, or Unlocking is ignored.
+An activation in Help, Launching, LaunchError, or Unlocking is ignored.
 
 ### Snapshot
 
@@ -136,8 +156,11 @@ lifecycle:
    open applications (`hints::KeyRegistry`, in the order the window list poll first saw each
    open).
 5. After the windows, one entry per launch a key would stage (`hints::launch_keys`, see
-   [Revealed Launches](hints.md#revealed-launches)), its badge every key that stages it.
-6. Those key bindings are copied for families and focus-or-launch.
+   [Assigned Hints](hints.md#assigned-hints)), its badge every key that stages it.
+6. Those key bindings are copied for families and focus-or-launch, and, with `pinned_first`,
+   the applications they launch are the search's pins (`pins_of`).
+7. A launcher activation (Alt+Space) marks the snapshot `launcher`: its card has the input
+   line, and its release commits only what was chosen while it was held.
 
 Every entry is drawn as one `PickerRow` (`Snapshot::entry_row`): its badge, its app name
 (`hints::display_name`), its title (a launch, having no window, names the application), and
@@ -147,15 +170,19 @@ The snapshot reads recency and writes none: the MRU stack is the compositor's fo
 recorded from its activation reports (see [MRU Stack](#mru-stack)), so the window focused before
 the current one is the quick-switch target however focus moved.
 
-Keyboard actions only update the selection, the family, and the revealed launches. Every
-picker the overlay draws is one `Command::ShowPicker(PickerView)` (`Snapshot::show`): the rows
+Keyboard actions only update the selection, the family, and the assigned hints shown. Every
+card the overlay draws is one `Command::ShowPicker(PickerView)` (`Snapshot::show`): the rows
 the controller computed (`Snapshot::rows`: the family's windows by the [family
-rule](hints.md#families), then, revealed, its launches), the selected row's index among them,
+rule](hints.md#families), then, with `?`, its launches), the selected row's index among them,
 what the card says without a row (the staged launch, `Launch <command>`; a family without
-windows; or no window), and the caption below the card (`Caption::Family`). The highlighted row
-is the one a release or Enter commits: one commit, `OverlayController::commit` of a `Target` (a
-window, or a launch), the picker's `Target::of_picker` (the staged launch, then a revealed launch
-row, otherwise the window) and the search's `Target::of_search` alike.
+windows; or no window), the family key (its rows' badges take the matched colors), and the
+input line at the top of the card (`InputLine`: `?` for the assigned hints, `›` and the key
+narrowed to, or the commands it takes, for the launcher; none in the Alt+Tab picker). The
+highlighted row is the one a release or Enter commits: one commit, `OverlayController::commit`
+of a `Target` (a window, or a launch), the picker's `Target::of_picker` (the staged launch, then
+an assigned hint's launch row, otherwise the window), the search's `Target::of_search`, and an
+app key's `Snapshot::hint_target` (the family's most recent window other than the origin, else
+the binding's launch) alike.
 
 Before every activation, `Runtime::activate` asks the poll thread for a fresh window list,
 waiting up to 200 ms (`FRESH_WINDOWS_WAIT`) so windows closed since the last poll are not
@@ -168,13 +195,34 @@ resolution stands; before the first answer, role keys have no application.
 
 ## Families
 
-Typing an app key narrows the picker to that key's family and selects its most recent window
-other than the origin (`Snapshot::family_entry`). Every later motion -- the same key again, a
-reactivation, `SelectionDown`/`SelectionUp` -- steps within the family the picker is narrowed
-to (`Snapshot::step`), wrapping. Another key switches family; Backspace widens back to every
-window and keeps the selection. `?` reveals the launches as rows after the windows, which every
-motion then steps through too; `?` again hides them. [Hints](hints.md#families) lists each
-input's effect.
+Typing an app key with the shortcut held narrows the picker to that key's family and selects its
+most recent window other than the origin (`Snapshot::family_entry`). Every later motion -- the
+same key again, a reactivation, `SelectionDown`/`SelectionUp` -- steps within the family the
+picker is narrowed to (`Snapshot::step`), wrapping. Another key switches family; Backspace widens
+back to every window and keeps the selection. `?` shows the assigned hints as rows after the
+windows, which every motion then steps through too; Backspace hides them. [Hints](hints.md#families)
+lists each input's effect.
+
+## Launcher Command Line
+
+The launcher (Alt+Space) is the picker with an input line, a command line rather than a text
+field. Released with a row chosen while it was held (`engaged`: a key, a move), it commits that
+row as the Alt+Tab picker does. Released untouched, the card stays (`held: false`), its input
+line naming its commands (`hint · / search · ? hints · ?? help`), and from then on an app key
+goes straight to its app in one commit (`Snapshot::hint_target`): its window focused when one is
+open, its binding's launch otherwise. A later release commits nothing. `/` turns the line into a
+search; until then, letters are commands, never text.
+
+With Control held, an app key (`Event::Hint`) goes to its app from a search or help too, though
+the query has filtered it out; in the picker it is the key itself. An app key commits a switch,
+which records no usage.
+
+## Help
+
+`?` with the assigned hints shown opens Open Sesame's help (`Phase::Help`, `??` on its input
+line): a row per command, its keys in the badge, what it does and its command-line twin in the
+title (`HELP`). An app key still goes to its app; `?`, Backspace, and Escape return to the
+picker as it was; Enter and the release commit nothing.
 
 ## Search
 
@@ -182,33 +230,44 @@ input's effect.
 applications by name (`search::Search`):
 
 - **Windows** are matched in daemon-wm on two fields, the app name (`hints::display_name`), then
-  the title, and ranked by `core_fuzzy::Index::rank`: the one order daemon-launcher ranks
-  applications by ([Desktop Entries](../launch/desktop-entries.md#search)), each window's usage
-  the standing of the application its app id resolves to. Until daemon-launcher answers, and
-  for an app id resolving to no one application, a window has no usage. Windows that rank
-  alike keep the picker's order, most recent first; the origin stays last.
+  the title, each with its rank key (`core_fuzzy::RankKey`), each window's usage the standing of
+  the application its app id resolves to. Until daemon-launcher answers, and for an app id
+  resolving to no one application, a window has no usage.
 - **Applications** are daemon-launcher's: each query is sent as `LaunchQuery` (up to 50
   results, `search::MAX_LAUNCHES`, the configured default profile's usage, and the windows' app
-  ids, each once) through `Command::SearchLaunches`. The answer brings the applications and,
+  ids, each once) through `Command::SearchLaunches`. The answer brings the applications, each
+  with the rank key daemon-launcher ranked it by (`LaunchResult::rank`, a `MatchRank`), and,
   for each app id resolving to one application (`Catalog::resolve`), its standing
   (`AppStanding`: how often it was chosen for the query, its frecency). It is awaited beside
   the daemon's other events (`search_pending`, 1-second `SEARCH_REPLY_TIMEOUT`) and fed back
-  as `Event::LaunchMatches`; the windows are re-ranked by it.
-- **Rows** are the matched windows, then the matched applications, as pop-launcher and
-  cosmic-launcher list them. A window's row is its picker row with the characters the query
-  matched; windows are matched on the text those rows show, so the matched characters are the
-  characters drawn. An application's row has the badge of its windows' ids (`hints::badge`,
-  the picker's one badge rule; `hints::UNKEYED` without a key), its name, and the characters
-  matched (`LaunchResult::name_matches`), drawn in the accent color; it is labelled `Launch`,
-  as a revealed launch is.
-- **An empty query** lists every window in the picker's order and no application; its launch
-  query asks for no result (`max_results` 0), only the count of entries searched.
+  as `Event::LaunchMatches`.
+- **Rows** are one ranking (`Search::merge`): windows and applications ordered by the one order
+  of their rank keys (`RankKey::order`: tier, pinned, chosen, field rank, position, score). An
+  application whose windows are open is those windows: its launch row is dropped, and each of
+  its windows ranks by the better of its own key and the application's, so an open application
+  is found by everything its launch is found by and reached as its window. Keys that tie put
+  windows before applications, windows by recency, applications in daemon-launcher's order. A
+  window's row is its picker row with the characters the query matched; windows are matched on
+  the text those rows show, so the matched characters are the characters drawn. An
+  application's row has the badge of its windows' ids (`hints::badge`, the picker's one badge
+  rule; `hints::UNKEYED` without a key), its name, and the characters matched
+  (`LaunchResult::name_matches`), drawn in the accent color, and the `↗` mark of a launch.
+- **An empty query** has no match signal: every window by recency, then the applications that
+  are not open and have usage, by frecency (daemon-launcher answers an empty query by frecency
+  alone; an entry without usage scores exactly 1). With `pinned_first`, the pinned windows and
+  applications come first among their kind.
+- **The input line** holds `/`, the query, the top row's completion (the rest of its name when
+  the query starts it, ignoring case; otherwise its name after a dash; `Search::completion`),
+  and the counts, items matched of items searched, marked `⋯` while the latest query awaits its
+  answer. Without a row the card says nothing matches.
 
 Every launch query carries a serial (`OverlayController::serial`, one per query), and
 `Search::answer` takes only the answer to the latest one asked: an answer that later typing
-overtook is dropped, never drawn. A new query drops the previous query's applications and
-standings until its own answer arrives, so no row is ever an application matched, or a window
-ranked, for another query.
+overtook is dropped, never drawn. While a query that extends the previous one awaits its answer,
+the previous query's applications stay among the rows, so they do not flicker away at each
+keystroke (nucleo narrows an appended pattern alike); any other edit drops them. Standings are
+dropped until the new query's own answer arrives, so no window is ranked by another query's
+usage.
 
 Typing selects the top row, and an answer that re-ranks the rows keeps the top row selected.
 Once the selection is moved, it stays on its window or application through an answer (zed's tab
@@ -221,11 +280,15 @@ of an earlier query's ranking.
 | Input | Effect |
 | --- | --- |
 | Characters, in any script, including space, `?`, `/`, and app keys | Appended to the query; the top row is selected |
+| Control with an app key | Goes to the app the key names, though the query filtered it out; records no choice |
 | Backspace | Deletes the query's last character; on an empty query returns to the picker as it was |
 | Down / Up | Next / previous row, wrapping (the picker's step, `Direction::step`) |
+| Up on an empty query, or on one recalled | The query committed before it (`OverlayController::history`, the latest 50, each once) |
 | Alt+Tab / Alt+Shift+Tab (reactivation) | Next / previous row |
-| Enter | Commits the selected row, once the latest query is answered: a search's one commit |
-| Escape | Dismisses the overlay |
+| Enter | Commits the selected row, once the latest query is answered |
+| Control+Enter | The selected row's application launched again ([New Instance](#new-instance)), once the latest query is answered |
+| Shift+Delete | Forgets the selected row's application's choices for the query (`Command::ForgetChoice`, `LaunchForget`, awaited), then asks the query again |
+| Escape | Clears the query; on an empty query dismisses the overlay |
 | Modifier release | Nothing: the query is typed with the shortcut let go |
 
 A key is query text in a search, never a commit, and no commit depends on a row's position:
@@ -243,6 +306,26 @@ matched to no application. Switching by Alt+Tab or a hint key records no use: as
 palette counts only what is run from it, usage ranks what is searched for. Every launch, a key's
 and a search's, is built by one constructor (`launch_request`).
 
+## New Instance
+
+Control+Enter launches the selected row's application again, in the picker and in a search: a
+window's application by the launch of the binding that launches it (`hints::launch_binding`),
+else by the window's app id, which daemon-launcher resolves; a search's launch carries its query.
+Open Sesame does not decide what a second launch does; the application does, as it does for any
+second start:
+
+- An application that opens windows on a second start opens another: a browser (Firefox,
+  Chrome, Edge) or a terminal hands the request to its running instance, which opens a new
+  window.
+- A single-instance application (System Monitor, Disks, Calculator, and most GTK and
+  libadwaita applications, which hand a second start to the running instance over D-Bus)
+  brings its window forward, focused by the launch's activation token: the same as Enter.
+- An application with no single-instance handling starts a second, independent instance.
+
+The launch is reported as any launch is, the overlay dismissed, and recorded as a launch (and,
+from a search, a choice for the query). The desktop entry's `SingleMainWindow` is not read: an
+application that refuses a second start is its own report.
+
 ## Quick-Switch
 
 On `ModifierReleased` in Armed, the controller activates `initial_forward()` (the MRU previous
@@ -253,7 +336,8 @@ window) when all of these hold:
 3. The selection has not moved from `initial_forward()`.
 
 Otherwise it activates the current selection. A fast Alt+Tab release therefore switches to the
-previous window without the picker ever drawing.
+previous window without the picker ever drawing. The launcher's release in Armed commits
+nothing: its card is shown, released ([Launcher Command Line](#launcher-command-line)).
 
 ## Dwell
 
@@ -285,7 +369,8 @@ When a typed key has no open window and its binding has a `launch` command
 on its card (`Launch <command>`). The launch is not executed yet:
 
 - **ModifierReleased** or **Confirm** with a staged launch enters Launching and emits
-  `Command::ShowLaunching` and `Command::LaunchApp`.
+  `Command::ShowLaunching` (the card of the launch: the application's row, its badge and name,
+  marked launching, `launching_view`) and `Command::LaunchApp`.
 - A key with open windows replaces the staged launch with its family; Backspace cancels it.
 - **Escape** dismisses the overlay.
 
@@ -333,9 +418,10 @@ keyboard), `Picker`, `Launching`, `LaunchError`, `UnlockPrompt`, or `UnlockProgr
 | Command | Effect |
 | --- | --- |
 | `ShowBorder` | Starts an activation, view `Border`, keyboard `Exclusive` |
-| `ShowPicker(PickerView)` | View `Picker`: its rows (`PickerRow`: badge, app name, title, the matched ranges of each, whether it launches), the selected row, the empty text, and the caption. The first picker of an activation starts one when none runs and rearms the release; a picker replacing one shown is input, which neither rearms the release (a release already reported does not commit again) nor lets an IPC keyboard's idle timeout dismiss |
-| `ShowLaunching` / `ShowLaunchError` | Launch status views |
-| `ShowUnlockPrompt` / `ShowUnlockProgress` | Unlock views (the prompt receives `password_len`, never password bytes) |
+| `ShowPicker(PickerView)` | View `Picker`: its rows (`PickerRow`: badge, app name, title, the matched ranges of each, whether it launches), the selected row, the empty text, the family key, and the input line (`InputLine`: mode, text, ghost, status). The first picker of an activation starts one when none runs and rearms the release; a picker replacing one shown is input, which neither rearms the release (a release already reported does not commit again) nor lets an IPC keyboard's idle timeout dismiss |
+| `ShowLaunching(PickerView)` | View `Launching`: the card the controller built, the launched application's row marked launching |
+| `ShowLaunchError` | The launch failed, drawn as the card (`render_frame::state_view`): its input line says so, with `⏎ retry · ⎋ dismiss`, the reason as its text |
+| `ShowUnlockPrompt` / `ShowUnlockProgress` | Unlock states, drawn as the card: the input line holds one dot per character (the prompt receives `password_len`, never password bytes), the card's text the profile or the last attempt's error |
 | `Hide` | View `Hidden`: keyboard `None`, empty input region, no blur |
 | `HideAndSync` | `Hide`, then `SurfaceUnmapped` to the daemon |
 | `ResetGrace` | Restarts the activation's grace period |
@@ -370,8 +456,8 @@ reverses the direction. The keyboard handler tracks whether one is held (`cycle_
   (`Dismiss`): the release that ends the cycle can no longer reach it.
 
 The overlay keyboard and IPC report one release under one deduplicator key (`CYCLE_END`),
-whichever modifier was released last; a release outside Armed and Picking does nothing, so a
-search stays open once the shortcut is let go.
+whichever modifier was released last; a release outside Armed and Picking commits nothing, so a
+search stays open once the shortcut is let go, and the picker it returns to is released.
 
 ### Scale and Buffers
 
@@ -384,21 +470,21 @@ times the scale, in a shm `SlotPool` resized with the surface.
 `render::Canvas` draws one frame on a transparent `tiny_skia::Pixmap` (tiny-skia zero-fills
 it, so the Armed view draws nothing). Each view returns the card it drew:
 
-- **Picker** (`Canvas::picker`, every picker: the window rows, a family, the revealed launches,
-  a search): a centered card with one row per `PickerRow`: the badge on the left, every key
-  that selects the window or launches the application (the matched colors for a narrowed
-  family's rows), then the app name column (`show_app_id`) and the title column (`show_title`,
-  ellipsized), the characters a search matched drawn bold in `text_matched`
-  (`render::text::Marks`, shaped as cosmic-text rich text), and `Launch` at the right of a row
-  that launches. The selected row gets the selection wash. The card holds at most the rows that
-  fit 80% of the screen height (`Layout::max_rows`); with more, it shows the rows from the first
-  while the selected row fits, else the rows ending at it, so the selection is always in view.
-  Without a row the card shows the view's empty text (`Launch <command>` for a staged launch,
-  `No matches` for a search). Below the card a pill shows the caption: the family key, or `/`
-  and the query (`Type to search` while it is empty) and the count, items matched over items
-  searched (the windows and daemon-launcher's entries together).
-- **Messages**: launch status, launch errors, the unlock prompt (one dot per character, at
-  most 32), and unlock progress, each on a centered card.
+- **The card** (`Canvas::picker`, every view: the window rows, a family, the assigned hints, a
+  search, help, a launch, an unlock): a centered card. Its input line, when the view has one,
+  takes the first row's place: the mode in `text_matched`, the text typed, the ghost after it
+  dimmed, and the status at the card's right, the text and ghost ellipsized to the room left.
+  Then one row per `PickerRow`: the badge on the left, every key that selects the window or
+  launches the application (the matched colors for a narrowed family's rows), then the app name
+  column (`show_app_id`) and the title column (`show_title`, ellipsized), the characters a
+  search matched drawn bold in `text_matched` (`render::text::Marks`, shaped as cosmic-text rich
+  text), and `↗` at the right of a row that launches. The selected row gets the selection wash.
+  The card holds at most the rows that fit 80% of the screen height (`Layout::max_rows`, the
+  input line counted); with more, it shows the rows from the first while the selected row fits,
+  else the rows ending at it, so the selection is always in view. Without a row the card shows
+  the view's empty text, ellipsized (`Launch <command>` for a staged launch, what matched
+  nothing for a search, a launch's failure, the unlock's profile or error). Nothing is drawn
+  outside the card.
 
 Layout metrics (`render::layout::Layout`) follow a 4-point grid in logical pixels -- padding 20,
 row height 48, row spacing 8, badge 48x32 with radius 8 (every badge widened to fit the longest
@@ -491,14 +577,19 @@ is pre-allocated and `mlock`ed (`SecureVec::for_password`) and never leaves the 
 Key events arrive from two sources:
 
 1. **The overlay keyboard**: the layer surface's SCTK `KeyboardHandler` while it holds
-   exclusive focus, sent as `OverlayEvent`s.
+   exclusive focus, sent as `OverlayEvent`s. A key means what the modifiers the compositor
+   reports held make it (`keyboard::pressed`): with Control, a letter or digit is its app key
+   (`Hint`, from the keysym's character, lowercase) and Enter `ConfirmNewInstance`; with Shift,
+   Delete is `Forget`. A held key repeats the events of its press.
 2. **IPC `InputKeyEvent`**: `daemon-input` forwards evdev key events while this daemon holds a
-   grab. `ipc_keys::map_ipc_key_to_event` maps X11 keysyms (`core_types::keysym`) to controller
-   events; Tab is ignored (cycling comes from reactivation). Of releases only the one that ends
-   the cycle counts: a cycle modifier released with no other cycle modifier in the event's mask
-   (`keysym::ends_cycle`).
+   grab. `ipc_keys::map_ipc_key_to_event` maps X11 keysyms (`core_types::keysym`) and the
+   event's modifier mask to the same controller events; Tab is ignored (cycling comes from
+   reactivation). Of releases only the one that ends the cycle counts: a cycle modifier released
+   with no other cycle modifier in the event's mask (`keysym::ends_cycle`).
 
-Both pass through one `KeyDeduplicator` (8 recent entries, 50 ms window, direction-aware), so
+Both pass through one `KeyDeduplicator` (8 recent entries, 50 ms window, direction-aware), keyed
+by one identity of the controller event (`ipc_keys::key_identity`: a character, typed or an app
+key, by its code point; Enter alike with or without Control; the cycle's end as `CYCLE_END`), so
 the first arrival of each keystroke is handled. `Command::ShowBorder` publishes
 `InputGrabRequest`; hiding publishes `InputGrabRelease` (before the overlay hides). The first
 IPC key event of an activation sends `ConfirmKeyboardInput`. A launcher activation with no
@@ -526,6 +617,7 @@ Without a backend, or when the request cannot be delivered, the activation fails
 | --- | --- | --- |
 | `WmListWindows` | `WmListWindowsResponse { windows }` | The MRU-ordered window list |
 | `WmActivateWindow { window_id }` | `WmActivateWindowResponse { success }` | Activates the window with that ID or app ID |
+| `WmHints` | `WmHintsResponse { hints }` | The rows of the picker's `?` (`controller::hint_listing`, the keys of `Runtime::controller_config`): each open window, then each application a statically assigned key launches, as `HintEntry { keys, app, title, open }`; `sesame wm hints` |
 | `WmActivateOverlay` | -- | Forward activation |
 | `WmActivateOverlayBackward` | -- | Backward activation |
 | `WmActivateOverlayLauncher` | -- | Launcher activation |
@@ -567,6 +659,7 @@ closes.
 | `show_title` | bool | true | Title column |
 | `show_app_id` | bool | false | App name column |
 | `max_visible_windows` | u32 | 20 | Windows in the picker |
+| `pinned_first` | bool | false | The applications a key binding launches rank above every other match of their tier in the search, and first among their kind on an empty query |
 
 On a configuration reload the daemon adopts the new `WmConfig`, sends the overlay its theme, and
 announces `ConfigReloaded`.

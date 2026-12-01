@@ -33,6 +33,26 @@ pub struct LaunchResult {
     /// character boundaries: what a picker highlights. Empty when the
     /// query matched another field, or was empty.
     pub name_matches: Vec<std::ops::Range<usize>>,
+    /// The result's place in the one search order (`core_fuzzy::RankKey`),
+    /// so a picker ranks it with its own matches (windows) by one
+    /// comparator.
+    pub rank: MatchRank,
+}
+
+/// A match's rank key across a process boundary (`core_fuzzy::RankKey`,
+/// pinning aside: pins are the picker's).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MatchRank {
+    /// The tier's number (`core_fuzzy::Tier::number`), 0 for an exact
+    /// match.
+    pub tier: u8,
+    /// How often the entry was chosen for the query (decayed).
+    pub chosen: f64,
+    /// The rank of the field matched.
+    pub field_rank: u8,
+    /// The index of the field word the match starts in.
+    pub position: u32,
+    /// The match score scaled by frecency.
     pub score: f64,
 }
 
@@ -122,6 +142,23 @@ pub struct LaunchExecuteRequest {
     /// as a choice for it, ranked first when the same query is typed
     /// again. `None` for a launch not chosen from a search.
     pub query: Option<String>,
+}
+
+/// One row of the picker's `?` view (`WmHints`): an open window, or an
+/// application a statically assigned key launches because none of its
+/// windows is open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HintEntry {
+    /// Every key that selects the window or launches the application, as
+    /// its badge shows them.
+    pub keys: String,
+    /// The application's name, as the picker shows it.
+    pub app: String,
+    /// The window's title; empty for an application that is not open.
+    pub title: String,
+    /// Whether the row is an open window (a key focuses it) rather than an
+    /// application a key launches.
+    pub open: bool,
 }
 
 /// The application a launch name resolves to (a key binding's `launch`):

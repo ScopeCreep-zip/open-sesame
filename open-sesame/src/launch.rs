@@ -46,7 +46,7 @@ pub(crate) async fn cmd_launch_search(
                 r.name.clone(),
                 r.entry_id.clone(),
                 actions.join(", "),
-                format!("{:.2}", r.score),
+                format!("{:.2}", r.rank.score),
             ]);
         }
         println!("{table}");

@@ -87,24 +87,71 @@ impl KeyDeduplicator {
     }
 }
 
-/// The controller event of an IPC key press (X11 keysym, identical to GDK
-/// key constants), if the overlay handles it. Tab is not one: Tab cycling
-/// is driven by IPC re-activation (`WmActivateOverlay` /
-/// `WmActivateOverlayBackward`, sent when the compositor intercepts
-/// Alt+Tab), and handling it here would advance twice. Modifiers and
-/// function keys carry no character and are not handled; every character
-/// but a control character is text (the controller decides what text
-/// means where).
+/// The deduplicator key of the cycle's end, whichever modifier was
+/// released last and whichever source (overlay keyboard, IPC) reported it
+/// first: one release, one commit.
+pub const CYCLE_END: (u32, bool) = (keysym::ALT_L, false);
+
+/// The keystroke a controller key event is, as both sources report it: a
+/// character (typed or an app key) by its code point, any other key by its
+/// keysym, Enter alike with or without Control, the cycle's end as
+/// [`CYCLE_END`]; `None` for an event no keystroke makes. The one key of
+/// the deduplicator ([`KeyDeduplicator::accept`]), so the overlay's copy
+/// and IPC's copy of a keystroke match.
 #[must_use]
-pub fn map_ipc_key_to_event(keyval: u32, unicode: Option<char>) -> Option<Event> {
+pub fn key_identity(event: &Event) -> Option<(u32, bool)> {
+    let keyval = match event {
+        Event::Char(ch) | Event::Hint(ch) => u32::from(*ch),
+        Event::Backspace => keysym::BACKSPACE,
+        Event::SelectionDown => keysym::DOWN,
+        Event::SelectionUp => keysym::UP,
+        Event::Confirm | Event::ConfirmNewInstance => keysym::RETURN,
+        Event::Forget => keysym::DELETE,
+        Event::Escape => keysym::ESCAPE,
+        Event::ModifierReleased => return Some(CYCLE_END),
+        _ => return None,
+    };
+    Some((keyval, true))
+}
+
+/// The app key an IPC key press with Control held names: its character,
+/// lowercase, when it is a letter or digit. A Latin-1 keysym is its code
+/// point; beyond it, the event's character.
+fn hint_char(keyval: u32, unicode: Option<char>) -> Option<char> {
+    let ch = if keyval < 0x100 {
+        char::from_u32(keyval)
+    } else {
+        unicode
+    }?;
+    ch.is_alphanumeric()
+        .then(|| ch.to_lowercase().next().unwrap_or(ch))
+}
+
+/// The controller event of an IPC key press (X11 keysym, identical to GDK
+/// key constants) with `modifiers` held, if the overlay handles it, as the
+/// overlay keyboard maps the same press: with Control a letter or digit is
+/// its app key and Enter a new instance, with Shift Delete forgets. Tab is
+/// not one: Tab cycling is driven by IPC re-activation
+/// (`WmActivateOverlay` / `WmActivateOverlayBackward`, sent when the
+/// compositor intercepts Alt+Tab), and handling it here would advance
+/// twice. Modifiers and function keys carry no character and are not
+/// handled; every other character but a control character is text (the
+/// controller decides what text means where).
+#[must_use]
+pub fn map_ipc_key_to_event(keyval: u32, modifiers: u32, unicode: Option<char>) -> Option<Event> {
+    let ctrl = modifiers & keysym::CONTROL_MASK != 0;
+    let shift = modifiers & keysym::SHIFT_MASK != 0;
     match keyval {
         keysym::ESCAPE => Some(Event::Escape),
+        keysym::RETURN | keysym::KP_ENTER if ctrl => Some(Event::ConfirmNewInstance),
         keysym::RETURN | keysym::KP_ENTER => Some(Event::Confirm),
         keysym::TAB => None,
         keysym::DOWN => Some(Event::SelectionDown),
         keysym::UP => Some(Event::SelectionUp),
         keysym::BACKSPACE => Some(Event::Backspace),
+        keysym::DELETE if shift => Some(Event::Forget),
         keysym::SPACE => Some(Event::Char(' ')),
+        _ if ctrl => hint_char(keyval, unicode).map(Event::Hint),
         _ => unicode.filter(|ch| !ch.is_control()).map(Event::Char),
     }
 }
@@ -113,30 +160,26 @@ pub fn map_ipc_key_to_event(keyval: u32, unicode: Option<char>) -> Option<Event>
 mod tests {
     use super::*;
 
+    /// The event of a press of `keyval` with no modifier held.
+    fn plain(keyval: u32, unicode: Option<char>) -> Option<Event> {
+        map_ipc_key_to_event(keyval, 0, unicode)
+    }
+
     #[test]
     fn navigation_keys_map_to_their_events() {
+        assert!(matches!(plain(keysym::ESCAPE, None), Some(Event::Escape)));
+        assert!(matches!(plain(keysym::RETURN, None), Some(Event::Confirm)));
         assert!(matches!(
-            map_ipc_key_to_event(keysym::ESCAPE, None),
-            Some(Event::Escape)
-        ));
-        assert!(matches!(
-            map_ipc_key_to_event(keysym::RETURN, None),
+            plain(keysym::KP_ENTER, None),
             Some(Event::Confirm)
         ));
         assert!(matches!(
-            map_ipc_key_to_event(keysym::KP_ENTER, None),
-            Some(Event::Confirm)
-        ));
-        assert!(matches!(
-            map_ipc_key_to_event(keysym::DOWN, None),
+            plain(keysym::DOWN, None),
             Some(Event::SelectionDown)
         ));
+        assert!(matches!(plain(keysym::UP, None), Some(Event::SelectionUp)));
         assert!(matches!(
-            map_ipc_key_to_event(keysym::UP, None),
-            Some(Event::SelectionUp)
-        ));
-        assert!(matches!(
-            map_ipc_key_to_event(keysym::BACKSPACE, None),
+            plain(keysym::BACKSPACE, None),
             Some(Event::Backspace)
         ));
     }
@@ -144,36 +187,66 @@ mod tests {
     #[test]
     fn tab_is_suppressed() {
         // Cycling is handled by IPC re-activation.
-        assert!(map_ipc_key_to_event(keysym::TAB, None).is_none());
+        assert!(plain(keysym::TAB, None).is_none());
     }
 
     #[test]
     fn printable_characters_map_and_modifiers_do_not() {
         assert!(matches!(
-            map_ipc_key_to_event(keysym::SPACE, Some(' ')),
+            plain(keysym::SPACE, Some(' ')),
             Some(Event::Char(' '))
         ));
-        assert!(matches!(
-            map_ipc_key_to_event(0x0067, Some('g')),
-            Some(Event::Char('g'))
-        ));
-        assert!(matches!(
-            map_ipc_key_to_event(0x002F, Some('/')),
-            Some(Event::Char('/'))
-        ));
-        assert!(map_ipc_key_to_event(keysym::ALT_L, None).is_none());
-        assert!(matches!(
-            map_ipc_key_to_event(0x00E9, Some('é')),
-            Some(Event::Char('é'))
-        ));
-        assert!(matches!(
-            map_ipc_key_to_event(0x0434, Some('д')),
-            Some(Event::Char('д'))
-        ));
+        assert!(matches!(plain(0x0067, Some('g')), Some(Event::Char('g'))));
+        assert!(matches!(plain(0x002F, Some('/')), Some(Event::Char('/'))));
+        assert!(plain(keysym::ALT_L, None).is_none());
+        assert!(matches!(plain(0x00E9, Some('é')), Some(Event::Char('é'))));
+        assert!(matches!(plain(0x0434, Some('д')), Some(Event::Char('д'))));
         assert!(
-            map_ipc_key_to_event(0xFFFF, Some('\u{7f}')).is_none(),
+            plain(keysym::DELETE, Some('\u{7f}')).is_none(),
             "a control character is not text"
         );
+    }
+
+    /// Control makes a letter or digit its app key and Enter a new
+    /// instance; Shift makes Delete forget: as the overlay keyboard maps
+    /// the same presses.
+    #[test]
+    fn modifiers_make_app_keys_new_instances_and_forgets() {
+        let ctrl = keysym::CONTROL_MASK;
+        assert!(matches!(
+            map_ipc_key_to_event(0x66, ctrl, Some('\u{6}')),
+            Some(Event::Hint('f'))
+        ));
+        assert!(matches!(
+            map_ipc_key_to_event(0x46, ctrl | keysym::SHIFT_MASK, Some('\u{6}')),
+            Some(Event::Hint('f'))
+        ));
+        assert!(map_ipc_key_to_event(0x2F, ctrl, Some('/')).is_none());
+        assert!(matches!(
+            map_ipc_key_to_event(keysym::RETURN, ctrl, None),
+            Some(Event::ConfirmNewInstance)
+        ));
+        assert!(matches!(
+            map_ipc_key_to_event(keysym::DELETE, keysym::SHIFT_MASK, Some('\u{7f}')),
+            Some(Event::Forget)
+        ));
+    }
+
+    /// A keystroke's identity is the same from either source: a character
+    /// by its code point, an app key as its character, Enter with or
+    /// without Control alike.
+    #[test]
+    fn keystrokes_have_one_identity_from_either_source() {
+        assert_eq!(
+            key_identity(&Event::Char('f')),
+            key_identity(&Event::Hint('f'))
+        );
+        assert_eq!(
+            key_identity(&Event::Confirm),
+            key_identity(&Event::ConfirmNewInstance)
+        );
+        assert_eq!(key_identity(&Event::ModifierReleased), Some(CYCLE_END));
+        assert_eq!(key_identity(&Event::Dismiss), None);
     }
 
     use KeySource::{Ipc, Overlay};

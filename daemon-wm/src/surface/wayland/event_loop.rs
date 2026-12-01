@@ -105,6 +105,7 @@ fn connect(
         view: View::Hidden,
         activation: Activation::default(),
         cycle_held: false,
+        modifiers: smithay_client_toolkit::seat::keyboard::Modifiers::default(),
         repeat: super::keyboard::Repeat::default(),
         activations: Activations::new(activation),
         keyboards: Vec::new(),

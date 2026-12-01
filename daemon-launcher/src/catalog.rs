@@ -429,7 +429,13 @@ impl Catalog {
                 .filter(|highlight| highlight.field == NAME_FIELD)
                 .map(|highlight| highlight.range.clone())
                 .collect(),
-            score: hit.score,
+            rank: core_types::MatchRank {
+                tier: hit.key.tier.number(),
+                chosen: hit.key.chosen,
+                field_rank: hit.key.field_rank,
+                position: u32::try_from(hit.key.position).unwrap_or(u32::MAX),
+                score: hit.key.score,
+            },
         })
     }
 

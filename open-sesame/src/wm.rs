@@ -54,6 +54,36 @@ pub(crate) async fn cmd_wm_list(layout: &Layout) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `sesame wm hints`: the rows of the picker's `?` (`WmHints`), each with
+/// its keys, what it is, and whether a key focuses it or launches it.
+pub(crate) async fn cmd_wm_hints(layout: &Layout) -> anyhow::Result<()> {
+    let client = connect(layout).await?;
+    let hints = match rpc(&client, EventKind::WmHints, SecurityLevel::Internal).await? {
+        EventKind::WmHintsResponse { hints } => hints,
+        other => return Err(unexpected(&other)),
+    };
+    if hints.is_empty() {
+        println!("{}", "No hint keys assigned.".dimmed());
+        return Ok(());
+    }
+    let mut table = table(&["Keys", "App", "Title", "Key"]);
+    for hint in &hints {
+        let action = if hint.open {
+            "focuses".green().to_string()
+        } else {
+            "launches".to_string()
+        };
+        table.add_row(vec![
+            hint.keys.to_uppercase(),
+            hint.app.clone(),
+            hint.title.clone(),
+            action,
+        ]);
+    }
+    println!("{table}");
+    Ok(())
+}
+
 /// The window `sesame wm switch` targets in the most-recently-used list:
 /// the previous window forward, the least recently used backward. `None`
 /// with fewer than two windows (index 0 is the focused window).

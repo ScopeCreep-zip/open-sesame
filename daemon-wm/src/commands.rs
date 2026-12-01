@@ -119,11 +119,7 @@ impl Runtime {
     ///
     /// The [`execute`](Self::execute) errors.
     pub async fn handle(&mut self, event: Event) -> anyhow::Result<()> {
-        let mut config = self.wm_config.with_resolved(&self.resolved);
-        let opened = self.opened.lock().await.apps().to_vec();
-        config.key_bindings = self
-            .keys
-            .bindings(&opened, &config.key_bindings, &config.hint_keys);
+        let config = self.controller_config().await;
         let commands = {
             let windows = self.windows.lock().await;
             self.controller.handle(event, &windows, &config)
@@ -133,6 +129,19 @@ impl Runtime {
             self.search_pending.discard();
         }
         self.execute(commands).await
+    }
+
+    /// The configuration the controller sees: the default profile's
+    /// window-manager settings, its bindings completed from what
+    /// daemon-launcher resolved, and the dynamic keys of the open apps. The
+    /// one source of the picker's keys, and of `WmHints`.
+    pub async fn controller_config(&mut self) -> WmConfig {
+        let mut config = self.wm_config.with_resolved(&self.resolved);
+        let opened = self.opened.lock().await.apps().to_vec();
+        config.key_bindings = self
+            .keys
+            .bindings(&opened, &config.key_bindings, &config.hint_keys);
+        config
     }
 
     /// Send `cmd` to the overlay thread; a thread that has exited is
@@ -257,6 +266,7 @@ impl Runtime {
                 window_app_ids,
             } => self.search_launches(serial, query, max_results, window_app_ids),
             Command::RecordChoice { app_id, query } => self.record_choice(app_id, query),
+            Command::ForgetChoice { name, query } => self.forget_choice(name, query).await,
             Command::HideAndSync => self.hide_and_sync().await?,
             Command::Hide => {
                 self.release_grab().await?;
@@ -267,7 +277,7 @@ impl Runtime {
             }
             Command::LaunchApp(request) => self.launch_app(request).await?,
             Command::ResetGrace => self.overlay(OverlayCmd::ResetGrace),
-            Command::ShowLaunching => self.overlay(OverlayCmd::ShowLaunching),
+            Command::ShowLaunching(view) => self.overlay(OverlayCmd::ShowLaunching(view)),
             Command::ShowLaunchError { message } => {
                 self.overlay(OverlayCmd::ShowLaunchError { message });
             }
@@ -462,6 +472,40 @@ impl Runtime {
                 Err(e) => tracing::warn!(%app_id, error = %e, "window choice not recorded"),
             }
         });
+    }
+
+    /// Ask daemon-launcher to forget the choices of the application `name`
+    /// for `query` (`LaunchForget`) under the configured default profile,
+    /// waiting for the answer, at most [`SEARCH_REPLY_TIMEOUT`], so the
+    /// query asked next is ranked without them. The outcome is logged,
+    /// counts only.
+    async fn forget_choice(&self, name: String, query: String) {
+        let reply = self
+            .client
+            .request(
+                EventKind::LaunchForget {
+                    profile: self.default_profile(),
+                    target: core_types::ForgetTarget::App {
+                        name,
+                        query: Some(query),
+                    },
+                },
+                SecurityLevel::Internal,
+                SEARCH_REPLY_TIMEOUT,
+            )
+            .await;
+        match reply.map(|msg| msg.payload) {
+            Ok(EventKind::LaunchForgetResponse {
+                forgotten: Ok(count),
+                ..
+            }) => tracing::info!(count, "choice forgotten"),
+            Ok(EventKind::LaunchForgetResponse {
+                forgotten: Err(reason),
+                ..
+            }) => tracing::warn!(%reason, "choice not forgotten"),
+            Ok(other) => tracing::warn!(answer = ?other, "unexpected answer to LaunchForget"),
+            Err(e) => tracing::warn!(error = %e, "choice not forgotten"),
+        }
     }
 
     /// An activation token for the application being launched, from the

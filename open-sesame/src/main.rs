@@ -266,6 +266,7 @@ async fn run_launch(layout: &Layout, sub: LaunchCmd) -> anyhow::Result<()> {
 async fn run_wm(layout: &Layout, sub: WmCmd) -> anyhow::Result<()> {
     match sub {
         WmCmd::List => wm::cmd_wm_list(layout).await,
+        WmCmd::Hints => wm::cmd_wm_hints(layout).await,
         WmCmd::Switch { backward } => wm::cmd_wm_switch(layout, backward).await,
         WmCmd::Focus { window_id } => wm::cmd_wm_focus(layout, &window_id).await,
         WmCmd::Overlay { launcher, backward } => {

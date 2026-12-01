@@ -26,13 +26,15 @@ use std::sync::mpsc;
 pub enum OverlayCmd {
     ShowBorder,
     /// Show the picker as `PickerView` says: its rows, the selected one,
-    /// and its caption. The first picker of an activation starts the
+    /// and its input line. The first picker of an activation starts the
     /// activation (when none runs) and rearms its release; every later one
     /// is input.
     ShowPicker(PickerView),
     Hide,
     HideAndSync,
-    ShowLaunching,
+    /// Show the card of a launch in progress: its application's row,
+    /// marked launching.
+    ShowLaunching(PickerView),
     ShowLaunchError {
         message: String,
     },
@@ -66,29 +68,71 @@ pub enum OverlayCmd {
 }
 
 /// Events sent from the overlay thread back to the tokio event loop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayEvent {
     KeyChar(char),
+    /// A letter or digit typed with Control held: the app key it names.
+    Hint(char),
     Backspace,
     SelectionDown,
     SelectionUp,
     Confirm,
+    /// Control+Enter: a new instance of the selected row's application.
+    ConfirmNewInstance,
+    /// Shift+Delete: forget the selected row's learned choice.
+    Forget,
     Escape,
     ModifierReleased,
     Dismiss,
     SurfaceUnmapped,
 }
 
-/// The picker as drawn, whatever shows it (the window rows, a family, the
-/// revealed launches, a search): its rows from the top, the selected row's
-/// index among them (`None` when no row is), what the card says without a
-/// row, and the caption below the card.
+/// The one card the overlay draws, whatever shows it (the window rows, a
+/// family, the assigned hints, a search, help, a launch, an unlock): its
+/// rows from the top, the selected row's index among them (`None` when no
+/// row is), what the card says without a row, the key the rows are
+/// narrowed to (their badges take the matched colors), and the input line
+/// at the top of the card (none in the Alt+Tab picker).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerView {
     pub rows: Vec<PickerRow>,
     pub selection: Option<usize>,
     pub empty: String,
-    pub caption: Option<Caption>,
+    pub family: Option<char>,
+    pub input: Option<InputLine>,
+}
+
+impl PickerView {
+    /// A card of no rows: its input line says `mode` and `text`, `status`
+    /// at its right, and `body` is the card's text.
+    #[must_use]
+    pub fn notice(mode: &str, text: &str, status: &str, body: &str) -> Self {
+        Self {
+            rows: Vec::new(),
+            selection: None,
+            empty: body.to_owned(),
+            family: None,
+            input: Some(InputLine {
+                mode: mode.to_owned(),
+                text: text.to_owned(),
+                ghost: String::new(),
+                status: status.to_owned(),
+            }),
+        }
+    }
+}
+
+/// The input line at the top of the card: what it is (`mode`: `›` the
+/// launcher's command line, `/` a search, `?` the assigned hints, `??`
+/// help, or a state's mark), the text typed, the dim text after it (the top
+/// row's completion, or what to type while nothing is), and a status at its
+/// right (counts, an answer pending).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputLine {
+    pub mode: String,
+    pub text: String,
+    pub ghost: String,
+    pub status: String,
 }
 
 /// One picker row as drawn: its badge (every key that selects or launches
@@ -103,21 +147,6 @@ pub struct PickerRow {
     pub app_matches: Vec<std::ops::Range<usize>>,
     pub title_matches: Vec<std::ops::Range<usize>>,
     pub launch: bool,
-}
-
-/// What the pill below the picker's card shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Caption {
-    /// The key the picker is narrowed to: its rows' badges take the matched
-    /// colors.
-    Family(char),
-    /// A search's query, as typed, and how many items it matched of how
-    /// many were searched.
-    Query {
-        text: String,
-        matched: usize,
-        total: usize,
-    },
 }
 
 /// The overlay thread's command sender and event receiver.

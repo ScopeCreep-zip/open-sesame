@@ -8,7 +8,8 @@
 # and how its layers stack: README.md, Configuration.
 #
 # Commands:
-#   sesame wm list       # Show windows with assigned hint keys
+#   sesame wm list       # Show the windows daemon-wm tracks
+#   sesame wm hints      # Show every assigned hint key, open or not
 #   sesame launch search # Fuzzy search desktop entries
 #   sesame status        # Show daemon and config status
 
@@ -82,6 +83,7 @@ hint_matched_color = "#4caf50"
 show_title = true
 show_app_id = false
 max_visible_windows = 20
+pinned_first = false # true: apps a key launches rank first in the picker's search
 
 # --- Key Bindings ------------------------------------------------------------
 #

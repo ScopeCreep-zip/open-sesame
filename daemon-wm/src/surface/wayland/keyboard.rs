@@ -2,12 +2,15 @@
 //!
 //! Text is what the compositor's keymap types, composed (dead keys and
 //! compose sequences, by SCTK's xkb compose state): any text without a
-//! control character, in any script. Held keys repeat at the compositor's
-//! rate and delay (`wl_keyboard.repeat_info`), as SCTK's calloop repeat
-//! does, driven from the overlay's own poll loop (`Repeat::due`); a
-//! compositor that repeats keys itself (`wl_keyboard` version 10) is
-//! followed instead. Only keys that edit or move repeat: text, Backspace
-//! and the arrow keys; Enter and Escape never do.
+//! control character, in any script. A key means what the modifiers held
+//! when it is pressed make it (`pressed`): with Control, a letter or digit
+//! is the app key it names and Enter asks for a new instance; with Shift,
+//! Delete forgets. Held keys repeat at the compositor's rate and delay
+//! (`wl_keyboard.repeat_info`), as SCTK's calloop repeat does, driven from
+//! the overlay's own poll loop (`Repeat::due`); a compositor that repeats
+//! keys itself (`wl_keyboard` version 10) is followed instead. Only keys
+//! that edit or move repeat: text, Backspace and the arrow keys; Enter,
+//! Escape and an app key never do.
 
 use smithay_client_toolkit::seat::{
     Capability, SeatHandler, SeatState,
@@ -22,10 +25,12 @@ use wayland_client::{
 use super::OverlayEvent;
 use super::app::{OverlayApp, View};
 
-/// The key held down for repeat, and when it next repeats.
+/// The key held down for repeat: its code, the events it repeats (those of
+/// its press), and when it next repeats.
 #[derive(Debug)]
 struct Held {
-    event: KeyEvent,
+    raw_code: u32,
+    events: Vec<OverlayEvent>,
     next: Instant,
 }
 
@@ -55,11 +60,13 @@ impl Repeat {
         }
     }
 
-    /// `event` was pressed at `now`: it is the held key when it repeats.
-    fn press(&mut self, event: &KeyEvent, now: Instant) {
+    /// The key of `raw_code` was pressed at `now`, meaning `events`: it is
+    /// the held key when they repeat.
+    fn press(&mut self, raw_code: u32, events: &[OverlayEvent], now: Instant) {
         self.held = match self.timing {
-            Some((delay, _)) if !self.by_compositor && repeats(&pressed(event)) => Some(Held {
-                event: event.clone(),
+            Some((delay, _)) if !self.by_compositor && repeats(events) => Some(Held {
+                raw_code,
+                events: events.to_vec(),
                 next: now + delay,
             }),
             _ => None,
@@ -71,7 +78,7 @@ impl Repeat {
         if self
             .held
             .as_ref()
-            .is_some_and(|held| held.event.raw_code == raw_code)
+            .is_some_and(|held| held.raw_code == raw_code)
         {
             self.held = None;
         }
@@ -98,7 +105,7 @@ impl Repeat {
             return Vec::new();
         }
         held.next = now + gap;
-        pressed(&held.event)
+        held.events.clone()
     }
 }
 
@@ -205,22 +212,39 @@ const fn dismissed_by_leave(view: &View) -> bool {
     !matches!(view, View::Hidden)
 }
 
-/// The overlay events a key press means: none, one, or a character for
-/// each of the text it types (a compose sequence may type several). Tab is
-/// none: cycling is driven by IPC re-activation, and handling it here
-/// would advance twice.
-fn pressed(event: &KeyEvent) -> Vec<OverlayEvent> {
+/// The overlay events a key press with `modifiers` held means: none, one,
+/// or a character for each of the text it types (a compose sequence may
+/// type several). With Control, a letter or digit is its app key
+/// (`OverlayEvent::Hint`) and Enter a new instance; with Shift, Delete
+/// forgets. Tab is none: cycling is driven by IPC re-activation, and
+/// handling it here would advance twice.
+fn pressed(event: &KeyEvent, modifiers: Modifiers) -> Vec<OverlayEvent> {
     let key = match event.keysym {
         Keysym::Escape => OverlayEvent::Escape,
+        Keysym::Return | Keysym::KP_Enter if modifiers.ctrl => OverlayEvent::ConfirmNewInstance,
         Keysym::Return | Keysym::KP_Enter => OverlayEvent::Confirm,
         Keysym::Tab | Keysym::ISO_Left_Tab => return Vec::new(),
         Keysym::Down => OverlayEvent::SelectionDown,
         Keysym::Up => OverlayEvent::SelectionUp,
         Keysym::BackSpace => OverlayEvent::Backspace,
+        Keysym::Delete if modifiers.shift => OverlayEvent::Forget,
         Keysym::space => OverlayEvent::KeyChar(' '),
+        _ if modifiers.ctrl => return hint(event.keysym),
         _ => return text(event.utf8.as_deref()),
     };
     vec![key]
+}
+
+/// The app key `keysym` names with Control held: its character, lowercase,
+/// when it is a letter or digit; nothing otherwise.
+fn hint(keysym: Keysym) -> Vec<OverlayEvent> {
+    keysym
+        .key_char()
+        .filter(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+        .map(OverlayEvent::Hint)
+        .into_iter()
+        .collect()
 }
 
 /// The characters of `utf8`, typed text: none when it is empty or holds a
@@ -262,6 +286,7 @@ impl KeyboardHandler for OverlayApp {
     ) {
         // Every held key is released on leave.
         self.cycle_held = false;
+        self.modifiers = Modifiers::default();
         self.repeat.clear();
         if dismissed_by_leave(&self.view) {
             tracing::info!("overlay lost keyboard focus, dismissing");
@@ -279,8 +304,9 @@ impl KeyboardHandler for OverlayApp {
     ) {
         self.activation.key_event();
         self.record_serial(keyboard, serial);
-        self.repeat.press(&event, Instant::now());
-        for event in pressed(&event) {
+        let events = pressed(&event, self.modifiers);
+        self.repeat.press(event.raw_code, &events, Instant::now());
+        for event in events {
             self.send_event(event);
         }
     }
@@ -322,6 +348,7 @@ impl KeyboardHandler for OverlayApp {
     ) {
         let ended = cycle_ended(self.cycle_held, modifiers);
         self.cycle_held = cycle_held(modifiers);
+        self.modifiers = modifiers;
         if ended {
             self.activation.key_event();
             self.send_event(OverlayEvent::ModifierReleased);
@@ -339,7 +366,7 @@ impl KeyboardHandler for OverlayApp {
         self.repeat.compositor_repeats();
         self.activation.key_event();
         self.record_serial(keyboard, serial);
-        let events = pressed(&event);
+        let events = pressed(&event, self.modifiers);
         if repeats(&events) {
             for event in events {
                 self.send_event(event);
@@ -441,21 +468,63 @@ mod tests {
             .collect()
     }
 
+    /// The events of `event` pressed with no modifier held.
+    fn plain(event: &KeyEvent) -> Vec<OverlayEvent> {
+        pressed(event, Modifiers::default())
+    }
+
     /// Any text without a control character is typed, in any script and
     /// however many characters a compose sequence makes; keys that type no
     /// text type nothing.
     #[test]
     fn composed_and_non_ascii_text_is_typed() {
-        assert_eq!(chars(&pressed(&key(Keysym::eacute, 26, "é"))), "é");
-        assert_eq!(chars(&pressed(&key(Keysym::Cyrillic_de, 38, "д"))), "д");
-        assert_eq!(chars(&pressed(&key(Keysym::a, 30, "ﬀa"))), "ﬀa");
-        assert!(pressed(&key(Keysym::Delete, 111, "\u{7f}")).is_empty());
-        assert!(pressed(&key(Keysym::dead_acute, 40, "")).is_empty());
-        assert!(pressed(&key(Keysym::Tab, 15, "\t")).is_empty());
-        assert!(matches!(
-            pressed(&key(Keysym::Return, 28, "\r"))[..],
+        assert_eq!(chars(&plain(&key(Keysym::eacute, 26, "é"))), "é");
+        assert_eq!(chars(&plain(&key(Keysym::Cyrillic_de, 38, "д"))), "д");
+        assert_eq!(chars(&plain(&key(Keysym::a, 30, "ﬀa"))), "ﬀa");
+        assert!(plain(&key(Keysym::Delete, 111, "\u{7f}")).is_empty());
+        assert!(plain(&key(Keysym::dead_acute, 40, "")).is_empty());
+        assert!(plain(&key(Keysym::Tab, 15, "\t")).is_empty());
+        assert_eq!(
+            plain(&key(Keysym::Return, 28, "\r")),
             [OverlayEvent::Confirm]
-        ));
+        );
+    }
+
+    /// With Control a letter or digit is its app key, lowercase, whatever
+    /// control character it types; Enter is a new instance; with Shift,
+    /// Delete forgets.
+    #[test]
+    fn modifiers_make_app_keys_new_instances_and_forgets() {
+        assert_eq!(
+            pressed(&key(Keysym::f, 33, "\u{6}"), ctrl()),
+            [OverlayEvent::Hint('f')]
+        );
+        assert_eq!(
+            pressed(&key(Keysym::F, 33, "\u{6}"), ctrl()),
+            [OverlayEvent::Hint('f')],
+            "Control+Shift+F is f"
+        );
+        assert_eq!(
+            pressed(&key(Keysym::_7, 8, ""), ctrl()),
+            [OverlayEvent::Hint('7')]
+        );
+        assert!(pressed(&key(Keysym::slash, 53, ""), ctrl()).is_empty());
+        assert_eq!(
+            pressed(&key(Keysym::Return, 28, "\r"), ctrl()),
+            [OverlayEvent::ConfirmNewInstance]
+        );
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            pressed(&key(Keysym::Delete, 111, "\u{7f}"), shift),
+            [OverlayEvent::Forget]
+        );
+        assert!(
+            !repeats(&[OverlayEvent::Hint('f')]),
+            "an app key commits once"
+        );
     }
 
     fn timing(delay: u32, rate: u32) -> RepeatInfo {
@@ -467,12 +536,17 @@ mod tests {
 
     /// A held key repeats after the delay at the rate, until released;
     /// Enter does not repeat, and nothing repeats once the compositor does.
+    /// Press `event` (no modifier held) into `repeat` at `at`.
+    fn press(repeat: &mut Repeat, event: &KeyEvent, at: Instant) {
+        repeat.press(event.raw_code, &plain(event), at);
+    }
+
     #[test]
     fn held_keys_repeat_at_the_compositors_rate_until_released() {
         let start = Instant::now();
         let mut repeat = Repeat::default();
         repeat.configure(timing(200, 25));
-        repeat.press(&key(Keysym::BackSpace, 14, "\u{8}"), start);
+        press(&mut repeat, &key(Keysym::BackSpace, 14, "\u{8}"), start);
         assert!(repeat.due(start + Duration::from_millis(199)).is_empty());
         let first = repeat.due(start + Duration::from_millis(200));
         assert!(matches!(first[..], [OverlayEvent::Backspace]));
@@ -486,12 +560,12 @@ mod tests {
         );
         repeat.release(14);
         assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
-        repeat.press(&key(Keysym::Return, 28, "\r"), start);
+        press(&mut repeat, &key(Keysym::Return, 28, "\r"), start);
         assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
-        repeat.press(&key(Keysym::a, 30, "a"), start);
+        press(&mut repeat, &key(Keysym::a, 30, "a"), start);
         repeat.compositor_repeats();
         assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
-        repeat.press(&key(Keysym::a, 30, "a"), start);
+        press(&mut repeat, &key(Keysym::a, 30, "a"), start);
         assert!(
             repeat.due(start + Duration::from_secs(1)).is_empty(),
             "the compositor repeats it"
@@ -502,10 +576,10 @@ mod tests {
     fn disabled_repeat_repeats_nothing() {
         let start = Instant::now();
         let mut repeat = Repeat::default();
-        repeat.press(&key(Keysym::a, 30, "a"), start);
+        press(&mut repeat, &key(Keysym::a, 30, "a"), start);
         assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
         repeat.configure(timing(200, 25));
-        repeat.press(&key(Keysym::a, 30, "a"), start);
+        press(&mut repeat, &key(Keysym::a, 30, "a"), start);
         repeat.configure(RepeatInfo::Disable);
         assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
     }
@@ -514,7 +588,9 @@ mod tests {
     fn losing_focus_dismisses_every_shown_view() {
         assert!(!dismissed_by_leave(&View::Hidden), "hiding releases focus");
         assert!(dismissed_by_leave(&View::Border));
-        assert!(dismissed_by_leave(&View::Launching));
+        assert!(dismissed_by_leave(&View::Launching(
+            crate::surface::wayland::PickerView::notice("", "", "", "")
+        )));
         assert!(dismissed_by_leave(&View::UnlockProgress(String::new())));
     }
 }

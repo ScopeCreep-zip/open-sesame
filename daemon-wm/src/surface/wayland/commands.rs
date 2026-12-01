@@ -26,9 +26,9 @@ impl OverlayApp {
                 self.render_frame();
                 self.send_event(OverlayEvent::SurfaceUnmapped);
             }
-            OverlayCmd::ShowLaunching => {
+            OverlayCmd::ShowLaunching(view) => {
                 self.activation.input();
-                self.show(View::Launching);
+                self.show(View::Launching(view));
             }
             OverlayCmd::ShowLaunchError { message } => self.show(View::LaunchError(message)),
             OverlayCmd::ShowUnlockPrompt {
