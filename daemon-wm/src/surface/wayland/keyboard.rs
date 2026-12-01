@@ -26,10 +26,15 @@ impl SeatHandler for OverlayApp {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Keyboard
-            && let Err(e) = self.seat_state.get_keyboard(qh, &seat, None)
-        {
-            tracing::warn!(error = %e, "seat keyboard unavailable to the overlay");
+        if capability != Capability::Keyboard {
+            return;
+        }
+        match self.seat_state.get_keyboard(qh, &seat, None) {
+            Ok(keyboard) => {
+                self.forget_seat(&seat);
+                self.keyboards.push((keyboard, seat));
+            }
+            Err(e) => tracing::warn!(error = %e, "seat keyboard unavailable to the overlay"),
         }
     }
 
@@ -37,11 +42,17 @@ impl SeatHandler for OverlayApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: wl_seat::WlSeat,
-        _: Capability,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
     ) {
+        if capability == Capability::Keyboard {
+            self.forget_seat(&seat);
+        }
     }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.forget_seat(&seat);
+    }
 }
 
 /// The modifier mask (`core_types::keysym` GDK bits) of the overlay
@@ -114,13 +125,14 @@ impl KeyboardHandler for OverlayApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _: &wl_surface::WlSurface,
-        _: u32,
+        serial: u32,
         _: &[u32],
         keysyms: &[Keysym],
     ) {
         self.activation.key_event();
+        self.record_serial(keyboard, serial);
         // The keys held as focus arrives; the modifiers event that follows
         // every enter keeps it current.
         self.cycle_held = cycle_held_at_enter(keysyms);
@@ -146,11 +158,12 @@ impl KeyboardHandler for OverlayApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        keyboard: &wl_keyboard::WlKeyboard,
+        serial: u32,
         event: KeyEvent,
     ) {
         self.activation.key_event();
+        self.record_serial(keyboard, serial);
         if let Some(event) = pressed(&event) {
             self.send_event(event);
         }
@@ -160,13 +173,14 @@ impl KeyboardHandler for OverlayApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        keyboard: &wl_keyboard::WlKeyboard,
+        serial: u32,
         _: KeyEvent,
     ) {
         // A release is input; whether it ends the cycle is the modifier
         // state's to say (`update_modifiers`).
         self.activation.key_event();
+        self.record_serial(keyboard, serial);
     }
 
     fn update_modifiers(

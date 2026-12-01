@@ -93,8 +93,19 @@ launch = "firefox"
 ```
 
 A pattern of `apps` covers an application, ignoring case, when it equals the application ID or
-the application's name (`org.mozilla.firefox` is named `firefox`). Every key is exactly one
-character: configuration validation reports an error for any other.
+the application's name (`org.mozilla.firefox` is named `firefox`): `core_types::app_is_named`,
+the rule daemon-launcher resolves a launch name by. Every key is exactly one character:
+configuration validation reports an error for any other.
+
+`launch` names the desktop entry to start ([Name
+Resolution](../launch/desktop-entries.md#name-resolution)): its ID, or a window class, last ID
+segment or program name that only one shown entry has. When an activation starts
+([Snapshot](window-manager.md#snapshot)), daemon-launcher resolves each enabled binding's launch
+name, and the resolved application's window app IDs join the binding's `apps`. So a key covers
+the windows of the application it launches whatever ID its packaging reports (a snap's
+`chromium_chromium`, a Flatpak's reverse-DNS ID), and `apps` needs only the IDs of windows no
+installed entry accounts for. A name that resolves to no entry, or to several, leaves the binding
+as configured; launching it is denied with the reason.
 
 ### Roles
 
@@ -136,7 +147,7 @@ The compiled key bindings are the lowest configuration layer:
 | `f` | firefox, org.mozilla.firefox | `firefox` |
 | `e` | microsoft-edge, com.microsoft.Edge | `microsoft-edge` |
 | `c` | chromium, google-chrome | -- |
-| `v` | code, Code, cursor, Cursor | `code` |
+| `v` | com.microsoft.VSCode, code, Code, cursor, Cursor | `code` |
 | `s` | slack, Slack | `slack` |
 | `d` | discord, Discord | `discord` |
 

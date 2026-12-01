@@ -12,36 +12,46 @@ Type=notify
 ExecStart=/usr/bin/daemon-launcher
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=5
+# Stopping lets requests in progress finish (3 s), then stops the
+# application units whose start no launch confirmed (5 s).
+TimeoutStopSec=10
 WatchdogSec=30
-
-# daemon-launcher spawns arbitrary desktop applications. Mount namespace
-# restrictions (ProtectHome, ProtectSystem, PrivateTmp, PrivateDevices)
-# and cgroup limits (MemoryMax) inherit to children — even through
-# systemd-run --scope — because scopes share the caller's mount namespace.
-# Evidence: firefox child gets "Read-only file system" on /run/user/1000/dconf/
-# when ProtectSystem=strict is set here.
 NoNewPrivileges=yes
 
-# Kernel control plane, through the mount namespace (read-only /proc/sys
-# and cgroup tree), inherited by launched applications.
+# daemon-launcher starts desktop applications as transient services of the
+# user manager (app-sesame-<id>@<random>.service in app.slice): the manager
+# forks them from its own environment, limits and namespaces, and no
+# setting of this unit reaches them. The launcher has no child processes.
+# Without a user manager of systemd 250 or later on the session bus it
+# starts no applications and answers each launch with the reason.
+
+# Security hardening
+ProtectHome=read-only
+ProtectSystem=strict
+# Unix-domain sockets of the native ABI only. The session D-Bus bus stays
+# reachable: the launcher asks the user's service manager on it to start
+# applications, activates D-Bus-activatable ones, and reads the platform
+# keyring. It applies no Landlock or seccomp filter in-process.
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 LockPersonality=yes
 RestrictSUIDSGID=yes
-SystemCallArchitectures=native
 # Nothing that drops the capability bounding set: CapabilityBoundingSet=,
 # ProtectClock= (CAP_SYS_TIME, CAP_WAKE_ALARM), ProtectKernelModules=
 # (CAP_SYS_MODULE), ProtectKernelLogs= (CAP_SYSLOG). A user manager drops
 # them only with CAP_SETPCAP in the service's user namespace, which a
 # kernel.apparmor_restrict_unprivileged_userns=1 host (Ubuntu 24.04's
-# default) denies, failing the start with 218/CAPABILITIES; the bounding
-# set would also bind every application launched. The service holds no
-# capability in the initial user namespace to drop, and runs with
-# NoNewPrivileges=yes.
+# default) denies, failing the start with 218/CAPABILITIES. The service
+# holds no capability in the initial user namespace to drop.
 
-# Children spawned via systemd-run --scope survive launcher restarts.
-KillMode=process
+# Owner-only, as daemon-secrets keeps it (see open-sesame-profile.service):
+# the per-profile frecency databases are under it (pds/launcher).
+ConfigurationDirectory=pds
+ConfigurationDirectoryMode=0700
+ReadWritePaths=%t/pds
+ReadWritePaths=%E/pds
 
 # Resource limits
 LimitNOFILE=4096

@@ -306,18 +306,50 @@ async fn request_response_correlation() {
     }
 }
 
+/// A launch request reaches daemon-launcher whole (its target, files and
+/// activation token) and every outcome shape returns whole.
 #[tokio::test]
-async fn launch_execute_outcomes_roundtrip() {
-    for (entry_id, profile, outcome) in [
+async fn launch_execute_requests_and_outcomes_roundtrip() {
+    use core_types::{LaunchDenial, LaunchOutcome, LaunchTarget, LaunchedProcess};
+    for (target, profile, uris, token, outcome) in [
         (
-            "firefox",
+            LaunchTarget::Action {
+                id: "firefox".into(),
+                action: "new-private-window".into(),
+            },
             Some(TrustProfileName::try_from("default").unwrap()),
-            core_types::LaunchOutcome::Launched { pid: 12345 },
+            vec!["https://example.invalid/".to_owned()],
+            Some("token-1".to_owned()),
+            LaunchOutcome::Launched {
+                processes: vec![LaunchedProcess {
+                    pid: Some(12345),
+                    unit: "app-sesame-firefox@0f.service".into(),
+                    uris: vec!["https://example.invalid/".into()],
+                    state: core_types::ProcessState::Running,
+                }],
+            },
         ),
         (
-            "nonexistent",
+            LaunchTarget::Entry {
+                id: "org.gnome.Nautilus".into(),
+            },
             None,
-            core_types::LaunchOutcome::Denied(core_types::LaunchDenial::EntryNotFound),
+            vec!["file:///home/a".to_owned()],
+            None,
+            LaunchOutcome::Activated {
+                bus_name: "org.gnome.Nautilus".into(),
+            },
+        ),
+        (
+            LaunchTarget::Entry {
+                id: "nonexistent".into(),
+            },
+            None,
+            Vec::new(),
+            None,
+            LaunchOutcome::NotLaunched(core_types::LaunchFailure::Denied(
+                LaunchDenial::EntryNotFound,
+            )),
         ),
     ] {
         let (cli, launcher_key) = (key(), key());
@@ -330,25 +362,39 @@ async fn launch_execute_outcomes_roundtrip() {
         let mut launcher = bus.connect(did(2), &launcher_key).await;
         settle().await;
 
-        let result = exchange(
-            cli_client,
-            &mut launcher,
-            did(2),
-            EventKind::LaunchExecute {
-                entry_id: entry_id.into(),
-                profile,
-                tags: Vec::new(),
-                launch_args: Vec::new(),
-            },
+        let sent = core_types::LaunchExecuteRequest {
+            target,
+            profile,
+            tags: vec!["dev".into()],
+            launch_args: vec!["--new-window".into()],
+            uris,
+            activation_token: token,
+        };
+        let request = EventKind::LaunchExecute {
+            request: sent.clone(),
+        };
+        let handle = tokio::spawn(async move {
+            cli_client
+                .request(request, SecurityLevel::Internal, Duration::from_secs(2))
+                .await
+        });
+        let received = next(&mut launcher).await;
+        match &received.payload {
+            EventKind::LaunchExecute { request } => assert_eq!(request, &sent),
+            other => panic!("expected LaunchExecute, got {other:?}"),
+        }
+        let reply = Message::new(
+            &core_ipc::MessageContext::new(did(2)),
             EventKind::LaunchExecuteResponse {
                 outcome: outcome.clone(),
             },
+            SecurityLevel::Internal,
+            launcher.epoch(),
         )
-        .await;
-        match result.payload {
-            EventKind::LaunchExecuteResponse { outcome: received } => {
-                assert_eq!(received, outcome);
-            }
+        .with_correlation(received.msg_id);
+        launcher.send(&reply).await.unwrap();
+        match handle.await.unwrap().unwrap().payload {
+            EventKind::LaunchExecuteResponse { outcome: got } => assert_eq!(got, outcome),
             other => panic!("expected LaunchExecuteResponse, got {other:?}"),
         }
     }

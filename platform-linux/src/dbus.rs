@@ -1,5 +1,7 @@
-//! D-Bus integration via zbus: the `NetworkManager` SSID monitor that feeds
-//! Wi-Fi context signals to daemon-profile.
+//! D-Bus integration via zbus: the system bus connection over the socket
+//! the caller's sandbox grants ([`connect_system_bus`]), and the
+//! `NetworkManager` SSID monitor that feeds Wi-Fi context signals to
+//! daemon-profile.
 //!
 //! zbus configuration: `default-features = false, features = ["tokio",
 //! "proxy"]` runs all I/O on the tokio runtime, with no runtime of zbus's
@@ -101,8 +103,14 @@ pub async fn ssid_monitor(system_bus: std::path::PathBuf, tx: tokio::sync::mpsc:
     }
 }
 
-/// A bus connection over the socket at `path`.
-async fn connect_bus(path: &std::path::Path) -> core_types::Result<zbus::Connection> {
+/// A system bus connection over the socket at `path`
+/// (`core_layout::Layout::system_bus_socket`).
+///
+/// # Errors
+///
+/// `core_types::Error::Platform` naming the socket when it cannot be
+/// connected or the bus handshake fails.
+pub async fn connect_system_bus(path: &std::path::Path) -> core_types::Result<zbus::Connection> {
     let bus_error = |e: &dyn std::fmt::Display| {
         core_types::Error::Platform(format!("system bus {}: {e}", path.display()))
     };
@@ -120,7 +128,7 @@ async fn ssid_monitor_inner(
     system_bus: &std::path::Path,
     tx: &tokio::sync::mpsc::Sender<String>,
 ) -> core_types::Result<()> {
-    let conn = connect_bus(system_bus).await?;
+    let conn = connect_system_bus(system_bus).await?;
     let nm = NetworkManagerProxy::builder(&conn)
         .cache_properties(CacheProperties::No)
         .build()

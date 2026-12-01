@@ -33,7 +33,7 @@ dir_cfg = ".config/open-sesame"
 dir_cache = ".cache/open-sesame"
 arch_amd64 = "x86_64-unknown-linux-gnu"
 arch_arm64 = "aarch64-unknown-linux-gnu"
-apt_deps = "pkg-config libgtk-4-dev libglib2.0-dev libcairo2-dev libpango1.0-dev libgraphene-1.0-dev libgdk-pixbuf-2.0-dev libwayland-dev libxkbcommon-dev libseccomp-dev libfontconfig1-dev gettext meson ninja-build libgirepository1.0-dev gobject-introspection"
+apt_deps = "pkg-config libwayland-dev libxkbcommon-dev libseccomp-dev libfontconfig1-dev"
 
 [env]
 RUST_BACKTRACE = "1"
@@ -221,8 +221,13 @@ depends = ["cargo:fmt:check", "cargo:clippy", "cargo:doc"]
 
 [tasks.test]
 alias = ["t"]
-description = "Run all quality gates + tests"
+description = "Portable quality gates and default tests (no live session required)"
 depends = ["cargo:fmt:check", "cargo:clippy", "cargo:doc", "cargo:test"]
+
+[tasks."test:all"]
+description = "Quality gates and real-session validation (desktop when available)"
+depends = ["test"]
+run = "mise run test:session"
 
 # =============================================================================
 # BUILD (all gated by quality checks)
@@ -399,13 +404,35 @@ description = "Nix: evaluate the flake, build both packages, run its checks (the
 run = "nix flake check --accept-flake-config -L"
 
 [tasks."test:lifecycle"]
-description = "Lifecycle validation: this tree's daemons under their shipped units (needs a Wayland session and the user service manager)"
+description = "Lifecycle under shipped units: headless, plus desktop when Wayland is available; requires a user manager"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
+bash tests/protocol_validation.sh --check-session
 cargo build --workspace --bins
 bash tests/protocol_validation.sh
 """
+
+[tasks."test:session"]
+description = "Session tests: the tests ignored by default (transient units on the user service manager, the session bus), then the lifecycle validation; a missing session prerequisite fails"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+bash tests/protocol_validation.sh --check-session
+cargo test -p daemon-launcher --test service_start -- --ignored
+cargo test -p platform-linux --lib application::tests -- --ignored
+mise run test:lifecycle
+"""
+
+[tasks."test:headless"]
+description = "Real-session tests and server lifecycle, even on a desktop host"
+env.SESAME_TEST_MODE = "headless"
+run = "mise run test:session"
+
+[tasks."test:desktop"]
+description = "Real-session tests and desktop lifecycle; requires Wayland"
+env.SESAME_TEST_MODE = "desktop"
+run = "mise run test:session"
 
 [tasks."test:docker:fedora:local"]
 description = "Fedora: install from locally built .rpm (target/generate-rpm)"
@@ -698,7 +725,15 @@ cd docs && mdbook serve --port 3000
 [tasks."qa:all"]
 alias = ["qa"]
 description = "Run all QA checks"
-depends = ["lint", "qa:toml", "qa:markdown", "qa:links", "qa:shell", "qa:actions", "qa:deps"]
+depends = [
+  "lint",
+  "qa:toml",
+  "qa:markdown",
+  "qa:links",
+  "qa:shell",
+  "qa:actions",
+  "qa:deps",
+]
 
 [tasks."qa:toml"]
 description = "Lint and format TOML files"
@@ -718,11 +753,11 @@ run = "markdownlint-cli2 --config ${MISE_CONFIG_ROOT}/.markdownlint-cli2.yaml --
 
 [tasks."qa:links"]
 description = "Check links in markdown (offline)"
-run = "lychee --offline '**/*.md'"
+run = "lychee --config ${MISE_CONFIG_ROOT}/lychee.toml --offline '**/*.md'"
 
 [tasks."qa:links:online"]
 description = "Check links in markdown (online)"
-run = "lychee '**/*.md'"
+run = "lychee --config ${MISE_CONFIG_ROOT}/lychee.toml '**/*.md'"
 
 [tasks."qa:shell"]
 description = "Lint and format-check shell scripts and scriptlet fragments (shellcheck, shfmt via .editorconfig)"
@@ -763,20 +798,28 @@ description = "CI install APT repository tools"
 run = "sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils"
 
 [tasks."ci:test"]
-description = "CI test job (fmt + clippy + test + build)"
+description = "CI headless quality gates; the lifecycle job runs test:session"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
 mise run ci:setup
 mise run cargo:fmt:check
 mise run cargo:clippy
+mise run cargo:doc
 mise run cargo:test
 mise run cargo:build:debug
 """
 
 [tasks."ci:qa"]
 description = "CI QA job (TOML, Markdown, links, shell, workflows, dependencies); tools come from the nix devshell"
-depends = ["qa:toml", "qa:markdown", "qa:links", "qa:shell", "qa:actions", "qa:deps"]
+depends = [
+  "qa:toml",
+  "qa:markdown",
+  "qa:links",
+  "qa:shell",
+  "qa:actions",
+  "qa:deps",
+]
 
 [tasks."ci:docs"]
 description = "CI documentation job (rustdoc + man + completions + mdbook); tools come from the nix devshell"
@@ -1177,7 +1220,8 @@ Open Sesame
 QUALITY GATES:
   fmt              (f)    Format code
   lint             (l)    Format check + clippy + rustdoc
-  test             (t)    Format check + clippy + rustdoc + test
+  test             (t)    Portable format check + clippy + rustdoc + default tests
+  test:all                Portable gates, then real-session validation
 
 BUILD (all run quality gates first):
   build            (b)    Release binary
@@ -1200,7 +1244,10 @@ TEST (Arch packaging):
   test:arch:ci            Reproduce CI arch build on ubuntu:24.04 container
 
 TEST (lifecycle, Nix):
-  test:lifecycle             This tree's daemons under their shipped units (Wayland session)
+  test:session               The ignored tests (user service manager, session bus), then test:lifecycle; CI's session job
+  test:lifecycle             Shipped units: headless, plus desktop when Wayland exists
+  test:headless              Real-systemd tests and headless server lifecycle
+  test:desktop               Real-systemd tests and desktop lifecycle (Wayland required)
   test:nix                   nix flake check: packages + Home Manager module against their units
 
 TEST (Docker containers, scripts/docker/verify-install.sh):
@@ -1260,7 +1307,7 @@ CI (GitHub Actions entry points):
   ci:setup                Install system dependencies
   ci:setup:apt-repo       Install APT repository tools
   ci:setup:rpm-repo       Install RPM repository tools
-  ci:test                 CI test job (fmt + clippy + test + build)
+  ci:test                 Headless quality gates (CI lifecycle job runs test:session)
   ci:qa                   CI QA job (TOML, Markdown, links, shell, workflows, dependencies)
   ci:docs                 CI documentation job
   ci:build:deb            CI build .deb package (amd64)

@@ -21,11 +21,15 @@ pub use crate::schema_workspace::{
     WorkspaceSettings, WorkspaceSettingsOverride,
 };
 
+/// The configuration format version a configuration without
+/// `config_version` has, and `sesame init` writes.
+pub const CONFIG_VERSION: u32 = 3;
+
 /// Top-level PDS configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Schema version for forward migration.
+    /// The configuration format version ([`CONFIG_VERSION`]).
     pub config_version: u32,
 
     /// Global settings that apply across all profiles.
@@ -51,7 +55,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            config_version: 3,
+            config_version: CONFIG_VERSION,
             global: GlobalConfig::default(),
             profiles: BTreeMap::new(),
             crypto: CryptoConfigToml::default(),

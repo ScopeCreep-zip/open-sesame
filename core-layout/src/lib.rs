@@ -26,7 +26,6 @@ use core_types::TrustProfileName;
 
 /// A location could not be derived.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Error {
     /// An input the location derives from is not set.
     #[error("cannot determine the {location}: {input} is not set")]
@@ -114,6 +113,17 @@ pub struct Environment {
     /// Explicit extra configuration read roots (`$SESAME_CONFIG_READ_ROOTS`,
     /// platform path-list syntax). These grant entire directory trees.
     pub config_read_roots: Option<OsString>,
+    /// The executable search path (`$PATH`, platform path-list syntax).
+    pub path: Option<OsString>,
+    /// The message languages, colon-separated, most preferred first
+    /// (`$LANGUAGE`, gettext's priority list).
+    pub language: Option<OsString>,
+    /// The locale overriding every category (`$LC_ALL`).
+    pub lc_all: Option<OsString>,
+    /// The locale of messages (`$LC_MESSAGES`).
+    pub lc_messages: Option<OsString>,
+    /// The default locale (`$LANG`).
+    pub lang: Option<OsString>,
 }
 
 impl Environment {
@@ -146,8 +156,35 @@ impl Environment {
             config_dirs: var("XDG_CONFIG_DIRS"),
             current_desktop: var("XDG_CURRENT_DESKTOP"),
             config_read_roots: var("SESAME_CONFIG_READ_ROOTS"),
+            path: var("PATH"),
+            language: var("LANGUAGE"),
+            lc_all: var("LC_ALL"),
+            lc_messages: var("LC_MESSAGES"),
+            lang: var("LANG"),
         }
     }
+}
+
+/// Where the desktop entries of an applications directory come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationSource {
+    /// The user's data home (`$XDG_DATA_HOME/applications`).
+    User,
+    /// A Flatpak installation's exports, user or system.
+    Flatpak,
+    /// snapd's desktop entries (`/var/lib/snapd/desktop/applications`).
+    Snap,
+    /// A Nix profile or store path.
+    Nix,
+    /// Any other system data directory (distribution packages).
+    System,
+}
+
+/// One directory of desktop entries and where its entries come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDir {
+    pub path: PathBuf,
+    pub source: ApplicationSource,
 }
 
 /// The name of the account the process runs as, from the operating
@@ -273,6 +310,10 @@ pub struct Layout {
     boot_dir: Option<PathBuf>,
     /// The system D-Bus socket when `$DBUS_SYSTEM_BUS_ADDRESS` is unset.
     system_bus: Option<PathBuf>,
+    /// The system Flatpak installation's exported data directory.
+    flatpak_system_exports: Option<PathBuf>,
+    /// snapd's data directory of desktop entries.
+    snap_desktop: Option<PathBuf>,
     deployment_root: PathBuf,
 }
 
@@ -284,6 +325,8 @@ struct PlatformFiles {
     group_database: Option<&'static str>,
     boot_dir: Option<&'static str>,
     system_bus: Option<&'static str>,
+    flatpak_system_exports: Option<&'static str>,
+    snap_desktop: Option<&'static str>,
 }
 
 #[cfg(target_os = "linux")]
@@ -295,6 +338,8 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     boot_dir: Some("/boot"),
     // The D-Bus specification's default system bus address.
     system_bus: Some("/var/run/dbus/system_bus_socket"),
+    flatpak_system_exports: Some("/var/lib/flatpak/exports/share"),
+    snap_desktop: Some("/var/lib/snapd/desktop"),
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -305,10 +350,42 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     group_database: None,
     boot_dir: None,
     system_bus: None,
+    flatpak_system_exports: None,
+    snap_desktop: None,
 };
 
 /// The location name of the system D-Bus socket.
 const SYSTEM_BUS: &str = "system D-Bus socket";
+
+/// Whether `dir` is a Nix profile or store path: the system and default
+/// profiles, the store, per-user profiles, and a `.nix-profile`.
+fn is_nix_profile(dir: &Path) -> bool {
+    [
+        "/nix/store",
+        "/nix/var/nix/profiles",
+        "/run/current-system/sw",
+        "/run/system-manager/sw",
+        "/etc/profiles/per-user",
+    ]
+    .iter()
+    .any(|prefix| dir.starts_with(prefix))
+        || dir
+            .components()
+            .any(|part| part.as_os_str() == ".nix-profile")
+}
+
+/// A locale name without its encoding: `pt_BR.UTF-8` → `pt_BR`,
+/// `sr_RS.UTF-8@latin` → `sr_RS@latin`.
+fn normalize_locale(locale: &str) -> String {
+    let (locale, modifier) = locale
+        .split_once('@')
+        .map_or((locale, None), |(l, m)| (l, Some(m)));
+    let locale = locale.split_once('.').map_or(locale, |(l, _)| l);
+    match modifier {
+        Some(modifier) => format!("{locale}@{modifier}"),
+        None => locale.to_owned(),
+    }
+}
 
 /// The socket of a D-Bus address that is exactly one `unix:path=` address
 /// (a `guid=` key is allowed), its value unescaped per the D-Bus
@@ -368,6 +445,8 @@ impl Layout {
             group_database: PLATFORM_FILES.group_database.map(PathBuf::from),
             boot_dir: PLATFORM_FILES.boot_dir.map(PathBuf::from),
             system_bus: PLATFORM_FILES.system_bus.map(PathBuf::from),
+            flatpak_system_exports: PLATFORM_FILES.flatpak_system_exports.map(PathBuf::from),
+            snap_desktop: PLATFORM_FILES.snap_desktop.map(PathBuf::from),
             deployment_root: PathBuf::from("/nix/store"),
         }
     }
@@ -380,9 +459,12 @@ impl Layout {
     /// `root/run/dbus/system_bus_socket`, Wayland display
     /// `wayland-test`, SSH agent
     /// `root/runtime/ssh-agent.sock`, system data `root/share`, system
-    /// configuration `root/etc/xdg`, no systemd notification socket, no
-    /// workspace root override (the configured root applies), and no
-    /// session identity (login user, shell, session type, desktop).
+    /// configuration `root/etc/xdg`, Flatpak system exports
+    /// `root/var/lib/flatpak/exports/share`, snapd entries
+    /// `root/var/lib/snapd/desktop`, executable search path `root/bin`, no
+    /// systemd notification socket, no workspace root override (the
+    /// configured root applies), and no session identity (login user,
+    /// shell, session type, desktop, locale).
     /// For tests and isolated runs: every location is beneath `root`.
     #[must_use]
     pub fn under(root: &Path) -> Self {
@@ -405,6 +487,11 @@ impl Layout {
                 config_dirs: Some(root.join("etc").join("xdg").into_os_string()),
                 current_desktop: None,
                 config_read_roots: None,
+                path: Some(root.join("bin").into_os_string()),
+                language: None,
+                lc_all: None,
+                lc_messages: None,
+                lang: None,
             },
             system_policy: Some(root.join("etc").join(PDS).join("policy.toml")),
             machine_id: Some(root.join("etc").join("machine-id")),
@@ -412,6 +499,8 @@ impl Layout {
             group_database: Some(root.join("etc").join("group")),
             boot_dir: Some(root.join("boot")),
             system_bus: Some(root.join("run").join("dbus").join("system_bus_socket")),
+            flatpak_system_exports: Some(root.join("var/lib/flatpak/exports/share")),
+            snap_desktop: Some(root.join("var/lib/snapd/desktop")),
             deployment_root: root.join("nix/store"),
         }
     }
@@ -968,31 +1057,173 @@ impl Layout {
     /// concern.
     #[must_use]
     pub fn mimeapps_lists(&self) -> Vec<PathBuf> {
-        let desktops = self.current_desktops();
-        let config = self
+        self.desktop_lists(&self.association_dirs(), "mimeapps.list")
+    }
+
+    /// The `xdg-terminals.list` files of the Default Terminal Execution
+    /// specification, highest precedence first: the user configuration
+    /// base, each system configuration directory, then each system data
+    /// directory's `xdg-terminal-exec`, the desktop-specific
+    /// `<desktop>-xdg-terminals.list` of each current desktop before the
+    /// generic `xdg-terminals.list`.
+    #[must_use]
+    pub fn xdg_terminals_lists(&self) -> Vec<PathBuf> {
+        let dirs: Vec<PathBuf> = self
             .env
             .config_home
             .iter()
             .cloned()
-            .chain(self.system_config_dirs());
-        let data = self
+            .chain(self.system_config_dirs())
+            .chain(
+                self.system_data_dirs()
+                    .into_iter()
+                    .map(|dir| dir.join("xdg-terminal-exec")),
+            )
+            .collect();
+        self.desktop_lists(&dirs, "xdg-terminals.list")
+    }
+
+    /// The directories application association lists are read from,
+    /// highest precedence first: the user configuration base, each system
+    /// configuration directory, the user data base's `applications`, and
+    /// each system data directory's `applications`.
+    fn association_dirs(&self) -> Vec<PathBuf> {
+        self.env
+            .config_home
+            .iter()
+            .cloned()
+            .chain(self.system_config_dirs())
+            .chain(
+                self.env
+                    .data_home
+                    .iter()
+                    .cloned()
+                    .chain(self.system_data_dirs())
+                    .map(|dir| dir.join("applications")),
+            )
+            .collect()
+    }
+
+    /// In each of `dirs`, the `<desktop>-<name>` file of each current
+    /// desktop, then `name`.
+    fn desktop_lists(&self, dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
+        let desktops = self.current_desktops();
+        dirs.iter()
+            .flat_map(|dir| {
+                desktops
+                    .iter()
+                    .map(|desktop| format!("{desktop}-{name}"))
+                    .chain(std::iter::once(name.to_owned()))
+                    .map(|file| dir.join(file))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The directories desktop entries are read from, highest precedence
+    /// first, each once: the user data base's `applications`, each system
+    /// data directory's `applications` in `$XDG_DATA_DIRS` order, then the
+    /// user and system Flatpak exports and snapd's entries where the data
+    /// directories lack them (a session that did not add them to
+    /// `$XDG_DATA_DIRS` still lists its Flatpak and Snap applications).
+    #[must_use]
+    pub fn application_dirs(&self) -> Vec<ApplicationDir> {
+        let flatpak_user = self
+            .env
+            .data_home
+            .as_ref()
+            .map(|home| home.join("flatpak/exports/share"));
+        let data_dirs = self
             .env
             .data_home
             .iter()
             .cloned()
             .chain(self.system_data_dirs())
-            .map(|dir| dir.join("applications"));
-        config
-            .chain(data)
-            .flat_map(|dir| {
-                desktops
-                    .iter()
-                    .map(|desktop| format!("{desktop}-mimeapps.list"))
-                    .chain(std::iter::once("mimeapps.list".to_owned()))
-                    .map(move |name| dir.join(name))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+            .chain(flatpak_user.clone())
+            .chain(self.flatpak_system_exports.clone())
+            .chain(self.snap_desktop.clone());
+        let mut dirs: Vec<ApplicationDir> = Vec::new();
+        for data_dir in data_dirs {
+            let path = data_dir.join("applications");
+            if dirs.iter().any(|dir| dir.path == path) {
+                continue;
+            }
+            let source = if self.env.data_home.as_ref() == Some(&data_dir) {
+                ApplicationSource::User
+            } else if flatpak_user.as_ref() == Some(&data_dir)
+                || self.flatpak_system_exports.as_ref() == Some(&data_dir)
+                || data_dir.ends_with("flatpak/exports/share")
+            {
+                ApplicationSource::Flatpak
+            } else if self.snap_desktop.as_ref() == Some(&data_dir) {
+                ApplicationSource::Snap
+            } else if is_nix_profile(&data_dir) {
+                ApplicationSource::Nix
+            } else {
+                ApplicationSource::System
+            };
+            dirs.push(ApplicationDir { path, source });
+        }
+        dirs
+    }
+
+    /// The executable search path (`$PATH`), `None` when unset.
+    #[must_use]
+    pub fn executable_search_path(&self) -> Option<&OsStr> {
+        self.env.path.as_deref()
+    }
+
+    /// The session's message locales, most preferred first, as gettext
+    /// selects them: the locale is the first set of `$LC_ALL`,
+    /// `$LC_MESSAGES`, `$LANG`; unless it is `C` or `POSIX`, the languages
+    /// of `$LANGUAGE` come before it. Each is normalized to
+    /// `lang[_COUNTRY][@modifier]` (the `.encoding` dropped, the form
+    /// desktop entry keys are localized by) and followed by the forms the
+    /// Desktop Entry Specification matches it by, in its order:
+    /// `lang_COUNTRY`, `lang@modifier`, `lang`. Each once. Empty for the
+    /// `C` locale.
+    #[must_use]
+    pub fn locales(&self) -> Vec<String> {
+        let locale = [&self.env.lc_all, &self.env.lc_messages, &self.env.lang]
+            .into_iter()
+            .flatten()
+            .find_map(|value| value.to_str())
+            .map(normalize_locale);
+        let Some(locale) = locale.filter(|l| !matches!(l.as_str(), "C" | "POSIX")) else {
+            return Vec::new();
+        };
+        let mut locales: Vec<String> = Vec::new();
+        let languages = self
+            .env
+            .language
+            .as_ref()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        for candidate in languages
+            .split(':')
+            .filter(|l| !l.is_empty())
+            .map(normalize_locale)
+            .chain(std::iter::once(locale))
+        {
+            let (base, modifier) = candidate
+                .split_once('@')
+                .map_or((candidate.as_str(), None), |(base, m)| (base, Some(m)));
+            let language = base.split_once('_').map(|(language, _)| language);
+            let forms = [
+                Some(candidate.clone()),
+                modifier.map(|_| base.to_owned()),
+                language
+                    .zip(modifier)
+                    .map(|(language, modifier)| format!("{language}@{modifier}")),
+                language.map(str::to_owned),
+            ];
+            for form in forms.into_iter().flatten() {
+                if !locales.contains(&form) {
+                    locales.push(form);
+                }
+            }
+        }
+        locales
     }
 
     /// The directories COSMIC's default shortcut configuration is read from
@@ -1382,6 +1613,113 @@ mod tests {
             ],
             "no user bases, default system directories"
         );
+    }
+
+    /// The Pop!_OS session's `$XDG_DATA_DIRS` names the Flatpak exports
+    /// itself and snapd's directory last: they keep their positions. A
+    /// session without them still lists them, after the data dirs.
+    #[test]
+    fn application_dirs_follow_the_data_dirs_and_add_the_missing_sandboxes() {
+        let root = Path::new("/r");
+        let with = |data_dirs: &str| {
+            let mut layout = Layout::under(root);
+            layout.env.data_dirs = Some(data_dirs.into());
+            layout
+                .application_dirs()
+                .into_iter()
+                .map(|dir| (dir.path, dir.source))
+                .collect::<Vec<_>>()
+        };
+        let pop = "/usr/share/pop:/r/data/flatpak/exports/share:/r/var/lib/flatpak/exports/share:\
+                   /usr/local/share:/usr/share:/r/var/lib/snapd/desktop";
+        let apps = |dir: &str| PathBuf::from(dir).join("applications");
+        assert_eq!(
+            with(pop),
+            [
+                (apps("/r/data"), ApplicationSource::User),
+                (apps("/usr/share/pop"), ApplicationSource::System),
+                (
+                    apps("/r/data/flatpak/exports/share"),
+                    ApplicationSource::Flatpak
+                ),
+                (
+                    apps("/r/var/lib/flatpak/exports/share"),
+                    ApplicationSource::Flatpak
+                ),
+                (apps("/usr/local/share"), ApplicationSource::System),
+                (apps("/usr/share"), ApplicationSource::System),
+                (apps("/r/var/lib/snapd/desktop"), ApplicationSource::Snap),
+            ]
+        );
+        assert_eq!(
+            with("/run/current-system/sw/share:/usr/share"),
+            [
+                (apps("/r/data"), ApplicationSource::User),
+                (apps("/run/current-system/sw/share"), ApplicationSource::Nix),
+                (apps("/usr/share"), ApplicationSource::System),
+                (
+                    apps("/r/data/flatpak/exports/share"),
+                    ApplicationSource::Flatpak
+                ),
+                (
+                    apps("/r/var/lib/flatpak/exports/share"),
+                    ApplicationSource::Flatpak
+                ),
+                (apps("/r/var/lib/snapd/desktop"), ApplicationSource::Snap),
+            ]
+        );
+    }
+
+    #[test]
+    fn terminal_lists_follow_their_specification() {
+        let layout = Layout::new(Environment {
+            config_home: Some("/home/a/.config".into()),
+            data_home: Some("/home/a/.local/share".into()),
+            config_dirs: Some("/etc/xdg".into()),
+            data_dirs: Some("/usr/share".into()),
+            current_desktop: Some("COSMIC".into()),
+            ..Environment::default()
+        });
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            layout.xdg_terminals_lists(),
+            paths(&[
+                "/home/a/.config/cosmic-xdg-terminals.list",
+                "/home/a/.config/xdg-terminals.list",
+                "/etc/xdg/cosmic-xdg-terminals.list",
+                "/etc/xdg/xdg-terminals.list",
+                "/usr/share/xdg-terminal-exec/cosmic-xdg-terminals.list",
+                "/usr/share/xdg-terminal-exec/xdg-terminals.list",
+            ])
+        );
+    }
+
+    #[test]
+    fn locales_follow_gettext_precedence() {
+        let with = |language: Option<&str>, lc_all: Option<&str>, lang: Option<&str>| {
+            Layout::new(Environment {
+                language: language.map(Into::into),
+                lc_all: lc_all.map(Into::into),
+                lang: lang.map(Into::into),
+                ..Environment::default()
+            })
+            .locales()
+        };
+        assert_eq!(with(None, None, Some("pt_BR.UTF-8")), ["pt_BR", "pt"]);
+        assert_eq!(
+            with(Some("fr:de_DE"), None, Some("en_US.UTF-8")),
+            ["fr", "de_DE", "de", "en_US", "en"]
+        );
+        assert_eq!(
+            with(None, Some("sr_RS.UTF-8@latin"), Some("en_US.UTF-8")),
+            ["sr_RS@latin", "sr_RS", "sr@latin", "sr"],
+            "LC_ALL overrides LANG; the specification's matching order"
+        );
+        assert!(
+            with(Some("fr"), None, Some("C.UTF-8")).is_empty(),
+            "LANGUAGE is ignored in the C locale"
+        );
+        assert!(with(None, None, None).is_empty());
     }
 
     #[test]

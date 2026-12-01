@@ -15,13 +15,83 @@ pub struct ProfileSummary {
     pub is_default: bool,
 }
 
-/// A single launcher result entry.
+/// A single launcher result entry: a listed application and what a
+/// picker shows and launches of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchResult {
     pub entry_id: String,
     pub name: String,
+    pub generic_name: Option<String>,
+    pub comment: Option<String>,
     pub icon: Option<String>,
+    /// The entry's desktop actions (`Actions=`), in declared order.
+    pub actions: Vec<EntryAction>,
+    /// The app ids the application's windows report: the entry id, its
+    /// `StartupWMClass`, its Flatpak id and its Snap app name.
+    pub window_app_ids: Vec<String>,
     pub score: f64,
+}
+
+/// A desktop action of an entry: its id in `Actions=` and its localized
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryAction {
+    pub id: String,
+    pub name: String,
+}
+
+/// What a `LaunchExecute` starts: an entry, or one of its desktop actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchTarget {
+    Entry { id: String },
+    Action { id: String, action: String },
+}
+
+impl LaunchTarget {
+    /// The entry id the target names.
+    #[must_use]
+    pub fn entry_id(&self) -> &str {
+        match self {
+            Self::Entry { id } | Self::Action { id, .. } => id,
+        }
+    }
+}
+
+/// What a `LaunchExecute` asks daemon-launcher to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchExecuteRequest {
+    /// The entry, or desktop action, to start.
+    pub target: LaunchTarget,
+    /// The trust profile the launch runs under: `SESAME_PROFILE` of a
+    /// started process, and the profile the launch's use is recorded
+    /// under for frecency; the default profile when `None`. An entry
+    /// activated over D-Bus receives no environment
+    /// (`LaunchOutcome::Activated`).
+    pub profile: Option<TrustProfileName>,
+    /// Launch profile tags to compose for environment injection.
+    pub tags: Vec<String>,
+    /// Additional arguments appended to the entry's command line.
+    pub launch_args: Vec<String>,
+    /// Files or URIs to open, substituted for the command line's
+    /// `%f %F %u %U` field codes.
+    pub uris: Vec<String>,
+    /// The `xdg_activation_v1` token the requester minted for the
+    /// launched application's first window, passed to the process that
+    /// creates it as `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`.
+    pub activation_token: Option<String>,
+}
+
+/// The application a launch name resolves to (a key binding's `launch`):
+/// the entry daemon-launcher would start for it and the app ids its
+/// windows report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchApp {
+    /// The name asked about, as given.
+    pub name: String,
+    /// The entry it resolves to (the desktop-file ID, without `.desktop`).
+    pub entry_id: String,
+    /// The app ids the application's windows report.
+    pub window_app_ids: Vec<String>,
 }
 
 /// A clipboard history entry summary.

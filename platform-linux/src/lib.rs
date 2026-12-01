@@ -2,9 +2,11 @@
 //!
 //! Provides safe Rust abstractions over evdev (input capture), Wayland
 //! toplevel protocols (window list, activation requests and events), Wayland
-//! clipboard capture (data-control), D-Bus (the `NetworkManager` SSID
-//! monitor), the Secret Service credential store (`keyring`), systemd
-//! notification, Landlock, and seccomp-bpf.
+//! clipboard capture (data-control), D-Bus (the system bus, the
+//! `NetworkManager` SSID monitor, application activation,
+//! switcheroo-control's GPUs), the Secret Service credential store
+//! (`keyring`), systemd notification and transient application units,
+//! Landlock, and seccomp-bpf.
 //!
 //! Contains NO business logic. Consumed exclusively by daemon-* crates.
 //!
@@ -17,9 +19,12 @@
 //!   Pulls in GPL-3.0 dependencies (cosmic-client-toolkit, cosmic-protocols).
 //!
 //! Without any features, only headless-safe modules are available:
-//! `sandbox`, `security`, `systemd`, `dbus`, `keyring`, `cosmic_keys`.
+//! `sandbox`, `security`, `systemd`, `dbus`, `application`, `switcheroo`,
+//! `keyring`, `cosmic_keys`.
 
 // -- Always available (headless-safe) --
+#[cfg(target_os = "linux")]
+pub mod application;
 #[cfg(target_os = "linux")]
 pub mod cosmic_keys;
 #[cfg(all(target_os = "linux", feature = "cosmic"))]
@@ -34,6 +39,8 @@ pub mod keyring;
 pub mod sandbox;
 #[cfg(target_os = "linux")]
 pub mod security;
+#[cfg(target_os = "linux")]
+pub mod switcheroo;
 #[cfg(target_os = "linux")]
 pub mod systemd;
 

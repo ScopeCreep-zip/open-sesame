@@ -116,8 +116,8 @@ lifecycle:
    the quick-switch target.
 4. Badges are computed with `hints::badges` (see [Hints](hints.md#badges-and-keys)), parallel
    to the window list, with the overlay rows (`WindowInfo`: `app_id`, `title`), from the key
-   bindings the Runtime passes: each role completed from the latest default applications
-   (`WmConfig::with_default_apps`), and the dynamic keys of the open applications
+   bindings the Runtime passes: each binding completed from what daemon-launcher last resolved
+   (`WmConfig::with_resolved`), and the dynamic keys of the open applications
    (`hints::KeyRegistry`, in the order the window list poll first saw each open).
 5. After the windows, one entry per launch a key would stage (`hints::launch_keys`, see
    [Revealed Launches](hints.md#revealed-launches)), its badge every key that stages it, its
@@ -200,9 +200,11 @@ is not executed yet:
 - A key with open windows replaces the staged launch with its family; Backspace cancels it.
 - **Escape** dismisses the overlay.
 
-`Runtime::launch_app` releases the keyboard grab, sends `LaunchExecute` under the configured
-default profile with a 10-second timeout (`LAUNCH_TIMEOUT`), and feeds the outcome back as
-`Event::LaunchResult`. An unanswered request is `LaunchOutcome::Failed`.
+`Runtime::launch_app` releases the keyboard grab and sends `LaunchExecute` under the configured
+default profile. The outcome is awaited beside the daemon's other events (`PendingLaunch`), for
+`core_types::LAUNCH_REPLY_TIMEOUT`, and fed back as `Event::LaunchResult`. A request that ends
+without the launcher's outcome is `LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed)`: it may
+have been delivered.
 
 ## Overlay Thread
 

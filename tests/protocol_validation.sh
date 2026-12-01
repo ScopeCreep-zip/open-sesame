@@ -14,6 +14,8 @@
 #
 #   --bin DIR    the binaries to validate (default: target/debug of this tree)
 #   --keep       keep the isolated root (logs, config, vault) for inspection
+#   --check-session  check session prerequisites without building or starting daemons
+#   --mode MODE  auto (default), headless, or desktop; SESAME_TEST_MODE also sets it
 #   --clipboard  also check clipboard capture: copies a token with wl-copy,
 #                replacing the session clipboard, and restores the text
 #                selection it replaced afterwards (a non-text selection is
@@ -24,7 +26,7 @@
 #     (no `[global.sandbox] require` floor is configured). L-01 records it
 #     (doctor `platform.kernel`, whose value names the enforcement), and
 #     L-04 expects every daemon to report that enforcement.
-#   - A Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
+#   - For desktop mode, a Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
 #     `wayland-*` socket in `/run/user/$UID`): daemon-wm and daemon-clipboard
 #     connect to the compositor.
 #   - `journalctl -k` readable by the user (the `systemd-journal` or `adm`
@@ -71,15 +73,33 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 BIN="$SCRIPT_DIR/../target/debug"
 KEEP=0
 CLIPBOARD=0
+CHECK_SESSION=0
+MODE=${SESAME_TEST_MODE:-auto}
 while (($#)); do
     case "$1" in
     --bin)
+        (($# >= 2)) || {
+            echo "--bin requires a directory" >&2
+            exit 2
+        }
         BIN=$2
         shift 2
         ;;
     --keep)
         KEEP=1
         shift
+        ;;
+    --check-session)
+        CHECK_SESSION=1
+        shift
+        ;;
+    --mode)
+        (($# >= 2)) || {
+            echo "--mode requires auto, headless, or desktop" >&2
+            exit 2
+        }
+        MODE=$2
+        shift 2
         ;;
     --clipboard)
         CLIPBOARD=1
@@ -95,7 +115,7 @@ while (($#)); do
         ;;
     esac
 done
-BIN=$(cd -- "$BIN" && pwd)
+BIN=$(realpath -m -- "$BIN")
 
 DAEMONS_HEADLESS=()
 DAEMONS_DESKTOP=()
@@ -113,6 +133,11 @@ require() {
     exit 2
 }
 
+case "$MODE" in
+auto | headless | desktop) ;;
+*) require "invalid mode '$MODE': expected auto, headless, or desktop" ;;
+esac
+
 UNITS=$(realpath -- "$SCRIPT_DIR/../contrib/systemd")
 # Target membership comes from the units exercised by this harness.
 # Reject ambiguous membership rather than silently skipping a shipped daemon.
@@ -125,25 +150,51 @@ for unit in "$UNITS"/open-sesame-*.service; do
     open-sesame-desktop.target) DAEMONS_DESKTOP+=("$daemon") ;;
     *) require "unsupported target membership in $unit: $target" ;;
     esac
-    # Launcher deliberately permits its children to run without inherited
-    # in-process restrictions; every other daemon installs the sandbox.
-    [[ "$daemon" == daemon-launcher ]] || SANDBOXED+=("$daemon")
 done
 ((${#DAEMONS_HEADLESS[@]} && ${#DAEMONS_DESKTOP[@]})) \
     || require "shipped daemon target membership is empty"
-for binary in sesame "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
-    [[ -x "$BIN/$binary" ]] || require "$BIN/$binary is missing (cargo build --workspace --bins)"
-done
 command -v jq >/dev/null || require "jq is not on PATH"
 
 HOST_RUNTIME=/run/user/$(id -u)
 [[ -d "$HOST_RUNTIME" ]] || require "no session runtime directory $HOST_RUNTIME"
-case "${WAYLAND_DISPLAY:-}" in
-/*) WAYLAND_SOCKET=$WAYLAND_DISPLAY ;;
-"") WAYLAND_SOCKET=$(find "$HOST_RUNTIME" -maxdepth 1 -type s -name 'wayland-*' -print -quit) ;;
-*) WAYLAND_SOCKET=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
-esac
-[[ -S "${WAYLAND_SOCKET:-}" ]] || require "no Wayland compositor socket in $HOST_RUNTIME"
+WAYLAND_SOCKET=""
+if [[ $MODE != headless ]]; then
+    case "${WAYLAND_DISPLAY:-}" in
+    /*) WAYLAND_SOCKET=$WAYLAND_DISPLAY ;;
+    "")
+        sockets=()
+        for socket in "$HOST_RUNTIME"/wayland-*; do
+            [[ -S $socket ]] && sockets+=("$socket")
+        done
+        ((${#sockets[@]} <= 1)) || require "multiple compositor sockets; set WAYLAND_DISPLAY"
+        WAYLAND_SOCKET=${sockets[0]:-}
+        ;;
+    *) WAYLAND_SOCKET=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
+    esac
+    if [[ -n $WAYLAND_SOCKET ]]; then
+        [[ -S $WAYLAND_SOCKET ]] || require "Wayland socket is unavailable: $WAYLAND_SOCKET"
+        MODE=desktop
+    elif [[ $MODE == desktop ]]; then
+        require "desktop mode requires a Wayland compositor"
+    else
+        MODE=headless
+    fi
+fi
+if [[ $MODE == headless ]]; then
+    DAEMONS_DESKTOP=()
+    ((CLIPBOARD == 0)) || require "--clipboard requires desktop mode"
+fi
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    # The launcher uses the session bus; other selected daemons install
+    # an in-process sandbox.
+    [[ $daemon == daemon-launcher ]] || SANDBOXED+=("$daemon")
+done
+if ((! CHECK_SESSION)); then
+    for binary in sesame "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+        [[ -x "$BIN/$binary" ]] || require "$BIN/$binary is missing (cargo build --workspace --bins)"
+    done
+fi
+echo "Lifecycle mode: $MODE (headless daemons: ${#DAEMONS_HEADLESS[@]}, desktop daemons: ${#DAEMONS_DESKTOP[@]})"
 
 # Host tools run without a development shell's library path.
 host() { env -u LD_LIBRARY_PATH "$@"; }
@@ -152,12 +203,19 @@ host journalctl -k -n 1 --no-pager >/dev/null 2>&1 || require "journalctl -k is 
 # systemctl on PATH.
 HOST_SYSTEMCTL=$(command -v systemctl) || require "systemctl is not on PATH"
 HOST_SYSTEMD_RUN=$(command -v systemd-run) || require "systemd-run is not on PATH"
+# Keep the real bus address when the harness replaces XDG_RUNTIME_DIR.
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$HOST_RUNTIME/bus}
 host "$HOST_SYSTEMCTL" --user show-environment >/dev/null 2>&1 \
     || require "no user service manager (systemctl --user)"
 if ((CLIPBOARD)); then
     for tool in wl-copy wl-paste; do
         host sh -c "command -v $tool" >/dev/null || require "--clipboard needs $tool (wl-clipboard)"
     done
+fi
+
+if ((CHECK_SESSION)); then
+    echo "Session prerequisites satisfied."
+    exit 0
 fi
 
 # -- Recorded environment -----------------------------------------------------
@@ -222,12 +280,14 @@ cleanup() {
     stop_daemons
     # Every transient service of this run, stopped and its journal kept
     # with the root.
-    local units daemon
+    local units daemon unit
     for units in "$ROOT"/units/*; do
         [[ -e "$units" ]] || continue
         daemon=$(basename "$units")
         log_of "$daemon" >"$ROOT/log/$daemon.log" || true
-        xargs -r env -u LD_LIBRARY_PATH "$HOST_SYSTEMCTL" --user stop <"$units" 2>/dev/null || true
+        while IFS= read -r unit; do
+            host "$HOST_SYSTEMCTL" --user stop "$unit" 2>/dev/null || true
+        done <"$units"
     done
     rm -rf "$RUNTIME"
     if ((KEEP)); then
@@ -244,12 +304,20 @@ export XDG_CACHE_HOME=$ROOT/cache
 export XDG_DATA_HOME=$ROOT/data
 export XDG_RUNTIME_DIR=$RUNTIME
 export WAYLAND_DISPLAY=$WAYLAND_SOCKET
-export XDG_SESSION_TYPE=wayland
+if [[ $MODE == desktop ]]; then
+    export XDG_SESSION_TYPE=wayland
+else
+    export XDG_SESSION_TYPE=tty
+    unset DISPLAY
+fi
 export PDS_LOG_FORMAT=pretty
 unset NOTIFY_SOCKET DBUS_SYSTEM_BUS_ADDRESS
 export LIFECYCLE_ROOT=$ROOT LIFECYCLE_BIN=$BIN LIFECYCLE_UNITS=$UNITS LIFECYCLE_ID=$$
 printf '%s\n' "${DAEMONS_HEADLESS[@]}" >"$ROOT/headless"
-printf '%s\n' "${DAEMONS_DESKTOP[@]}" >"$ROOT/desktop"
+: >"$ROOT/desktop"
+for daemon in "${DAEMONS_DESKTOP[@]}"; do
+    printf '%s\n' "$daemon" >>"$ROOT/desktop"
+done
 export LIFECYCLE_LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
 export HOST_SYSTEMCTL HOST_SYSTEMD_RUN
 export PATH="$ROOT/bin:$BIN:$PATH"
@@ -331,6 +399,7 @@ spawn() {
     --setenv=HOME="$HOME" --setenv=XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
     --setenv=XDG_CACHE_HOME="$XDG_CACHE_HOME" --setenv=XDG_DATA_HOME="$XDG_DATA_HOME" \
     --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" --setenv=WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+    --setenv=DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
     --setenv=XDG_SESSION_TYPE="$XDG_SESSION_TYPE" --setenv=PDS_LOG_FORMAT="$PDS_LOG_FORMAT" \
     "$LIFECYCLE_BIN/$daemon" || {
       host journalctl --user --unit="$unit" --output=cat --no-pager >&2 || true
@@ -373,20 +442,56 @@ case "$*" in
   "--user is-active --quiet open-sesame-headless.target") active "${HEADLESS[@]}" ;;
   "--user daemon-reload") exit 0 ;;
   "--user list-unit-files open-sesame-desktop.target --no-pager --no-legend")
-    echo "open-sesame-desktop.target static" ;;
+    if ((${#DESKTOP[@]})); then echo "open-sesame-desktop.target static"; fi ;;
   "--user reset-failed "*) exit 0 ;;
   "--user start open-sesame-headless.target")
     # The other daemons are After=open-sesame-profile.service: they start
     # once daemon-profile, which issues their keys, is ready.
     start daemon-profile
     start "${HEADLESS[@]}" ;;
-   "--user start open-sesame-desktop.target")
-     start "${DESKTOP[@]}"
-     touch "$LIFECYCLE_ROOT/desktop-started" ;;
+  "--user start open-sesame-desktop.target")
+    ((${#DESKTOP[@]})) || fail "desktop target is not installed in headless mode"
+    start "${DESKTOP[@]}"
+    touch "$LIFECYCLE_ROOT/desktop-started" ;;
   *) echo "systemctl stand-in: unexpected call: $*" >&2; exit 1 ;;
 esac
 STANDIN
 chmod 755 "$ROOT/bin/systemctl"
+
+# Short-lived fixtures write only below this run's root. Absolute executable
+# paths keep the user manager's PATH independent of the harness's stand-in.
+mkdir -p "$XDG_DATA_HOME/applications" "$ROOT/launch"
+FIXTURE_ID=sesame-lifecycle-$$
+cat >"$ROOT/launch/record" <<'FIXTURE'
+set -eu
+destination=$1
+shift
+{
+    printf 'pid=%s\n' "$$"
+    printf 'gio_pid=%s\n' "${GIO_LAUNCHED_DESKTOP_FILE_PID:-}"
+    printf 'cwd=%s\n' "$PWD"
+    printf 'arg=%s\n' "$@"
+    while IFS= read -r line; do
+        case "$line" in NoNewPrivs:*) printf '%s\n' "$line" ;; esac
+    done <"/proc/$$/status"
+    while IFS= read -r line; do
+        printf 'cgroup=%s\n' "$line"
+    done <"/proc/$$/cgroup"
+    printf 'complete\n'
+} >"$destination"
+FIXTURE
+cat >"$XDG_DATA_HOME/applications/$FIXTURE_ID.desktop" <<FIXTURE
+[Desktop Entry]
+Type=Application
+Name=$FIXTURE_ID
+Exec="$(command -v bash)" "$ROOT/launch/record" "$ROOT/launch/main" %U
+Path=$ROOT/launch
+Actions=record;
+
+[Desktop Action record]
+Name=Record action
+Exec="$(command -v bash)" "$ROOT/launch/record" "$ROOT/launch/action" %U
+FIXTURE
 
 # -- Checks -------------------------------------------------------------------
 
@@ -521,7 +626,9 @@ case "$kernel" in
 esac
 
 systemctl --user start open-sesame-headless.target
-systemctl --user start open-sesame-desktop.target
+if [[ $MODE == desktop ]]; then
+    systemctl --user start open-sesame-desktop.target
+fi
 sesame_run status
 expect_match "L-02: pre-init daemons answer status" "installation is not initialized"
 sesame_with "$PASSWORD" init --no-keybinding
@@ -555,16 +662,18 @@ done
 # A keyboard the harness user can read must be one daemon-input captures:
 # without it the window switcher cannot see Alt held, and every activation
 # is a tap. udev names keyboards `*-event-kbd` under /dev/input/by-path.
-kbd=""
-for device in /dev/input/by-path/*-event-kbd; do
-    [[ -r "$device" ]] && kbd=$device && break
-done
-if [[ -z "$kbd" ]]; then
-    echo "INFO: L-09 skipped: no keyboard device readable by $(id -un)"
-elif grep -q "opening keyboard device for event capture" <<<"$(log_of daemon-input)"; then
-    pass "L-09: daemon-input captures the attached keyboard ($kbd)"
-else
-    fail "L-09: daemon-input captures the attached keyboard ($kbd)" "$(log_tail daemon-input)"
+if [[ $MODE == desktop ]]; then
+    kbd=""
+    for device in /dev/input/by-path/*-event-kbd; do
+        [[ -r "$device" ]] && kbd=$device && break
+    done
+    if [[ -z "$kbd" ]]; then
+        echo "INFO: L-09 skipped: no keyboard device readable by $(id -un)"
+    elif grep -q "opening keyboard device for event capture" <<<"$(log_of daemon-input)"; then
+        pass "L-09: daemon-input captures the attached keyboard ($kbd)"
+    else
+        fail "L-09: daemon-input captures the attached keyboard ($kbd)" "$(log_tail daemon-input)"
+    fi
 fi
 
 sesame_run status
@@ -575,15 +684,60 @@ expect_match "L-06: daemon-secrets stores a secret" "stored"
 sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "L-06: daemon-secrets returns it" "^lifecycle-value$"
 
-sesame_run wm list
-# A headless compositor can legitimately have no application windows.
-expect_match "L-07: daemon-wm lists the compositor's windows" 'ID|^No windows tracked\.$'
+if [[ $MODE == desktop ]]; then
+    sesame_run wm list
+    # A headless compositor can legitimately have no application windows.
+    expect_match "L-07: daemon-wm lists the compositor's windows" 'ID|^No windows tracked\.$'
+fi
 sesame_run launch search a
 expect_match "L-07: daemon-launcher searches desktop entries" "Name|No "
-sesame_run clipboard history -p "$PROFILE"
-expect_match "L-07: daemon-clipboard answers history" "."
-sesame_run input status
-expect_match "L-07: daemon-input answers status" "Active layer"
+wait_for "$FIXTURE_ID" 10 launch search "$FIXTURE_ID"
+expect_match "L-10: the isolated launch fixture is catalogued" "$FIXTURE_ID"
+for mode in main action; do
+    action_args=()
+    [[ $mode == action ]] && action_args=(--action record)
+    sesame_run launch run "$FIXTURE_ID" "${action_args[@]}" \
+        "https://example.invalid/one" "https://example.invalid/two"
+    expect_match "L-10: $mode executes through CLI, IPC, systemd, and helper" "^Launched $FIXTURE_ID .*unit .*\\.service"
+    launch_unit=$(sed -n 's/^Launched .*unit \([^,]*\.service\), .*/\1/p' <<<"$OUT")
+    if [[ $launch_unit == app-*.service && $launch_unit != *$'\n'* ]]; then
+        printf '%s\n' "$launch_unit" >>"$ROOT/units/launch-fixtures"
+    else
+        fail "L-10: $mode returned one application unit" "$OUT"
+    fi
+    for _ in $(seq 20); do
+        if [[ -f "$ROOT/launch/$mode" ]] \
+            && grep -Fxq complete "$ROOT/launch/$mode"; then
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ -s "$ROOT/launch/$mode" ]]; then
+        record=$(<"$ROOT/launch/$mode")
+        pid=$(sed -n 's/^pid=//p' <<<"$record")
+        if [[ "$pid" =~ ^[0-9]+$ ]] \
+            && grep -Fxq complete <<<"$record" \
+            && grep -Fq "(PID $pid, unit " <<<"$OUT" \
+            && grep -Fq "/$launch_unit" <<<"$record" \
+            && grep -Fxq "gio_pid=$pid" <<<"$record" \
+            && grep -Fxq "cwd=$ROOT/launch" <<<"$record" \
+            && grep -Fxq 'arg=https://example.invalid/one' <<<"$record" \
+            && grep -Fxq 'arg=https://example.invalid/two' <<<"$record" \
+            && grep -Eq '^NoNewPrivs:[[:space:]]+0$' <<<"$record"; then
+            pass "L-10: $mode preserves PID, working directory, URIs, and escapes launcher hardening"
+        else
+            fail "L-10: $mode launch semantics" "$record"
+        fi
+    else
+        fail "L-10: $mode application wrote its execution record" "$OUT"
+    fi
+done
+if [[ $MODE == desktop ]]; then
+    sesame_run clipboard history -p "$PROFILE"
+    expect_match "L-07: daemon-clipboard answers history" "."
+    sesame_run input status
+    expect_match "L-07: daemon-input answers status" "Active layer"
+fi
 sesame_run snippet list -p "$PROFILE"
 expect_match "L-07: daemon-snippets answers list" "."
 

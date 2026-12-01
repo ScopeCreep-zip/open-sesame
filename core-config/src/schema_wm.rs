@@ -2,7 +2,7 @@
 //!
 //! Consumed by daemon-wm and daemon-launcher.
 
-use core_types::{AppRole, DefaultApp};
+use core_types::{AppRole, ResolvedApps};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
@@ -24,7 +24,7 @@ pub struct WmKeyBinding {
     pub launch: Option<String>,
     /// The desktop role this key follows: the application the desktop's
     /// default for the role names joins `apps`, and launches when `launch`
-    /// is unset (see [`WmConfig::with_default_apps`]); `"none"` in
+    /// is unset (see [`WmConfig::with_resolved`]); `"none"` in
     /// configuration follows none.
     #[serde(default, with = "role_field")]
     pub role: Option<AppRole>,
@@ -287,7 +287,10 @@ pub(crate) fn default_key_bindings() -> BTreeMap<String, WmKeyBinding> {
         ("c", app(&["chromium", "google-chrome"], None)),
         (
             "v",
-            app(&["code", "Code", "cursor", "Cursor"], Some("code")),
+            app(
+                &["com.microsoft.VSCode", "code", "Code", "cursor", "Cursor"],
+                Some("code"),
+            ),
         ),
         ("s", app(&["slack", "Slack"], Some("slack"))),
         ("d", app(&["discord", "Discord"], Some("discord"))),
@@ -313,23 +316,52 @@ fn key_bindings_over_defaults<'de, D: Deserializer<'de>>(
 }
 
 impl WmConfig {
-    /// This configuration with each enabled role binding completed from
-    /// `apps`, the desktop's application for each role: the application's
-    /// window app ids join the binding's `apps`, and its entry is the
-    /// `launch` when the binding names none. A binding whose role has no
-    /// application stays as configured.
+    /// The launch names of the enabled bindings, each once, in key order:
+    /// what daemon-launcher is asked to resolve (`LaunchDefaultApps`).
     #[must_use]
-    pub fn with_default_apps(&self, apps: &[DefaultApp]) -> Self {
+    pub fn launch_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for binding in self.key_bindings.values().filter(|b| b.enabled) {
+            if let Some(name) = &binding.launch
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    /// This configuration with each enabled binding completed from what
+    /// daemon-launcher resolves, so a key's windows are those of the
+    /// application the key launches, whatever ID its packaging gives it:
+    ///
+    /// - a role binding from `resolved.roles`, the desktop's application
+    ///   for each role: the application's window app ids join the
+    ///   binding's `apps`, and its entry is the `launch` when the binding
+    ///   names none;
+    /// - a binding with a `launch` from `resolved.launches`, the
+    ///   application each launch name resolves to: its window app ids join
+    ///   the binding's `apps`.
+    ///
+    /// A binding whose role or launch name resolves to no application
+    /// stays as configured.
+    #[must_use]
+    pub fn with_resolved(&self, resolved: &ResolvedApps) -> Self {
         let mut config = self.clone();
-        for binding in config.key_bindings.values_mut() {
-            let Some(app) = binding
+        for binding in config.key_bindings.values_mut().filter(|b| b.enabled) {
+            let role_app = binding
                 .role
-                .filter(|_| binding.enabled)
-                .and_then(|role| apps.iter().find(|app| app.role == role))
-            else {
-                continue;
-            };
-            for id in &app.window_app_ids {
+                .and_then(|role| resolved.roles.iter().find(|app| app.role == role));
+            let target = binding
+                .launch
+                .as_ref()
+                .and_then(|name| resolved.launches.iter().find(|app| &app.name == name));
+            let window_app_ids = role_app
+                .map(|app| &app.window_app_ids)
+                .into_iter()
+                .chain(target.map(|app| &app.window_app_ids))
+                .flatten();
+            for id in window_app_ids {
                 if !binding
                     .apps
                     .iter()
@@ -338,7 +370,7 @@ impl WmConfig {
                     binding.apps.push(id.clone());
                 }
             }
-            if binding.launch.is_none() {
+            if let (None, Some(app)) = (&binding.launch, role_app) {
                 binding.launch = Some(app.entry_id.clone());
             }
         }
@@ -368,6 +400,15 @@ impl Default for WmConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_types::{DefaultApp, LaunchApp};
+
+    /// `config` completed from the given role and launch resolutions.
+    fn completed(config: &WmConfig, roles: &[DefaultApp], launches: &[LaunchApp]) -> WmConfig {
+        config.with_resolved(&ResolvedApps {
+            roles: roles.to_vec(),
+            launches: launches.to_vec(),
+        })
+    }
 
     #[test]
     fn launch_profile_deserializes_from_toml() {
@@ -538,18 +579,22 @@ mod tests {
 
     #[test]
     fn role_bindings_take_the_desktops_application() {
-        let config = WmConfig::default().with_default_apps(&[
-            app(
-                AppRole::WebBrowser,
-                "com.microsoft.Edge",
-                &["com.microsoft.Edge", "microsoft-edge"],
-            ),
-            app(
-                AppRole::Music,
-                "com.system76.CosmicPlayer",
-                &["com.system76.CosmicPlayer"],
-            ),
-        ]);
+        let config = completed(
+            &WmConfig::default(),
+            &[
+                app(
+                    AppRole::WebBrowser,
+                    "com.microsoft.Edge",
+                    &["com.microsoft.Edge", "microsoft-edge"],
+                ),
+                app(
+                    AppRole::Music,
+                    "com.system76.CosmicPlayer",
+                    &["com.system76.CosmicPlayer"],
+                ),
+            ],
+            &[],
+        );
         let browser = &config.key_bindings["w"];
         assert_eq!(browser.apps, ["com.microsoft.Edge", "microsoft-edge"]);
         assert_eq!(browser.launch.as_deref(), Some("com.microsoft.Edge"));
@@ -575,11 +620,15 @@ mod tests {
                 ..WmKeyBinding::default()
             },
         );
-        let config = config.with_default_apps(&[app(
-            AppRole::Terminal,
-            "com.mitchellh.ghostty",
-            &["com.mitchellh.ghostty"],
-        )]);
+        let config = completed(
+            &config,
+            &[app(
+                AppRole::Terminal,
+                "com.mitchellh.ghostty",
+                &["com.mitchellh.ghostty"],
+            )],
+            &[],
+        );
         let terminal = &config.key_bindings["t"];
         assert_eq!(terminal.launch.as_deref(), Some("ghostty"));
         assert_eq!(
@@ -593,15 +642,87 @@ mod tests {
     fn a_disabled_role_binding_takes_no_application() {
         let mut config = WmConfig::default();
         config.key_bindings.get_mut("w").unwrap().enabled = false;
-        let config = config.with_default_apps(&[app(
-            AppRole::WebBrowser,
-            "com.microsoft.Edge",
-            &["com.microsoft.Edge"],
-        )]);
+        let config = completed(
+            &config,
+            &[app(
+                AppRole::WebBrowser,
+                "com.microsoft.Edge",
+                &["com.microsoft.Edge"],
+            )],
+            &[],
+        );
         assert_eq!(config.key_bindings["w"], {
             let mut w = default_key_bindings()["w"].clone();
             w.enabled = false;
             w
         });
+    }
+
+    fn launched(name: &str, entry_id: &str, window_app_ids: &[&str]) -> LaunchApp {
+        LaunchApp {
+            name: name.to_owned(),
+            entry_id: entry_id.to_owned(),
+            window_app_ids: window_app_ids.iter().map(|&id| id.to_owned()).collect(),
+        }
+    }
+
+    /// A key that launches an application covers that application's
+    /// windows under whatever ids its packaging reports, without the
+    /// configuration listing them: the snap's window class, the Flatpak's
+    /// id. A turned-off key takes none, and its launch name is not asked
+    /// about.
+    #[test]
+    fn a_launch_binding_takes_its_applications_window_ids() {
+        let mut config = WmConfig::default();
+        config.key_bindings.insert(
+            "c".into(),
+            WmKeyBinding {
+                apps: vec!["Chromium".into()],
+                launch: Some("chromium".into()),
+                ..WmKeyBinding::default()
+            },
+        );
+        config.key_bindings.get_mut("s").unwrap().enabled = false;
+        let names = config.launch_names();
+        assert!(names.contains(&"chromium".to_owned()), "{names:?}");
+        assert!(!names.contains(&"slack".to_owned()), "s is off: {names:?}");
+        assert_eq!(
+            names.iter().filter(|name| *name == "chromium").count(),
+            1,
+            "each name once"
+        );
+        let completed = completed(
+            &config,
+            &[],
+            &[
+                launched(
+                    "chromium",
+                    "chromium_chromium",
+                    &["chromium_chromium", "chromium"],
+                ),
+                launched("slack", "com.slack.Slack", &["com.slack.Slack"]),
+            ],
+        );
+        assert_eq!(
+            completed.key_bindings["c"].apps,
+            ["Chromium", "chromium_chromium"],
+            "the class is already a pattern, ignoring case; the snap's ID joins"
+        );
+        assert_eq!(
+            completed.key_bindings["c"].launch.as_deref(),
+            Some("chromium"),
+            "the launch name stays as configured"
+        );
+        assert_eq!(completed.key_bindings["s"], config.key_bindings["s"]);
+        assert_eq!(
+            completed.key_bindings["g"], config.key_bindings["g"],
+            "a launch name the launcher resolved nothing for stays as configured"
+        );
+    }
+
+    /// The compiled `v` names VS Code through its ID, class, or program.
+    #[test]
+    fn the_compiled_code_binding_launches_by_program_name() {
+        assert_eq!(default_key_bindings()["v"].launch.as_deref(), Some("code"));
     }
 }

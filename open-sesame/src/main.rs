@@ -228,8 +228,21 @@ async fn run_launch(layout: &Layout, sub: LaunchCmd) -> anyhow::Result<()> {
             max_results,
             profile,
         } => launch::cmd_launch_search(layout, &query, max_results, profile).await,
-        LaunchCmd::Run { entry_id, profile } => {
-            launch::cmd_launch_run(layout, &entry_id, profile).await
+        LaunchCmd::Run {
+            entry_id,
+            files,
+            action,
+            tags,
+            profile,
+        } => {
+            let run = launch::Run {
+                entry_id: &entry_id,
+                action: action.as_deref(),
+                files: &files,
+                tags: &tags,
+                profile,
+            };
+            launch::cmd_launch_run(layout, run).await
         }
     }
 }

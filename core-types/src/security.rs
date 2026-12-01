@@ -259,7 +259,6 @@ pub struct DelegationLink {
 /// Multiple attestations may be composed to strengthen trust (e.g., `UCred` +
 /// `MasterPassword` = higher `TrustLevel` than either alone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum Attestation {
     /// Unix domain socket credentials (pid, uid, gid).
     UCred { pid: u32, uid: u32, gid: u32 },

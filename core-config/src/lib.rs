@@ -31,11 +31,15 @@ pub use loader::{
 /// (`tests::the_example_is_the_compiled_default`), with comments and
 /// commented examples.
 pub const EXAMPLE_CONFIG: &str = include_str!("../../config.example.toml");
+/// The filesystem notification crate [`is_content_event`] reads events of:
+/// a caller names the event type through this path, at this version.
+pub use notify;
 pub use schema::*;
 pub use transaction::{RecoveryError, Transaction};
 pub use validation::{ConfigDiagnostic, DiagnosticSeverity, validate};
 pub use watcher::{
     ConfigSnapshot, ConfigState, ConfigWatcher, RECONCILE_INTERVAL, ReconcileTrigger,
+    is_content_event, watch_target,
 };
 
 #[cfg(test)]

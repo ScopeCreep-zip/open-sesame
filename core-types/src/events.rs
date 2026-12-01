@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthCombineMode, AuthFactorId};
 use crate::constants::Timestamp;
-use crate::default_apps::DefaultApp;
+use crate::default_apps::ResolvedApps;
 use crate::denial::{LaunchOutcome, SecretDenialReason, UnlockRejectedReason};
 use crate::ids::{
     AgentId, AppId, ClipboardEntryId, CompositorWorkspaceId, DaemonId, MonitorId, ProfileId,
@@ -13,7 +13,9 @@ use crate::ids::{
 };
 use crate::oci::OciReference;
 use crate::profile::TrustProfileName;
-use crate::rpc::{ClipboardEntry, InputLayerInfo, LaunchResult, ProfileSummary, SnippetInfo};
+use crate::rpc::{
+    ClipboardEntry, InputLayerInfo, LaunchExecuteRequest, LaunchResult, ProfileSummary, SnippetInfo,
+};
 use crate::security::{
     AgentType, AttestationType, CapabilitySet, InstallationId, OrganizationNamespace,
     SensitivityClass,
@@ -26,7 +28,6 @@ use crate::window::Window;
 /// always present and the enum is decoded only by binaries built from the
 /// same source (`core_ipc::WIRE_VERSION`).
 #[derive(Clone, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum EventKind {
     // -- Window Manager Events --
     WindowFocused {
@@ -398,13 +399,7 @@ pub enum EventKind {
         results: Vec<LaunchResult>,
     },
     LaunchExecute {
-        entry_id: String,
-        /// Trust profile context — injected as `SESAME_PROFILE` env var in spawned process.
-        profile: Option<TrustProfileName>,
-        /// Launch profile tags to compose for environment injection.
-        tags: Vec<String>,
-        /// Additional CLI arguments appended to the desktop entry's Exec line.
-        launch_args: Vec<String>,
+        request: LaunchExecuteRequest,
     },
     LaunchExecuteResponse {
         outcome: LaunchOutcome,
@@ -621,13 +616,15 @@ pub enum EventKind {
 
     /// Ask daemon-launcher which application each `AppRole` resolves to on
     /// this desktop, from the desktop's own default-application records as
-    /// they are now.
-    LaunchDefaultApps,
+    /// they are now, and which application each of `launch_names` (the
+    /// requester's launch names) resolves to in its catalog.
+    LaunchDefaultApps {
+        launch_names: Vec<String>,
+    },
 
-    /// Response to `LaunchDefaultApps`: one entry per role that resolves to
-    /// an installed application; a role without one is absent.
+    /// Response to `LaunchDefaultApps`.
     LaunchDefaultAppsResponse {
-        apps: Vec<DefaultApp>,
+        resolved: ResolvedApps,
     },
 }
 
@@ -761,7 +758,7 @@ impl_event_debug! {
         WmOverlayDismissed,
         LaunchQuery { query, max_results, profile },
         LaunchQueryResponse { results },
-        LaunchExecute { entry_id, profile, tags, launch_args },
+        LaunchExecute { request },
         LaunchExecuteResponse { outcome },
         ClipboardHistory { profile, limit },
         ClipboardHistoryResponse { entries },
@@ -798,7 +795,7 @@ impl_event_debug! {
         ProfileDeactivationFailed { target, reason },
         KeyringUnlockRequest { profile },
         KeyringUnlockFailed { profile, reason },
-        LaunchDefaultApps,
-        LaunchDefaultAppsResponse { apps },
+        LaunchDefaultApps { launch_names },
+        LaunchDefaultAppsResponse { resolved },
     }
 }

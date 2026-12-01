@@ -7,8 +7,15 @@
 use std::collections::HashMap;
 
 use crate::frecency::FrecencyDb;
-use crate::matcher::FuzzyMatcher;
-use core_types::{LaunchResult, TrustProfileName};
+use crate::matcher::{FuzzyMatcher, MatchItem};
+use core_types::TrustProfileName;
+
+/// A ranked match: the matched item's id and its combined score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ranked {
+    pub entry_id: String,
+    pub score: f64,
+}
 
 /// Combines `FuzzyMatcher` and the active profile's `FrecencyDb` for
 /// ranked launcher results.
@@ -80,18 +87,16 @@ impl SearchEngine {
 
     /// The up to `max_results` best matches of `query`, by combined score:
     /// `fuzzy * 0.7 + frecency * 0.3`, each normalized to 0.0–1.0.
-    pub fn query(&mut self, query: &str, max_results: u32) -> Vec<LaunchResult> {
+    pub fn query(&mut self, query: &str, max_results: u32) -> Vec<Ranked> {
         self.matcher.update_pattern(query);
         self.matcher.settle();
 
         let matches = self.matcher.results(max_results);
         let max_score = f64::from(matches.first().map_or(0, |(score, _)| *score).max(1));
-        let mut results: Vec<LaunchResult> = matches
+        let mut results: Vec<Ranked> = matches
             .into_iter()
-            .map(|(score, item)| LaunchResult {
+            .map(|(score, item)| Ranked {
                 entry_id: item.id.clone(),
-                name: item.name.clone(),
-                icon: item.icon.clone(),
                 score: f64::from(score) / max_score * FUZZY_WEIGHT
                     + self.frecency_for(&item.id) * FRECENCY_WEIGHT,
             })
@@ -100,6 +105,11 @@ impl SearchEngine {
         // Re-sort by combined score (nucleo sorts by fuzzy only).
         results.sort_by(|a, b| b.score.total_cmp(&a.score));
         results
+    }
+
+    /// Search `items` from now on, in place of every item searched before.
+    pub fn reindex(&mut self, items: Vec<MatchItem>) {
+        self.matcher.replace_items(items);
     }
 
     /// Record a launch of `entry_id` and re-rank by it.
@@ -142,7 +152,6 @@ mod tests {
                     id: format!("{name}.desktop"),
                     name: (*name).into(),
                     extra: String::new(),
-                    icon: None,
                 })
                 .collect(),
         );
@@ -177,6 +186,23 @@ mod tests {
             .unwrap();
         assert_eq!(engine.profile().as_ref(), "home");
         assert_eq!(engine.query("alp", 10)[0].entry_id, "alphb.desktop");
+    }
+
+    #[test]
+    fn reindexing_searches_only_the_new_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(dir.path(), &["alpha", "alphb"]);
+        engine.reindex(vec![MatchItem {
+            id: "alpine.desktop".into(),
+            name: "alpine".into(),
+            extra: String::new(),
+        }]);
+        let ids: Vec<String> = engine
+            .query("alp", 10)
+            .into_iter()
+            .map(|r| r.entry_id)
+            .collect();
+        assert_eq!(ids, ["alpine.desktop"]);
     }
 
     #[test]

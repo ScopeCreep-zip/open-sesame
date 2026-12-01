@@ -485,6 +485,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = Layout::under(root.path());
         let config = load_config(&layout).unwrap();
+        // The literal: changing `CONFIG_VERSION` is a decision made here too.
+        assert_eq!(crate::schema::CONFIG_VERSION, 3);
         assert_eq!(config.config_version, 3);
         assert_eq!(&*config.global.default_profile, "default");
         assert!(config.profiles.is_empty());

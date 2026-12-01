@@ -16,7 +16,7 @@ mod rpc;
 mod server;
 mod transport;
 
-pub use client::{BusClient, RetryConfig};
+pub use client::{BusClient, RequestHandle, RetryConfig};
 pub use framing::{decode_frame, encode_frame};
 pub use message::{Message, MessageContext, WIRE_VERSION};
 pub use registry::{ClearanceRegistry, Registration};

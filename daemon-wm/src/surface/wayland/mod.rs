@@ -6,6 +6,7 @@
 //! the daemon drives it with [`OverlayCmd`] and hears from it through
 //! [`OverlayEvent`].
 
+pub mod activation;
 pub mod app;
 pub mod commands;
 pub mod compositor;
@@ -63,6 +64,13 @@ pub enum OverlayCmd {
     },
     ResetGrace,
     ConfirmKeyboardInput,
+    /// Request an `xdg_activation_v1` token for the application being
+    /// launched, from the overlay's surface and its keyboard's latest
+    /// serial; answered on `reply`, `None` when the compositor cannot
+    /// issue one (`activation`).
+    ActivationToken {
+        reply: activation::TokenReply,
+    },
     /// Replace every renderer-owned setting: a configuration application,
     /// acknowledged on `reply` once the renderer holds them, or a theme
     /// refresh from the desktop (`reply` `None`).

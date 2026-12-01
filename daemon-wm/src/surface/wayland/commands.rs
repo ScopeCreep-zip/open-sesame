@@ -1,13 +1,14 @@
 //! `OverlayCmd` processing: each command's view and activation change.
 
 use smithay_client_toolkit::shell::wlr_layer::KeyboardInteractivity;
+use wayland_client::QueueHandle;
 
 use super::app::{OverlayApp, View};
 use super::poll::Activation;
 use super::{OverlayCmd, OverlayEvent};
 
 impl OverlayApp {
-    pub fn process_command(&mut self, cmd: OverlayCmd) {
+    pub fn process_command(&mut self, cmd: OverlayCmd, qh: &QueueHandle<Self>) {
         match cmd {
             OverlayCmd::ShowBorder => {
                 self.activation = Activation::now();
@@ -91,6 +92,7 @@ impl OverlayApp {
             OverlayCmd::ShowUnlockProgress { message } => self.show(View::UnlockProgress(message)),
             OverlayCmd::ResetGrace => self.activation.restart(),
             OverlayCmd::ConfirmKeyboardInput => self.activation.confirm_ipc(),
+            OverlayCmd::ActivationToken { reply } => self.request_activation_token(qh, reply),
             OverlayCmd::Reconfigure {
                 theme,
                 columns,

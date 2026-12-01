@@ -2,12 +2,13 @@
 
 Every daemon but daemon-launcher runs inside three layers of containment on Linux: Landlock
 (filesystem, sockets, scopes), seccomp-bpf (system calls and socket families), and systemd unit
-hardening. Each daemon is granted what its work needs and nothing else. Every daemon runs under the
-strongest sandbox the running kernel enforces: Landlock's rights and scopes are requested
-best-effort, so a newer kernel tightens the sandbox and an older one runs with its own subset,
-reported at startup and by `sesame status --doctor`. seccomp and the unit hardening apply on every
-kernel, and a sandbox that cannot be built or applied (a rule that cannot be opened, a failed system
-call) is fatal.
+hardening; daemon-launcher runs under the unit hardening alone
+([daemon-launcher](#daemon-launcher)). Each daemon is granted what its work needs and nothing else.
+Every daemon runs under the strongest sandbox the running kernel enforces: Landlock's rights and
+scopes are requested best-effort, so a newer kernel tightens the sandbox and an older one runs with
+its own subset, reported at startup and by `sesame status --doctor`. seccomp and the unit hardening
+apply on every kernel, and a sandbox that cannot be built or applied (a rule that cannot be opened,
+a failed system call) is fatal.
 
 ## Process Hardening
 
@@ -108,9 +109,9 @@ granted by a rule; every socket a daemon uses is a pathname socket (the user ser
 | `wayland_rules` | The Wayland compositor socket |
 | `system_bus_rules` | The system D-Bus socket of `Layout::system_bus_socket` (`$DBUS_SYSTEM_BUS_ADDRESS`, one `unix:path=` address, or `/var/run/dbus/system_bus_socket`) |
 
-No rule function grants the session D-Bus bus, and no daemon is granted it. The platform keyring
-factor of the overlay's inline unlock is read by daemon-launcher (`KeyringUnlockRequest`), outside
-the sandboxes.
+No rule function grants the session D-Bus bus, and no sandboxed daemon is granted it. The platform
+keyring factor of the overlay's inline unlock is read by daemon-launcher (`KeyringUnlockRequest`),
+which holds the session bus.
 
 Configuration grants do not follow startup symlink targets to infer authority. A deployment that
 rotates symlinks outside the built-in roots declares its stable parent directories in
@@ -142,10 +143,19 @@ them with `FsAccess::ReadDevice`, `ReadOnly` plus `IoctlDev`.
 
 ### daemon-launcher
 
-daemon-launcher applies neither Landlock nor seccomp: both are inherited across `fork` and `exec`
-and would confine every application it launches. Its boundary is bus authentication (Noise IK). It
-is also the broker of the platform keyring factor for daemon-wm, serving `KeyringUnlockRequest` only
-from the bus-verified sender `daemon-wm`: the request unlocks a vault without the user.
+daemon-launcher applies neither Landlock nor seccomp. Its work is on the session D-Bus bus: it asks
+the user's service manager to start applications as transient services
+(`StartTransientUnit`), activates D-Bus-activatable ones, and reads the platform keyring. The
+service manager starts any command it is asked to, outside every sandbox, so a filter on the
+launcher's own process would confine nothing. Its boundary is bus authentication (Noise IK), under
+its unit's hardening.
+
+It has no child processes: the applications it starts are the service manager's, forked from the
+manager's environment, limits and namespaces, and nothing of the launcher's unit reaches them (see
+[Process Management](../launch/process-management.md)).
+
+It is also the broker of the platform keyring factor for daemon-wm, serving `KeyringUnlockRequest`
+only from the bus-verified sender `daemon-wm`: the request unlocks a vault without the user.
 
 ## seccomp-bpf
 
@@ -205,27 +215,30 @@ Each daemon is a systemd user service (`contrib/systemd/`), `Type=notify` (daemo
 `Type=notify-reload`) with `WatchdogSec=30`, `NoNewPrivileges=yes`, `LimitCORE=0`, and
 `LimitMEMLOCK=64M`.
 
-The six sandboxed daemons also set, as a second layer over the in-process filters:
+Every daemon's unit also sets:
 
 | Directive | Effect |
 | --- | --- |
 | `ProtectSystem=strict`, `ProtectHome=read-only` | The file system is read-only except the unit's `ReadWritePaths` |
-| `RestrictAddressFamilies=AF_UNIX` | systemd's socket family filter, the same as the in-process rule |
+| `RestrictAddressFamilies=AF_UNIX` | systemd's socket family filter, the same as the sandboxed daemons' in-process rule |
 | `SystemCallArchitectures=native` | Only the native system call ABI |
-| `InaccessiblePaths=-%t/bus` | The session D-Bus socket is absent from the daemon's mount namespace |
 
 For a user service, the mount namespace options imply `PrivateUsers=` and require unprivileged user
-namespaces. daemon-secrets also sets `PrivateNetwork=yes`.
+namespaces.
 
-daemon-launcher sets no mount namespace options: they would apply to every application it launches
-(`systemd-run --user --scope` children share its namespace). It sets `ProtectKernelTunables`,
-`ProtectControlGroups`, `LockPersonality`, `RestrictSUIDSGID`, `SystemCallArchitectures=native`, and
-`KillMode=process` so launched applications survive a launcher restart. It sets nothing that drops
-the capability bounding set (`CapabilityBoundingSet`, `ProtectClock`, `ProtectKernelModules`,
-`ProtectKernelLogs`): a user manager drops it only with `CAP_SETPCAP` in the service's user
-namespace, which `kernel.apparmor_restrict_unprivileged_userns=1` (Ubuntu 24.04's default) denies,
-failing the start with `218/CAPABILITIES`; every launched application would inherit it; and an
-unprivileged user holds none of those capabilities in the initial user namespace.
+The six sandboxed daemons set `InaccessiblePaths=-%t/bus`: the session D-Bus socket is absent from
+their mount namespace. daemon-secrets also sets `PrivateNetwork=yes`.
+
+daemon-launcher keeps the session bus, and also sets `ProtectKernelTunables`,
+`ProtectControlGroups`, `LockPersonality`, and `RestrictSUIDSGID`. Its `ReadWritePaths` are the
+runtime directory and the configuration directory, where its frecency databases are. Its
+`TimeoutStopSec` is 10 seconds: stopping lets requests in progress finish, then stops the
+application units whose start was not confirmed. It sets nothing that drops the capability bounding
+set (`CapabilityBoundingSet`, `ProtectClock`, `ProtectKernelModules`, `ProtectKernelLogs`): a user
+manager drops it only with `CAP_SETPCAP` in the service's user namespace, which
+`kernel.apparmor_restrict_unprivileged_userns=1` (Ubuntu 24.04's default) denies, failing the start
+with `218/CAPABILITIES`, and an unprivileged user holds none of those capabilities in the initial
+user namespace.
 
 ## Daemon Matrix
 
@@ -237,4 +250,4 @@ unprivileged user holds none of those capabilities in the initial user namespace
 | daemon-clipboard | Y | Y | - | - | Y |
 | daemon-input | Y | Y | - | - | Y |
 | daemon-snippets | Y | Y | - | - | Y |
-| daemon-launcher | - | - | Y (`systemd-run`, keyring broker) | Y (launched applications) | - |
+| daemon-launcher | - | - | Y (service manager, D-Bus activation, keyring broker) | - | Y |

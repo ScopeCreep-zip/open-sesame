@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// How long one wait for the matcher worker lasts (nucleo recommends 10 ms).
 const TICK_MS: u64 = 10;
 
-/// An item in the fuzzy matcher index.
+/// An item in the fuzzy matcher index: what is searched of it, and the
+/// id its owner resolves a match to.
 #[derive(Debug, Clone)]
 pub struct MatchItem {
     /// Unique identifier (e.g. desktop entry app ID).
@@ -18,8 +19,6 @@ pub struct MatchItem {
     pub name: String,
     /// Additional searchable text (keywords, categories, exec).
     pub extra: String,
-    /// Icon name or absolute path (not searched).
-    pub icon: Option<String>,
 }
 
 /// Wraps nucleo for PDS launcher fuzzy matching.
@@ -52,6 +51,26 @@ impl FuzzyMatcher {
     #[must_use]
     pub fn injector(&self) -> nucleo::Injector<MatchItem> {
         self.nucleo.injector()
+    }
+
+    /// Replace every item with `items`: the index drops its items, its
+    /// snapshot and its pattern, then holds exactly `items`. The pattern
+    /// is empty afterwards (every item matches on the next
+    /// [`settle`](Self::settle)) until
+    /// [`update_pattern`](Self::update_pattern) sets one.
+    pub fn replace_items(&mut self, items: Vec<MatchItem>) {
+        self.nucleo.restart(true);
+        inject_items(&self.nucleo.injector(), items);
+        // The restart discarded the matches the pattern narrowed: the next
+        // pattern is matched against every item.
+        self.last_query.clear();
+        self.nucleo.pattern.reparse(
+            0,
+            "",
+            nucleo::pattern::CaseMatching::Smart,
+            nucleo::pattern::Normalization::Smart,
+            false,
+        );
     }
 
     /// Update the search pattern; [`settle`](Self::settle) applies it.
@@ -114,8 +133,26 @@ mod tests {
             id: name.into(),
             name: name.into(),
             extra: String::new(),
-            icon: None,
         }
+    }
+
+    #[test]
+    fn replacing_the_items_matches_only_the_new_ones() {
+        let mut matcher = FuzzyMatcher::new(Arc::new(|| {}));
+        inject_items(&matcher.injector(), vec![item("firefox"), item("files")]);
+        matcher.update_pattern("fi");
+        matcher.settle();
+        assert_eq!(names(&matcher), ["files", "firefox"]);
+        matcher.replace_items(vec![item("fish"), item("thunderbird")]);
+        matcher.settle();
+        assert_eq!(
+            names(&matcher),
+            ["fish", "thunderbird"],
+            "the pattern is cleared with the items"
+        );
+        matcher.update_pattern("fi");
+        matcher.settle();
+        assert_eq!(names(&matcher), ["fish"]);
     }
 
     fn names(matcher: &FuzzyMatcher) -> Vec<String> {

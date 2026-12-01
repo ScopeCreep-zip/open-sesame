@@ -30,6 +30,7 @@ pub mod secret_env;
 mod security;
 mod sensitive;
 mod shortcut;
+mod uri;
 mod window;
 
 pub use auth::*;
@@ -52,6 +53,7 @@ pub use sandbox::*;
 pub use security::*;
 pub use sensitive::*;
 pub use shortcut::*;
+pub use uri::*;
 pub use window::*;
 
 /// Initialize the secure memory subsystem. **Must be called before seccomp
@@ -74,48 +76,77 @@ mod tests {
     use proptest::prelude::*;
     use uuid::Uuid;
 
-    // -- AppId tests (v1 behavioral spec) --
-
     #[test]
-    fn app_id_last_segment_reverse_dns() {
-        let id = AppId::new("com.mitchellh.ghostty");
-        assert_eq!(id.last_segment(), "ghostty");
+    fn an_app_is_named_by_its_id_or_its_last_segment_ignoring_case() {
+        assert_eq!(app_name("com.mitchellh.ghostty"), "ghostty");
+        assert_eq!(app_name("firefox"), "firefox");
+        let id = "com.mitchellh.Ghostty";
+        assert!(app_is_named(id, "com.mitchellh.ghostty"));
+        assert!(app_is_named(id, "GHOSTTY"));
+        assert!(!app_is_named(id, "firefox"));
+        assert!(
+            !app_is_named(id, "org.example.ghostty"),
+            "another id sharing the name is another app"
+        );
+        assert!(
+            !app_is_named("firefox", "org.mozilla.firefox"),
+            "a name is never a longer id"
+        );
     }
 
     #[test]
-    fn app_id_last_segment_simple() {
-        let id = AppId::new("firefox");
-        assert_eq!(id.last_segment(), "firefox");
-    }
-
-    #[test]
-    fn app_id_matches_full() {
-        let id = AppId::new("com.mitchellh.ghostty");
-        assert!(id.matches("com.mitchellh.ghostty"));
-    }
-
-    #[test]
-    fn app_id_matches_last_segment() {
-        let id = AppId::new("com.mitchellh.ghostty");
-        assert!(id.matches("ghostty"));
-    }
-
-    #[test]
-    fn app_id_matches_case_insensitive() {
-        let id = AppId::new("com.mitchellh.Ghostty");
-        assert!(id.matches("ghostty"));
-    }
-
-    #[test]
-    fn app_id_matches_other_reverse_dns() {
-        let id = AppId::new("com.mitchellh.ghostty");
-        assert!(id.matches("org.example.ghostty"));
-    }
-
-    #[test]
-    fn app_id_no_match() {
-        let id = AppId::new("com.mitchellh.ghostty");
-        assert!(!id.matches("firefox"));
+    fn file_uris_and_paths_round_trip() {
+        use std::path::Path;
+        let local = |uri: &str| file_uri_to_path(uri).unwrap();
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/a/notes 1.md")).as_deref(),
+            Some("file:///home/a/notes%201.md")
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/ä#")).as_deref(),
+            Some("file:///tmp/%C3%A4%23")
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("notes.md")),
+            None,
+            "a relative path has no file URI"
+        );
+        assert_eq!(local("file:///c%20d.png").as_deref(), Some("/c d.png"));
+        assert_eq!(
+            local("FILE://localhost/etc/hosts").as_deref(),
+            Some("/etc/hosts")
+        );
+        assert_eq!(local("file:/etc/hosts").as_deref(), Some("/etc/hosts"));
+        assert_eq!(
+            local("file:///tmp/a%23b?query#fragment").as_deref(),
+            Some("/tmp/a#b"),
+            "the query and fragment are not the path; an escaped # is"
+        );
+        for not_file in ["https://example.invalid/x", "/plain/path", "mailto:a@b"] {
+            assert_eq!(local(not_file), None, "{not_file}");
+        }
+        for (invalid, why) in [
+            ("file://other-host/x", FileUriError::AnotherHost),
+            ("file://localhost", FileUriError::NoAbsolutePath),
+            ("file:relative", FileUriError::NoAbsolutePath),
+            ("file:///bad%zz", FileUriError::MalformedEscape),
+            ("file:///cut%2", FileUriError::MalformedEscape),
+            ("file:///sign%+1", FileUriError::MalformedEscape),
+            ("file:///nul%00", FileUriError::ForbiddenCharacter),
+            ("file:///nul\0literal", FileUriError::ForbiddenCharacter),
+            ("file:///a%2Fb", FileUriError::ForbiddenCharacter),
+            ("file:///latin%E9", FileUriError::NotUtf8),
+        ] {
+            assert_eq!(file_uri_to_path(invalid), Err(why), "{invalid}");
+        }
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/a/docs/./b/../a:b")).as_deref(),
+            Some("file:///home/a/docs/a:b"),
+            "'.' and '..' resolve by name"
+        );
+        let path = "/srv/x:y/α β?#";
+        let uri = path_to_file_uri(Path::new(path)).unwrap();
+        assert_eq!(local(&uri).as_deref(), Some(path));
     }
 
     // -- SecretRef debug redaction --
@@ -1140,14 +1171,54 @@ mod tests {
 
     #[test]
     fn launch_outcomes_roundtrip_postcard() {
+        let denied = |denial| LaunchOutcome::NotLaunched(LaunchFailure::Denied(denial));
         for outcome in [
-            LaunchOutcome::Launched { pid: 7 },
-            LaunchOutcome::Denied(LaunchDenial::ProtectedVariable {
+            LaunchOutcome::Launched {
+                processes: vec![LaunchedProcess {
+                    pid: Some(7),
+                    unit: "app-sesame-firefox@1a2b.service".into(),
+                    uris: vec!["https://example.invalid/".into()],
+                    state: ProcessState::Running,
+                }],
+            },
+            LaunchOutcome::PartiallyLaunched {
+                processes: vec![LaunchedProcess {
+                    pid: None,
+                    unit: "app-sesame-viewer@3c4d.service".into(),
+                    uris: vec!["file:///a.png".into()],
+                    state: ProcessState::Unobserved,
+                }],
+                failure: LaunchFailure::Denied(LaunchDenial::ProgramNotFound {
+                    program: "viewer".into(),
+                }),
+            },
+            LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
+                "start not confirmed; its unit is stopped".into(),
+            )),
+            denied(LaunchDenial::UriInvalid {
+                uri: "file://other/x".into(),
+                reason: "names another host".into(),
+            }),
+            denied(LaunchDenial::ServiceManagerUnavailable {
+                reason: "no session bus".into(),
+            }),
+            LaunchOutcome::Activated {
+                bus_name: "com.system76.CosmicFiles".into(),
+            },
+            denied(LaunchDenial::ProtectedVariable {
                 variable: "LD_PRELOAD".into(),
             }),
-            LaunchOutcome::Failed {
-                reason: "spawn failed".into(),
-            },
+            denied(LaunchDenial::NotShownIn {
+                desktops: vec!["COSMIC".into()],
+            }),
+            denied(LaunchDenial::TerminalUnavailable),
+            denied(LaunchDenial::ProgramNotFound {
+                program: "absent".into(),
+            }),
+            denied(LaunchDenial::ProgramNotExecutable {
+                path: "/opt/app/run".into(),
+            }),
+            LaunchOutcome::NotLaunched(LaunchFailure::Failed("spawn failed".into())),
         ] {
             let event = EventKind::LaunchExecuteResponse {
                 outcome: outcome.clone(),
@@ -1164,15 +1235,35 @@ mod tests {
 
     #[test]
     fn default_apps_roundtrip_postcard() {
-        let apps = vec![DefaultApp {
-            role: AppRole::WebBrowser,
-            entry_id: "com.microsoft.Edge".into(),
-            window_app_ids: vec!["com.microsoft.Edge".into(), "microsoft-edge".into()],
-        }];
-        let event = EventKind::LaunchDefaultAppsResponse { apps: apps.clone() };
+        let resolved = ResolvedApps {
+            roles: vec![DefaultApp {
+                role: AppRole::WebBrowser,
+                entry_id: "com.microsoft.Edge".into(),
+                window_app_ids: vec!["com.microsoft.Edge".into(), "microsoft-edge".into()],
+            }],
+            launches: vec![LaunchApp {
+                name: "chromium".into(),
+                entry_id: "chromium_chromium".into(),
+                window_app_ids: vec!["chromium_chromium".into(), "chromium".into()],
+            }],
+        };
+        let event = EventKind::LaunchDefaultAppsResponse {
+            resolved: resolved.clone(),
+        };
         let bytes = postcard::to_allocvec(&event).unwrap();
         match postcard::from_bytes::<EventKind>(&bytes).unwrap() {
-            EventKind::LaunchDefaultAppsResponse { apps: decoded } => assert_eq!(decoded, apps),
+            EventKind::LaunchDefaultAppsResponse { resolved: decoded } => {
+                assert_eq!(decoded, resolved);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let names = vec!["chromium".to_owned(), "code".to_owned()];
+        let request = EventKind::LaunchDefaultApps {
+            launch_names: names.clone(),
+        };
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        match postcard::from_bytes::<EventKind>(&bytes).unwrap() {
+            EventKind::LaunchDefaultApps { launch_names } => assert_eq!(launch_names, names),
             other => panic!("wrong variant: {other:?}"),
         }
     }

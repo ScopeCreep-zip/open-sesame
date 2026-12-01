@@ -1,10 +1,19 @@
-//! systemd integration helpers.
+//! systemd integration: service notification (`sd_notify`), and transient
+//! application units on the user's service manager.
 //!
 //! `sd_notify::notify` leaves `NOTIFY_SOCKET` set, so watchdog keepalives
 //! and status updates keep working after `READY=1`. Outside systemd (no
 //! `NOTIFY_SOCKET`) every notification is a no-op.
+//!
+//! Application units follow systemd's desktop-environment conventions
+//! (`docs/DESKTOP_ENVIRONMENTS.md`): `app-<launcher>-<ApplicationID>@<RANDOM>.service`
+//! in `app.slice`, started by the manager on the launcher's behalf, so the
+//! application inherits nothing of the launcher's own unit (its sandbox,
+//! limits and environment). They need `ExitType=cgroup`
+//! ([`CGROUP_EXIT_VERSION`]).
 
 use sd_notify::NotifyState;
+use zbus::{OwnedObjectPath, Variant};
 
 /// Notify systemd that the daemon is ready (Type=notify).
 pub fn notify_ready() {
@@ -47,6 +56,311 @@ pub fn notify_status(status: &str) {
     if let Err(e) = sd_notify::notify(&[NotifyState::Status(status)]) {
         tracing::warn!(error = %e, "sd_notify: status update failed");
     }
+}
+
+/// The first systemd version with `ExitType=cgroup`: a service then lives
+/// as long as any process of its cgroup, not only its main process.
+pub const CGROUP_EXIT_VERSION: u32 = 250;
+
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Manager",
+    default_service = "org.freedesktop.systemd1",
+    default_path = "/org/freedesktop/systemd1"
+)]
+trait Manager {
+    /// Ask for the manager's job and unit signals.
+    fn subscribe(&self) -> zbus::Result<()>;
+
+    fn start_transient_unit(
+        &self,
+        name: &str,
+        mode: &str,
+        properties: &[(&str, Variant<'_>)],
+        aux: &[(&str, Vec<(&str, Variant<'_>)>)],
+    ) -> zbus::Result<OwnedObjectPath>;
+
+    fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
+    fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
+    fn unref_unit(&self, name: &str) -> zbus::Result<()>;
+
+    /// A job finished: `result` is `done`, `canceled`, `timeout`,
+    /// `failed`, `dependency` or `skipped`.
+    #[zbus(signal)]
+    fn job_removed(
+        &self,
+        id: u32,
+        job: OwnedObjectPath,
+        unit: String,
+        result: String,
+    ) -> zbus::Result<()>;
+
+    /// The manager's version, `<major>[.<minor>][-<suffix>]` or
+    /// `<major>.<minor>-<distro>`.
+    #[zbus(property, name = "Version")]
+    fn manager_version(&self) -> zbus::Result<String>;
+
+    /// The environment the manager starts units with, `NAME=value` each.
+    /// The manager announces no change of it: every read asks.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn environment(&self) -> zbus::Result<Vec<String>>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Service",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait Service {
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn result(&self) -> zbus::Result<String>;
+}
+
+/// A failure of the user service manager.
+#[derive(Debug, thiserror::Error)]
+pub enum UnitError {
+    #[error("systemd user manager: {0}")]
+    Bus(#[from] zbus::Error),
+    #[error("the job of unit {unit} ended with result '{result}'")]
+    JobFailed { unit: String, result: String },
+    #[error("systemd {version} predates ExitType=cgroup (systemd {CGROUP_EXIT_VERSION})")]
+    Unsupported { version: u32 },
+}
+
+/// The user's service manager on a session bus connection.
+#[derive(Clone)]
+pub struct UserManager {
+    manager: ManagerProxy<'static>,
+    version: u32,
+}
+
+/// A transient service whose main process the manager starts.
+pub struct ServiceUnit<'a> {
+    pub name: &'a str,
+    /// What `systemctl status` shows: the application's name.
+    pub description: &'a str,
+    /// The desktop entry the unit runs (a D-Bus string: UTF-8).
+    pub source_path: &'a str,
+    /// The absolute program path, then its arguments (`ExecStart`).
+    pub argv: &'a [String],
+    /// The journal's name of the unit's output.
+    pub syslog_identifier: &'a str,
+}
+
+impl UserManager {
+    /// The manager reached through `session`, subscribed to its signals.
+    ///
+    /// # Errors
+    ///
+    /// [`UnitError::Bus`]: no service manager answers on `session`;
+    /// [`UnitError::Unsupported`]: it predates [`CGROUP_EXIT_VERSION`].
+    pub async fn connect(session: &zbus::Connection) -> Result<Self, UnitError> {
+        let manager = ManagerProxy::new(session).await?;
+        let version = parse_version(&manager.manager_version().await?);
+        if version < CGROUP_EXIT_VERSION {
+            return Err(UnitError::Unsupported { version });
+        }
+        manager.subscribe().await?;
+        Ok(Self { manager, version })
+    }
+
+    /// The manager's major version; 0 when it reports none.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The value of variable `name` in the environment the manager starts
+    /// units with now; `None` when it sets none.
+    ///
+    /// # Errors
+    ///
+    /// The D-Bus error of the property read.
+    pub async fn environment_variable(&self, name: &str) -> Result<Option<String>, UnitError> {
+        let environment = self.manager.environment().await?;
+        Ok(environment.iter().find_map(|assignment| {
+            assignment
+                .split_once('=')
+                .filter(|(variable, _)| *variable == name)
+                .map(|(_, value)| value.to_owned())
+        }))
+    }
+
+    /// Start `unit` as a transient service (`Type=exec`, `ExitType=cgroup`,
+    /// retained with `AddRef`, output to the journal) and
+    /// return once the manager executed its `ExecStart` program: that
+    /// program's own work, and whether it is still running, are not this
+    /// call's to say. The call has no deadline of its own; a caller that
+    /// abandons it stops the unit ([`stop_unit`](Self::stop_unit)), since
+    /// an abandoned start job may still complete. The caller releases the
+    /// reference with [`release_service`](Self::release_service), including
+    /// after a cancelled or failed start; then inactive/failed units can be collected.
+    ///
+    /// # Errors
+    ///
+    /// The [`UnitError`]s: the manager refused the unit, or its start job
+    /// did not complete with `done`.
+    pub async fn start_service(&self, unit: &ServiceUnit<'_>) -> Result<(), UnitError> {
+        let exec_start = vec![(unit.argv[0].as_str(), unit.argv.to_vec(), false)];
+        let properties = [
+            ("Description", Variant::from(unit.description)),
+            ("SourcePath", Variant::from(unit.source_path)),
+            ("Slice", Variant::from("app.slice")),
+            ("Type", Variant::from("exec")),
+            ("ExitType", Variant::from("cgroup")),
+            ("CollectMode", Variant::from("inactive-or-failed")),
+            ("AddRef", Variant::from(true)),
+            ("ExecStart", Variant::from(exec_start)),
+            ("StandardOutput", Variant::from("journal")),
+            ("StandardError", Variant::from("journal")),
+            ("SyslogIdentifier", Variant::from(unit.syslog_identifier)),
+        ];
+        self.start(unit.name, &properties).await
+    }
+
+    /// Read the retained service's result directly from the manager.
+    ///
+    /// # Errors
+    ///
+    /// The unit is unavailable or the manager cannot answer.
+    pub async fn service_result(&self, name: &str) -> Result<String, UnitError> {
+        let path = self.manager.get_unit(name).await?;
+        let service = ServiceProxy::builder(self.manager.inner().connection())
+            .path(path)
+            .build()
+            .await?;
+        Ok(service.result().await?)
+    }
+
+    /// Release the reference acquired atomically by `start_service`'s `AddRef`.
+    ///
+    /// # Errors
+    ///
+    /// The manager cannot release the reference. A missing unit has no reference.
+    pub async fn release_service(&self, name: &str) -> Result<(), UnitError> {
+        match self.manager.unref_unit(name).await {
+            Err(zbus::Error::MethodError(error, ..))
+                if error.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+            {
+                Ok(())
+            }
+            result => result.map_err(Into::into),
+        }
+    }
+
+    /// Stop unit `name` and every process of it, cancelling a start job
+    /// still queued for it (`StopUnit`, mode `replace`), and return once
+    /// the stop job finished: the method's reply only says the job is
+    /// queued. A unit that does not exist (never created, or already
+    /// collected) is stopped. The call has no deadline of its own.
+    ///
+    /// # Errors
+    ///
+    /// The [`UnitError`]s: the manager refused, or the stop job did not
+    /// complete with `done`.
+    pub async fn stop_unit(&self, name: &str) -> Result<(), UnitError> {
+        let stopped = self
+            .finished(name, self.manager.stop_unit(name, "replace"))
+            .await;
+        match stopped {
+            Err(UnitError::Bus(zbus::Error::MethodError(error, ..)))
+                if error.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+            {
+                Ok(())
+            }
+            stopped => stopped,
+        }
+    }
+
+    /// Start transient unit `name` and wait for its start job to finish.
+    async fn start(&self, name: &str, properties: &[(&str, Variant<'_>)]) -> Result<(), UnitError> {
+        self.finished(
+            name,
+            self.manager
+                .start_transient_unit(name, "fail", properties, &[]),
+        )
+        .await
+    }
+
+    /// Make `request`, which queues a job for unit `name`, and wait for
+    /// that job to finish with `done`: the job signal stream is opened
+    /// before the request is made, so the job's removal is never missed.
+    async fn finished(
+        &self,
+        name: &str,
+        request: impl Future<Output = zbus::Result<OwnedObjectPath>>,
+    ) -> Result<(), UnitError> {
+        use futures_util::StreamExt;
+        let mut removed = self.manager.receive_job_removed().await?;
+        let job = request.await?;
+        let finished = async {
+            while let Some(signal) = removed.next().await {
+                let args = signal.args()?;
+                if args.job == job {
+                    return Ok(args.result);
+                }
+            }
+            Err(UnitError::Bus(zbus::Error::Failure(
+                "systemd job signal stream ended".into(),
+            )))
+        };
+        let result = finished.await?;
+        if result == "done" {
+            Ok(())
+        } else {
+            Err(UnitError::JobFailed {
+                unit: name.to_owned(),
+                result,
+            })
+        }
+    }
+}
+
+/// The major version of a manager `Version` string (`255.4-1ubuntu8` →
+/// 255); 0 when it starts with no number.
+fn parse_version(version: &str) -> u32 {
+    let digits: String = version.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// The service name of an application unit of `launcher` running
+/// application `app_id`, unique by `random`:
+/// `app-<launcher>-<id>@<random>.service` (`docs/DESKTOP_ENVIRONMENTS.md`).
+/// The ID is escaped as `systemd-escape` escapes a string, `-` included, so
+/// the name's own `-` separators stay unambiguous; `launcher` must hold no
+/// `-`. An escaped ID that would take the name past [`UNIT_NAME_MAX`] is
+/// cut short, at a whole escape: `random` is what keeps the name unique.
+#[must_use]
+pub fn app_service_name(launcher: &str, app_id: &str, random: &str) -> String {
+    let fixed = "app--@.service".len() + launcher.len() + random.len();
+    let mut id = escape_unit_component(app_id);
+    if id.len() > UNIT_NAME_MAX.saturating_sub(fixed) {
+        id.truncate(UNIT_NAME_MAX.saturating_sub(fixed));
+        // Not the first characters of an `\xXX` escape alone.
+        if let Some(at) = id.rfind('\\').filter(|at| id.len() - at < 4) {
+            id.truncate(at);
+        }
+    }
+    format!("app-{launcher}-{id}@{random}.service")
+}
+
+/// The most bytes a unit name holds (`UNIT_NAME_MAX` of systemd's
+/// `src/basic/unit-name.h`, less its terminator).
+pub const UNIT_NAME_MAX: usize = 255;
+
+/// `value` escaped as one unit-name component (`systemd-escape`): ASCII
+/// alphanumerics, `:`, `_` and a `.` that does not lead are kept, every
+/// other byte is `\xXX`.
+fn escape_unit_component(value: &str) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::with_capacity(value.len());
+    for (at, byte) in value.bytes().enumerate() {
+        if byte.is_ascii_alphanumeric() || byte == b':' || byte == b'_' || (byte == b'.' && at > 0)
+        {
+            escaped.push(char::from(byte));
+        } else {
+            write!(escaped, "\\x{byte:02x}").expect("writing to a String does not fail");
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -97,5 +411,36 @@ mod tests {
             .expect("MONOTONIC_USEC=<integer>");
         assert!(usec > 0);
         assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn app_service_names_escape_the_id_as_one_component() {
+        assert_eq!(
+            app_service_name("sesame", "org.mozilla.firefox", "1a2b"),
+            "app-sesame-org.mozilla.firefox@1a2b.service"
+        );
+        assert_eq!(
+            app_service_name("sesame", "microsoft-edge", "9f"),
+            "app-sesame-microsoft\\x2dedge@9f.service"
+        );
+        let long = app_service_name("sesame", &"a-".repeat(200), "9f");
+        assert!(long.len() <= UNIT_NAME_MAX, "{}", long.len());
+        assert!(
+            long.ends_with("a@9f.service") && long.starts_with("app-sesame-a\\x2da"),
+            "cut at a whole escape, the rest kept: {long}"
+        );
+        assert_eq!(escape_unit_component(".hidden"), "\\x2ehidden");
+        assert_eq!(
+            escape_unit_component("chromium_chromium"),
+            "chromium_chromium"
+        );
+    }
+
+    #[test]
+    fn manager_versions_parse_their_major_number() {
+        assert_eq!(parse_version("255.4-1ubuntu8"), 255);
+        assert_eq!(parse_version("249"), 249);
+        assert_eq!(parse_version("v250"), 0);
+        assert_eq!(parse_version(""), 0);
     }
 }
