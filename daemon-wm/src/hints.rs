@@ -54,9 +54,16 @@ pub fn binding_for_key(
 /// aliases.
 #[must_use]
 pub fn keys_for_app(app_id: &str, key_bindings: &BTreeMap<String, WmKeyBinding>) -> Vec<char> {
+    keys_for_apps(&[app_id], key_bindings)
+}
+
+/// Every key (in key order, each once) whose binding covers any of
+/// `app_ids`: the ids one application's windows report.
+#[must_use]
+pub fn keys_for_apps(app_ids: &[&str], key_bindings: &BTreeMap<String, WmKeyBinding>) -> Vec<char> {
     key_bindings
         .iter()
-        .filter(|(_, binding)| covers(binding, app_id))
+        .filter(|(_, binding)| app_ids.iter().any(|app_id| covers(binding, app_id)))
         .filter_map(|(key, _)| key.chars().next())
         .collect()
 }
@@ -64,21 +71,41 @@ pub fn keys_for_app(app_id: &str, key_bindings: &BTreeMap<String, WmKeyBinding>)
 /// The badge of a window no key selects; it is reached by cycling.
 pub const UNKEYED: &str = "\u{b7}";
 
-/// The badge of each window of `app_ids`, in window order: every key that
-/// selects it ([`keys_for_app`]), else [`UNKEYED`].
+/// The badge of an application known by `app_ids` (a window's app id, or
+/// every id an application's windows report): every key that selects or
+/// launches it ([`keys_for_apps`]), else [`UNKEYED`]. The one badge rule of
+/// every picker row.
+#[must_use]
+pub fn badge(app_ids: &[&str], key_bindings: &BTreeMap<String, WmKeyBinding>) -> String {
+    let keys: String = keys_for_apps(app_ids, key_bindings).into_iter().collect();
+    if keys.is_empty() {
+        UNKEYED.to_owned()
+    } else {
+        keys
+    }
+}
+
+/// The badge of each window of `app_ids`, in window order ([`badge`]).
 #[must_use]
 pub fn badges(app_ids: &[&str], key_bindings: &BTreeMap<String, WmKeyBinding>) -> Vec<String> {
     app_ids
         .iter()
-        .map(|app_id| {
-            let keys: String = keys_for_app(app_id, key_bindings).into_iter().collect();
-            if keys.is_empty() {
-                UNKEYED.to_owned()
-            } else {
-                keys
-            }
-        })
+        .map(|app_id| badge(&[app_id], key_bindings))
         .collect()
+}
+
+/// The binding that configures the launch of an application known by
+/// `app_ids`: the first (in key order) enabled binding with a launch that
+/// covers any of them, whose tags and arguments a launch of it composes,
+/// as its key's launch would.
+#[must_use]
+pub fn launch_binding<'b>(
+    app_ids: &[&str],
+    key_bindings: &'b BTreeMap<String, WmKeyBinding>,
+) -> Option<&'b WmKeyBinding> {
+    key_bindings.values().find(|binding| {
+        binding.launch.is_some() && app_ids.iter().any(|app_id| covers(binding, app_id))
+    })
 }
 
 /// The windows of `app_ids` (in window order) the picker shows narrowed to
@@ -420,6 +447,36 @@ mod tests {
         for key in shown.iter().flat_map(|badge| badge.chars()) {
             assert!(!launching.contains(&key), "{key} is on a badge");
         }
+    }
+
+    /// An application known by several ids has one badge, every key that
+    /// covers any of them, each once; its launch is configured by the first
+    /// enabled binding with a launch that covers it.
+    #[test]
+    fn an_application_of_several_ids_has_one_badge_and_one_launch_binding() {
+        let mut off = binding(&["org.mozilla.firefox"], Some("firefox"));
+        off.enabled = false;
+        let bindings = BTreeMap::from([
+            ("b".to_owned(), binding(&["firefox"], None)),
+            (
+                "f".to_owned(),
+                binding(&["firefox", "org.mozilla.firefox"], Some("firefox")),
+            ),
+            ("a".to_owned(), off),
+        ]);
+        let ids = ["org.mozilla.firefox", "firefox"];
+        assert_eq!(
+            badge(&ids, &bindings),
+            "bf",
+            "each key once, a key off excluded"
+        );
+        assert_eq!(badge(&["ghostty"], &bindings), UNKEYED);
+        assert_eq!(
+            launch_binding(&ids, &bindings).and_then(|b| b.launch.as_deref()),
+            Some("firefox"),
+            "b covers it but launches nothing; a is off"
+        );
+        assert!(launch_binding(&["ghostty"], &bindings).is_none());
     }
 
     #[test]

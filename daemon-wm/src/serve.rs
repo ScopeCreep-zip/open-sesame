@@ -42,8 +42,9 @@ pub fn wm_config_of(config: &Config) -> WmConfig {
 /// What the daemon's own sources produced.
 #[derive(Debug)]
 pub enum Local {
-    /// The awaited launch's outcome, as a controller event.
-    Launch(Event),
+    /// An awaited reply of daemon-launcher (a launch's outcome, a search's
+    /// matches), as a controller event.
+    Reply(Event),
     /// The overlay thread sent an event; `None` when it has died.
     Overlay(Option<OverlayEvent>),
     /// The controller's dwell or activation deadline passed.
@@ -244,6 +245,7 @@ impl Runtime {
         respawns.schedule()?;
         self.controller.force_idle();
         self.launch_pending.discard();
+        self.search_pending.discard();
         self.password_buffer.clear();
         self.ipc_keyboard_confirmed = false;
         self.dedup = KeyDeduplicator::new();

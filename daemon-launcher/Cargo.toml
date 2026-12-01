@@ -17,7 +17,7 @@ core-auth = { workspace = true }
 core-config = { workspace = true }
 core-daemon = { workspace = true }
 core-ipc = { workspace = true }
-core-fuzzy = { workspace = true }
+core-fuzzy = { workspace = true, features = ["frecency"] }
 core-layout = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

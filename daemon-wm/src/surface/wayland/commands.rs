@@ -5,7 +5,7 @@ use wayland_client::QueueHandle;
 
 use super::app::{OverlayApp, View};
 use super::poll::Activation;
-use super::{OverlayCmd, OverlayEvent};
+use super::{OverlayCmd, OverlayEvent, PickerView};
 
 impl OverlayApp {
     pub fn process_command(&mut self, cmd: OverlayCmd, qh: &QueueHandle<Self>) {
@@ -16,56 +16,7 @@ impl OverlayApp {
                 self.needs_redraw = true;
                 self.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
             }
-            OverlayCmd::ShowFull {
-                windows,
-                hints,
-                family,
-                rows,
-                selection,
-            } => {
-                // Shown straight from Hidden (launcher mode), the picker
-                // starts its own activation.
-                if !self.activation.started() {
-                    self.activation = Activation::now();
-                }
-                self.activation.rearm();
-                self.show(View::Picker {
-                    windows,
-                    hints,
-                    family,
-                    rows,
-                    selection,
-                    staged_launch: None,
-                });
-            }
-            OverlayCmd::UpdatePicker {
-                family,
-                rows,
-                selection,
-            } => {
-                self.activation.input();
-                if let View::Picker {
-                    family: shown,
-                    rows: shown_rows,
-                    selection: selected,
-                    staged_launch,
-                    ..
-                } = &mut self.view
-                {
-                    *shown = family;
-                    *shown_rows = rows;
-                    *selected = selection;
-                    *staged_launch = None;
-                    self.needs_redraw = true;
-                }
-            }
-            OverlayCmd::ShowLaunchStaged { command } => {
-                self.activation.input();
-                if let View::Picker { staged_launch, .. } = &mut self.view {
-                    *staged_launch = Some(command);
-                    self.needs_redraw = true;
-                }
-            }
+            OverlayCmd::ShowPicker(view) => self.show_picker(view),
             OverlayCmd::Hide => {
                 self.hide();
                 self.render_frame();
@@ -109,5 +60,25 @@ impl OverlayApp {
             }
             OverlayCmd::Quit => self.running = false,
         }
+    }
+
+    /// Show the picker `view`. The first picker of an activation (from the
+    /// armed overlay, or straight from Hidden in launcher mode) starts the
+    /// activation when none runs and rearms the release it reports; a
+    /// picker replacing one shown is input (a key, a move, a search), which
+    /// neither rearms the release, so a release already reported cannot
+    /// commit again, nor lets an IPC keyboard's idle timeout dismiss.
+    fn show_picker(&mut self, view: PickerView) {
+        if matches!(self.view, View::Picker(_)) {
+            self.activation.input();
+            self.view = View::Picker(view);
+            self.needs_redraw = true;
+            return;
+        }
+        if !self.activation.started() {
+            self.activation = Activation::now();
+        }
+        self.activation.rearm();
+        self.show(View::Picker(view));
     }
 }

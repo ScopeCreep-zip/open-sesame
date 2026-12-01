@@ -1,6 +1,8 @@
 //! The daemon: holds the desktop's applications (`catalog`, rescanned
-//! when what it is read from changes), ranks them for queries (a nucleo
-//! fuzzy index with per-profile frecency), and launches them (`launch`)
+//! when what it is read from changes), ranks them for queries
+//! (`core_fuzzy::SearchEngine`: tiered matching of each entry's name,
+//! program, keywords and generic name, ranked with the per-profile
+//! frecency and query choices), and launches them (`launch`)
 //! over the IPC bus: `LaunchQuery`, `LaunchExecute`, `LaunchDefaultApps`.
 //!
 //! A launch, and a keyring unlock, runs as a task of its own, at most
@@ -31,7 +33,7 @@ use crate::{catalog, default_apps, launch, spawn, watch};
 use anyhow::Context;
 use clap::Parser;
 use core_daemon::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
-use core_fuzzy::{FrecencyDb, FuzzyMatcher, SearchEngine, inject_items};
+use core_fuzzy::{FrecencyDb, SearchEngine};
 use core_ipc::{BusClient, Message, RequestHandle};
 use core_layout::Layout;
 use core_types::{
@@ -349,14 +351,19 @@ impl Daemon {
         {
             tracing::warn!(profile = %p, error = %format!("{e:#}"), "frecency profile switch failed");
         }
-        let results: Vec<_> = self
-            .engine
-            .query(query, max_results)
-            .into_iter()
-            .filter_map(|ranked| self.catalog.result(&ranked.entry_id, ranked.score))
+        let matches = self.engine.query(query, max_results);
+        let results: Vec<_> = matches
+            .hits
+            .iter()
+            .filter_map(|hit| self.catalog.result(hit))
             .collect();
-        tracing::info!(%query, result_count = results.len(), "LaunchQuery complete");
-        EventKind::LaunchQueryResponse { results }
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        tracing::info!(%query, result_count = results.len(), matched = matches.matched, "LaunchQuery complete");
+        EventKind::LaunchQueryResponse {
+            results,
+            matched: count(matches.matched),
+            total: count(matches.total),
+        }
     }
 
     /// Why no further task begins now, if none does.
@@ -411,16 +418,24 @@ impl Daemon {
         });
     }
 
-    /// Record `used` for frecency under the profile its launch ran under:
-    /// in the engine when that is the profile it ranks by, else in that
-    /// profile's own database.
+    /// Record `used` for frecency, and as a choice for the query it was
+    /// launched from, under the profile its launch ran under: in the
+    /// engine when that is the profile it ranks by, else in that profile's
+    /// own database.
     fn record_use(&mut self, used: &launch::Used) {
-        let launch::Used { entry_id, profile } = used;
+        let launch::Used {
+            entry_id,
+            profile,
+            query,
+        } = used;
+        let query = query.as_deref();
         let recorded = if profile == self.engine.profile() {
-            self.engine.record_launch(entry_id).map_err(Into::into)
+            self.engine
+                .record_launch(entry_id, query)
+                .map_err(Into::into)
         } else {
             open_frecency(&self.launcher.layout, profile)
-                .and_then(|db| Ok(db.record_launch(entry_id)?))
+                .and_then(|db| Ok(db.record_launch(entry_id, query)?))
         };
         if let Err(e) = recorded {
             tracing::warn!(%entry_id, %profile, error = %format!("{e:#}"), "frecency record failed");
@@ -533,7 +548,7 @@ impl Daemon {
             self.held_back = (BTreeSet::new(), 0);
         }
         self.watch.also(&scanned.try_exec_dirs());
-        self.engine.reindex(scanned.match_items());
+        self.engine.reindex(scanned.search_entries());
         self.catalog = Arc::new(scanned);
         tracing::info!("catalog rescanned");
     }
@@ -683,15 +698,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             "applications directories unreadable: their applications are missing"
         );
     }
-    let matcher = FuzzyMatcher::new(Arc::new(|| {}));
-    let items = catalog.match_items();
-    let item_count = items.len();
-    inject_items(&matcher.injector(), items);
-    tracing::info!(item_count, "desktop entries indexed");
-
+    let entries = catalog.search_entries();
+    let entry_count = entries.len();
     let frecency = open_frecency(&layout, &cli.profile)?;
-    let engine = SearchEngine::new(matcher, cli.profile, frecency)
+    let engine = SearchEngine::new(entries, cli.profile, frecency)
         .context("failed to read frecency scores")?;
+    tracing::info!(entry_count, "desktop entries indexed");
     let client = core_daemon::connect_bus(&layout, &IDENTITY).await?;
 
     let session = match zbus::Connection::session().await {

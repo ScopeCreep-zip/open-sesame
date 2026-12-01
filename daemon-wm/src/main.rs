@@ -14,7 +14,7 @@ use clap::Parser;
 use core_config::Config;
 use core_crypto::SecureVec;
 use core_daemon::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
-use daemon_wm::commands::{PendingLaunch, Runtime};
+use daemon_wm::commands::{Pending, Runtime};
 use daemon_wm::controller::{Event, OverlayController};
 use daemon_wm::hints::KeyRegistry;
 use daemon_wm::ipc_keys::KeyDeduplicator;
@@ -160,7 +160,8 @@ async fn run(
         // Pre-allocated and mlock'd so password bytes are neither swapped
         // nor in core dumps; the render thread receives only dot counts.
         password_buffer: SecureVec::for_password(),
-        launch_pending: PendingLaunch::default(),
+        launch_pending: Pending::default(),
+        search_pending: Pending::default(),
     };
     rt.reconfigure(events.candidate()?).await?;
 
@@ -182,7 +183,8 @@ async fn serve(mut events: EventLoop, mut rt: Runtime) -> anyhow::Result<()> {
         let local = async {
             tokio::select! {
                 event = overlay => event,
-                event = rt.launch_pending.next() => Local::Launch(event),
+                event = rt.launch_pending.next() => Local::Reply(event),
+                event = rt.search_pending.next() => Local::Reply(event),
             }
         };
         match events.next(&mut rt.client, local).await? {
@@ -207,7 +209,7 @@ async fn serve(mut events: EventLoop, mut rt: Runtime) -> anyhow::Result<()> {
                 anyhow::bail!("the compositor connection is dead");
             }
             Wake::Own(Local::Deadline) => rt.handle(Event::DwellTimeout).await?,
-            Wake::Own(Local::Launch(event)) => rt.handle(event).await?,
+            Wake::Own(Local::Reply(event)) => rt.handle(event).await?,
             Wake::Message(msg) => rt.message(&msg).await?,
             Wake::ConfigReloaded(reload) => {
                 if respawns.pending() {

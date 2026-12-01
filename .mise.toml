@@ -52,7 +52,12 @@ run = "cargo fmt --check"
 
 [tasks."cargo:clippy"]
 hide = true
-run = "cargo clippy --all-targets --all-features -- -D warnings"
+# The second run lints core-fuzzy as daemon-wm uses it, without `frecency`:
+# --all-features, and workspace feature unification, never build it so.
+run = [
+  "cargo clippy --all-targets --all-features -- -D warnings",
+  "cargo clippy -p core-fuzzy --no-default-features --all-targets -- -D warnings",
+]
 
 [tasks."cargo:test"]
 hide = true

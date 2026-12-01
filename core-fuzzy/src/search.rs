@@ -1,125 +1,173 @@
-//! Combined search engine: fuzzy matching + frecency ranking.
+//! The search engine: an index of entries ([`crate::index`]) ranked with a
+//! profile's usage ([`crate::frecency`]).
 //!
-//! Blends nucleo fuzzy scores with frecency boosts using a 70/30 weighting
-//! (ADR-LNC-004). The fuzzy score provides relevance to the query while
-//! frecency biases toward frequently/recently used items.
+//! Matches are ordered by, in turn:
+//!
+//! 1. their [`Tier`]: an exact match ranks above any prefix match, and so
+//!    on;
+//! 2. how often the entry was chosen for this very query (its key:
+//!    the folded words, one space apart);
+//! 3. the rank of the field matched;
+//! 4. the position matched (the index of the field word it starts in);
+//! 5. the match score scaled by frecency: `(score + 1) * (1 + f)`, `f` the
+//!    entry's frecency over the profile's highest (0.0 to 1.0), so frecency
+//!    at most doubles a score and orders entries that match alike;
+//! 6. the entry id.
+//!
+//! An empty query matches every entry, ordered by frecency.
 
 use std::collections::HashMap;
 
-use crate::frecency::FrecencyDb;
-use crate::matcher::{FuzzyMatcher, MatchItem};
+use crate::frecency::{FrecencyDb, Scores};
+use crate::index::{Candidate, Entry, Hit, Index, Query};
 use core_types::TrustProfileName;
 
-/// A ranked match: the matched item's id and its combined score.
+/// A query's results: the best matches, up to the cap asked for, and how
+/// many entries matched and were searched.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Ranked {
-    pub entry_id: String,
-    pub score: f64,
+pub struct Matches {
+    /// The best matches, best first; each [`Hit::score`] is scaled by
+    /// frecency (see the module documentation).
+    pub hits: Vec<Hit>,
+    /// Every entry the query matched, the cap aside.
+    pub matched: usize,
+    /// Every entry searched.
+    pub total: usize,
 }
 
-/// Combines `FuzzyMatcher` and the active profile's `FrecencyDb` for
-/// ranked launcher results.
-pub struct SearchEngine {
-    matcher: FuzzyMatcher,
-    /// The active profile and its frecency database.
-    profile: TrustProfileName,
-    frecency: FrecencyDb,
-    /// The active profile's frecency scores, refreshed on every change.
-    frecency_cache: HashMap<String, f64>,
-    /// The highest cached frecency score, at least 1.0 (normalization).
+/// One profile's usage, as read from its database.
+#[derive(Default)]
+struct Usage {
+    frecency: Scores,
+    /// The highest frecency, at least 1.0.
     frecency_max: f64,
+    choices: HashMap<String, Scores>,
 }
 
-/// Weight for fuzzy score component (0.0 - 1.0).
-const FUZZY_WEIGHT: f64 = 0.7;
-/// Weight for frecency score component (0.0 - 1.0).
-const FRECENCY_WEIGHT: f64 = 0.3;
+impl Usage {
+    fn read(db: &FrecencyDb) -> core_types::Result<Self> {
+        let frecency = db.scores()?;
+        let frecency_max = frecency.values().copied().fold(1.0, f64::max);
+        Ok(Self {
+            frecency,
+            frecency_max,
+            choices: db.choices()?,
+        })
+    }
+
+    /// `id`'s frecency over the highest: 0.0 to 1.0.
+    fn frecency(&self, id: &str) -> f64 {
+        self.frecency
+            .get(id)
+            .map_or(0.0, |score| score / self.frecency_max)
+    }
+}
+
+/// Entries searched and ranked by the active profile's usage.
+pub struct SearchEngine {
+    index: Index,
+    profile: TrustProfileName,
+    db: FrecencyDb,
+    usage: Usage,
+}
 
 impl SearchEngine {
-    /// A search engine over `matcher`, ranking by `profile`'s `frecency`.
+    /// A search engine over `entries`, ranking by `profile`'s usage in
+    /// `db`.
     ///
     /// # Errors
     ///
-    /// The [`FrecencyDb::scores`] errors.
+    /// The [`FrecencyDb::scores`] and [`FrecencyDb::choices`] errors.
     pub fn new(
-        matcher: FuzzyMatcher,
+        entries: Vec<Entry>,
         profile: TrustProfileName,
-        frecency: FrecencyDb,
+        db: FrecencyDb,
     ) -> core_types::Result<Self> {
-        let mut engine = Self {
-            matcher,
+        let usage = Usage::read(&db)?;
+        Ok(Self {
+            index: Index::new(entries),
             profile,
-            frecency,
-            frecency_cache: HashMap::new(),
-            frecency_max: 1.0,
-        };
-        engine.refresh_frecency()?;
-        Ok(engine)
+            db,
+            usage,
+        })
     }
 
-    /// Reload the cached frecency scores from the database.
-    fn refresh_frecency(&mut self) -> core_types::Result<()> {
-        let scores = self.frecency.scores()?;
-        self.frecency_max = scores.first().map_or(1.0, |(_, s)| *s).max(1.0);
-        self.frecency_cache = scores.into_iter().collect();
-        Ok(())
-    }
-
-    /// Rank by `profile`'s `frecency` from now on.
+    /// Rank by `profile`'s usage in `db` from now on.
     ///
     /// # Errors
     ///
-    /// The [`FrecencyDb::scores`] errors; the engine then keeps its
-    /// previous profile.
+    /// The [`FrecencyDb::scores`] and [`FrecencyDb::choices`] errors; the
+    /// engine then keeps its previous profile.
     pub fn switch_profile(
         &mut self,
         profile: TrustProfileName,
-        frecency: FrecencyDb,
+        db: FrecencyDb,
     ) -> core_types::Result<()> {
-        let previous = std::mem::replace(&mut self.frecency, frecency);
-        if let Err(e) = self.refresh_frecency() {
-            self.frecency = previous;
-            return Err(e);
-        }
+        self.usage = Usage::read(&db)?;
+        self.db = db;
         self.profile = profile;
         Ok(())
     }
 
-    /// The up to `max_results` best matches of `query`, by combined score:
-    /// `fuzzy * 0.7 + frecency * 0.3`, each normalized to 0.0–1.0.
-    pub fn query(&mut self, query: &str, max_results: u32) -> Vec<Ranked> {
-        self.matcher.update_pattern(query);
-        self.matcher.settle();
-
-        let matches = self.matcher.results(max_results);
-        let max_score = f64::from(matches.first().map_or(0, |(score, _)| *score).max(1));
-        let mut results: Vec<Ranked> = matches
+    /// The up to `max_results` best matches of `query` (see the module
+    /// documentation), with the counts of entries matched and searched.
+    #[must_use]
+    pub fn query(&self, query: &str, max_results: u32) -> Matches {
+        let query = Query::parse(query);
+        let none = Scores::new();
+        let chosen = self.usage.choices.get(&query.key()).unwrap_or(&none);
+        let id = |candidate: &Candidate| self.index.id(candidate.entry);
+        let weighted = |candidate: &Candidate| {
+            (f64::from(candidate.score) + 1.0) * (1.0 + self.usage.frecency(id(candidate)))
+        };
+        let times_chosen =
+            |candidate: &Candidate| chosen.get(id(candidate)).copied().unwrap_or(0.0);
+        let mut candidates = self.index.matches(&query);
+        candidates.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| times_chosen(b).total_cmp(&times_chosen(a)))
+                .then_with(|| a.rank.cmp(&b.rank))
+                .then_with(|| a.position.cmp(&b.position))
+                .then_with(|| weighted(b).total_cmp(&weighted(a)))
+                .then_with(|| id(a).cmp(id(b)))
+        });
+        let matched = candidates.len();
+        let hits = candidates
             .into_iter()
-            .map(|(score, item)| Ranked {
-                entry_id: item.id.clone(),
-                score: f64::from(score) / max_score * FUZZY_WEIGHT
-                    + self.frecency_for(&item.id) * FRECENCY_WEIGHT,
+            .take(usize::try_from(max_results).unwrap_or(usize::MAX))
+            .map(|candidate| Hit {
+                id: id(&candidate).to_owned(),
+                tier: candidate.tier,
+                score: weighted(&candidate),
+                highlights: candidate.highlights,
             })
             .collect();
-
-        // Re-sort by combined score (nucleo sorts by fuzzy only).
-        results.sort_by(|a, b| b.score.total_cmp(&a.score));
-        results
+        Matches {
+            hits,
+            matched,
+            total: self.index.len(),
+        }
     }
 
-    /// Search `items` from now on, in place of every item searched before.
-    pub fn reindex(&mut self, items: Vec<MatchItem>) {
-        self.matcher.replace_items(items);
+    /// Search `entries` from now on, in place of every entry searched
+    /// before.
+    pub fn reindex(&mut self, entries: Vec<Entry>) {
+        self.index = Index::new(entries);
     }
 
-    /// Record a launch of `entry_id` and re-rank by it.
+    /// Record a launch of `entry_id`, chosen for `query` when it was
+    /// launched from a search ([`FrecencyDb::record_launch`]), and rank by
+    /// it from now on.
     ///
     /// # Errors
     ///
-    /// The [`FrecencyDb::record_launch`] and [`FrecencyDb::scores`] errors.
-    pub fn record_launch(&mut self, entry_id: &str) -> core_types::Result<()> {
-        self.frecency.record_launch(entry_id)?;
-        self.refresh_frecency()
+    /// The [`FrecencyDb::record_launch`], [`FrecencyDb::scores`] and
+    /// [`FrecencyDb::choices`] errors.
+    pub fn record_launch(&mut self, entry_id: &str, query: Option<&str>) -> core_types::Result<()> {
+        self.db.record_launch(entry_id, query)?;
+        self.usage = Usage::read(&self.db)?;
+        Ok(())
     }
 
     /// The active profile.
@@ -127,91 +175,118 @@ impl SearchEngine {
     pub fn profile(&self) -> &TrustProfileName {
         &self.profile
     }
-
-    /// Normalized frecency score for an entry (0.0 - 1.0).
-    fn frecency_for(&self, entry_id: &str) -> f64 {
-        self.frecency_cache
-            .get(entry_id)
-            .map_or(0.0, |score| score / self.frecency_max)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matcher::{MatchItem, inject_items};
-    use std::sync::Arc;
+    use crate::index::Field;
 
-    fn engine(dir: &std::path::Path, names: &[&str]) -> SearchEngine {
-        let matcher = FuzzyMatcher::new(Arc::new(|| {}));
-        inject_items(
-            &matcher.injector(),
-            names
-                .iter()
-                .map(|name| MatchItem {
-                    id: format!("{name}.desktop"),
-                    name: (*name).into(),
-                    extra: String::new(),
-                })
-                .collect(),
-        );
-        let frecency = FrecencyDb::open(&dir.join("work.db")).unwrap();
+    fn entries(names: &[&str]) -> Vec<Entry> {
+        names
+            .iter()
+            .map(|name| Entry {
+                id: format!("{name}.desktop"),
+                fields: vec![Field {
+                    rank: 0,
+                    text: (*name).to_owned(),
+                }],
+            })
+            .collect()
+    }
+
+    fn engine(names: &[&str]) -> SearchEngine {
         SearchEngine::new(
-            matcher,
+            entries(names),
             TrustProfileName::try_from("work").unwrap(),
-            frecency,
+            FrecencyDb::open_in_memory().unwrap(),
         )
         .unwrap()
     }
 
+    fn ids(engine: &SearchEngine, query: &str) -> Vec<String> {
+        engine
+            .query(query, 50)
+            .hits
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect()
+    }
+
     #[test]
-    fn launches_rerank_equally_fuzzy_matches_immediately() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut engine = engine(dir.path(), &["alpha", "alphb"]);
-        let before = engine.query("alp", 10);
-        assert_eq!(before.len(), 2);
-        let last = before[1].entry_id.clone();
-        engine.record_launch(&last).unwrap();
-        assert_eq!(engine.query("alp", 10)[0].entry_id, last);
+    fn a_better_tier_outranks_any_usage() {
+        let mut engine = engine(&["Terminal", "Text Editor Term"]);
+        for _ in 0..5 {
+            engine
+                .record_launch("Text Editor Term.desktop", None)
+                .unwrap();
+        }
+        assert_eq!(
+            ids(&engine, "terminal")[0],
+            "Terminal.desktop",
+            "exact beats a prefix however often used"
+        );
+    }
+
+    #[test]
+    fn frecency_orders_entries_that_match_alike() {
+        let mut engine = engine(&["alpha", "alphb"]);
+        assert_eq!(ids(&engine, "alp")[0], "alpha.desktop", "by id");
+        engine.record_launch("alphb.desktop", None).unwrap();
+        assert_eq!(ids(&engine, "alp")[0], "alphb.desktop");
+        assert_eq!(
+            ids(&engine, "")[0],
+            "alphb.desktop",
+            "empty query: by frecency"
+        );
+    }
+
+    /// What was chosen for a query ranks first for that query, ahead of
+    /// more frequent use, and only for that query.
+    #[test]
+    fn a_choice_for_the_query_outranks_frecency() {
+        let mut engine = engine(&["Files", "Firefox"]);
+        for _ in 0..3 {
+            engine.record_launch("Firefox.desktop", None).unwrap();
+        }
+        engine.record_launch("Files.desktop", Some("Fi")).unwrap();
+        assert_eq!(ids(&engine, "fi")[0], "Files.desktop", "the same key");
+        assert_eq!(ids(&engine, "f")[0], "Firefox.desktop", "another query");
     }
 
     #[test]
     fn switching_profiles_ranks_by_the_new_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut engine = engine(dir.path(), &["alpha", "alphb"]);
-        let home = FrecencyDb::open(&dir.path().join("home.db")).unwrap();
-        home.record_launch("alphb.desktop").unwrap();
+        let mut engine = engine(&["alpha", "alphb"]);
+        let home = FrecencyDb::open_in_memory().unwrap();
+        home.record_launch("alphb.desktop", None).unwrap();
         engine
             .switch_profile(TrustProfileName::try_from("home").unwrap(), home)
             .unwrap();
         assert_eq!(engine.profile().as_ref(), "home");
-        assert_eq!(engine.query("alp", 10)[0].entry_id, "alphb.desktop");
+        assert_eq!(ids(&engine, "alp")[0], "alphb.desktop");
     }
 
     #[test]
-    fn reindexing_searches_only_the_new_items() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut engine = engine(dir.path(), &["alpha", "alphb"]);
-        engine.reindex(vec![MatchItem {
-            id: "alpine.desktop".into(),
-            name: "alpine".into(),
-            extra: String::new(),
-        }]);
-        let ids: Vec<String> = engine
-            .query("alp", 10)
-            .into_iter()
-            .map(|r| r.entry_id)
-            .collect();
-        assert_eq!(ids, ["alpine.desktop"]);
+    fn reindexing_searches_only_the_new_entries() {
+        let mut engine = engine(&["alpha", "alphb"]);
+        engine.reindex(entries(&["alpine"]));
+        assert_eq!(ids(&engine, "alp"), ["alpine.desktop"]);
     }
 
     #[test]
     fn queries_return_every_match_up_to_the_cap() {
-        let dir = tempfile::tempdir().unwrap();
         let names: Vec<String> = (0..200).map(|i| format!("app-{i}")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut engine = engine(dir.path(), &refs);
-        assert_eq!(engine.query("app", 500).len(), 200);
-        assert_eq!(engine.query("app", 7).len(), 7);
+        let engine = engine(&refs);
+        assert_eq!(engine.query("app", 500).hits.len(), 200);
+        let capped = engine.query("app-1", 7);
+        assert_eq!(capped.hits.len(), 7);
+        assert_eq!(
+            capped.matched,
+            engine.query("app-1", 500).hits.len(),
+            "matches are counted past the cap"
+        );
+        assert!(capped.matched > 7);
+        assert_eq!(capped.total, 200);
     }
 }

@@ -73,7 +73,6 @@ in
       "cosmic-theme-1.0.0" = "sha256-s2JQufF1l23bJKYQ7m1Tb6bFqYv+QBqwZoTUQ9p2OwY=";
       "smithay-clipboard-0.8.0" = "sha256-GojAFRbhJcP0Rpr+v9WOivgW9x38PZdeBWTbMhkDB3A=";
       "window_clipboard-0.4.1" = "sha256-WO3JFbE+6ESRAfkxrnEFeZyGuhUHLOKOVHcGQyHwoK0=";
-      "nucleo-0.5.0" = "sha256-uROmRwBtE527jLfDcgV168DIu6HyA5z96cU1wCeLqNA=";
     };
   };
 

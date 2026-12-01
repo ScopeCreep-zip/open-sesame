@@ -1,33 +1,61 @@
-//! Frecency scoring with `SQLite` persistence.
+//! Frecency and query choices with `SQLite` persistence.
 //!
-//! Exponential decay: an entry's score is the sum, over its launches, of
+//! Exponential decay: an entry's frecency is the sum, over its launches, of
 //! `0.5^(age / HALF_LIFE)`, so frequently and recently launched entries
-//! rank highest. A launch older than [`RETENTION`] contributes under 0.1%
-//! and is deleted when the database opens.
+//! rank highest. A launch chosen from a search also records the query it
+//! was chosen for (by its key: its folded words, one space apart), decayed
+//! alike: what was chosen for a query ranks first the next time the same
+//! query is typed, as fff's query tracker does. A record older than [`RETENTION`]
+//! contributes under 0.1% and is deleted when the database opens.
 //!
 //! Frecency data is plaintext `SQLite` (ADR-LNC-002: usage patterns are not
 //! secrets — which apps you launch frequently is not sensitive enough to
 //! warrant `SQLCipher` overhead). Each profile has its own database file
 //! (`core_layout::Layout::frecency_db`).
 
+use crate::index::Query;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The age at which a launch counts half: 30 days.
+/// The age at which a record counts half: 30 days.
 const HALF_LIFE: Duration = Duration::from_hours(30 * 24);
 
-/// The age after which a launch is deleted: ten half-lives.
+/// The age after which a record is deleted: ten half-lives.
 const RETENTION: Duration = Duration::from_hours(10 * 30 * 24);
 
-/// The schema: one row per launch, timestamped in milliseconds since the
-/// Unix epoch (distinct launches within a second stay distinct rows).
+/// The schema version ([`SCHEMA`]), as `PRAGMA user_version` records it.
+const SCHEMA_VERSION: i64 = 1;
+
+/// The schema: one row per launch, and one per launch chosen from a query,
+/// timestamped in milliseconds since the Unix epoch. Launches in the same
+/// millisecond are rows of their own.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS launches (
     entry_id  TEXT NOT NULL,
-    timestamp INTEGER NOT NULL,
-    PRIMARY KEY (entry_id, timestamp)
-);";
+    timestamp INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS launches_by_timestamp ON launches (timestamp);
+CREATE TABLE IF NOT EXISTS choices (
+    query     TEXT NOT NULL,
+    entry_id  TEXT NOT NULL,
+    timestamp INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS choices_by_timestamp ON choices (timestamp);";
+
+/// Version 0 keyed `launches` by `(entry_id, timestamp)`, so a second
+/// launch in one millisecond was refused: its launches move to the version
+/// 1 table.
+const FROM_VERSION_0: &str = "ALTER TABLE launches RENAME TO launches_v0;
+CREATE TABLE launches (
+    entry_id  TEXT NOT NULL,
+    timestamp INTEGER NOT NULL
+);
+INSERT INTO launches (entry_id, timestamp) SELECT entry_id, timestamp FROM launches_v0;
+DROP TABLE launches_v0;";
+
+/// Decayed counts by entry id.
+pub type Scores = HashMap<String, f64>;
 
 /// `SQLite`-backed frecency index of one profile.
 pub struct FrecencyDb {
@@ -41,7 +69,7 @@ fn failed(operation: &str, e: impl std::fmt::Display) -> core_types::Error {
 
 impl FrecencyDb {
     /// Open or create the frecency database at `path` (WAL mode), creating
-    /// the schema and deleting launches older than `RETENTION`.
+    /// the schema and deleting records older than `RETENTION`.
     ///
     /// # Errors
     ///
@@ -55,68 +83,134 @@ impl FrecencyDb {
     }
 
     #[cfg(test)]
-    fn open_in_memory() -> core_types::Result<Self> {
+    pub(crate) fn open_in_memory() -> core_types::Result<Self> {
         Self::init(Connection::open_in_memory().map_err(|e| failed("open", e))?)
     }
 
     fn init(conn: Connection) -> core_types::Result<Self> {
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| failed("schema migration", e))?;
+        let migrate = |e| failed("schema migration", e);
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(migrate)?;
+        let tx = conn.unchecked_transaction().map_err(migrate)?;
+        let has_launches: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'launches')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(migrate)?;
+        if version == 0 && has_launches {
+            tx.execute_batch(FROM_VERSION_0).map_err(migrate)?;
+        }
+        tx.execute_batch(SCHEMA).map_err(migrate)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(migrate)?;
+        tx.commit().map_err(migrate)?;
         let db = Self { conn };
         let cutoff = millis(SystemTime::now() - RETENTION)?;
-        db.conn
-            .execute("DELETE FROM launches WHERE timestamp < ?1", params![cutoff])
-            .map_err(|e| failed("prune", e))?;
+        for table in ["launches", "choices"] {
+            db.conn
+                .execute(
+                    &format!("DELETE FROM {table} WHERE timestamp < ?1"),
+                    params![cutoff],
+                )
+                .map_err(|e| failed("prune", e))?;
+        }
         Ok(db)
     }
 
-    /// Record a launch of `entry_id` now.
+    /// Record a launch of `entry_id` now and, when it was launched from a
+    /// search for `query` (as typed), a choice of it for the query's key:
+    /// its folded words, one space apart. A query of no words is no
+    /// choice.
     ///
     /// # Errors
     ///
-    /// `core_types::Error::Platform` when the insert fails or the system
-    /// clock is unreadable.
-    pub fn record_launch(&self, entry_id: &str) -> core_types::Result<()> {
-        self.conn
-            .execute(
-                "INSERT INTO launches (entry_id, timestamp) VALUES (?1, ?2)",
-                params![entry_id, millis(SystemTime::now())?],
+    /// `core_types::Error::Platform` when an insert fails or the system
+    /// clock is unreadable; nothing is recorded then.
+    pub fn record_launch(&self, entry_id: &str, query: Option<&str>) -> core_types::Result<()> {
+        let key = query
+            .map(Query::parse)
+            .filter(|query| !query.is_empty())
+            .map(|query| query.key());
+        let now = millis(SystemTime::now())?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| failed("record", e))?;
+        tx.execute(
+            "INSERT INTO launches (entry_id, timestamp) VALUES (?1, ?2)",
+            params![entry_id, now],
+        )
+        .map_err(|e| failed("record", e))?;
+        if let Some(key) = key {
+            tx.execute(
+                "INSERT INTO choices (query, entry_id, timestamp) VALUES (?1, ?2, ?3)",
+                params![key, entry_id, now],
             )
             .map_err(|e| failed("record", e))?;
-        Ok(())
+        }
+        tx.commit().map_err(|e| failed("record", e))
     }
 
-    /// The frecency score of every entry, highest first.
+    /// The frecency of every launched entry.
     ///
     /// # Errors
     ///
     /// `core_types::Error::Platform` when the query or a row read fails,
     /// or the system clock is unreadable.
-    pub fn scores(&self) -> core_types::Result<Vec<(String, f64)>> {
+    pub fn scores(&self) -> core_types::Result<Scores> {
         let now = millis(SystemTime::now())?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT entry_id, timestamp FROM launches")
-            .map_err(|e| failed("query", e))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(|e| failed("query", e))?;
-
-        let mut scores: HashMap<String, f64> = HashMap::new();
-        for row in rows {
-            let (entry_id, timestamp) = row.map_err(|e| failed("row read", e))?;
+        let mut scores = Scores::new();
+        self.each_row("SELECT entry_id, timestamp FROM launches", |row| {
+            let (entry_id, timestamp): (String, i64) = (row.get(0)?, row.get(1)?);
             *scores.entry(entry_id).or_default() += decay(now, timestamp);
+            Ok(())
+        })?;
+        Ok(scores)
+    }
+
+    /// The decayed choices of every recorded query: for each query, how
+    /// often each entry was launched from it.
+    ///
+    /// # Errors
+    ///
+    /// `core_types::Error::Platform` when the query or a row read fails,
+    /// or the system clock is unreadable.
+    pub fn choices(&self) -> core_types::Result<HashMap<String, Scores>> {
+        let now = millis(SystemTime::now())?;
+        let mut choices: HashMap<String, Scores> = HashMap::new();
+        self.each_row("SELECT query, entry_id, timestamp FROM choices", |row| {
+            let (query, entry_id, timestamp): (String, String, i64) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            *choices
+                .entry(query)
+                .or_default()
+                .entry(entry_id)
+                .or_default() += decay(now, timestamp);
+            Ok(())
+        })?;
+        Ok(choices)
+    }
+
+    /// Run `sql` and pass each row to `each`.
+    fn each_row(
+        &self,
+        sql: &str,
+        mut each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    ) -> core_types::Result<()> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| failed("query", e))?;
+        let mut rows = stmt.query([]).map_err(|e| failed("query", e))?;
+        while let Some(row) = rows.next().map_err(|e| failed("row read", e))? {
+            each(row).map_err(|e| failed("row read", e))?;
         }
-        let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        Ok(ranked)
+        Ok(())
     }
 }
 
-/// The weight of a launch at `timestamp` seen at `now` (both milliseconds
-/// since the epoch). A launch timestamped after `now` (the clock stepped
+/// The weight of a record at `timestamp` seen at `now` (both milliseconds
+/// since the epoch). A record timestamped after `now` (the clock stepped
 /// back) has age zero.
 fn decay(now: i64, timestamp: i64) -> f64 {
     let age = Duration::from_millis(u64::try_from(now - timestamp).unwrap_or(0));
@@ -135,29 +229,44 @@ fn millis(time: SystemTime) -> core_types::Result<i64> {
 mod tests {
     use super::*;
 
-    fn insert(db: &FrecencyDb, entry_id: &str, timestamp: i64) {
-        db.conn
-            .execute(
-                "INSERT INTO launches (entry_id, timestamp) VALUES (?1, ?2)",
-                params![entry_id, timestamp],
-            )
-            .unwrap();
+    fn insert(db: &FrecencyDb, table: &str, entry_id: &str, timestamp: i64) {
+        let sql = match table {
+            "launches" => "INSERT INTO launches (entry_id, timestamp) VALUES (?1, ?2)",
+            _ => "INSERT INTO choices (query, entry_id, timestamp) VALUES ('q', ?1, ?2)",
+        };
+        db.conn.execute(sql, params![entry_id, timestamp]).unwrap();
     }
 
+    /// Launches in the same millisecond are launches of their own.
     #[test]
     fn recent_launches_each_count_about_one() {
         let db = FrecencyDb::open_in_memory().unwrap();
-        db.record_launch("firefox.desktop").unwrap();
-        std::thread::sleep(Duration::from_millis(1));
-        db.record_launch("firefox.desktop").unwrap();
+        db.record_launch("firefox.desktop", None).unwrap();
+        db.record_launch("firefox.desktop", None).unwrap();
 
         let scores = db.scores().unwrap();
         assert_eq!(scores.len(), 1);
-        assert!(scores[0].1 > 1.9 && scores[0].1 <= 2.0, "{scores:?}");
+        let score = scores["firefox.desktop"];
+        assert!(score > 1.9 && score <= 2.0, "{scores:?}");
+        assert!(db.choices().unwrap().is_empty(), "no query, no choice");
     }
 
     #[test]
-    fn a_launch_one_half_life_old_counts_half() {
+    fn a_launch_from_a_query_is_a_choice_for_it() {
+        let db = FrecencyDb::open_in_memory().unwrap();
+        db.record_launch("firefox", Some("fi")).unwrap();
+        db.record_launch("files", Some(" FI ")).unwrap();
+        db.record_launch("files", Some("fil")).unwrap();
+        db.record_launch("files", Some("   ")).unwrap();
+        let choices = db.choices().unwrap();
+        assert_eq!(choices.len(), 2, "a query of no words is no choice");
+        assert_eq!(choices["fi"].len(), 2, "recorded by the query's key");
+        assert!(choices["fil"]["files"] > 0.99);
+        assert_eq!(db.scores().unwrap().len(), 2, "every choice is a launch");
+    }
+
+    #[test]
+    fn a_record_one_half_life_old_counts_half() {
         let now = millis(SystemTime::now()).unwrap();
         let half_life = i64::try_from(HALF_LIFE.as_millis()).unwrap();
         assert!((decay(now, now - half_life) - 0.5).abs() < 1e-9);
@@ -166,45 +275,66 @@ mod tests {
     }
 
     #[test]
-    fn scores_sorted_descending() {
-        let db = FrecencyDb::open_in_memory().unwrap();
-        for _ in 0..3 {
-            db.record_launch("firefox.desktop").unwrap();
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        db.record_launch("code.desktop").unwrap();
-
-        let scores = db.scores().unwrap();
-        assert_eq!(scores.len(), 2);
-        assert_eq!(scores[0].0, "firefox.desktop");
-        assert_eq!(scores[1].0, "code.desktop");
-        assert!(scores[0].1 > scores[1].1);
-    }
-
-    #[test]
-    fn opening_deletes_launches_past_retention() {
+    fn opening_deletes_records_past_retention() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("work.frecency.db");
         let db = FrecencyDb::open(&path).unwrap();
         let retention = i64::try_from(RETENTION.as_millis()).unwrap();
         let now = millis(SystemTime::now()).unwrap();
-        insert(&db, "old.desktop", now - retention - 1_000);
-        insert(&db, "kept.desktop", now - retention + 60_000);
+        for table in ["launches", "choices"] {
+            insert(&db, table, "old.desktop", now - retention - 1_000);
+            insert(&db, table, "kept.desktop", now - retention + 60_000);
+        }
         drop(db);
 
-        let names: Vec<String> = FrecencyDb::open(&path)
-            .unwrap()
-            .scores()
-            .unwrap()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
+        let db = FrecencyDb::open(&path).unwrap();
+        let names: Vec<String> = db.scores().unwrap().into_keys().collect();
         assert_eq!(names, ["kept.desktop"]);
+        let chosen: Vec<String> = db.choices().unwrap()["q"].keys().cloned().collect();
+        assert_eq!(chosen, ["kept.desktop"]);
+    }
+
+    /// A version 0 database keeps its launches, and takes a second launch
+    /// in one millisecond from then on.
+    #[test]
+    fn version_0_launches_move_to_the_current_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v0.db");
+        let now = millis(SystemTime::now()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE launches (entry_id TEXT NOT NULL, timestamp INTEGER NOT NULL,
+                 PRIMARY KEY (entry_id, timestamp));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO launches (entry_id, timestamp) VALUES ('kept', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let db = FrecencyDb::open(&path).unwrap();
+        assert!(db.scores().unwrap()["kept"] > 0.99);
+        db.record_launch("twice", None).unwrap();
+        db.record_launch("twice", None).unwrap();
+        assert!(db.scores().unwrap()["twice"] > 1.99);
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(db);
+        assert!(
+            FrecencyDb::open(&path).unwrap().scores().unwrap()["kept"] > 0.99,
+            "reopening at the current version migrates nothing again"
+        );
     }
 
     #[test]
     fn empty_database_has_no_scores() {
         let db = FrecencyDb::open_in_memory().unwrap();
         assert!(db.scores().unwrap().is_empty());
+        assert!(db.choices().unwrap().is_empty());
     }
 }

@@ -10,11 +10,12 @@ pub mod layout;
 pub mod primitives;
 pub mod text;
 
-use crate::surface::wayland::WindowInfo;
+use crate::surface::wayland::{Caption, PickerRow, PickerView};
 use cosmic_text::{Attrs, Family, FontSystem, SwashCache, Weight};
 use layout::{Layout, Rect};
 use primitives::{fill_rounded_rect, stroke_rounded_rect};
-use text::{Fit, Text};
+use std::ops::Range;
+use text::{Fit, Marks, Text};
 
 /// `value` (a count or pixel dimension) as `f32`, saturating at
 /// `u16::MAX`: overlay geometry never approaches it, and below it the
@@ -122,6 +123,8 @@ pub struct OverlayTheme {
     pub badge_matched_background: Color,
     /// Badge text of the narrowed family's rows.
     pub badge_matched_text: Color,
+    /// The characters a search matched (accent color).
+    pub text_matched: Color,
     /// Selection highlight: subtle white wash over the row.
     pub selection_highlight: Color,
     /// Card corner radius in logical pixels, from the system theme.
@@ -141,6 +144,7 @@ impl Default for OverlayTheme {
             badge_text: Color::rgb(255, 255, 255),
             badge_matched_background: Color::rgba(76, 175, 80, 255),
             badge_matched_text: Color::rgb(255, 255, 255),
+            text_matched: Color::rgb(76, 175, 80),
             selection_highlight: Color::rgba(255, 255, 255, 25),
             corner_radius: layout::CORNER_RADIUS,
             font_family: None,
@@ -183,6 +187,7 @@ impl OverlayTheme {
         }
         if let Some(c) = set(&cfg.hint_matched_color, &defaults.hint_matched_color) {
             theme.badge_matched_background = c;
+            theme.text_matched = Color { a: 255, ..c };
         }
         theme
     }
@@ -220,6 +225,7 @@ impl OverlayTheme {
             badge_text: color(t.secondary_component_on),
             badge_matched_background: opaque(t.accent_base),
             badge_matched_text: color(t.accent_on),
+            text_matched: opaque(t.accent_base),
             selection_highlight: Color::rgba(255, 255, 255, 25),
             corner_radius: t.radius_m[0],
             font_family: Some(t.font_family),
@@ -254,57 +260,54 @@ impl Columns {
 // Views
 // ---------------------------------------------------------------------------
 
-/// The window picker as drawn: every window with its badge (every key that
-/// selects it, `hints::badges`), the family the picker is narrowed to, the
-/// windows shown for it (`rows`, computed by the controller,
-/// `hints::members`), the selected window, and the launch a key without
-/// windows staged. `rows` and `selection` index every window.
-#[derive(Debug, Clone, Copy)]
-pub struct Picker<'v> {
-    pub windows: &'v [WindowInfo],
-    pub hints: &'v [String],
-    pub family: Option<char>,
-    pub rows: &'v [usize],
-    pub selection: usize,
-    pub staged_launch: Option<&'v str>,
-    pub columns: Columns,
+/// The rows of `len` a card of at most `capacity` rows shows, `selected`
+/// among them (the top when no row is): from the first row while the
+/// selected row fits, else the `capacity` rows ending at it, so the selected
+/// row is always in view.
+fn rows_in_view(len: usize, selected: Option<usize>, capacity: usize) -> Range<usize> {
+    let selected = selected.unwrap_or(0);
+    let start = (selected + 1).saturating_sub(capacity).min(len);
+    start..len.min(start + capacity)
 }
 
-/// One picker row as drawn.
+/// The marks of `ranges` in `attrs`; none when no range is.
+fn marked<'t>(ranges: &'t [Range<usize>], attrs: &Attrs<'t>) -> Option<Marks<'t>> {
+    (!ranges.is_empty()).then(|| Marks {
+        ranges,
+        attrs: attrs.clone(),
+    })
+}
+
+/// The label after a row that launches its app rather than focusing a
+/// window: the revealed launches and a search's applications alike.
+const LAUNCH_LABEL: &str = "Launch";
+
+/// How a caption piece is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Row<'r> {
-    hint: &'r str,
-    window: &'r WindowInfo,
-    selected: bool,
-    /// Whether the row belongs to the family the picker is narrowed to.
-    matched: bool,
+enum Tone {
+    Primary,
+    Secondary,
 }
 
-/// The rows `picker` shows: its `rows`, in order. The selected row is the
-/// entry at the selection's index among every entry, so the highlighted
-/// row is the one a release or Enter commits.
-fn visible_rows<'v>(picker: &Picker<'v>) -> Vec<Row<'v>> {
-    picker
-        .rows
-        .iter()
-        .filter_map(|&index| {
-            Some(Row {
-                hint: picker.hints.get(index)?,
-                window: picker.windows.get(index)?,
-                selected: index == picker.selection,
-                matched: picker.family.is_some(),
-            })
-        })
-        .collect()
-}
-
-/// The rows of `rows` a card of at most `capacity` rows shows: from the
-/// first row while the selected row fits, else the `capacity` rows ending at
-/// it, so the selected row is always in view.
-fn in_view<'r, 'v>(rows: &'r [Row<'v>], capacity: usize) -> &'r [Row<'v>] {
-    let selected = rows.iter().position(|row| row.selected).unwrap_or(0);
-    let start = (selected + 1).saturating_sub(capacity);
-    &rows[start..rows.len().min(start + capacity)]
+/// What `caption` says, piece by piece: the narrowed family's key; or a
+/// search's `/` and query (what to do while it is empty) and its count,
+/// items matched over items searched.
+fn caption_pieces(caption: &Caption) -> Vec<(String, Tone)> {
+    match caption {
+        Caption::Family(key) => vec![(format!("\u{203a} {}", key.to_uppercase()), Tone::Primary)],
+        Caption::Query {
+            text,
+            matched,
+            total,
+        } => {
+            let mut pieces = vec![(format!("/ {text}"), Tone::Primary)];
+            if text.is_empty() {
+                pieces.push(("Type to search".to_owned(), Tone::Secondary));
+            }
+            pieces.push((format!("{matched}/{total}"), Tone::Secondary));
+            pieces
+        }
+    }
 }
 
 /// The message of a failed launch.
@@ -387,6 +390,21 @@ impl<'a> Canvas<'a> {
         Attrs::new().family(self.theme.family()).weight(weight)
     }
 
+    /// One line of `content` at the text size and normal weight, as wide as
+    /// it is.
+    fn line<'t>(&self, content: &'t str) -> Text<'t>
+    where
+        'a: 't,
+    {
+        Text {
+            content,
+            size: self.layout.text_size,
+            attrs: self.attrs(Weight::NORMAL),
+            fit: Fit::Natural,
+            marks: None,
+        }
+    }
+
     /// Draw the card material — the same everywhere — over `rect`.
     fn card(&mut self, rect: Rect, radius: f32) {
         fill_rounded_rect(&mut self.pixmap, rect, radius, self.theme.card_background);
@@ -411,6 +429,7 @@ impl<'a> Canvas<'a> {
             size: self.layout.text_size * 1.2,
             attrs: self.attrs(Weight::NORMAL),
             fit: Fit::Wrap((self.width * 0.6).min(500.0)),
+            marks: None,
         };
         let (text_w, text_h) = text.extent(self.fonts);
         let pad = self.layout.padding * 2.0;
@@ -436,21 +455,18 @@ impl<'a> Canvas<'a> {
         self.message(&unlock_prompt_text(profile, password_len, error))
     }
 
-    /// The window picker: the rows on a card with the family key below it,
-    /// scrolled to keep the selected row in view when more rows are shown
-    /// than fit the screen, or the staged launch when the family has no row.
-    pub fn picker(&mut self, picker: &Picker<'_>) -> Rect {
-        let rows = visible_rows(picker);
-        let rows = in_view(&rows, self.layout.max_rows(self.height));
-        if let (true, Some(key)) = (rows.is_empty(), picker.family) {
-            return match picker.staged_launch {
-                Some(command) => self.message(&format!("Launch {command}")),
-                None => self.message(&format!(
-                    "No \u{2018}{}\u{2019} windows",
-                    key.to_uppercase()
-                )),
-            };
-        }
+    /// The picker, whatever shows it: its rows on a card, scrolled to keep
+    /// the selected row in view when more rows are shown than fit the
+    /// screen, the view's `empty` text when it has none, and its caption in
+    /// a pill below the card. A family's rows take the matched badge
+    /// colors.
+    pub fn picker(&mut self, view: &PickerView, columns: Columns) -> Rect {
+        let shown = rows_in_view(
+            view.rows.len(),
+            view.selection,
+            self.layout.max_rows(self.height),
+        );
+        let rows = &view.rows[shown.clone()];
         // Every badge is as wide as the widest, so an app with aliases shows
         // all its keys and the columns stay aligned.
         let widest = rows
@@ -463,23 +479,42 @@ impl<'a> Canvas<'a> {
         self.layout.badge_width = self.layout.badge_width.max(widest + self.layout.padding);
         let card = self
             .layout
-            .card(rows.len(), self.width, self.height, picker.columns);
+            .card(rows.len(), self.width, self.height, columns);
         self.card(card, self.layout.corner_radius);
-        for (index, row) in rows.iter().enumerate() {
-            self.row(&card, self.layout.row_y(card.y, index), row, picker.columns);
+        if rows.is_empty() {
+            let layout = self.layout;
+            let empty = self.line(&view.empty);
+            let y = layout.row_y(card.y, 0) + (layout.row_height - layout.text_size) / 2.0;
+            let secondary = self.theme.text_secondary;
+            self.text(&empty, (card.x + layout.padding, y), secondary);
         }
-        if let Some(key) = picker.family {
-            self.key_pill(&card, key);
+        let narrowed = matches!(view.caption, Some(Caption::Family(_)));
+        for (offset, row) in rows.iter().enumerate() {
+            let selected = view.selection == Some(shown.start + offset);
+            let y = self.layout.row_y(card.y, offset);
+            self.row(&card, y, row, (selected, narrowed), columns);
+        }
+        if let Some(caption) = &view.caption {
+            self.caption(&card, caption);
         }
         card
     }
 
-    /// One picker row at `y`: the selection wash, the hint badge, and the
-    /// enabled columns.
-    fn row(&mut self, card: &Rect, y: f32, row: &Row<'_>, columns: Columns) {
+    /// One picker row at `y`: the selection wash when `selected`, the hint
+    /// badge (the matched colors when `narrowed` to a family), the enabled
+    /// columns with the characters a search matched in `text_matched`, and
+    /// `LAUNCH_LABEL` at the card's right for a row that launches.
+    fn row(
+        &mut self,
+        card: &Rect,
+        y: f32,
+        row: &PickerRow,
+        (selected, narrowed): (bool, bool),
+        columns: Columns,
+    ) {
         let layout = self.layout;
         let theme = self.theme;
-        if row.selected {
+        if selected {
             let wash = Rect {
                 x: card.x + layout.padding / 2.0,
                 y,
@@ -500,7 +535,7 @@ impl<'a> Canvas<'a> {
             width: layout.badge_width,
             height: layout.badge_height,
         };
-        let (badge_background, badge_text) = if row.matched {
+        let (badge_background, badge_text) = if narrowed {
             (theme.badge_matched_background, theme.badge_matched_text)
         } else {
             (theme.badge_background, theme.badge_text)
@@ -521,25 +556,36 @@ impl<'a> Canvas<'a> {
         self.text(&hint, hint_origin, badge_text);
 
         let text_y = y + (layout.row_height - layout.text_size) / 2.0;
+        let mut right = card.x + card.width - layout.padding;
+        if row.launch {
+            let launch = self.line(LAUNCH_LABEL);
+            let (launch_w, _) = launch.extent(self.fonts);
+            self.text(&launch, (right - launch_w, text_y), theme.text_secondary);
+            right -= launch_w + layout.column_gap;
+        }
+        let matched = self
+            .attrs(Weight::BOLD)
+            .color(theme.text_matched.to_cosmic_text());
         let mut x = badge.x + badge.width + layout.column_gap;
         if columns.app_id {
-            let name = crate::hints::display_name(&row.window.app_id);
-            let name = Text {
-                content: &name,
+            let app = Text {
+                content: &row.app,
                 size: layout.text_size,
                 attrs: self.attrs(Weight::NORMAL),
                 fit: Fit::Ellipsize(layout.app_column_width),
+                marks: marked(&row.app_matches, &matched),
             };
-            self.text(&name, (x, text_y), theme.text_primary);
+            self.text(&app, (x, text_y), theme.text_primary);
             x += layout.app_column_width + layout.column_gap;
         }
-        let title_width = card.x + card.width - x - layout.padding;
+        let title_width = right - x;
         if columns.title && title_width > MIN_TITLE_DRAW_WIDTH {
             let title = Text {
-                content: &row.window.title,
+                content: &row.title,
                 size: layout.text_size,
                 attrs: self.attrs(Weight::NORMAL),
                 fit: Fit::Ellipsize(title_width),
+                marks: marked(&row.title_matches, &matched),
             };
             self.text(&title, (x, text_y), theme.text_secondary);
         }
@@ -555,23 +601,23 @@ impl<'a> Canvas<'a> {
             size: self.layout.text_size,
             attrs: self.attrs(Weight::SEMIBOLD),
             fit: Fit::Natural,
+            marks: None,
         }
     }
 
-    /// `key`, the key the picker is narrowed by, in a pill of card material
-    /// below `card`.
-    fn key_pill(&mut self, card: &Rect, key: char) {
+    /// `caption` (`caption_pieces`) in a pill of card material below
+    /// `card`, its pieces a column gap apart.
+    fn caption(&mut self, card: &Rect, caption: &Caption) {
         let layout = self.layout;
-        let content = format!("\u{203a} {}", key.to_uppercase());
-        let text = Text {
-            content: &content,
-            size: layout.text_size,
-            attrs: self.attrs(Weight::NORMAL),
-            fit: Fit::Natural,
-        };
-        let (text_w, _) = text.extent(self.fonts);
+        let pieces = caption_pieces(caption);
+        let widths: Vec<f32> = pieces
+            .iter()
+            .map(|(content, _)| self.line(content).extent(self.fonts).0)
+            .collect();
+        let gap = layout.column_gap;
+        let content_w = widths.iter().sum::<f32>() + gap * real(pieces.len().saturating_sub(1));
         let (pad_h, pad_v) = (layout.padding, layout.padding / 2.0);
-        let width = text_w + pad_h * 2.0;
+        let width = content_w + pad_h * 2.0;
         let height = layout.text_size + pad_v * 2.0;
         let pill = Rect {
             x: card.x + (card.width - width) / 2.0,
@@ -580,8 +626,16 @@ impl<'a> Canvas<'a> {
             height,
         };
         self.card(pill, height / 2.0);
-        let primary = self.theme.text_primary;
-        self.text(&text, (pill.x + pad_h, pill.y + pad_v), primary);
+        let mut x = pill.x + pad_h;
+        for ((content, tone), w) in pieces.iter().zip(widths) {
+            let color = match tone {
+                Tone::Primary => self.theme.text_primary,
+                Tone::Secondary => self.theme.text_secondary,
+            };
+            let text = self.line(content);
+            self.text(&text, (x, pill.y + pad_v), color);
+            x += w + gap;
+        }
     }
 }
 
@@ -591,13 +645,6 @@ const MIN_TITLE_DRAW_WIDTH: f32 = 50.0;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn window(app_id: &str, title: &str) -> WindowInfo {
-        WindowInfo {
-            app_id: app_id.into(),
-            title: title.into(),
-        }
-    }
 
     #[test]
     fn color_from_hex() {
@@ -648,82 +695,103 @@ mod tests {
         assert_eq!(buf, [0, 0, 255, 128]);
     }
 
-    #[test]
-    fn a_family_narrows_the_rows_and_selects_by_window() {
-        let windows = [
-            window("edge", "One"),
-            window("ghostty", "Shell"),
-            window("edge", "Two"),
-            window("edge", "Three"),
-        ];
-        let hints = ["e", "g", "e", "e"].map(str::to_owned);
-        let every = [0, 1, 2, 3];
-        let mut picker = Picker {
-            windows: &windows,
-            hints: &hints,
-            family: Some('e'),
-            rows: &[0, 2, 3],
-            // Window 2, the second row of the narrowed list.
-            selection: 2,
-            staged_launch: None,
-            columns: Columns {
-                app_id: true,
-                title: true,
-            },
-        };
-        let rows = visible_rows(&picker);
-        let drawn: Vec<(&str, bool, bool)> = rows
-            .iter()
-            .map(|row| (row.window.title.as_str(), row.selected, row.matched))
-            .collect();
-        assert_eq!(
-            drawn,
-            [
-                ("One", false, true),
-                ("Two", true, true),
-                ("Three", false, true)
-            ],
-            "the highlighted row is window 2, not the narrowed list's third row"
-        );
-        picker.family = None;
-        picker.rows = &every;
-        let rows = visible_rows(&picker);
-        assert_eq!(rows.len(), 4);
-        assert!(rows[2].selected && !rows[2].matched);
-    }
-
     /// The rows a card of `capacity` rows shows keep the selected row in
-    /// view: from the top until it would fall below, then ending at it.
+    /// view: from the top until it would fall below, then ending at it;
+    /// never past the rows there are.
     #[test]
     fn a_long_list_scrolls_to_keep_the_selection_in_view() {
-        let windows: Vec<WindowInfo> = (0..6)
-            .map(|index| window("app", &index.to_string()))
-            .collect();
-        let hints = vec!["a".to_owned(); 6];
-        let rows: Vec<usize> = (0..6).collect();
-        let titles = |selection: usize| -> Vec<String> {
-            let picker = Picker {
-                windows: &windows,
-                hints: &hints,
-                family: None,
-                rows: &rows,
-                selection,
-                staged_launch: None,
-                columns: Columns {
-                    app_id: true,
-                    title: true,
-                },
-            };
-            in_view(&visible_rows(&picker), 3)
-                .iter()
-                .map(|row| row.window.title.clone())
-                .collect()
+        assert_eq!(rows_in_view(6, Some(1), 3), 0..3);
+        assert_eq!(rows_in_view(6, Some(2), 3), 0..3);
+        assert_eq!(rows_in_view(6, Some(4), 3), 2..5);
+        assert_eq!(rows_in_view(6, Some(5), 3), 3..6);
+        assert_eq!(rows_in_view(6, None, 3), 0..3, "no selected row: the top");
+        assert_eq!(rows_in_view(0, None, 3), 0..0, "no row");
+        assert_eq!(
+            rows_in_view(2, Some(7), 3),
+            2..2,
+            "a selection past the rows"
+        );
+    }
+
+    #[test]
+    fn captions_say_the_family_or_the_query_and_its_counts() {
+        assert_eq!(
+            caption_pieces(&Caption::Family('e')),
+            [("\u{203a} E".to_owned(), Tone::Primary)]
+        );
+        let query = |text: &str| Caption::Query {
+            text: text.into(),
+            matched: 3,
+            total: 43,
         };
-        assert_eq!(titles(1), ["0", "1", "2"]);
-        assert_eq!(titles(2), ["0", "1", "2"]);
-        assert_eq!(titles(4), ["2", "3", "4"]);
-        assert_eq!(titles(5), ["3", "4", "5"]);
-        assert_eq!(titles(9), ["0", "1", "2"], "no selected row: the top");
+        assert_eq!(
+            caption_pieces(&query("fire")),
+            [
+                ("/ fire".to_owned(), Tone::Primary),
+                ("3/43".to_owned(), Tone::Secondary)
+            ]
+        );
+        assert_eq!(
+            caption_pieces(&query(""))[1],
+            ("Type to search".to_owned(), Tone::Secondary),
+            "an empty query says what to do"
+        );
+    }
+
+    /// Every picker draws its card, rows or none, and its caption, when it
+    /// has one, below it.
+    #[test]
+    fn every_picker_draws_its_card_and_caption() {
+        let mut fonts = FontSystem::new();
+        let mut glyphs = SwashCache::new();
+        let theme = OverlayTheme::default();
+        let row = PickerRow {
+            hint: "f".into(),
+            app: "Firefox".into(),
+            title: "GitHub - Mozilla Firefox".into(),
+            app_matches: vec![0..4, 5..6],
+            title_matches: vec![17..21, 22..23],
+            launch: true,
+        };
+        let columns = Columns {
+            app_id: true,
+            title: true,
+        };
+        let captions = [
+            None,
+            Some(Caption::Family('f')),
+            Some(Caption::Query {
+                text: "fire".into(),
+                matched: 1,
+                total: 40,
+            }),
+        ];
+        for caption in captions {
+            for rows in [vec![row.clone()], Vec::new()] {
+                let mut canvas =
+                    Canvas::new(1280, 800, 1, &mut fonts, &mut glyphs, &theme).unwrap();
+                let view = PickerView {
+                    selection: (!rows.is_empty()).then_some(0),
+                    rows,
+                    empty: "No matches".into(),
+                    caption: caption.clone(),
+                };
+                let card = canvas.picker(&view, columns);
+                assert!(card.width > 0.0 && card.height > 0.0);
+                let pixels = canvas.into_pixels();
+                let drawn_at = |y: f32| {
+                    let y = usize::try_from(whole(y)).unwrap();
+                    pixels[y * 1280 * 4..(y + 1) * 1280 * 4]
+                        .chunks_exact(4)
+                        .any(|px| px[3] > 0)
+                };
+                assert_eq!(
+                    drawn_at(card.y + card.height + 30.0),
+                    caption.is_some(),
+                    "the caption pill, under {caption:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -179,31 +179,75 @@ Each resolved application carries its entry ID and its window app IDs
 ([Window App IDs](#window-app-ids)). daemon-wm adds those IDs to the binding's `apps`, so a key
 covers the windows of the application it launches whatever ID its packaging reports.
 
-## Fuzzy Search
+## Search
 
-Daemon-launcher uses the `nucleo` fuzzy matching library (via the `core-fuzzy` crate). The listed
-entries are the matcher's items: the localized name, then the generic name, keywords and
-categories as extra searchable text. A rescan replaces every item (`SearchEngine::reindex`).
-Queries arrive as `LaunchQuery` IPC messages and are dispatched to `SearchEngine::query()`,
-which combines fuzzy match scores with frecency boosts.
+`LaunchQuery` searches the listed entries (`core-fuzzy::SearchEngine`); a rescan replaces them
+(`SearchEngine::reindex`). Each entry is searched in four fields, ranked in the order of GLib's
+`g_desktop_app_info_search` (`Catalog::search_entries`):
+
+| Rank | Field |
+| --- | --- |
+| 0 | The localized `Name` |
+| 1 | The file name of the program `Exec` runs, unless it runs the application through a shell, interpreter or sandbox runner (`bash`, `env`, `flatpak`, `snap`, `gjs`, `pkexec`, `python`, `python2`, `python3`, `sh`, `wine`, `wine64`) |
+| 2 | The localized `Keywords` |
+| 3 | The localized `GenericName` |
+
+`Categories` are not searched.
+
+Text is folded before matching (`core_fuzzy::Folded`): decomposed by compatibility, its combining
+marks dropped and lowercased, with the letters decomposition leaves whole written out (`ß` as `ss`,
+`æ` as `ae`, `œ` as `oe`, `ø` as `o`, `ł` as `l`, `đ` as `d`, `þ` as `th`). `Frédéric` and
+`frederic` match alike, and so do `Straße` and `strasse`.
+
+The query is its whitespace-separated words, and every word must match the entry, in some field.
+A word's match is the first of these tiers that holds:
+
+1. **Exact**: a word of the field, or the whole field, is the query word.
+2. **Prefix**: a word of the field starts with it.
+3. **Substring**: the field contains it.
+4. **Fuzzy**: its characters appear in the field in order (frizbee's Smith-Waterman alignment).
+5. **Typo**: they do allowing one typo in a word of 4 to 7 characters, two from 8.
+
+A word takes its best match: the best tier, then the lowest-ranked field, then the earliest word,
+then the highest score. An entry is as good as its worst word: `lib w` finds LibreOffice Writer
+(two prefixes) above LibreOffice Draw (`w` inside `draw`).
+
+Results are ordered by tier; then by how often the entry was chosen for this query; then by
+field rank; then by the position matched; then by the match score scaled by frecency,
+`(score + 1) * (1 + f)` with `f` the entry's frecency over the profile's highest; then by entry
+ID. An empty query lists every entry by frecency.
 
 Each `LaunchResult` carries the entry ID, localized name, generic name, comment, icon, desktop
-actions (ID and localized name), window app IDs, and composite score.
+actions (ID and localized name), window app IDs, the scaled score, and `name_matches`: the byte
+ranges of the name the query matched, ascending and on character boundaries, what a picker
+highlights (empty when the query matched another field, or was empty). `LaunchQueryResponse`
+also carries `matched`, every entry the query matched past `max_results`, and `total`, every
+entry searched; a query with `max_results` 0 asks for the counts alone. The picker's search
+([Window Manager](../desktop/window-manager.md#search)) is a client of `LaunchQuery`, as `sesame
+launch search` is.
 
-## Frecency Ranking
+## Frecency and Query Choices
 
-Launch frequency and recency are tracked in a per-profile SQLite database managed by
-`core-fuzzy::FrecencyDb`. The database file is stored at:
+Launches are tracked in a per-profile SQLite database managed by `core-fuzzy::FrecencyDb`, stored
+at:
 
 ```text
 ~/.config/pds/launcher/{profile_name}.frecency.db
 ```
 
-Each trust profile has its own frecency database, providing isolation between profiles. When a
-`LaunchQuery` specifies a different profile than the current one, the search engine switches its
-frecency context via `engine.switch_profile()`.
+An entry's frecency is the sum, over its launches, of `0.5^(age / 30 days)`. A launch chosen from
+a search also records a choice of the entry for the query: `LaunchExecuteRequest::query`, the
+query as typed, recorded by its folded words one space apart, so `Fi` and `fi` are one query.
+Choices decay alike, and an entry chosen for a query ranks above the other entries of its tier
+the next time that query is typed. Records older than ten half-lives are deleted when the database
+opens.
+
+Each trust profile has its own database, providing isolation between profiles. When a
+`LaunchQuery` specifies a different profile than the current one, the search engine switches to
+that profile's database via `engine.switch_profile()`.
 
 When a `LaunchExecute` starts or activates its entry, in whole or in part, the resolved entry ID
-is recorded in the database of the profile the launch ran under (the request's `profile`, else
-the default profile), whichever profile the engine currently ranks by. A denied or failed launch,
-and one whose outcome is unconfirmed, records nothing.
+(and its choice for the request's query) is recorded in the database of the profile the launch
+ran under (the request's `profile`, else the default profile), whichever profile the engine
+currently ranks by. A denied or failed launch, and one whose outcome is unconfirmed, records
+nothing.

@@ -6,7 +6,7 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 
 use super::app::{OverlayApp, View};
 use crate::render::layout::Rect;
-use crate::render::{self, Canvas, Picker, whole};
+use crate::render::{self, Canvas, whole};
 
 /// The text of the launch-in-progress toast.
 const LAUNCHING: &str = "Launching\u{2026}";
@@ -32,22 +32,7 @@ impl OverlayApp {
         };
         let card = match &self.view {
             View::Hidden | View::Border => None,
-            View::Picker {
-                windows,
-                hints,
-                family,
-                rows,
-                selection,
-                staged_launch,
-            } => Some(canvas.picker(&Picker {
-                windows,
-                hints,
-                family: *family,
-                rows,
-                selection: *selection,
-                staged_launch: staged_launch.as_deref(),
-                columns: self.columns,
-            })),
+            View::Picker(view) => Some(canvas.picker(view, self.columns)),
             View::Launching => Some(canvas.message(LAUNCHING)),
             View::LaunchError(reason) => Some(canvas.message(&render::launch_error_text(reason))),
             View::UnlockPrompt {

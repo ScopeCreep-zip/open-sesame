@@ -34,17 +34,22 @@ const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500)
 #[cfg(target_os = "linux")]
 pub type Backend = Option<Arc<dyn platform_linux::compositor::CompositorBackend>>;
 
-/// The launch whose outcome is awaited, if one is: the event loop polls
-/// it beside its other sources, so keys, bus messages and reloads are
-/// served while daemon-launcher decides.
+/// How long daemon-launcher may take to answer a search's launch query;
+/// past it the search shows no launch for the query.
+const SEARCH_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A reply of daemon-launcher that is awaited (a launch's outcome, a
+/// search's matches), if one is: the event loop polls it beside its other
+/// sources, so keys, bus messages and reloads are served while
+/// daemon-launcher answers.
 #[derive(Default)]
-pub struct PendingLaunch {
+pub struct Pending {
     result: Option<std::pin::Pin<Box<dyn Future<Output = Event> + Send>>>,
 }
 
-impl PendingLaunch {
-    /// The awaited launch's outcome as a controller event, once; never
-    /// when no launch is awaited.
+impl Pending {
+    /// The awaited reply as a controller event, once; never when no reply
+    /// is awaited.
     pub async fn next(&mut self) -> Event {
         let event = match self.result.as_mut() {
             Some(result) => result.await,
@@ -54,8 +59,8 @@ impl PendingLaunch {
         event
     }
 
-    /// Stop awaiting the outcome. The request stays with daemon-launcher,
-    /// which carries it out.
+    /// Stop awaiting the reply. A launch stays with daemon-launcher, which
+    /// carries it out.
     pub fn discard(&mut self) {
         self.result = None;
     }
@@ -101,7 +106,10 @@ pub struct Runtime {
     /// The inline-unlock password, mlock'd; never leaves this thread.
     pub password_buffer: SecureVec,
     /// The launch whose outcome is awaited.
-    pub launch_pending: PendingLaunch,
+    pub launch_pending: Pending,
+    /// The search's launch query whose matches are awaited: one at a time,
+    /// a new query replacing the one before.
+    pub search_pending: Pending,
 }
 
 impl Runtime {
@@ -122,6 +130,7 @@ impl Runtime {
         };
         if self.controller.is_idle() {
             self.launch_pending.discard();
+            self.search_pending.discard();
         }
         self.execute(commands).await
     }
@@ -240,32 +249,12 @@ impl Runtime {
             Command::ShowBorder {
                 zero_window_launcher,
             } => self.show_border(zero_window_launcher).await?,
-            Command::ShowPicker {
-                windows,
-                hints,
-                family,
-                rows,
-                selection,
-            } => {
-                self.overlay(OverlayCmd::ShowFull {
-                    windows,
-                    hints,
-                    family,
-                    rows,
-                    selection,
-                });
-            }
-            Command::UpdatePicker {
-                family,
-                rows,
-                selection,
-            } => {
-                self.overlay(OverlayCmd::UpdatePicker {
-                    family,
-                    rows,
-                    selection,
-                });
-            }
+            Command::ShowPicker(view) => self.overlay(OverlayCmd::ShowPicker(view)),
+            Command::SearchLaunches {
+                serial,
+                query,
+                max_results,
+            } => self.search_launches(serial, query, max_results),
             Command::HideAndSync => self.hide_and_sync().await?,
             Command::Hide => {
                 self.release_grab().await?;
@@ -275,9 +264,6 @@ impl Runtime {
                 self.activate_window(&window).await;
             }
             Command::LaunchApp(request) => self.launch_app(request).await?,
-            Command::ShowLaunchStaged { command } => {
-                self.overlay(OverlayCmd::ShowLaunchStaged { command });
-            }
             Command::ResetGrace => self.overlay(OverlayCmd::ResetGrace),
             Command::ShowLaunching => self.overlay(OverlayCmd::ShowLaunching),
             Command::ShowLaunchError { message } => {
@@ -360,7 +346,7 @@ impl Runtime {
     }
 
     /// Begin launching `request`; its outcome reaches the controller
-    /// through [`PendingLaunch::next`]. The activation token is requested
+    /// through [`Pending::next`]. The activation token is requested
     /// first, while the overlay still holds the keyboard
     /// (`surface::wayland::activation`); key forwarding stops next; the
     /// "Launching…" toast stays visible while the outcome is awaited.
@@ -379,6 +365,55 @@ impl Runtime {
             Event::LaunchResult { request, outcome }
         }));
         Ok(())
+    }
+
+    /// Ask daemon-launcher for up to `max_results` launches matching
+    /// `query`, ranked by the configured default profile's usage; the
+    /// answer reaches the controller as `Event::LaunchMatches` with
+    /// `serial` through [`Pending::next`], replacing any query still
+    /// awaited. No answer within [`SEARCH_REPLY_TIMEOUT`] is `None`.
+    fn search_launches(&mut self, serial: u64, query: String, max_results: u32) {
+        let client = self.client.request_handle();
+        let profile = self
+            .config_state
+            .snapshot()
+            .ok()
+            .map(|snapshot| snapshot.config.global.default_profile.clone());
+        self.search_pending.result = Some(Box::pin(async move {
+            let reply = client
+                .request(
+                    EventKind::LaunchQuery {
+                        query,
+                        max_results,
+                        profile,
+                    },
+                    SecurityLevel::Internal,
+                    SEARCH_REPLY_TIMEOUT,
+                )
+                .await;
+            let matches = match reply {
+                Ok(msg) => match msg.payload {
+                    EventKind::LaunchQueryResponse {
+                        results,
+                        matched,
+                        total,
+                    } => Some(crate::search::LaunchMatches {
+                        results,
+                        matched: usize::try_from(matched).unwrap_or(usize::MAX),
+                        total: usize::try_from(total).unwrap_or(usize::MAX),
+                    }),
+                    other => {
+                        tracing::warn!(answer = ?other, "unexpected answer to LaunchQuery");
+                        None
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "search launches unavailable");
+                    None
+                }
+            };
+            Event::LaunchMatches { serial, matches }
+        }));
     }
 
     /// An activation token for the application being launched, from the
@@ -453,6 +488,8 @@ impl Runtime {
                         launch_args: request.launch_args.clone(),
                         uris: Vec::new(),
                         activation_token,
+                        // The query of a search's launch; `None` for a key's.
+                        query: request.query.clone(),
                     },
                 },
                 SecurityLevel::Internal,
@@ -481,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn a_launch_waiter_does_not_prevent_other_events_and_can_be_discarded() {
         let (reply, received) = tokio::sync::oneshot::channel::<Event>();
-        let mut pending = PendingLaunch {
+        let mut pending = Pending {
             result: Some(Box::pin(
                 async move { received.await.expect("reply sender") },
             )),

@@ -117,6 +117,8 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Focus-or-launch: type a letter to focus or start an app
 - Arrow key navigation as an alternative to letters
 - App families: a letter narrows to that app's windows, Alt+Tab cycles within them
+- `/` searches open windows and installed apps by name, matches highlighted, with the
+  modifier let go; Enter commits, and an app chosen for a query ranks first for it next time
 - Configurable key combos, delays, colors, and theming
 - Native Wayland layer-shell overlay with COSMIC theming
 - Sub-200ms activation with staged commit model
@@ -137,7 +139,8 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 
 ### Application Launcher
 
-- Fuzzy search with nucleo-powered matching and frecency ranking
+- Search by name, program, keywords, and generic name: exact, prefix, substring, fuzzy, and
+  typo-tolerant matches, accent- and case-insensitive, ranked by frecency and past choices
 - Automatic desktop entry discovery from XDG directories
 - Secret and environment variable injection at launch time
 - Nix devshell wrapping via composable launch profiles
@@ -1155,7 +1158,7 @@ All-mode (both factors required):
 | `core-auth` | Multi-factor authentication: `PasswordBackend` (Argon2id KEK wrapping), `SshAgentBackend` (deterministic signature KEK), `AuthDispatcher`, `VaultMetadata` persistence |
 | `core-secrets` | SQLCipher database abstraction (`SqlCipherStore`), `SecretsStore` trait, JIT secret delivery |
 | `core-profile` | Profile context evaluation, hash-chained BLAKE3 audit logger |
-| `core-fuzzy` | Nucleo fuzzy matching engine with frecency scoring backed by SQLite |
+| `core-fuzzy` | Tiered search over ranked fields (frizbee fuzzy matching, accent and case folding), ranked with per-profile frecency and query choices in SQLite |
 | `platform-linux` | Wayland/COSMIC compositor backends (`CosmicBackend`, `WlrBackend`), Landlock sandbox, seccomp-bpf, D-Bus (NetworkManager SSID monitor), COSMIC key injection, systemd notify |
 | `sesame-workspace` | Workspace discovery, canonical path convention, git operations, platform-specific root resolution |
 | `extension-host` | WASI extension runtime (Wasmtime + component model) |
@@ -1311,7 +1314,7 @@ the Free Software Foundation, either version 3 of the License, or
 Built with [Rust](https://www.rust-lang.org/), [smithay-client-toolkit](https://github.com/Smithay/client-toolkit),
 [COSMIC Protocols](https://github.com/pop-os/cosmic-protocols), [snow](https://github.com/mcginty/snow),
 [SQLCipher](https://www.zetetic.net/sqlcipher/), [tiny-skia](https://github.com/linebender/tiny-skia),
-[cosmic-text](https://github.com/pop-os/cosmic-text), [nucleo](https://github.com/helix-editor/nucleo),
+[cosmic-text](https://github.com/pop-os/cosmic-text), [frizbee](https://github.com/saghen/frizbee),
 [argon2](https://crates.io/crates/argon2), [blake3](https://github.com/BLAKE3-team/BLAKE3), and
 [aes-gcm](https://crates.io/crates/aes-gcm).
 

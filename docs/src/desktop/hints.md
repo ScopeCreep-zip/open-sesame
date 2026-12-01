@@ -62,6 +62,7 @@ used to the least, the origin last:
 | A key without windows, with a launch | Narrowed; shows `Launch <command>` (its row, revealed) | Unchanged (its row, revealed); the launch is staged |
 | A key without windows or launch | Unchanged | Unchanged |
 | `?` | Reveals the launches after the windows; again, hides them | Unchanged; a selected launch row hidden returns to the selection before `?` |
+| `/` | Searches windows and applications by name ([Search](window-manager.md#search)); Backspace on an empty query returns here | The top match |
 
 The modifier release or Enter commits the selection, or the staged launch. With twelve Edge
 windows open, Alt+Space then `w` (or `e`, both on the Edge badges) narrows to Edge at the most
@@ -216,3 +217,7 @@ launch_args = ["--working-directory=/workspace"]
   activation). Tags support qualified cross-profile references using colon syntax (e.g.,
   `"work:corp"`).
 - `launch_args` are appended to the launched command's argument list.
+
+An application launched from the picker's [search](window-manager.md#search) takes the `tags`
+and `launch_args` of the first binding (in key order) with a launch that covers its windows, so
+a search finds what its key launches, configured alike.

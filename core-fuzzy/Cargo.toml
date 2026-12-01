@@ -1,6 +1,6 @@
 [package]
 name = "core-fuzzy"
-description = "Fuzzy matching (nucleo) ranked with per-profile SQLite frecency"
+description = "Tiered search (frizbee fuzzy matching) ranked with per-profile SQLite frecency"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,10 +10,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["frecency"]
+# Per-profile usage ranking persisted in SQLite (FrecencyDb, SearchEngine).
+frecency = ["dep:core-types", "dep:rusqlite"]
+
 [dependencies]
-core-types = { workspace = true }
-nucleo = { workspace = true }
-rusqlite = { workspace = true }
+core-types = { workspace = true, optional = true }
+frizbee = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+unicode-normalization = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -22,3 +28,4 @@ tempfile = { workspace = true }
 [[bench]]
 name = "fuzzy_bench"
 harness = false
+required-features = ["frecency"]
