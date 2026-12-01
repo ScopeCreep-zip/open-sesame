@@ -20,6 +20,20 @@
 //! `g_desktop_app_info_search` of `GLib` 2.91, an entry ranks by its worst
 //! word: its tier, rank and position are the worst of its words', its
 //! score their sum.
+//!
+//! Entries are ranked by one order ([`Index::rank`]), with or without
+//! usage ([`Standing`]):
+//!
+//! 1. their [`Tier`]: an exact match ranks above any prefix match, and so
+//!    on;
+//! 2. how often the entry was chosen for the query (its standing's
+//!    `chosen`);
+//! 3. the rank of the field matched;
+//! 4. the position matched;
+//! 5. the match score scaled by frecency: `(score + 1) * (1 + f)`, `f` the
+//!    entry's frecency over the highest (0.0 to 1.0), so frecency at most
+//!    doubles a score and orders entries that match alike;
+//! 6. the order the entries were given in.
 
 use crate::fold::Folded;
 use frizbee::{CaseMatching, Config, Matcher, Pattern, PatternConfig};
@@ -132,13 +146,23 @@ struct Indexed {
     fields: Vec<IndexedField>,
 }
 
+/// What an entry's usage adds to its rank ([`Index::rank`]): how often it
+/// was chosen for the query searched (decayed), and its frecency over the
+/// highest (0.0 to 1.0). The default is no usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Standing {
+    pub chosen: f64,
+    pub frecency: f64,
+}
+
 /// A ranked match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub id: String,
     pub tier: Tier,
-    /// The match score: frizbee's summed over the query words
-    /// ([`Index::search`]), scaled by frecency in a `SearchEngine` search.
+    /// The match score scaled by frecency (see the module documentation):
+    /// `(score + 1) * (1 + f)`, frizbee's score summed over the query
+    /// words.
     pub score: f64,
     /// The matched spans of the entry's fields.
     pub highlights: Vec<Highlight>,
@@ -191,27 +215,48 @@ impl Index {
     }
 
     /// Every entry `query` matches, best first, ranked by the matches alone
-    /// (no usage): by tier, then field rank, then position, then frizbee
-    /// score (highest first), then the order the entries were given in. An
-    /// empty query matches every entry, in that order, without highlights.
+    /// ([`Index::rank`] without usage). An empty query matches every entry,
+    /// in the order given, without highlights.
     #[must_use]
     pub fn search(&self, query: &str) -> Vec<Hit> {
-        let mut candidates = self.matches(&Query::parse(query));
-        // A stable sort: entries that match alike keep their order.
-        candidates.sort_by(|a, b| {
-            (a.tier, a.rank, a.position, std::cmp::Reverse(a.score)).cmp(&(
-                b.tier,
-                b.rank,
-                b.position,
-                std::cmp::Reverse(b.score),
-            ))
-        });
-        candidates
+        self.rank(query, |_| Standing::default())
+    }
+
+    /// Every entry `query` matches, best first, ranked by the module
+    /// documentation's order, each entry's usage its `standing` (by id).
+    #[must_use]
+    pub fn rank(&self, query: &str, standing: impl Fn(&str) -> Standing) -> Vec<Hit> {
+        self.ranked(&Query::parse(query), standing)
+    }
+
+    /// [`Index::rank`] of a parsed query.
+    pub(crate) fn ranked(&self, query: &Query, standing: impl Fn(&str) -> Standing) -> Vec<Hit> {
+        let weighted = |candidate: &Candidate, standing: &Standing| {
+            (f64::from(candidate.score) + 1.0) * (1.0 + standing.frecency)
+        };
+        let mut ranked: Vec<(Candidate, Standing)> = self
+            .matches(query)
             .into_iter()
-            .map(|candidate| Hit {
+            .map(|candidate| {
+                let usage = standing(self.id(candidate.entry));
+                (candidate, usage)
+            })
+            .collect();
+        ranked.sort_by(|(a, usage_a), (b, usage_b)| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| usage_b.chosen.total_cmp(&usage_a.chosen))
+                .then_with(|| a.rank.cmp(&b.rank))
+                .then_with(|| a.position.cmp(&b.position))
+                .then_with(|| weighted(b, usage_b).total_cmp(&weighted(a, usage_a)))
+                .then_with(|| a.entry.cmp(&b.entry))
+        });
+        ranked
+            .into_iter()
+            .map(|(candidate, usage)| Hit {
                 id: self.id(candidate.entry).to_owned(),
                 tier: candidate.tier,
-                score: f64::from(candidate.score),
+                score: weighted(&candidate, &usage),
                 highlights: candidate.highlights,
             })
             .collect()
@@ -557,6 +602,52 @@ mod tests {
                     range: 0..4
                 }][..]
             )
+        );
+    }
+
+    /// Usage orders within a tier, never across tiers: a choice for the
+    /// query before the field and position, frecency among matches alike.
+    #[test]
+    fn usage_ranks_within_a_tier() {
+        let index = Index::new(vec![
+            entry("term", &[(0, "Terminal")]),
+            entry("files", &[(0, "Files"), (1, "terminal")]),
+            entry("tex", &[(0, "Text Editor Terminus")]),
+        ]);
+        let ids = |query: &str, standing: &dyn Fn(&str) -> Standing| -> Vec<String> {
+            index
+                .rank(query, standing)
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect()
+        };
+        assert_eq!(
+            ids("terminal", &|_| Standing::default())[..2],
+            ["term", "files"],
+            "both exact: the name's field first"
+        );
+        let chosen = |id: &str| Standing {
+            chosen: f64::from(u8::from(id == "files")),
+            frecency: 0.0,
+        };
+        assert_eq!(
+            ids("terminal", &chosen)[..2],
+            ["files", "term"],
+            "a choice outranks the field"
+        );
+        let used = |id: &str| Standing {
+            chosen: 0.0,
+            frecency: f64::from(u8::from(id == "tex")),
+        };
+        assert_eq!(
+            ids("term", &used),
+            ["term", "tex", "files"],
+            "frecency does not lift a match at a later word over the first"
+        );
+        assert_eq!(
+            ids("", &used),
+            ["tex", "term", "files"],
+            "an empty query: frecency, then the given order"
         );
     }
 

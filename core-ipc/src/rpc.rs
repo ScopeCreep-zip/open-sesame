@@ -65,6 +65,7 @@ contracts! {
     Lock: Secrets, EventKind::LockRequest { .. } => EventKind::LockResponse { .. },
     LaunchQuery: Launcher, EventKind::LaunchQuery { .. } => EventKind::LaunchQueryResponse { .. },
     LaunchExecute: Launcher, EventKind::LaunchExecute { .. } => EventKind::LaunchExecuteResponse { .. },
+    LaunchChoice: Launcher, EventKind::LaunchChoice { .. } => EventKind::LaunchChoiceResponse { .. },
     KeyringUnlock: Launcher, EventKind::KeyringUnlockRequest { .. } => EventKind::FactorResponse { .. } | EventKind::UnlockRejected { .. } | EventKind::KeyringUnlockFailed { .. },
     LaunchDefaultApps: Launcher, EventKind::LaunchDefaultApps { .. } => EventKind::LaunchDefaultAppsResponse { .. },
     WmListWindows: Wm, EventKind::WmListWindows => EventKind::WmListWindowsResponse { .. },

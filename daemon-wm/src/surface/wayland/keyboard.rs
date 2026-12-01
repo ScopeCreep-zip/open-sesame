@@ -1,9 +1,19 @@
 //! Keyboard and seat handler implementations for the overlay.
+//!
+//! Text is what the compositor's keymap types, composed (dead keys and
+//! compose sequences, by SCTK's xkb compose state): any text without a
+//! control character, in any script. Held keys repeat at the compositor's
+//! rate and delay (`wl_keyboard.repeat_info`), as SCTK's calloop repeat
+//! does, driven from the overlay's own poll loop (`Repeat::due`); a
+//! compositor that repeats keys itself (`wl_keyboard` version 10) is
+//! followed instead. Only keys that edit or move repeat: text, Backspace
+//! and the arrow keys; Enter and Escape never do.
 
 use smithay_client_toolkit::seat::{
     Capability, SeatHandler, SeatState,
-    keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+    keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
 };
+use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, QueueHandle,
     protocol::{wl_keyboard, wl_seat, wl_surface},
@@ -11,6 +21,101 @@ use wayland_client::{
 
 use super::OverlayEvent;
 use super::app::{OverlayApp, View};
+
+/// The key held down for repeat, and when it next repeats.
+#[derive(Debug)]
+struct Held {
+    event: KeyEvent,
+    next: Instant,
+}
+
+/// Key repeat as the compositor configures it.
+#[derive(Debug, Default)]
+pub(crate) struct Repeat {
+    /// The delay before the first repeat and the gap between repeats;
+    /// `None` when the compositor disables repeat.
+    timing: Option<(Duration, Duration)>,
+    held: Option<Held>,
+    /// The compositor sends repeats itself: none is made here.
+    by_compositor: bool,
+}
+
+impl Repeat {
+    /// Repeat as `info` says from now on.
+    fn configure(&mut self, info: RepeatInfo) {
+        self.timing = match info {
+            RepeatInfo::Repeat { rate, delay } => Some((
+                Duration::from_millis(u64::from(delay)),
+                Duration::from_secs(1) / rate.get(),
+            )),
+            RepeatInfo::Disable => None,
+        };
+        if self.timing.is_none() {
+            self.held = None;
+        }
+    }
+
+    /// `event` was pressed at `now`: it is the held key when it repeats.
+    fn press(&mut self, event: &KeyEvent, now: Instant) {
+        self.held = match self.timing {
+            Some((delay, _)) if !self.by_compositor && repeats(&pressed(event)) => Some(Held {
+                event: event.clone(),
+                next: now + delay,
+            }),
+            _ => None,
+        };
+    }
+
+    /// The key of `raw_code` was released.
+    fn release(&mut self, raw_code: u32) {
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.event.raw_code == raw_code)
+        {
+            self.held = None;
+        }
+    }
+
+    /// The compositor sent a repeat: it repeats keys itself.
+    fn compositor_repeats(&mut self) {
+        self.by_compositor = true;
+        self.held = None;
+    }
+
+    /// Focus left: no key is held.
+    fn clear(&mut self) {
+        self.held = None;
+    }
+
+    /// The held key's events when a repeat is due at `now`, the next one
+    /// scheduled; nothing otherwise.
+    pub(crate) fn due(&mut self, now: Instant) -> Vec<OverlayEvent> {
+        let (Some((_, gap)), Some(held)) = (self.timing, self.held.as_mut()) else {
+            return Vec::new();
+        };
+        if now < held.next {
+            return Vec::new();
+        }
+        held.next = now + gap;
+        pressed(&held.event)
+    }
+}
+
+/// Whether the events of a key are ones a held key repeats: text,
+/// Backspace and the arrow keys.
+fn repeats(events: &[OverlayEvent]) -> bool {
+    !events.is_empty()
+        && events.iter().all(|event| {
+            matches!(
+                event,
+                OverlayEvent::KeyChar(_)
+                    | OverlayEvent::Backspace
+                    | OverlayEvent::SelectionDown
+                    | OverlayEvent::SelectionUp
+            )
+        })
+}
 
 impl SeatHandler for OverlayApp {
     fn seat_state(&mut self) -> &mut SeatState {
@@ -100,23 +205,32 @@ const fn dismissed_by_leave(view: &View) -> bool {
     !matches!(view, View::Hidden)
 }
 
-/// The overlay event a key press means, if any. Tab is not one: cycling
-/// is driven by IPC re-activation, and handling it here would advance
-/// twice.
-fn pressed(event: &KeyEvent) -> Option<OverlayEvent> {
-    match event.keysym {
-        Keysym::Escape => Some(OverlayEvent::Escape),
-        Keysym::Return | Keysym::KP_Enter => Some(OverlayEvent::Confirm),
-        Keysym::Tab | Keysym::ISO_Left_Tab => None,
-        Keysym::Down => Some(OverlayEvent::SelectionDown),
-        Keysym::Up => Some(OverlayEvent::SelectionUp),
-        Keysym::BackSpace => Some(OverlayEvent::Backspace),
-        Keysym::space => Some(OverlayEvent::KeyChar(' ')),
-        _ => {
-            let mut chars = event.utf8.as_deref()?.chars();
-            let ch = chars.next()?;
-            (chars.next().is_none() && ch.is_ascii_graphic()).then_some(OverlayEvent::KeyChar(ch))
+/// The overlay events a key press means: none, one, or a character for
+/// each of the text it types (a compose sequence may type several). Tab is
+/// none: cycling is driven by IPC re-activation, and handling it here
+/// would advance twice.
+fn pressed(event: &KeyEvent) -> Vec<OverlayEvent> {
+    let key = match event.keysym {
+        Keysym::Escape => OverlayEvent::Escape,
+        Keysym::Return | Keysym::KP_Enter => OverlayEvent::Confirm,
+        Keysym::Tab | Keysym::ISO_Left_Tab => return Vec::new(),
+        Keysym::Down => OverlayEvent::SelectionDown,
+        Keysym::Up => OverlayEvent::SelectionUp,
+        Keysym::BackSpace => OverlayEvent::Backspace,
+        Keysym::space => OverlayEvent::KeyChar(' '),
+        _ => return text(event.utf8.as_deref()),
+    };
+    vec![key]
+}
+
+/// The characters of `utf8`, typed text: none when it is empty or holds a
+/// control character (a key that types no text).
+fn text(utf8: Option<&str>) -> Vec<OverlayEvent> {
+    match utf8 {
+        Some(text) if !text.chars().any(char::is_control) => {
+            text.chars().map(OverlayEvent::KeyChar).collect()
         }
+        _ => Vec::new(),
     }
 }
 
@@ -148,6 +262,7 @@ impl KeyboardHandler for OverlayApp {
     ) {
         // Every held key is released on leave.
         self.cycle_held = false;
+        self.repeat.clear();
         if dismissed_by_leave(&self.view) {
             tracing::info!("overlay lost keyboard focus, dismissing");
             self.send_event(OverlayEvent::Dismiss);
@@ -164,7 +279,8 @@ impl KeyboardHandler for OverlayApp {
     ) {
         self.activation.key_event();
         self.record_serial(keyboard, serial);
-        if let Some(event) = pressed(&event) {
+        self.repeat.press(&event, Instant::now());
+        for event in pressed(&event) {
             self.send_event(event);
         }
     }
@@ -175,12 +291,23 @@ impl KeyboardHandler for OverlayApp {
         _: &QueueHandle<Self>,
         keyboard: &wl_keyboard::WlKeyboard,
         serial: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
         // A release is input; whether it ends the cycle is the modifier
         // state's to say (`update_modifiers`).
         self.activation.key_event();
         self.record_serial(keyboard, serial);
+        self.repeat.release(event.raw_code);
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        self.repeat.configure(info);
     }
 
     fn update_modifiers(
@@ -203,13 +330,36 @@ impl KeyboardHandler for OverlayApp {
 
     fn repeat_key(
         &mut self,
-        conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
         keyboard: &wl_keyboard::WlKeyboard,
         serial: u32,
         event: KeyEvent,
     ) {
-        self.press_key(conn, qh, keyboard, serial, event);
+        self.repeat.compositor_repeats();
+        self.activation.key_event();
+        self.record_serial(keyboard, serial);
+        let events = pressed(&event);
+        if repeats(&events) {
+            for event in events {
+                self.send_event(event);
+            }
+        }
+    }
+}
+
+impl OverlayApp {
+    /// Send the held key's repeat when one is due: the overlay's poll loop
+    /// calls it every iteration.
+    pub(crate) fn poll_repeat(&mut self) {
+        let events = self.repeat.due(Instant::now());
+        if events.is_empty() {
+            return;
+        }
+        self.activation.key_event();
+        for event in events {
+            self.send_event(event);
+        }
     }
 }
 
@@ -270,6 +420,94 @@ mod tests {
         assert!(cycle_held_at_enter(&[Keysym::Control_R]));
         assert!(!cycle_held_at_enter(&[Keysym::Shift_L, Keysym::Tab]));
         assert!(!cycle_held_at_enter(&[]), "released before focus arrived");
+    }
+
+    fn key(keysym: Keysym, raw_code: u32, utf8: &str) -> KeyEvent {
+        KeyEvent {
+            time: 0,
+            raw_code,
+            keysym,
+            utf8: (!utf8.is_empty()).then(|| utf8.to_owned()),
+        }
+    }
+
+    fn chars(events: &[OverlayEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                OverlayEvent::KeyChar(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Any text without a control character is typed, in any script and
+    /// however many characters a compose sequence makes; keys that type no
+    /// text type nothing.
+    #[test]
+    fn composed_and_non_ascii_text_is_typed() {
+        assert_eq!(chars(&pressed(&key(Keysym::eacute, 26, "é"))), "é");
+        assert_eq!(chars(&pressed(&key(Keysym::Cyrillic_de, 38, "д"))), "д");
+        assert_eq!(chars(&pressed(&key(Keysym::a, 30, "ﬀa"))), "ﬀa");
+        assert!(pressed(&key(Keysym::Delete, 111, "\u{7f}")).is_empty());
+        assert!(pressed(&key(Keysym::dead_acute, 40, "")).is_empty());
+        assert!(pressed(&key(Keysym::Tab, 15, "\t")).is_empty());
+        assert!(matches!(
+            pressed(&key(Keysym::Return, 28, "\r"))[..],
+            [OverlayEvent::Confirm]
+        ));
+    }
+
+    fn timing(delay: u32, rate: u32) -> RepeatInfo {
+        RepeatInfo::Repeat {
+            rate: std::num::NonZeroU32::new(rate).unwrap(),
+            delay,
+        }
+    }
+
+    /// A held key repeats after the delay at the rate, until released;
+    /// Enter does not repeat, and nothing repeats once the compositor does.
+    #[test]
+    fn held_keys_repeat_at_the_compositors_rate_until_released() {
+        let start = Instant::now();
+        let mut repeat = Repeat::default();
+        repeat.configure(timing(200, 25));
+        repeat.press(&key(Keysym::BackSpace, 14, "\u{8}"), start);
+        assert!(repeat.due(start + Duration::from_millis(199)).is_empty());
+        let first = repeat.due(start + Duration::from_millis(200));
+        assert!(matches!(first[..], [OverlayEvent::Backspace]));
+        assert!(repeat.due(start + Duration::from_millis(239)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_millis(240)).len(), 1);
+        repeat.release(30);
+        assert_eq!(
+            repeat.due(start + Duration::from_millis(280)).len(),
+            1,
+            "another key's release"
+        );
+        repeat.release(14);
+        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        repeat.press(&key(Keysym::Return, 28, "\r"), start);
+        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        repeat.press(&key(Keysym::a, 30, "a"), start);
+        repeat.compositor_repeats();
+        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        repeat.press(&key(Keysym::a, 30, "a"), start);
+        assert!(
+            repeat.due(start + Duration::from_secs(1)).is_empty(),
+            "the compositor repeats it"
+        );
+    }
+
+    #[test]
+    fn disabled_repeat_repeats_nothing() {
+        let start = Instant::now();
+        let mut repeat = Repeat::default();
+        repeat.press(&key(Keysym::a, 30, "a"), start);
+        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        repeat.configure(timing(200, 25));
+        repeat.press(&key(Keysym::a, 30, "a"), start);
+        repeat.configure(RepeatInfo::Disable);
+        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
     }
 
     #[test]

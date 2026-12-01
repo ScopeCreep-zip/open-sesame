@@ -14,7 +14,8 @@ use crate::ids::{
 use crate::oci::OciReference;
 use crate::profile::TrustProfileName;
 use crate::rpc::{
-    ClipboardEntry, InputLayerInfo, LaunchExecuteRequest, LaunchResult, ProfileSummary, SnippetInfo,
+    AppStanding, ClipboardEntry, InputLayerInfo, LaunchExecuteRequest, LaunchResult,
+    ProfileSummary, SnippetInfo,
 };
 use crate::security::{
     AgentType, AttestationType, CapabilitySet, InstallationId, OrganizationNamespace,
@@ -394,6 +395,10 @@ pub enum EventKind {
         max_results: u32,
         /// Trust profile context for scoped frecency and launch environment.
         profile: Option<TrustProfileName>,
+        /// The app ids of the requester's windows the query is matched
+        /// against: each answered with the usage standing of the one
+        /// application it resolves to.
+        window_app_ids: Vec<String>,
     },
     LaunchQueryResponse {
         /// The best matches, best first, up to the query's `max_results`.
@@ -402,6 +407,23 @@ pub enum EventKind {
         matched: u32,
         /// Every listed entry searched.
         total: u32,
+        /// The standing of each asked window app id that resolves to one
+        /// application; an id resolving to none, or to several, has none.
+        standings: Vec<AppStanding>,
+    },
+    /// The application of window app id `app_id` was chosen from a search
+    /// for `query`: recorded as a use and as a choice for the query under
+    /// `profile` (the default profile when `None`), as a launch from the
+    /// search is.
+    LaunchChoice {
+        app_id: String,
+        query: String,
+        profile: Option<TrustProfileName>,
+    },
+    /// Whether the `LaunchChoice` was recorded: `false` when its app id
+    /// resolves to no application, or to several, or the record failed.
+    LaunchChoiceResponse {
+        recorded: bool,
     },
     LaunchExecute {
         request: LaunchExecuteRequest,
@@ -761,8 +783,10 @@ impl_event_debug! {
         WmActivateOverlayLauncherBackward,
         WmOverlayShown,
         WmOverlayDismissed,
-        LaunchQuery { query, max_results, profile },
-        LaunchQueryResponse { results, matched, total },
+        LaunchQuery { query, max_results, profile, window_app_ids },
+        LaunchQueryResponse { results, matched, total, standings },
+        LaunchChoice { app_id, query, profile },
+        LaunchChoiceResponse { recorded },
         LaunchExecute { request },
         LaunchExecuteResponse { outcome },
         ClipboardHistory { profile, limit },

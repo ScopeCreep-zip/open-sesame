@@ -212,19 +212,26 @@ A word takes its best match: the best tier, then the lowest-ranked field, then t
 then the highest score. An entry is as good as its worst word: `lib w` finds LibreOffice Writer
 (two prefixes) above LibreOffice Draw (`w` inside `draw`).
 
-Results are ordered by tier; then by how often the entry was chosen for this query; then by
-field rank; then by the position matched; then by the match score scaled by frecency,
-`(score + 1) * (1 + f)` with `f` the entry's frecency over the profile's highest; then by entry
-ID. An empty query lists every entry by frecency.
+Results are ordered by one order (`core_fuzzy::Index::rank`), the order the picker ranks windows
+by too: by tier; then by how often the entry was chosen for the query ([Frecency and Query
+Choices](#frecency-and-query-choices)); then by field rank; then by the position matched; then by
+the match score scaled by frecency, `(score + 1) * (1 + f)` with `f` the entry's frecency over
+the profile's highest; then by entry ID. An empty query lists every entry by frecency. An entry's
+usage in that order is its standing (`core_fuzzy::Standing`: its choices for the query and its
+frecency, `SearchEngine::standing`).
 
 Each `LaunchResult` carries the entry ID, localized name, generic name, comment, icon, desktop
 actions (ID and localized name), window app IDs, the scaled score, and `name_matches`: the byte
 ranges of the name the query matched, ascending and on character boundaries, what a picker
 highlights (empty when the query matched another field, or was empty). `LaunchQueryResponse`
 also carries `matched`, every entry the query matched past `max_results`, and `total`, every
-entry searched; a query with `max_results` 0 asks for the counts alone. The picker's search
-([Window Manager](../desktop/window-manager.md#search)) is a client of `LaunchQuery`, as `sesame
-launch search` is.
+entry searched; a query with `max_results` 0 asks for the counts alone. A `LaunchQuery` may name
+window app IDs (`window_app_ids`): `LaunchQueryResponse::standings` answers, for each that
+resolves to one application ([Name Resolution](#name-resolution)), that application's standing
+for the query (`AppStanding`), so a picker ranks the application's windows by the usage that
+ranks its launch; an ID resolving to no application, or to several, has none. The picker's
+search ([Window Manager](../desktop/window-manager.md#search)) is a client of `LaunchQuery`, as
+`sesame launch search` is. The query is not logged: the log records the counts.
 
 ## Frecency and Query Choices
 
@@ -238,9 +245,16 @@ at:
 An entry's frecency is the sum, over its launches, of `0.5^(age / 30 days)`. A launch chosen from
 a search also records a choice of the entry for the query: `LaunchExecuteRequest::query`, the
 query as typed, recorded by its folded words one space apart, so `Fi` and `fi` are one query.
-Choices decay alike, and an entry chosen for a query ranks above the other entries of its tier
-the next time that query is typed. Records older than ten half-lives are deleted when the database
-opens.
+Choices decay alike. As Firefox's adaptive history counts them (`moz_inputhistory`), a choice
+recorded for a query counts for that query and every query it begins: an entry's choice weight is
+its highest among the recorded queries the typed one begins, doubled for the typed query itself.
+An entry chosen after typing `fire` therefore ranks above the other entries of its tier for `f`,
+`fi`, `fir` and `fire`. Records older than ten half-lives are deleted when the database opens.
+
+A window chosen from the picker's search records the same use and choice for the application its
+app ID resolves to (`LaunchChoice`, answered `LaunchChoiceResponse { recorded }`), under the
+request's profile, else the default profile; an app ID resolving to no application, or to
+several, records nothing.
 
 Each trust profile has its own database, providing isolation between profiles. When a
 `LaunchQuery` specifies a different profile than the current one, the search engine switches to

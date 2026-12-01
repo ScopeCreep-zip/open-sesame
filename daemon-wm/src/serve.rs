@@ -4,7 +4,7 @@
 
 use crate::commands::Runtime;
 use crate::controller::Event;
-use crate::ipc_keys::{KeyDeduplicator, map_ipc_key_to_event};
+use crate::ipc_keys::{KeyDeduplicator, KeySource, map_ipc_key_to_event};
 use crate::mru;
 use crate::render::OverlayTheme;
 use crate::surface::wayland::{self, OverlayCmd, OverlayEvent};
@@ -191,7 +191,9 @@ fn overlay_key_event(event: &OverlayEvent, dedup: &mut KeyDeduplicator) -> Optio
         OverlayEvent::Dismiss => return Some(Event::Dismiss),
         OverlayEvent::SurfaceUnmapped => return None,
     };
-    dedup.accept(keyval, pressed).then_some(event)
+    dedup
+        .accept(KeySource::Overlay, keyval, pressed)
+        .then_some(event)
 }
 
 /// The controller event of an IPC key event, when it is one the overlay
@@ -206,13 +208,20 @@ fn ipc_key_event(
     unicode: Option<char>,
 ) -> Option<Event> {
     if pressed {
+        // The overlay reports a character by its code point, and a keysym
+        // is the code point only within Latin-1: a character's IPC copy is
+        // matched by its code point too. Keys without text keep the keysym.
+        let key = unicode
+            .filter(|ch| !ch.is_control())
+            .map_or(keyval, u32::from);
         dedup
-            .accept(keyval, true)
+            .accept(KeySource::Ipc, key, true)
             .then(|| map_ipc_key_to_event(keyval, unicode))
             .flatten()
     } else {
-        (keysym::ends_cycle(keyval, pressed, modifiers) && dedup.accept(CYCLE_END.0, CYCLE_END.1))
-            .then_some(Event::ModifierReleased)
+        (keysym::ends_cycle(keyval, pressed, modifiers)
+            && dedup.accept(KeySource::Ipc, CYCLE_END.0, CYCLE_END.1))
+        .then_some(Event::ModifierReleased)
     }
 }
 
@@ -476,6 +485,23 @@ mod tests {
             ipc_key_event(&mut dedup, 0x61, false, 0, Some('a')).is_none(),
             "only cycle modifier releases"
         );
+    }
+
+    /// A character beyond Latin-1 is one keystroke from both sources: the
+    /// overlay's code point and IPC's keysym (Cyrillic `д` is keysym
+    /// 0x6c4) are matched by the character.
+    #[test]
+    fn a_non_latin_character_from_both_sources_counts_once() {
+        let mut dedup = KeyDeduplicator::new();
+        assert!(matches!(
+            overlay_key_event(&OverlayEvent::KeyChar('д'), &mut dedup),
+            Some(Event::Char('д'))
+        ));
+        assert!(ipc_key_event(&mut dedup, 0x6c4, true, 0, Some('д')).is_none());
+        assert!(matches!(
+            ipc_key_event(&mut dedup, 0x6c4, true, 0, Some('д')),
+            Some(Event::Char('д'))
+        ));
     }
 
     /// The overlay and IPC report one cycle end, even through different

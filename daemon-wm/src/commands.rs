@@ -254,7 +254,9 @@ impl Runtime {
                 serial,
                 query,
                 max_results,
-            } => self.search_launches(serial, query, max_results),
+                window_app_ids,
+            } => self.search_launches(serial, query, max_results, window_app_ids),
+            Command::RecordChoice { app_id, query } => self.record_choice(app_id, query),
             Command::HideAndSync => self.hide_and_sync().await?,
             Command::Hide => {
                 self.release_grab().await?;
@@ -367,18 +369,31 @@ impl Runtime {
         Ok(())
     }
 
-    /// Ask daemon-launcher for up to `max_results` launches matching
-    /// `query`, ranked by the configured default profile's usage; the
-    /// answer reaches the controller as `Event::LaunchMatches` with
-    /// `serial` through [`Pending::next`], replacing any query still
-    /// awaited. No answer within [`SEARCH_REPLY_TIMEOUT`] is `None`.
-    fn search_launches(&mut self, serial: u64, query: String, max_results: u32) {
-        let client = self.client.request_handle();
-        let profile = self
-            .config_state
+    /// The configured default profile: the profile launches run, and
+    /// searches rank and record, under. `None` while the configuration
+    /// state is unavailable.
+    fn default_profile(&self) -> Option<core_types::TrustProfileName> {
+        self.config_state
             .snapshot()
             .ok()
-            .map(|snapshot| snapshot.config.global.default_profile.clone());
+            .map(|snapshot| snapshot.config.global.default_profile.clone())
+    }
+
+    /// Ask daemon-launcher for up to `max_results` launches matching
+    /// `query`, ranked by the configured default profile's usage, and the
+    /// standing of the application of each of `window_app_ids`; the answer
+    /// reaches the controller as `Event::LaunchMatches` with `serial`
+    /// through [`Pending::next`], replacing any query still awaited. No
+    /// answer within [`SEARCH_REPLY_TIMEOUT`] is `None`.
+    fn search_launches(
+        &mut self,
+        serial: u64,
+        query: String,
+        max_results: u32,
+        window_app_ids: Vec<String>,
+    ) {
+        let client = self.client.request_handle();
+        let profile = self.default_profile();
         self.search_pending.result = Some(Box::pin(async move {
             let reply = client
                 .request(
@@ -386,6 +401,7 @@ impl Runtime {
                         query,
                         max_results,
                         profile,
+                        window_app_ids,
                     },
                     SecurityLevel::Internal,
                     SEARCH_REPLY_TIMEOUT,
@@ -397,10 +413,12 @@ impl Runtime {
                         results,
                         matched,
                         total,
+                        standings,
                     } => Some(crate::search::LaunchMatches {
                         results,
                         matched: usize::try_from(matched).unwrap_or(usize::MAX),
                         total: usize::try_from(total).unwrap_or(usize::MAX),
+                        standings,
                     }),
                     other => {
                         tracing::warn!(answer = ?other, "unexpected answer to LaunchQuery");
@@ -414,6 +432,36 @@ impl Runtime {
             };
             Event::LaunchMatches { serial, matches }
         }));
+    }
+
+    /// Tell daemon-launcher that the window of `app_id` was chosen from a
+    /// search for `query` (`LaunchChoice`), under the configured default
+    /// profile. The record is advisory: it runs as a task of its own, a
+    /// failure or no answer within [`SEARCH_REPLY_TIMEOUT`] is logged, and
+    /// nothing waits for it.
+    fn record_choice(&self, app_id: String, query: String) {
+        let client = self.client.request_handle();
+        let profile = self.default_profile();
+        tokio::spawn(async move {
+            let reply = client
+                .request(
+                    EventKind::LaunchChoice {
+                        app_id,
+                        query,
+                        profile,
+                    },
+                    SecurityLevel::Internal,
+                    SEARCH_REPLY_TIMEOUT,
+                )
+                .await;
+            match reply.map(|msg| msg.payload) {
+                Ok(EventKind::LaunchChoiceResponse { recorded }) => {
+                    tracing::debug!(recorded, "window choice sent");
+                }
+                Ok(other) => tracing::warn!(answer = ?other, "unexpected answer to LaunchChoice"),
+                Err(e) => tracing::warn!(error = %e, "window choice not recorded"),
+            }
+        });
     }
 
     /// An activation token for the application being launched, from the
