@@ -21,7 +21,7 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 
 use super::activation::{Activations, InputSerial};
 use super::poll::Activation;
-use super::{OverlayEvent, WindowInfo};
+use super::{OverlayEvent, PickerView};
 
 /// What the overlay shows.
 #[derive(Debug, Default)]
@@ -32,18 +32,8 @@ pub(crate) enum View {
     /// The armed overlay: an invisible surface holding keyboard
     /// exclusivity until the picker shows or the modifier is released.
     Border,
-    /// The window picker: every entry (the windows, then the launches `?`
-    /// reveals) and its badge, the family it is narrowed to and the entries
-    /// shown for it, the selected entry, and the launch a key without
-    /// windows staged. `rows` and `selection` index every entry.
-    Picker {
-        windows: Vec<WindowInfo>,
-        hints: Vec<String>,
-        family: Option<char>,
-        rows: Vec<usize>,
-        selection: usize,
-        staged_launch: Option<String>,
-    },
+    /// The picker, as the controller last showed it.
+    Picker(PickerView),
     /// A launch in progress.
     Launching,
     /// A failed launch and its reason.

@@ -220,7 +220,7 @@ fn run_stub_loop(
                 continue;
             }
             OverlayCmd::HideAndSync => OverlayEvent::SurfaceUnmapped,
-            OverlayCmd::ShowBorder | OverlayCmd::ShowFull { .. } => {
+            OverlayCmd::ShowBorder | OverlayCmd::ShowPicker(_) => {
                 if !warned {
                     tracing::warn!(
                         "overlay not available: compositor does not support wlr-layer-shell"

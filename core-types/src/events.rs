@@ -396,7 +396,12 @@ pub enum EventKind {
         profile: Option<TrustProfileName>,
     },
     LaunchQueryResponse {
+        /// The best matches, best first, up to the query's `max_results`.
         results: Vec<LaunchResult>,
+        /// Every listed entry the query matched, `max_results` aside.
+        matched: u32,
+        /// Every listed entry searched.
+        total: u32,
     },
     LaunchExecute {
         request: LaunchExecuteRequest,
@@ -757,7 +762,7 @@ impl_event_debug! {
         WmOverlayShown,
         WmOverlayDismissed,
         LaunchQuery { query, max_results, profile },
-        LaunchQueryResponse { results },
+        LaunchQueryResponse { results, matched, total },
         LaunchExecute { request },
         LaunchExecuteResponse { outcome },
         ClipboardHistory { profile, limit },

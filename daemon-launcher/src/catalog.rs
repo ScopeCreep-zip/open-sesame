@@ -28,7 +28,7 @@
 //! launchable by ID, as a URI handler or a desktop's default application.
 
 use crate::exec;
-use core_fuzzy::MatchItem;
+use core_fuzzy::{Entry as SearchEntry, Field, Hit};
 use core_layout::{ApplicationDir, ApplicationSource, Layout};
 use core_types::{EntryAction, LaunchDenial, LaunchResult};
 use freedesktop_desktop_entry::DesktopEntry;
@@ -36,6 +36,28 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// The rank of each searched field of an entry
+/// ([`Catalog::search_entries`]): a match in a lower-ranked field ranks
+/// first.
+pub mod field {
+    pub const NAME: u8 = 0;
+    pub const PROGRAM: u8 = 1;
+    pub const KEYWORDS: u8 = 2;
+    pub const GENERIC_NAME: u8 = 3;
+}
+
+/// The index of the name among a search entry's fields
+/// ([`Catalog::search_entries`]): every entry has a name, first.
+pub const NAME_FIELD: usize = 0;
+
+/// Programs an `Exec` runs an application through, not the application
+/// itself: shells, interpreters and sandbox runners (`exec_key_match_blocklist`
+/// of `GLib` 2.91's `gio/gdesktopappinfo.c`). Their name is not searched.
+const WRAPPERS: [&str; 12] = [
+    "bash", "env", "flatpak", "snap", "gjs", "pkexec", "python", "python2", "python3", "sh",
+    "wine", "wine64",
+];
 
 /// Why a scanned entry cannot be launched on this desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,57 +356,80 @@ impl Catalog {
         &self.locales
     }
 
-    /// The fuzzy-matcher items of the listed entries: the name searched
-    /// first, then the generic name, keywords and categories.
+    /// The search entries of the listed entries ([`Entry::listed`]), their
+    /// fields in the order of `g_desktop_app_info_search` of `GLib` 2.91
+    /// ([`field`]): the localized `Name`, the program its `Exec` runs, its
+    /// `Keywords` and its `GenericName`. The program is the file name of
+    /// the first argument ([`Entry::program`]), absent when it is a
+    /// program that runs the application rather than being it (a shell,
+    /// an interpreter or a sandbox runner, `WRAPPERS`). `Categories` are
+    /// not searched. Fields without text are left out; the name is always
+    /// the first field ([`NAME_FIELD`]).
     #[must_use]
-    pub fn match_items(&self) -> Vec<MatchItem> {
+    pub fn search_entries(&self) -> Vec<SearchEntry> {
         let locales = &self.locales;
         self.entries()
             .filter(|entry| entry.listed())
             .map(|entry| {
-                let mut extra: Vec<String> = Vec::new();
-                extra.extend(entry.desktop.generic_name(locales).map(Cow::into_owned));
-                extra.extend(
-                    entry
-                        .desktop
-                        .keywords(locales)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Cow::into_owned),
-                );
-                extra.extend(
-                    entry
-                        .desktop
-                        .categories()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(str::to_owned),
-                );
-                extra.retain(|part| !part.is_empty());
-                MatchItem {
+                let keywords: Vec<String> = entry
+                    .desktop
+                    .keywords(locales)
+                    .unwrap_or_default()
+                    .into_iter()
+                    // `Keywords=a;b;` lists an empty last keyword.
+                    .map(|keyword| keyword.trim().to_owned())
+                    .filter(|keyword| !keyword.is_empty())
+                    .collect();
+                let fields = [
+                    (field::NAME, Some(entry.name(locales))),
+                    (
+                        field::PROGRAM,
+                        entry
+                            .program()
+                            .filter(|program| !WRAPPERS.contains(&program.as_str())),
+                    ),
+                    (field::KEYWORDS, Some(keywords.join(" "))),
+                    (
+                        field::GENERIC_NAME,
+                        entry.desktop.generic_name(locales).map(Cow::into_owned),
+                    ),
+                ];
+                SearchEntry {
                     id: entry.id().to_owned(),
-                    name: entry.name(locales),
-                    extra: extra.join(" "),
+                    fields: fields
+                        .into_iter()
+                        .filter_map(|(rank, text)| {
+                            let text = text.filter(|text| !text.trim().is_empty())?;
+                            Some(Field { rank, text })
+                        })
+                        .collect(),
                 }
             })
             .collect()
     }
 
-    /// The launcher result of entry `id` at `score`; `None` when the
+    /// The launcher result of search hit `hit`, its name's matched spans
+    /// those of the hit's highlights in the name field; `None` when the
     /// catalog has no such entry.
     #[must_use]
-    pub fn result(&self, id: &str, score: f64) -> Option<LaunchResult> {
-        let entry = self.get(id)?;
+    pub fn result(&self, hit: &Hit) -> Option<LaunchResult> {
+        let entry = self.get(&hit.id)?;
         let locales = &self.locales;
         Some(LaunchResult {
-            entry_id: id.to_owned(),
+            entry_id: hit.id.clone(),
             name: entry.name(locales),
             generic_name: entry.desktop.generic_name(locales).map(Cow::into_owned),
             comment: entry.desktop.comment(locales).map(Cow::into_owned),
             icon: entry.desktop.icon().map(str::to_owned),
             actions: entry.actions(locales),
             window_app_ids: entry.window_app_ids(),
-            score,
+            name_matches: hit
+                .highlights
+                .iter()
+                .filter(|highlight| highlight.field == NAME_FIELD)
+                .map(|highlight| highlight.range.clone())
+                .collect(),
+            score: hit.score,
         })
     }
 
@@ -644,7 +689,7 @@ pub(crate) mod tests {
         assert_eq!(state("present"), None);
         let handler = catalog.get("nodisplay").unwrap();
         assert!(handler.unavailable.is_none() && !handler.listed());
-        let listed: Vec<String> = catalog.match_items().into_iter().map(|i| i.id).collect();
+        let listed: Vec<String> = catalog.search_entries().into_iter().map(|e| e.id).collect();
         assert_eq!(listed, ["ours", "present"]);
         let path = scan.search_path.as_deref();
         let missing = catalog.get("missing").unwrap();
@@ -884,7 +929,27 @@ pub(crate) mod tests {
                  [Desktop Action private]\nName=New Private Window\nExec=firefox --private-window %u\n",
             ),
         )]);
-        let result = catalog.result("firefox", 0.5).unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let engine = core_fuzzy::SearchEngine::new(
+            catalog.search_entries(),
+            core_types::TrustProfileName::try_from("work").unwrap(),
+            core_fuzzy::FrecencyDb::open(&db_dir.path().join("work.db")).unwrap(),
+        )
+        .unwrap();
+        let result_for = |query: &str| {
+            let hit = engine.query(query, 1).hits.pop().expect("a hit");
+            catalog.result(&hit).unwrap()
+        };
+        assert_eq!(
+            result_for("fire").name_matches,
+            vec![0..4],
+            "the name's matched span"
+        );
+        assert!(
+            result_for("browser").name_matches.is_empty(),
+            "a generic-name match highlights nothing of the name"
+        );
+        let result = result_for("firefox");
         assert_eq!(result.generic_name.as_deref(), Some("Web Browser"));
         assert_eq!(
             result.actions,
@@ -900,10 +965,51 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(result.window_app_ids, ["firefox"]);
-        let item = &catalog.match_items()[0];
+    }
+
+    /// The searched fields, ranked: the name, the program its `Exec` runs
+    /// (not a wrapper's), the keywords and the generic name; never the
+    /// categories.
+    #[test]
+    fn search_entries_rank_the_name_first_and_skip_wrappers() {
+        let (_dir, catalog) = catalog_of(&[
+            (
+                "firefox.desktop",
+                &app(
+                    "Firefox",
+                    "/usr/bin/firefox %u",
+                    "GenericName=Web Browser\nKeywords=Internet;WWW;\nCategories=Network;\n",
+                ),
+            ),
+            (
+                "org.wezfurlong.wezterm.desktop",
+                &app("WezTerm", "flatpak run org.wezfurlong.wezterm", ""),
+            ),
+        ]);
+        let fields = |id: &str| -> Vec<(u8, String)> {
+            catalog
+                .search_entries()
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .fields
+                .into_iter()
+                .map(|field| (field.rank, field.text))
+                .collect()
+        };
         assert_eq!(
-            (item.name.as_str(), item.extra.as_str()),
-            ("Firefox", "Web Browser")
+            fields("firefox"),
+            [
+                (field::NAME, "Firefox".to_owned()),
+                (field::PROGRAM, "firefox".to_owned()),
+                (field::KEYWORDS, "Internet WWW".to_owned()),
+                (field::GENERIC_NAME, "Web Browser".to_owned()),
+            ]
+        );
+        assert_eq!(
+            fields("org.wezfurlong.wezterm"),
+            [(field::NAME, "WezTerm".to_owned())],
+            "flatpak runs the application; it is not its name"
         );
     }
 

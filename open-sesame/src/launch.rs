@@ -21,10 +21,14 @@ pub(crate) async fn cmd_launch_search(
         profile,
     };
     match rpc(&client, event, SecurityLevel::Internal).await? {
-        EventKind::LaunchQueryResponse { results } if results.is_empty() => {
+        EventKind::LaunchQueryResponse { results, .. } if results.is_empty() => {
             println!("{}", "No results.".dimmed());
         }
-        EventKind::LaunchQueryResponse { results } => {
+        EventKind::LaunchQueryResponse {
+            results,
+            matched,
+            total,
+        } => {
             let mut table = table(&["Name", "ID", "Actions", "Score"]);
             for r in &results {
                 let actions: Vec<&str> = r.actions.iter().map(|a| a.id.as_str()).collect();
@@ -36,6 +40,14 @@ pub(crate) async fn cmd_launch_search(
                 ]);
             }
             println!("{table}");
+            println!(
+                "{}",
+                format!(
+                    "{} shown of {matched} matched, {total} searched",
+                    results.len()
+                )
+                .dimmed()
+            );
         }
         other => return Err(unexpected(&other)),
     }
@@ -98,6 +110,8 @@ pub(crate) async fn cmd_launch_run(layout: &Layout, run: Run<'_>) -> anyhow::Res
             // No surface of its own: the compositor decides the new
             // window's focus.
             activation_token: None,
+            // Named on the command line, not chosen from a search.
+            query: None,
         },
     };
     let response = rpc_within(

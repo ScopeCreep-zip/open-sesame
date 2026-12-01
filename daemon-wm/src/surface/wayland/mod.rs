@@ -25,31 +25,14 @@ use std::sync::mpsc;
 #[derive(Debug)]
 pub enum OverlayCmd {
     ShowBorder,
-    /// Show the picker: every entry it can show (the windows, then the
-    /// launches `?` reveals) with its badge (every key that selects or
-    /// launches it), narrowed to `family`, showing the entries `rows`, entry
-    /// `selection` selected.
-    ShowFull {
-        windows: Vec<WindowInfo>,
-        hints: Vec<String>,
-        family: Option<char>,
-        rows: Vec<usize>,
-        selection: usize,
-    },
-    /// Narrow the picker to `family` (every window when `None`), showing
-    /// the entries `rows` the controller computed for it, and select entry
-    /// `selection`; both index every entry.
-    UpdatePicker {
-        family: Option<char>,
-        rows: Vec<usize>,
-        selection: usize,
-    },
+    /// Show the picker as `PickerView` says: its rows, the selected one,
+    /// and its caption. The first picker of an activation starts the
+    /// activation (when none runs) and rearms its release; every later one
+    /// is input.
+    ShowPicker(PickerView),
     Hide,
     HideAndSync,
     ShowLaunching,
-    ShowLaunchStaged {
-        command: String,
-    },
     ShowLaunchError {
         message: String,
     },
@@ -96,11 +79,45 @@ pub enum OverlayEvent {
     SurfaceUnmapped,
 }
 
-/// Minimal window info passed to the overlay for display.
+/// The picker as drawn, whatever shows it (the window rows, a family, the
+/// revealed launches, a search): its rows from the top, the selected row's
+/// index among them (`None` when no row is), what the card says without a
+/// row, and the caption below the card.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowInfo {
-    pub app_id: String,
+pub struct PickerView {
+    pub rows: Vec<PickerRow>,
+    pub selection: Option<usize>,
+    pub empty: String,
+    pub caption: Option<Caption>,
+}
+
+/// One picker row as drawn: its badge (every key that selects or launches
+/// it), its app name and title columns, the byte ranges of each a search
+/// matched (none outside a search), and whether committing it launches the
+/// app rather than focusing a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerRow {
+    pub hint: String,
+    pub app: String,
     pub title: String,
+    pub app_matches: Vec<std::ops::Range<usize>>,
+    pub title_matches: Vec<std::ops::Range<usize>>,
+    pub launch: bool,
+}
+
+/// What the pill below the picker's card shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caption {
+    /// The key the picker is narrowed to: its rows' badges take the matched
+    /// colors.
+    Family(char),
+    /// A search's query, as typed, and how many items it matched of how
+    /// many were searched.
+    Query {
+        text: String,
+        matched: usize,
+        total: usize,
+    },
 }
 
 /// The overlay thread's command sender and event receiver.

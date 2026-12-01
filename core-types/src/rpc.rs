@@ -29,6 +29,10 @@ pub struct LaunchResult {
     /// The app ids the application's windows report: the entry id, its
     /// `StartupWMClass`, its Flatpak id and its Snap app name.
     pub window_app_ids: Vec<String>,
+    /// The byte ranges of `name` the query matched, ascending, on
+    /// character boundaries: what a picker highlights. Empty when the
+    /// query matched another field, or was empty.
+    pub name_matches: Vec<std::ops::Range<usize>>,
     pub score: f64,
 }
 
@@ -79,6 +83,11 @@ pub struct LaunchExecuteRequest {
     /// launched application's first window, passed to the process that
     /// creates it as `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`.
     pub activation_token: Option<String>,
+    /// The search query, as typed, the target was chosen from among the
+    /// results of (`LaunchQuery`): a launch that starts records the target
+    /// as a choice for it, ranked first when the same query is typed
+    /// again. `None` for a launch not chosen from a search.
+    pub query: Option<String>,
 }
 
 /// The application a launch name resolves to (a key binding's `launch`):

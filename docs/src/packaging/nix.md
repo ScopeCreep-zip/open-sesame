@@ -72,17 +72,11 @@ and input service files) into `$out`.
 
 ## cargoLock.outputHashes
 
-Both packages declare `outputHashes` for three git dependencies that Cargo.lock references:
+`nix/common.nix` declares one `cargoLock.outputHashes` entry per git source in Cargo.lock (the COSMIC
+crates and their clipboard and text dependencies), shared by both packages; a pinned revision change
+in Cargo.toml changes its hash there.
 
-```nix
-outputHashes = {
-  "cosmic-client-toolkit-0.2.0" = "sha256-ymn+BUTTzyHquPn4hvuoA3y1owFj8LVrmsPu2cdkFQ8=";
-  "cosmic-protocols-0.2.0" = "sha256-ymn+BUTTzyHquPn4hvuoA3y1owFj8LVrmsPu2cdkFQ8=";
-  "nucleo-0.5.0" = "sha256-Hm4SxtTSBrcWpXrtSqeO0TACbUxq3gizg1zD/6Yw/sI=";
-};
-```
-
-The headless package includes these hashes even though it does not build the COSMIC crates, because
+The headless package uses the same hashes even though it does not build the COSMIC crates, because
 Cargo.lock references workspace members and Cargo resolves the entire lock file before building.
 
 ## Home Manager Module

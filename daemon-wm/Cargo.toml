@@ -18,6 +18,8 @@ core-layout = { workspace = true }
 core-ipc = { workspace = true }
 core-crypto = { workspace = true }
 core-auth = { workspace = true }
+# The picker search's window matching (no frecency: no SQLite).
+core-fuzzy = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true }

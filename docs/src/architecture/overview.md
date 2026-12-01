@@ -25,7 +25,7 @@ foundations, shared abstractions, platform bindings, daemon binaries, and the ex
 | --- | --- |
 | `core-config` | Configuration schema, validation, hot-reload, and policy override |
 | `core-ipc` | IPC bus protocol, postcard framing, BusServer/BusClient |
-| `core-fuzzy` | Fuzzy matching (nucleo), frecency scoring, FTS5, and index abstractions |
+| `core-fuzzy` | Tiered search over ranked fields (frizbee fuzzy matching, accent and case folding); with its `frecency` feature, per-profile frecency and query choices |
 | `core-secrets` | Secret storage abstraction over platform keystores and age-encrypted vaults |
 | `core-profile` | Profile schema, context-driven activation, isolation contracts, and atomic switching |
 | `core-auth` | Pluggable authentication backends for vault unlock (password, SSH-agent, future FIDO2) |

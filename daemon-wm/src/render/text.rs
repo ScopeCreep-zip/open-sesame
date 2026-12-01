@@ -4,6 +4,7 @@ use super::{Color, whole};
 use cosmic_text::{
     Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
+use std::ops::Range;
 
 /// Line height as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.3;
@@ -19,13 +20,51 @@ pub enum Fit {
     Ellipsize(f32),
 }
 
-/// A run of text to lay out: its content, size, attributes, and fit.
+/// Spans of a text drawn in other attributes (a search's matched
+/// characters): byte ranges of the content, and their attributes.
+#[derive(Debug, Clone)]
+pub struct Marks<'t> {
+    pub ranges: &'t [Range<usize>],
+    pub attrs: Attrs<'t>,
+}
+
+/// A run of text to lay out: its content, size, attributes, fit, and the
+/// spans drawn in other attributes.
 #[derive(Debug, Clone)]
 pub struct Text<'t> {
     pub content: &'t str,
     pub size: f32,
     pub attrs: Attrs<'t>,
     pub fit: Fit,
+    pub marks: Option<Marks<'t>>,
+}
+
+/// `content` cut at the boundaries of `ranges`, in order, each piece with
+/// whether it is in a range. A range that is empty, past the end, not on
+/// character boundaries, or that overlaps one before it (ranges ascending)
+/// is drawn as it would be without it, as far as it is unusable.
+fn spans<'s>(content: &'s str, ranges: &[Range<usize>]) -> Vec<(&'s str, bool)> {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    for range in ranges {
+        let start = range.start.max(at);
+        let (Some(before), Some(marked)) = (content.get(at..start), content.get(start..range.end))
+        else {
+            continue;
+        };
+        if marked.is_empty() {
+            continue;
+        }
+        if !before.is_empty() {
+            pieces.push((before, false));
+        }
+        pieces.push((marked, true));
+        at = range.end;
+    }
+    if let Some(rest) = content.get(at..).filter(|rest| !rest.is_empty()) {
+        pieces.push((rest, false));
+    }
+    pieces
 }
 
 impl Text<'_> {
@@ -41,7 +80,20 @@ impl Text<'_> {
                 buffer.set_size(Some(width), None);
             }
         }
-        buffer.set_text(self.content, &self.attrs, Shaping::Advanced, None);
+        match &self.marks {
+            Some(marks) if !marks.ranges.is_empty() => buffer.set_rich_text(
+                spans(self.content, marks.ranges)
+                    .into_iter()
+                    .map(|(piece, marked)| {
+                        let attrs = if marked { &marks.attrs } else { &self.attrs };
+                        (piece, attrs.clone())
+                    }),
+                &self.attrs,
+                Shaping::Advanced,
+                None,
+            ),
+            _ => buffer.set_text(self.content, &self.attrs, Shaping::Advanced, None),
+        }
         buffer.shape_until_scroll(fonts, false);
         buffer
     }
@@ -129,6 +181,10 @@ fn blend(pixel: &mut [u8], color: cosmic_text::Color) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "marks are lists of byte ranges; one range is a one-element list, not a range to collect"
+)]
 mod tests {
     use super::*;
 
@@ -150,7 +206,68 @@ mod tests {
             size: 14.0,
             attrs: Attrs::new(),
             fit,
+            marks: None,
         }
+    }
+
+    #[test]
+    fn spans_cut_the_text_at_its_marked_ranges() {
+        assert_eq!(
+            spans("Le Café", &[0..2, 5..8]),
+            [("Le", true), (" Ca", false), ("fé", true)]
+        );
+        assert_eq!(spans("Files", &[]), [("Files", false)]);
+        assert_eq!(spans("Files", &[0..5]), [("Files", true)]);
+    }
+
+    #[test]
+    fn unusable_ranges_are_drawn_unmarked() {
+        assert_eq!(
+            spans("Café", &[4..5]),
+            [("Café", false)],
+            "inside é: no character boundary"
+        );
+        assert_eq!(spans("abc", &[1..9]), [("abc", false)], "past the end");
+        assert_eq!(
+            spans("abcdef", &[0..3, 2..5]),
+            [("abc", true), ("de", true), ("f", false)],
+            "an overlap is drawn from where the one before ends"
+        );
+        assert_eq!(spans("abc", &[2..2]), [("abc", false)], "empty");
+    }
+
+    #[test]
+    fn marked_text_draws_and_measures_as_one_line() {
+        let mut fonts = font_system();
+        let plain = text("Firefox", Fit::Natural);
+        let marked = Text {
+            marks: Some(Marks {
+                ranges: &[0..4],
+                attrs: Attrs::new()
+                    .weight(cosmic_text::Weight::BOLD)
+                    .color(cosmic_text::Color::rgb(76, 175, 80)),
+            }),
+            ..plain.clone()
+        };
+        let (plain_w, plain_h) = plain.extent(&mut fonts);
+        let (marked_w, marked_h) = marked.extent(&mut fonts);
+        assert!((marked_h - plain_h).abs() < f32::EPSILON, "one line");
+        assert!(marked_w >= plain_w, "bold is no narrower");
+        let mut pixmap = tiny_skia::Pixmap::new(200, 40).unwrap();
+        marked.draw(
+            &mut pixmap,
+            &mut fonts,
+            &mut SwashCache::new(),
+            (4.0, 4.0),
+            Color::rgb(255, 255, 255),
+        );
+        assert!(
+            pixmap
+                .data()
+                .chunks_exact(4)
+                .any(|px| px[3] > 0 && px[1] > px[0]),
+            "the marked span is drawn in its own color"
+        );
     }
 
     #[test]

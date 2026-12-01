@@ -369,6 +369,7 @@ async fn launch_execute_requests_and_outcomes_roundtrip() {
             launch_args: vec!["--new-window".into()],
             uris,
             activation_token: token,
+            query: Some("fire fox".into()),
         };
         let request = EventKind::LaunchExecute {
             request: sent.clone(),

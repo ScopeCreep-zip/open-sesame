@@ -918,9 +918,10 @@ version = "1.23.1"
 dependencies = [
  "core-types",
  "criterion",
- "nucleo",
+ "frizbee",
  "rusqlite",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1558,6 +1559,7 @@ dependencies = [
  "core-config",
  "core-crypto",
  "core-daemon",
+ "core-fuzzy",
  "core-ipc",
  "core-layout",
  "core-types",
@@ -2098,6 +2100,15 @@ dependencies = [
  "thiserror 2.0.21",
  "unicase",
  "xdg",
+]
+
+[[package]]
+name = "frizbee"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19435f276a44d90570cb403d22fbe4b20c80eabc134f718d6ec0ae888eb47edc"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -4116,25 +4127,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nucleo"
-version = "0.5.0"
-source = "git+https://github.com/helix-editor/nucleo.git?rev=8c16d47#8c16d47cdfa9607d3e44df5f81c635c6f43c65ee"
-dependencies = [
- "nucleo-matcher",
- "parking_lot 0.12.5",
- "rayon",
-]
-
-[[package]]
-name = "nucleo-matcher"
-version = "0.3.1"
-source = "git+https://github.com/helix-editor/nucleo.git?rev=8c16d47#8c16d47cdfa9607d3e44df5f81c635c6f43c65ee"
-dependencies = [
- "memchr",
- "unicode-segmentation",
 ]
 
 [[package]]

@@ -214,6 +214,9 @@ pub struct Used {
     pub entry_id: String,
     /// The trust profile the launch ran under.
     pub profile: TrustProfileName,
+    /// The search query the entry was chosen from
+    /// (`LaunchExecuteRequest::query`).
+    pub query: Option<String>,
 }
 
 /// What a launch's tags compose. For every key the last tag naming it
@@ -463,6 +466,7 @@ async fn run(
     let used = Used {
         entry_id: plan.entry.id().to_owned(),
         profile: profile.clone(),
+        query: request.query.clone(),
     };
     let commands = match (commands, activation_of(launcher, request, &plan)) {
         (Some(commands), _) => commands,
