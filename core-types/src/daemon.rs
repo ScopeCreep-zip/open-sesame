@@ -90,6 +90,18 @@ impl std::fmt::Display for Daemon {
     }
 }
 
+/// What a daemon announces of itself on the bus (`DaemonStarted`): sent at
+/// startup and again by its client after each key rotation, so the two
+/// are the same value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonAnnouncement {
+    pub version: String,
+    /// Its bus capabilities.
+    pub capabilities: Vec<String>,
+    /// What it runs confined by, as it applied it.
+    pub confinement: crate::Confinement,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

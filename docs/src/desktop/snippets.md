@@ -54,27 +54,20 @@ template, or fails naming the trigger when the profile has no such snippet.
 
 On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
 (`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
-and applies a Landlock and seccomp sandbox built from the layout (`core_daemon::sandbox`):
-
-- **Bus client** (`ipc_client_rules`): the per-daemon key directory
-  (`$XDG_RUNTIME_DIR/pds/keys`, read), the bus public key (`$XDG_RUNTIME_DIR/pds/bus.pub`,
-  read), and the bus socket (`$XDG_RUNTIME_DIR/pds/bus.sock`, connect).
-- **Configuration** (`config_rules`, read-only): the configuration directory (`~/.config/pds`)
-  and the directories its symlinks resolve into (for example `/nix/store`).
-- **systemd notification** (`notify_rules`): the `$NOTIFY_SOCKET` socket when it is a filesystem
-  socket that exists.
-
-It needs no Wayland socket, no `/dev/input`, and no cache directory. The seccomp allowlist covers
-standard I/O, memory management, the IPC socket, inotify for configuration reload,
-`memfd_secret`, and process lifecycle calls. When the sandbox cannot be applied, startup fails
-with "refusing to run unsandboxed"; the daemon never runs unconfined.
+and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`): `BusClient`,
+`ConfigRead`, and `Notify`. It needs no Wayland socket, no `/dev/input`, and no cache directory, and
+its system calls are the runtime's alone. Each capability's grants and system calls are listed in
+the [sandbox model](../architecture/sandbox-model.md#capabilities). When the sandbox cannot be
+applied, startup fails ("daemon-snippets refuses to start"); the daemon never runs unconfined.
 
 ## Lifecycle
 
 1. **Startup**: process hardening; `core_daemon::startup()` (layout, directory bootstrap,
-   configuration load); the empty snippet map; the configuration watch; the bus connection
-   (`core_daemon::connect_bus`, up to 5 attempts 500 ms apart); the sandbox.
-2. **Announcement**: `DaemonStarted { capabilities: ["snippets", "expansion"] }`.
+   configuration load); the sandbox (`core_daemon::confine`, on the only thread); the configuration
+   watch; the bus connection (`core_daemon::connect_bus`, up to 5 attempts 500 ms apart); the empty
+   snippet map.
+2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
+   `["snippets", "expansion"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
 4. **Event loop**: `tokio::select!` over the 15-second watchdog, bus messages, configuration
    reloads (the map is rebuilt, and `ConfigReloaded { changed_keys: ["snippets"] }` published),

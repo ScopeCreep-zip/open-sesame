@@ -1,0 +1,344 @@
+//! The capability probes of core-daemon's tables (`harness = false`): each
+//! probe's work runs on the main thread of a child confined as a daemon is
+//! (`core_daemon::sandbox::probe`).
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    linux::main()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::any::Any;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use core_daemon::sandbox::Capability;
+    use core_daemon::sandbox::probe::{self, Probe, Proves};
+    use core_layout::Layout;
+
+    /// A bus client the runtime probe connects as.
+    const PROBE_IDENTITY: core_daemon::DaemonIdentity = core_daemon::DaemonIdentity {
+        daemon: core_types::Daemon::Snippets,
+        version: env!("CARGO_PKG_VERSION"),
+        capabilities: &["sandbox-probe"],
+    };
+
+    pub(super) fn main() -> std::process::ExitCode {
+        let mut probes = vec![
+            Probe {
+                name: "runtime",
+                capabilities: &[
+                    Capability::BusClient,
+                    Capability::ConfigRead,
+                    Capability::Notify,
+                ],
+                proves: Proves::Runtime,
+                prepare: bus_host,
+                work: runtime,
+            },
+            Probe {
+                name: "sqlite",
+                capabilities: &[Capability::Cache, Capability::Sqlite],
+                proves: Proves::Capability(Capability::Sqlite),
+                prepare: cache_dir,
+                work: sqlite,
+            },
+            Probe {
+                name: "private_dirs",
+                capabilities: &[Capability::ConfigWrite, Capability::PrivateDirs],
+                proves: Proves::Capability(Capability::PrivateDirs),
+                prepare: loose_dir,
+                work: private_dirs,
+            },
+            Probe {
+                name: "atomic_files",
+                capabilities: &[Capability::ConfigWrite, Capability::AtomicFiles],
+                proves: Proves::Capability(Capability::AtomicFiles),
+                prepare: config_dir,
+                work: atomic_files,
+            },
+            Probe {
+                name: "bus_server",
+                capabilities: &[Capability::BusServer],
+                proves: Proves::Capability(Capability::BusServer),
+                prepare: bus_connector,
+                work: bus_server,
+            },
+            Probe {
+                name: "wayland",
+                capabilities: &[Capability::Wayland],
+                proves: Proves::Capability(Capability::Wayland),
+                prepare: compositor_stand_in,
+                work: wayland,
+            },
+        ];
+        // A host without a system bus (a build sandbox) has nothing for the
+        // probe to connect to: it is reported, and proves nothing there.
+        match Layout::from_process().system_bus_socket() {
+            Ok(socket) if socket.exists() => probes.push(Probe {
+                name: "system_bus",
+                capabilities: &[Capability::SystemBus],
+                proves: Proves::Capability(Capability::SystemBus),
+                prepare: nothing,
+                work: system_bus,
+            }),
+            Ok(socket) => println!("probe system_bus ... no system bus at {}", socket.display()),
+            Err(e) => println!("probe system_bus ... no system bus address: {e}"),
+        }
+        probe::main(&probes)
+    }
+
+    fn nothing(_: &Path) -> Box<dyn Any> {
+        Box::new(())
+    }
+
+    /// What the runtime probe's parent keeps alive: the bus server's
+    /// runtime and the systemd notification socket.
+    struct BusHost {
+        _runtime: tokio::runtime::Runtime,
+        _notify: std::os::unix::net::UnixDatagram,
+    }
+
+    /// A bus server for the probe directory `dir`, as daemon-profile runs
+    /// it: the probe identity's keypair issued and registered, the server
+    /// bound and its endpoint published, serving on its own runtime. The
+    /// configuration has a drop-in directory and a profile directory, so
+    /// each capture lists directories that exist (`opendir(3)` checks each
+    /// with `fstat`), as an installed configuration with either does.
+    fn bus_host(dir: &Path) -> Box<dyn Any> {
+        let layout = probe::layout(dir);
+        layout.bootstrap().expect("probe directories");
+        core_layout::file::create_private_dir(&layout.config_drop_in_dir().expect("drop-in dir"))
+            .expect("drop-in directory");
+        core_layout::file::create_private_dir(
+            &layout.profiles_dir().expect("profiles dir").join("default"),
+        )
+        .expect("profile directory");
+        let notify =
+            std::os::unix::net::UnixDatagram::bind(dir.join("notify")).expect("notify socket");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("bus host runtime");
+        runtime.block_on(async {
+            core_ipc::noise::create_keys_dir(&layout)
+                .await
+                .expect("keys directory");
+            let daemon = PROBE_IDENTITY.daemon;
+            let pubkey = core_ipc::noise::issue_daemon_keypair(&layout, daemon.name())
+                .await
+                .expect("probe keypair");
+            let mut registry = core_ipc::ClearanceRegistry::new();
+            registry.register(daemon.name().into(), pubkey, daemon.clearance(), 0);
+            let crypto = core_config::Config::default().crypto().expect("crypto");
+            let bus = core_ipc::BusServer::bind(
+                &layout.bus_socket().expect("bus socket"),
+                core_ipc::noise::generate_keypair()
+                    .expect("server keypair")
+                    .into_inner(),
+                registry,
+                core_ipc::noise::NoiseSuite::new(crypto.noise_cipher, crypto.noise_hash),
+            )
+            .expect("bus server");
+            core_ipc::noise::publish_bus_endpoint(&layout, &bus.endpoint())
+                .await
+                .expect("bus endpoint");
+            tokio::spawn(async move {
+                let never = bus.run().await;
+                match never {}
+            });
+        });
+        Box::new(BusHost {
+            _runtime: runtime,
+            _notify: notify,
+        })
+    }
+
+    /// The runtime every daemon runs: the multi-threaded runtime and its
+    /// blocking pool, the configuration watch, the signal handlers, the
+    /// bus connection and its announcement, the systemd notification, a
+    /// timer, allocation growth, and a secure allocation.
+    ///
+    /// The future `block_on` polls runs on the main thread, whose
+    /// allocations are glibc's main arena: chunks below the mmap threshold
+    /// beyond its top grow it with `brk` (`sysmalloc`, malloc/malloc.c). A
+    /// blocking task's large chunk is mapped, and `realloc` moves it with
+    /// `mremap`.
+    fn runtime(layout: &Layout) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut watch =
+                core_daemon::watch_config(layout, core_config::Config::default()).expect("watch");
+            let reload = watch.candidate().expect("configuration");
+            let _shutdown = core_daemon::Shutdown::register().expect("signal handlers");
+            let confinement = core_types::Confinement::Sandboxed(
+                probe::posture().expect("a probe child is confined").clone(),
+            );
+            let client = core_daemon::connect_bus(layout, &PROBE_IDENTITY, confinement)
+                .await
+                .expect("bus connection");
+            core_daemon::announce_started(&client).await;
+            reload.applied(&client).await;
+            platform_linux::systemd::notify_ready();
+            let main_arena: Vec<Vec<u8>> = (0..64).map(|i| vec![i; 64 << 10]).collect();
+            std::hint::black_box(&main_arena);
+            drop(main_arena);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::spawn_blocking(|| {
+                let mut buffer = vec![1u8; 1 << 20];
+                buffer.resize(16 << 20, 2);
+                std::hint::black_box(&buffer);
+            })
+            .await
+            .expect("blocking task");
+            let secret = core_types::SensitiveBytes::from_slice(b"sandbox probe");
+            std::hint::black_box(&secret);
+            core_daemon::announce_stopped(&client).await;
+            client.shutdown().await;
+        });
+    }
+
+    fn cache_dir(dir: &Path) -> Box<dyn Any> {
+        std::fs::create_dir_all(probe::layout(dir).cache_dir().expect("cache dir"))
+            .expect("cache directory");
+        Box::new(())
+    }
+
+    /// A database created, written in a transaction, committed through its
+    /// rollback journal, and read back.
+    fn sqlite(layout: &Layout) {
+        let path = layout.cache_dir().expect("cache dir").join("probe.db");
+        let mut conn = rusqlite::Connection::open(path).expect("open");
+        conn.execute_batch("CREATE TABLE entries (id INTEGER PRIMARY KEY, text TEXT)")
+            .expect("schema");
+        let tx = conn.transaction().expect("begin");
+        tx.execute("INSERT INTO entries (text) VALUES (?1)", ["copied"])
+            .expect("insert");
+        tx.commit().expect("commit");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 1);
+    }
+
+    fn loose_dir(dir: &Path) -> Box<dyn Any> {
+        use std::os::unix::fs::PermissionsExt;
+        let loose = probe::layout(dir)
+            .config_dir()
+            .expect("config dir")
+            .join("loose");
+        std::fs::create_dir_all(&loose).expect("loose directory");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755))
+            .expect("loose mode");
+        Box::new(())
+    }
+
+    /// Owner-only directories: new ones with their parents, and an
+    /// existing one restricted from 0755.
+    fn private_dirs(layout: &Layout) {
+        let config = layout.config_dir().expect("config dir");
+        core_layout::file::create_private_dir(&config.join("fresh").join("nested"))
+            .expect("new directories");
+        core_layout::file::create_private_dir(&config.join("loose")).expect("restricted");
+    }
+
+    fn config_dir(dir: &Path) -> Box<dyn Any> {
+        std::fs::create_dir_all(probe::layout(dir).config_dir().expect("config dir"))
+            .expect("config directory");
+        Box::new(())
+    }
+
+    /// A file published into a missing directory, replaced, and removed.
+    fn atomic_files(layout: &Layout) {
+        use core_layout::file::{Mode, remove, write};
+        let path = layout
+            .config_dir()
+            .expect("config dir")
+            .join("keys")
+            .join("probe.key");
+        write(&path, b"one", Mode::OwnerOnly).expect("publish");
+        write(&path, b"two", Mode::OwnerOnly).expect("replace");
+        remove(&path).expect("remove");
+    }
+
+    /// Connect once the child binds; give up when it never does.
+    fn bus_connector(dir: &Path) -> Box<dyn Any> {
+        let socket = probe::layout(dir).bus_socket().expect("bus socket");
+        std::fs::create_dir_all(socket.parent().expect("runtime dir")).expect("runtime directory");
+        Box::new(std::thread::spawn(move || {
+            for _ in 0..200 {
+                if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }))
+    }
+
+    /// The bus server's socket bound, listening, and one connection
+    /// accepted.
+    fn bus_server(layout: &Layout) {
+        let socket = layout.bus_socket().expect("bus socket");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+                listener.accept().await.expect("accept");
+            });
+    }
+
+    /// A stand-in compositor: accepts, reads the request, and hangs up.
+    fn compositor_stand_in(dir: &Path) -> Box<dyn Any> {
+        use std::io::Read;
+        let socket = probe::layout(dir).wayland_socket().expect("wayland socket");
+        std::fs::create_dir_all(socket.parent().expect("runtime dir")).expect("runtime directory");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("stand-in");
+        Box::new(std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 64];
+                let _ = stream.read(&mut request);
+            }
+        }))
+    }
+
+    /// A Wayland connection through platform-linux (libwayland-client
+    /// loaded with dlopen), a request sent, and the compositor's close
+    /// read.
+    fn wayland(layout: &Layout) {
+        let conn = platform_linux::wayland::connect(&layout.wayland_socket().expect("socket"))
+            .expect("connection");
+        // The stand-in hangs up after the request: the roundtrip ends in an
+        // error, after the write and the read.
+        let _ = conn.roundtrip();
+    }
+
+    /// A system bus connection: the D-Bus EXTERNAL authentication and
+    /// `Hello`.
+    fn system_bus(layout: &Layout) {
+        let socket = layout.system_bus_socket().expect("system bus address");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let connection = zbus::connection::Builder::address(
+                    format!("unix:path={}", socket.display()).as_str(),
+                )
+                .build()
+                .await
+                .expect("system bus connection");
+                drop(connection);
+            });
+    }
+}

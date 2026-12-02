@@ -19,18 +19,37 @@ continue; Landlock and seccomp are the boundary.
 
 ## Applying the Sandbox
 
-`core_daemon::sandbox::apply(layout, rules, seccomp)` applies Landlock, then seccomp. It runs in
-`main` while the process has exactly one thread, before the async runtime, the configuration
-watcher, or any other thread starts, so every thread of the daemon is inside the sandbox: a second
-thread is an error, not a partial sandbox. Everything a daemon opens afterwards (the bus, Wayland,
-its keys, the vaults) is reached through a rule. `core_types::init_secure_memory()` probes
-`memfd_secret` before the sandbox, and `memfd_secret` stays in every allowlist.
+`core_daemon::sandbox::apply(layout, config, daemon, build)` applies the capabilities the daemon
+declares (`core_daemon::sandbox::declared`): Landlock with their rules, then seccomp with their
+system calls. It runs in `main` while the process has exactly one thread, before the async runtime,
+the configuration watcher, or any other thread starts, so every thread of the daemon is inside the
+sandbox: a second thread is an error, not a partial sandbox. Everything a daemon opens afterwards
+(the bus, Wayland, its keys, the vaults) is reached through a capability's rule.
+`core_types::init_secure_memory()` probes `memfd_secret` before the sandbox.
+
+## Capabilities
+
+A daemon lists no path and no system call. It declares the capabilities its work uses, and each
+capability (`core_daemon::sandbox::Capability`) owns its Landlock rules, derived from
+`core_layout::Layout` so the granted paths and the paths the daemon opens are one derivation, and
+its system calls, written per architecture (`core-daemon/src/sandbox/x86_64.rs`, `aarch64.rs`).
+The tables are never translated from one architecture to the other: glibc makes a different
+system call where the generic table (aarch64) lacks the legacy one, `faccessat` for access(3),
+`readlinkat` for readlink(3), `mkdirat` for mkdir(3), `unlinkat` for unlink(3), `fchmodat` for
+chmod(3), and `epoll_pwait` for epoll_wait(3) (glibc 2.39, `sysdeps/unix/sysv/linux`), and each
+table lists what its architecture makes. Every entry names why it is listed: the capability's probe,
+which is killed without it, or the code path that makes it. A Linux architecture without a table
+does not build.
+
+The tables below are generated from those sources (`cargo xtask sandbox-docs`; `mise run
+qa:sandbox-docs` fails when they differ).
+
+{{#include sandbox-tables.md}}
 
 ## Landlock
 
-`platform-linux/src/sandbox.rs` holds the one Landlock ruleset definition; each daemon supplies only
-its rules, derived from `core_layout::Layout` by the rule functions of `core-daemon/src/sandbox.rs`,
-so the granted paths and the paths the daemon opens are one derivation.
+`platform-linux/src/sandbox.rs` holds the one Landlock ruleset definition; each daemon's rules are
+its capabilities' rules.
 
 ### Coverage: Every Right the Kernel Enforces
 
@@ -38,8 +57,9 @@ The ruleset requests every access right and scope of Landlock ABI 10 (Linux 7.2)
 `CompatLevel::BestEffort`, the compatibility model of the kernel's Landlock documentation ("Backward
 and forward compatibility") and of the landlock crate: the kernel enforces the rights of its own ABI
 and the rest are dropped. The daemons therefore run on every kernel, and inherit each protection a
-newer kernel adds without a change to the code. `restrict_self` reports the result: fully enforced,
-partially enforced, or not enforced (no Landlock).
+newer kernel adds without a change to the code. `restrict_self` reports the result
+(`core_types::LandlockEnforcement`): `fully-enforced`, `partially-enforced`, or `not-enforced` (no
+Landlock).
 
 What a kernel does not enforce is a `core_types::SandboxProtection`, found by building a
 `HardRequirement` ruleset of that protection's rights alone (nothing is created in the kernel and
@@ -59,9 +79,25 @@ nothing is restricted):
 A daemon on a kernel that lacks some logs `landlock: partially enforced` at warning level with each
 missing protection and its consequence, and continues; without Landlock it logs
 `landlock: not enforced` and continues under seccomp and its unit. `sesame status --doctor platform`
-reports the same: `platform.kernel` carries the release and the enforcement
-(`7.2.15, Landlock fully enforced`), and passes with no protection missing or warns naming each
-missing one with the Linux release that enforces it.
+reports the kernel's coverage: `platform.kernel` carries the release and the enforcement
+(`7.2.15, Landlock fully-enforced`), and passes with no protection missing or warns naming each
+missing one with the Linux release that enforces it; `platform.architecture` names the system call
+table.
+
+### Reported Posture
+
+Each daemon announces the confinement it applied (`core_types::Confinement`, in the
+`DaemonAnnouncement` of its `DaemonStarted`, sent again after each key rotation): sandboxed with
+its `SandboxPosture` (architecture, declared capabilities, the Landlock enforcement and the
+protections the kernel lacks, the floor, and every system call its filter admits), unit-only
+(daemon-launcher declares no sandbox), or unsupported (no in-process sandbox on the platform).
+daemon-profile keeps each one under the daemon's server-verified name and reports, for every daemon
+connected to the bus now, the confinement it announced (`sesame status`, `--output json`). The
+doctor checks each expected daemon against its declaration (`sandbox.<daemon>.confinement`): a
+daemon that is not connected, or whose confinement differs in kind from the one it declares, fails;
+a sandboxed daemon under a partially enforcing kernel warns, naming each unenforced protection.
+`tests/protocol_validation.sh` (L-04) requires every daemon's announced confinement to be the one it
+declares, under the enforcement the kernel reports.
 
 ### Floor: `[global.sandbox] require`
 
@@ -100,24 +136,16 @@ granted by a rule; every socket a daemon uses is a pathname socket (the user ser
 
 ### Rules
 
-| Rule function | Grants |
-| --- | --- |
-| `ipc_client_rules` | `<runtime>/pds/keys` (read), `<runtime>/pds/bus.endpoint` (read), `<runtime>/pds/bus.sock` (connect) |
-| `config_rules(access)` | `~/.config/pds` with `access`; read-only access to the declared deployment root `/nix/store`, system policy directory `/etc/pds`, and `SESAME_CONFIG_READ_ROOTS` |
-| `notify_rules` | The systemd notification socket, when it is a filesystem socket that exists |
-| `ssh_agent_rules` | Every SSH agent socket candidate (`$SSH_AUTH_SOCK`, `~/.ssh/agent.sock`) and its directory, and, for a symlink, its resolved target and the target's directory |
-| `wayland_rules` | The Wayland compositor socket (connect); read access to the system library directories of `Layout::system_library_dirs` (`/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`) |
-| `system_bus_rules` | The system D-Bus socket of `Layout::system_bus_socket` (`$DBUS_SYSTEM_BUS_ADDRESS`, one `unix:path=` address, or `/var/run/dbus/system_bus_socket`) |
+wayland-client runs on the libwayland backend: platform-linux declares `wayland-backend`'s
+`client_system` and `dlopen`, and every connection to the compositor goes through
+`platform_linux::wayland::connect`. The backend loads `libwayland-client.so.0` with dlopen(3) at the
+first connection, inside the sandbox, so the `Wayland` capability grants the directories the
+dynamic loader resolves it from: the system library directories and, for a Nix build, the
+deployment root. A connection the sandbox refuses (`EACCES`, `EPERM`) and a library it cannot load
+are the daemon's own defects, logged as errors; a session without a compositor or without the
+protocols a daemon needs is logged as a warning, and the daemon runs without it.
 
-wayland-client runs on the libwayland backend in every daemon: smithay-clipboard, reached through
-cosmic-config's `subscription` feature, enables `wayland-backend`'s `client_system` and `dlopen`,
-and a workspace build unifies features across its binaries. The backend loads
-`libwayland-client.so.0` with dlopen(3) at the first connection, inside the sandbox, so
-`wayland_rules` grants the directories the dynamic loader resolves it from; without them the
-connection fails with `ConnectError::NoWaylandLib` ("The wayland library could not be loaded"). A
-Nix build resolves the library from `/nix/store`, which `config_rules` grants.
-
-No rule function grants the session D-Bus bus, and no sandboxed daemon is granted it. The platform
+No capability grants the session D-Bus bus, and no sandboxed daemon is granted it. The platform
 keyring factor of the overlay's inline unlock is read by daemon-launcher (`KeyringUnlockRequest`),
 which holds the session bus.
 
@@ -138,16 +166,7 @@ masked off before the rule is added.
 character or block device when the device is opened and refuses every driver ioctl without it
 (`EACCES`), except the few the kernel always permits (`FIOCLEX`, `FIONBIO`, and the file-system
 queries). A daemon that opens devices inside its sandbox and identifies them by ioctl is granted
-them with `FsAccess::ReadDevice`, `ReadOnly` plus `IoctlDev`.
-
-| Daemon | Rules |
-| --- | --- |
-| daemon-profile | `config_rules(ReadWrite)`, `<runtime>/pds` (read-write: it binds the bus socket and writes the keys and endpoint), `notify_rules`; with the `desktop` feature `system_bus_rules` (the Wi-Fi monitor) and, in a Wayland session, `wayland_rules` (the focus monitor) |
-| daemon-secrets | `ipc_client_rules`, `config_rules(ReadWrite)` (vault databases, salts, metadata), `notify_rules` |
-| daemon-wm | `ipc_client_rules`, `wayland_rules`, `config_rules(ReadOnly)` (vault salts and enrollments for inline unlock), `ssh_agent_rules`, `notify_rules`; `~/.cache/open-sesame` (read-write: MRU stack); read: `~/.config/cosmic` (the COSMIC theme, opened only where its config directories exist), user data, `/etc/fonts`, `/proc`, `/usr/share` (fonts, XKB rules). No DRI or GPU paths: rendering is `wl_shm` |
-| daemon-clipboard | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`, `wayland_rules`, `~/.cache/open-sesame` (read-write: history database) |
-| daemon-input | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`; `/dev/input` (`ReadDevice`: evdev identifies keyboards with `EVIOCG*` ioctls); read: `/sys/class/input`, `/sys/devices` (evdev metadata) |
-| daemon-snippets | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules` |
+them with `FsAccess::ReadDevice`, `ReadOnly` plus `IoctlDev` (the `Evdev` capability).
 
 ### daemon-launcher
 
@@ -186,33 +205,30 @@ kernel records each kill (`type=SECCOMP`) when `kill_process` is listed in
 socket a daemon opens is Unix-domain, so no daemon creates a network, netlink, packet, or vsock
 socket. `io_uring` is in no allowlist, so it cannot create sockets around the filter.
 
-Every allowlist is `core_daemon::sandbox::BASE_SYSCALLS` (file I/O, memory, `mremap`, with which
-glibc's `realloc` grows an mmap-backed allocation, threads, the tokio event
-loop and timers, `nanosleep` and `clock_nanosleep`, with which coherent configuration readers back
-off while a transaction publishes, Unix sockets, signals, inotify, `memfd_secret`, `getrandom`,
-`getcwd`, which backtrace capture of an error report makes, and `mlock`/`munlock`: SQLCipher locks
-its private heap at the first database use and unlocks it in its `atexit` shutdown, inside the
-sandbox, as does `ProtectedAlloc` without `memfd_secret`) plus the calls of the daemon's own work.
-A daemon that writes a database adds `core_daemon::sandbox::SQLITE_SYSCALLS`: `pwrite64` (page
-writes), `fallocate`, `flock`, `fsync` and `fdatasync` (durable commits), and `rename` and `unlink`
-(the rollback journal). A test commits a database write in a child under the base allowlist and this
-set.
-Work that needs more than the base only once, before the sandbox, is done before it: daemon-input
-compiles its XKB keymap before the sandbox, so neither the XKB data nor libxkbcommon's
-real-versus-effective ID check (`getgid`, `getegid`) is granted afterwards.
+Every allowlist is the runtime's calls (every sandboxed daemon's file and memory primitives,
+threads, the tokio event loop, the configuration watch, Unix sockets, signals, and secure memory)
+and the calls of the daemon's capabilities, from the running architecture's table
+([Capabilities](#capabilities)). `apply_seccomp` refuses a name that is not a system call of the
+running architecture (`platform_linux::sandbox::native_syscall`): libseccomp resolves such a name to
+a negative pseudo-number, for which a rule matches nothing, so an allowlist written for another
+architecture fails to load instead of silently admitting less. A name listed twice is refused as
+well. Work that needs more than its capabilities only once, before the sandbox, is done before it:
+daemon-input compiles its XKB keymap before the sandbox, so neither the XKB data nor
+libxkbcommon's real-versus-effective ID check is granted afterwards.
 
-`core_layout::file::write` publishes with tempfile's `persist`, which renames through rustix: the
-call is `renameat` (`renameat2` on riscv64), never `rename`. daemon-profile is the sandboxed daemon
-that publishes files (its keys, the bus endpoint, configuration transactions).
-
-| Daemon | Calls beyond the base |
-| --- | --- |
-| daemon-profile | `bind`, `listen`, `accept4` (bus server); `unlink`, `renameat`, `chmod`, `fchmod`, `fchown`, `flock`, `fsync`, `fdatasync` (owner-only files written atomically); `getresuid`, `getresgid`, `getgid`, `getegid` (D-Bus credentials); `writev`, `readv`, `readlinkat`, `uname`, `memfd_create`, `sched_yield`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime` |
-| daemon-secrets | `SQLITE_SYSCALLS` (the vault databases); `writev`, `readv`, `readlinkat`, `uname` |
-| daemon-wm | `flock`, `rename`, `unlink`, `chmod`, `fchmod`, `fsync`, `fdatasync` (MRU stack); `getresuid`, `getresgid`, `getgid`, `getegid`; `statfs`, `fstatfs`, `memfd_create`, `mlock2`, `mremap`, `writev`, `readv`, `readlinkat`, `uname`, `accept4`, `bind`, `listen`, `sched_yield`, `sched_get_priority_max`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `sysinfo` (Wayland and SCTK runtime) |
-| daemon-clipboard | `SQLITE_SYSCALLS` (the history database) |
-| daemon-input | none |
-| daemon-snippets | none |
+Each capability with a probe (`core-daemon/tests/sandbox_probes.rs`, and daemon-wm's MRU stack in
+`daemon-wm/tests/sandbox_probes.rs`) runs its real work in a child process of its probe binary,
+confined as a daemon confines itself (one thread, Landlock, then seccomp) under the runtime's calls
+and its own. The work runs on the child's main thread, as a daemon's `block_on` future does: the
+probe binaries are `harness = false` targets (`core_daemon::sandbox::probe::main`), since libtest
+runs every test on a thread it spawns, whose allocations are a glibc arena of its own, never the
+main arena that grows with `brk`. The runtime probe connects to a bus server as a daemon does, with
+the configuration watch over existing drop-in and profile directories, the signal handlers, the
+systemd notification, a timer, the blocking pool, allocation growth, and a secure allocation; the
+`SQLite` probe commits through the rollback journal; the Wayland probe loads libwayland-client and
+exchanges a request with a stand-in compositor. Every call a table marks as proven is then removed
+in turn, and the child must be killed without it: a call the work does not need fails the build, on
+x86_64 and aarch64 alike.
 
 `platform-linux/src/sandbox.rs` tests each property in a child process, since both layers last for
 the process's life, and expects of each kernel what it enforces: an ungranted pathname socket is

@@ -5,9 +5,9 @@
 //! bus; cycle modifier releases (Alt, Meta, Super, Control) are forwarded
 //! unconditionally.
 //!
-//! Landlock: /dev/input (read, with device ioctls) and its sysfs metadata
-//! (read), bus client, configuration (read). No network access beyond
-//! local IPC.
+//! Sandbox (`core_daemon::sandbox`): evdev (the device nodes with device
+//! ioctls, their sysfs metadata), the bus client, the configuration
+//! (read), the systemd notification. No network access beyond local IPC.
 
 mod keyboard;
 
@@ -62,14 +62,18 @@ fn main() -> anyhow::Result<()> {
 
     // The sandbox is applied on the only thread; the configuration
     // watcher and the keyboard readers start inside it.
-    #[cfg(target_os = "linux")]
-    apply_sandbox(&layout, &config)?;
+    let confinement = core_daemon::confine(
+        &layout,
+        &config,
+        IDENTITY.daemon,
+        core_daemon::Build::Desktop,
+    )?;
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, config, xkb))
+        .block_on(run(layout, config, xkb, confinement))
 }
 
 /// The key event to forward to daemon-wm, if any: every event while
@@ -125,6 +129,7 @@ async fn run(
     layout: core_layout::Layout,
     config: core_config::Config,
     mut xkb: Option<keyboard::XkbContext>,
+    confinement: core_types::Confinement,
 ) -> anyhow::Result<()> {
     let mut events = EventLoop::new(
         IDENTITY.daemon,
@@ -133,10 +138,10 @@ async fn run(
     );
     let mut keyboard_rx = keyboard::spawn_keyboard_readers();
     let mut grab: Option<DaemonId> = None;
-    let mut client = core_daemon::connect_bus(&layout, &IDENTITY).await?;
+    let mut client = core_daemon::connect_bus(&layout, &IDENTITY, confinement).await?;
     events.candidate()?.applied(&client).await;
 
-    core_daemon::announce_started(&client, &IDENTITY).await;
+    core_daemon::announce_started(&client).await;
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
     tracing::info!("daemon-input ready, entering event loop");
@@ -202,49 +207,6 @@ fn status_response() -> EventKind {
         grabbed_devices: vec![],
         remapping_active: false,
     }
-}
-
-/// Apply Landlock + seccomp under `config`'s sandbox floor: bus client,
-/// configuration (read), the systemd notification socket, and the evdev
-/// device nodes with their sysfs metadata.
-///
-/// The keyboards are opened inside the sandbox, so `/dev/input` is granted
-/// with device ioctls (`FsAccess::ReadDevice`): evdev identifies each device
-/// (`EVIOCGNAME`, `EVIOCGBIT`) by ioctl, and a read-only grant leaves every
-/// device unidentified, so no keyboard would be found.
-///
-/// # Errors
-///
-/// When a granted location cannot be placed, the kernel is below the
-/// floor, or the sandbox cannot be applied: the daemon does not run.
-#[cfg(target_os = "linux")]
-fn apply_sandbox(layout: &core_layout::Layout, config: &core_config::Config) -> anyhow::Result<()> {
-    use core_daemon::sandbox::{config_rules, ipc_client_rules, notify_rules, seccomp_profile};
-    use platform_linux::sandbox::{FsAccess, LandlockRule};
-
-    let mut rules = ipc_client_rules(layout)?;
-    rules.extend(config_rules(layout, FsAccess::ReadOnly)?);
-    rules.extend(notify_rules(layout)?);
-    rules.push(LandlockRule {
-        path: "/dev/input".into(),
-        access: FsAccess::ReadDevice,
-    });
-    rules.extend(
-        [
-            // evdev enumerate() reads device symlinks and metadata here,
-            "/sys/class/input",
-            // and follows them to the device nodes' metadata here.
-            "/sys/devices",
-        ]
-        .into_iter()
-        .map(|path| LandlockRule {
-            path: path.into(),
-            access: FsAccess::ReadOnly,
-        }),
-    );
-
-    let seccomp = seccomp_profile(IDENTITY.daemon, &[]);
-    core_daemon::sandbox::apply(layout, config, &rules, &seccomp)
 }
 
 #[cfg(test)]

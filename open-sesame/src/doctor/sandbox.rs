@@ -1,12 +1,125 @@
-//! Sandbox checks — seccomp filter mode and `no_new_privs` on every running
-//! daemon.
+//! Sandbox checks — every daemon's confinement as it announced it, against
+//! the confinement it declares, and the seccomp filter mode and
+//! `no_new_privs` of every running daemon.
 
 use core_layout::Layout;
+use core_types::{Confinement, Daemon, EventKind, LandlockEnforcement, SecurityLevel};
 
 use super::probe;
 use super::{Check, Status};
 
 const CATEGORY: &str = "sandbox";
+
+/// The kind of confinement `daemon` declares: `sandboxed` when it declares
+/// capabilities (`core_daemon::sandbox::declared`), `unit-only` when it
+/// declares none, `unsupported` where no in-process sandbox exists.
+fn declared_kind(daemon: Daemon) -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        if core_daemon::sandbox::declared(daemon).is_some() {
+            "sandboxed"
+        } else {
+            "unit-only"
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = daemon;
+        "unsupported"
+    }
+}
+
+/// The verdict on `daemon` reporting `reported` (`None`: not connected to
+/// the bus): the severity, the value, and the description.
+fn confinement_verdict(daemon: Daemon, reported: Option<&Confinement>) -> (Status, String, String) {
+    let declared = declared_kind(daemon);
+    let Some(confinement) = reported else {
+        return (
+            Status::Fail,
+            "not connected: no confinement reported".into(),
+            "a daemon reports its confinement when it connects to the bus; start it".into(),
+        );
+    };
+    if confinement.kind() != declared {
+        return (
+            Status::Fail,
+            confinement.to_string(),
+            format!("the daemon declares {declared}: it runs other than it declares"),
+        );
+    }
+    let (status, description) = match confinement {
+        Confinement::Sandboxed(posture) => match posture.landlock.enforcement {
+            LandlockEnforcement::FullyEnforced => (
+                Status::Pass,
+                "Landlock and seccomp as the daemon declares them".to_owned(),
+            ),
+            LandlockEnforcement::PartiallyEnforced => (
+                Status::Warn,
+                format!(
+                    "this kernel's Landlock does not enforce: {}; [global.sandbox] require \
+                     makes a protection a floor",
+                    core_types::SandboxProtection::describe(&posture.landlock.unenforced)
+                ),
+            ),
+            LandlockEnforcement::NotEnforced => (
+                Status::Warn,
+                "the kernel has no Landlock: seccomp and the unit only".to_owned(),
+            ),
+        },
+        Confinement::UnitOnly => (
+            Status::Pass,
+            "no in-process sandbox, by declaration: its unit's hardening".to_owned(),
+        ),
+        Confinement::Unsupported => (
+            Status::Warn,
+            "this platform has no in-process sandbox".to_owned(),
+        ),
+    };
+    (status, confinement.to_string(), description)
+}
+
+/// One `sandbox.<daemon>.confinement` check per expected daemon, from the
+/// confinement daemon-profile reports (`StatusResponse`).
+async fn confinement_checks(layout: &Layout) -> Vec<Check> {
+    let daemons = match probe::expected_daemons() {
+        Ok(daemons) => daemons,
+        Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, &error)],
+    };
+    let client = match crate::ipc::connect(layout).await {
+        Ok(client) => client,
+        Err(error) => return vec![Check::probe_failed("sandbox.bus", CATEGORY, &error)],
+    };
+    let report = match crate::ipc::rpc(&client, EventKind::StatusRequest, SecurityLevel::Internal)
+        .await
+    {
+        Ok(EventKind::StatusResponse { confinement, .. }) => confinement,
+        Ok(other) => {
+            return vec![Check::probe_failed(
+                "sandbox.confinement",
+                CATEGORY,
+                &crate::helpers::unexpected(&other),
+            )];
+        }
+        Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, &error)],
+    };
+    daemons
+        .into_iter()
+        .map(|daemon| {
+            let reported = report
+                .iter()
+                .find(|(reporter, _)| *reporter == daemon)
+                .map(|(_, confinement)| confinement);
+            let (status, value, description) = confinement_verdict(daemon, reported);
+            Check::new(
+                format!("sandbox.{}.confinement", daemon.short_name()),
+                CATEGORY,
+                status,
+                value,
+                description,
+            )
+        })
+        .collect()
+}
 
 /// One sandbox property: a `/proc/<pid>/status` field and the value it
 /// holds on a confined daemon.
@@ -80,16 +193,15 @@ fn property_check(layout: &Layout, pids: &[(&'static str, u32)], property: &Prop
     }
 }
 
-pub fn checks(layout: &Layout) -> Vec<Check> {
-    PROPERTIES
-        .iter()
-        .map(
-            |property| match probe::inspectable_daemons(property.id, CATEGORY) {
-                Err(check) => check,
-                Ok(pids) => property_check(layout, &pids, property),
-            },
-        )
-        .collect()
+pub async fn checks(layout: &Layout) -> Vec<Check> {
+    let mut checks = confinement_checks(layout).await;
+    checks.extend(PROPERTIES.iter().map(|property| {
+        match probe::inspectable_daemons(property.id, CATEGORY) {
+            Err(check) => check,
+            Ok(pids) => property_check(layout, &pids, property),
+        }
+    }));
+    checks
 }
 
 #[cfg(test)]
@@ -114,5 +226,67 @@ mod tests {
         assert_eq!(nnp.value, "not confined: secrets (no NoNewPrivs)");
         let confined = property_check(&layout, &pids[..1], &PROPERTIES[0]);
         assert_eq!(confined.status, Status::Pass);
+    }
+
+    fn sandboxed(enforcement: LandlockEnforcement) -> Confinement {
+        Confinement::Sandboxed(core_types::SandboxPosture {
+            architecture: std::env::consts::ARCH.into(),
+            capabilities: vec!["BusClient".into()],
+            landlock: core_types::LandlockPosture {
+                enforcement,
+                unenforced: match enforcement {
+                    LandlockEnforcement::FullyEnforced => vec![],
+                    _ => vec![core_types::SandboxProtection::Udp],
+                },
+            },
+            required: vec![],
+            allowed_calls: vec!["read".into()],
+        })
+    }
+
+    /// A daemon is judged against what it declares: absent or of another
+    /// kind fails; a declared sandbox passes only fully enforced; the
+    /// unsandboxed launcher passes by declaration.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confinement_is_judged_against_the_declaration() {
+        let verdict = |daemon, reported: Option<Confinement>| {
+            confinement_verdict(daemon, reported.as_ref()).0
+        };
+        assert_eq!(verdict(Daemon::Secrets, None), Status::Fail);
+        assert_eq!(
+            verdict(Daemon::Secrets, Some(Confinement::UnitOnly)),
+            Status::Fail,
+            "a daemon declaring a sandbox reporting none"
+        );
+        assert_eq!(
+            verdict(
+                Daemon::Launcher,
+                Some(sandboxed(LandlockEnforcement::FullyEnforced))
+            ),
+            Status::Fail,
+            "a daemon reporting a sandbox it does not declare"
+        );
+        assert_eq!(
+            verdict(
+                Daemon::Secrets,
+                Some(sandboxed(LandlockEnforcement::FullyEnforced))
+            ),
+            Status::Pass
+        );
+        let (status, value, description) = confinement_verdict(
+            Daemon::Wm,
+            Some(&sandboxed(LandlockEnforcement::PartiallyEnforced)),
+        );
+        assert_eq!(status, Status::Warn);
+        assert!(
+            value.contains("landlock=partially-enforced unenforced=udp"),
+            "{value}"
+        );
+        assert!(description.contains("udp ("), "{description}");
+        assert_eq!(
+            verdict(Daemon::Launcher, Some(Confinement::UnitOnly)),
+            Status::Pass
+        );
     }
 }

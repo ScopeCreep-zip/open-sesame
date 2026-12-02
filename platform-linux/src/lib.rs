@@ -13,7 +13,8 @@
 //! # Feature flags
 //!
 //! - `desktop`: enables Wayland compositor integration, clipboard capture,
-//!   and evdev input capture. Requires `wayland-client`,
+//!   and evdev input capture. Requires `wayland-client` on the libwayland
+//!   backend (`wayland-backend`: `client_system`, `dlopen`),
 //!   `wayland-protocols(-wlr)`, `wl-clipboard-rs`, `evdev`.
 //! - `cosmic`: enables COSMIC-specific Wayland protocol support. Implies `desktop`.
 //!   Pulls in GPL-3.0 dependencies (cosmic-client-toolkit, cosmic-protocols).
@@ -56,4 +57,4 @@ pub mod compositor;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub mod input;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
-pub(crate) mod wayland;
+pub mod wayland;

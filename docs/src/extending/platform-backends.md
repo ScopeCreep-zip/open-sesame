@@ -47,19 +47,25 @@ in the trait. This is required for dyn-compatibility -- the factory function ret
 
 ### The Factory
 
-`detect_compositor()` probes the runtime environment and returns the appropriate backend:
+`detect_compositor(socket, activations)` connects once to the compositor at `socket` and offers the
+connection to each backend in turn:
 
 ```rust
-pub fn detect_compositor() -> core_types::Result<Box<dyn CompositorBackend>> {
+pub fn detect_compositor(
+    socket: &Path,
+    activations: &Activations,
+) -> Result<Box<dyn CompositorBackend>, DetectError> {
+    // 0. wayland::connect(socket): DetectError::Connect when it fails
     // 1. Try COSMIC-specific protocols (if cosmic feature enabled)
     // 2. Try wlr-foreign-toplevel-management-v1
-    // 3. Return Error::Platform if nothing works
+    // 3. DetectError::Unsupported if neither is offered
 }
 ```
 
 Detection order matters: more specific backends are tried first (COSMIC), with generic fallbacks last
-(WLR). Each backend's `connect()` method probes for required protocols and returns an error if they
-are unavailable, allowing the factory to fall through to the next candidate.
+(WLR). Each backend's `connect(conn, activations)` binds its required protocols on the shared
+connection and returns an error if they are unavailable, allowing the factory to fall through to the
+next candidate.
 
 ### Backend Implementations
 
@@ -98,7 +104,8 @@ fn set_window_geometry(&self, _id: &WindowId, _geom: &Geometry)
 }
 ```
 
-Provide a `connect()` constructor that probes for required protocols/interfaces and returns
+Provide a `connect(conn: Connection, activations: Activations)` constructor that binds the required
+protocols on the connection `detect_compositor` made (`wayland::connect`) and returns
 `core_types::Result<Self>`.
 
 ### Step 2: Register the Module
@@ -118,7 +125,7 @@ detection order based on protocol specificity:
 ```rust
 #[cfg(feature = "<name>")]
 {
-    match crate::backend_<name>::<Name>Backend::connect() {
+    match crate::backend_<name>::<Name>Backend::connect(conn.clone(), activations.clone()) {
         Ok(backend) => {
             tracing::info!("compositor backend: <name>");
             return Ok(Box::new(backend));

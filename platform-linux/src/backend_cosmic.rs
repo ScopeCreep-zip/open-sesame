@@ -176,24 +176,22 @@ cosmic_client_toolkit::delegate_toplevel_info!(Dispatcher);
 cosmic_client_toolkit::delegate_toplevel_manager!(Dispatcher);
 
 impl CosmicBackend {
-    /// Connect, bind the toplevel list, info, and manager and the seat,
+    /// On `conn`, bind the toplevel list, info, and manager and the seat,
     /// receive the existing toplevels with their cosmic state, and start
     /// the dispatch thread; activations are reported on `activations`.
     ///
     /// # Errors
     ///
-    /// `core_types::Error::Platform` when the display is unreachable, a
-    /// protocol is not offered (`zcosmic_toplevel_info_v1` at version 2 or
-    /// later included: without it no toplevel state is known), a
-    /// roundtrip fails, or the thread cannot be spawned.
-    pub(crate) fn connect(activations: Activations) -> core_types::Result<Self> {
+    /// `core_types::Error::Platform` when a protocol is not offered
+    /// (`zcosmic_toplevel_info_v1` at version 2 or later included: without
+    /// it no toplevel state is known), a roundtrip fails, or the thread
+    /// cannot be spawned.
+    pub(crate) fn connect(conn: Connection, activations: Activations) -> core_types::Result<Self> {
         let platform = |what: &str, e: &dyn std::fmt::Display| {
             core_types::Error::Platform(format!("{what}: {e}"))
         };
         let missing =
             |protocol: &str| core_types::Error::Platform(format!("{protocol} not available"));
-        let conn =
-            Connection::connect_to_env().map_err(|e| platform("Wayland connection failed", &e))?;
         let (globals, mut event_queue) = registry_queue_init::<Dispatcher>(&conn)
             .map_err(|e| platform("Wayland registry init failed", &e))?;
         let qh = event_queue.handle();

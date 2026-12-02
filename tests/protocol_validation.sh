@@ -25,7 +25,9 @@
 #   - Any Linux kernel: the daemons run under what its Landlock enforces
 #     (no `[global.sandbox] require` floor is configured). L-01 records it
 #     (doctor `platform.kernel`, whose value names the enforcement), and
-#     L-04 expects every daemon to report that enforcement.
+#     L-04 expects every daemon's announced confinement (`sesame status
+#     --output json`) to be the one it declares: sandboxed under that
+#     enforcement, daemon-launcher unit-only.
 #   - For desktop mode, a Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
 #     `wayland-*` socket in `/run/user/$UID`): daemon-wm and daemon-clipboard
 #     connect to the compositor.
@@ -618,12 +620,8 @@ echo "========================================"
 sesame_run status --doctor platform --output json
 kernel=$(jq -r '.checks[] | select(.id == "platform.kernel") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
 OUT=$kernel
-expect_match "L-01: the doctor reports the kernel's Landlock coverage (platform.kernel)" '^(pass|warn) .*, Landlock (fully|partially|not) enforced$'
-case "$kernel" in
-*", Landlock fully enforced") ENFORCEMENT=FullyEnforced ;;
-*", Landlock partially enforced") ENFORCEMENT=PartiallyEnforced ;;
-*) ENFORCEMENT=NotEnforced ;;
-esac
+expect_match "L-01: the doctor reports the kernel's Landlock coverage (platform.kernel)" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
+ENFORCEMENT=${kernel##*, Landlock }
 
 systemctl --user start open-sesame-headless.target
 if [[ $MODE == desktop ]]; then
@@ -651,13 +649,30 @@ for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     fi
 done
 
+sesame_run status --output json
+STATUS_JSON=$OUT
 for daemon in "${SANDBOXED[@]}"; do
-    if grep -q "sandbox applied status=$ENFORCEMENT" <<<"$(log_of "$daemon")"; then
-        pass "L-04: $daemon is sandboxed as the kernel enforces ($ENFORCEMENT)"
+    if jq -e --arg daemon "$daemon" --arg enforcement "$ENFORCEMENT" \
+        '.daemons[] | select(.daemon == $daemon)
+         | .confinement == "sandboxed"
+           and .sandbox.landlock.enforcement == $enforcement
+           and .sandbox.architecture != null
+           and (.sandbox.allowed_calls | length) > 0' \
+        <<<"$STATUS_JSON" >/dev/null; then
+        pass "L-04: $daemon announces its sandbox as the kernel enforces it ($ENFORCEMENT)"
     else
-        fail "L-04: $daemon is sandboxed as the kernel enforces ($ENFORCEMENT)" "$(log_tail "$daemon")"
+        fail "L-04: $daemon announces its sandbox as the kernel enforces it ($ENFORCEMENT)" \
+            "$(jq -c --arg daemon "$daemon" '.daemons[] | select(.daemon == $daemon)' <<<"$STATUS_JSON" 2>&1) $(log_tail "$daemon")"
     fi
 done
+if [[ " ${DAEMONS_HEADLESS[*]} " == *" daemon-launcher "* ]]; then
+    OUT=$(jq -r '.daemons[] | select(.daemon == "daemon-launcher") | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
+    expect_match "L-04: daemon-launcher announces its unit-only confinement" '^unit-only$'
+fi
+# The posture every daemon announced, as `sesame status` shows it.
+sesame_run status
+echo "INFO: sesame status"
+printf '%s\n' "$OUT" | sed 's/\x1b\[[0-9;]*m//g'
 
 # A keyboard the harness user can read must be one daemon-input captures:
 # without it the window switcher cannot see Alt held, and every activation

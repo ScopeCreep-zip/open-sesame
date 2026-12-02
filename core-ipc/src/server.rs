@@ -442,6 +442,17 @@ impl BusServer {
         })
     }
 
+    /// The daemons whose `DaemonStarted` is bound to a connection that is
+    /// open now, in `Daemon::ALL` order: a daemon's binding ends when its
+    /// connection closes, however it ended.
+    pub async fn connected_daemons(&self) -> Vec<Daemon> {
+        let names = self.state.name_to_conn.read().await;
+        Daemon::ALL
+            .into_iter()
+            .filter(|daemon| names.contains_key(daemon.name()))
+            .collect()
+    }
+
     /// Send a frame to the connection of the daemon `daemon_name` (the
     /// registry name it announced with `DaemonStarted`).
     ///

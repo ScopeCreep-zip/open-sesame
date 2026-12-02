@@ -21,7 +21,7 @@
 //! seccomp-bpf: syscall filtering via libseccomp (C library); sockets of
 //! any family but `AF_UNIX` kill the process.
 
-use core_types::SandboxProtection;
+use core_types::{LandlockEnforcement, LandlockPosture, SandboxProtection};
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus,
     PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus,
@@ -108,15 +108,15 @@ pub fn unmet(required: &[SandboxProtection], gaps: &[SandboxProtection]) -> Vec<
         .collect()
 }
 
-/// The status [`apply_landlock`] returns on a kernel with `gaps`.
+/// The enforcement [`apply_landlock`] reports on a kernel with `gaps`.
 #[must_use]
-pub fn landlock_enforcement(gaps: &[SandboxProtection]) -> EnforcementStatus {
+pub fn landlock_enforcement(gaps: &[SandboxProtection]) -> LandlockEnforcement {
     if gaps.is_empty() {
-        EnforcementStatus::FullyEnforced
+        LandlockEnforcement::FullyEnforced
     } else if gaps.contains(&SandboxProtection::Filesystem) {
-        EnforcementStatus::NotEnforced
+        LandlockEnforcement::NotEnforced
     } else {
-        EnforcementStatus::PartiallyEnforced
+        LandlockEnforcement::PartiallyEnforced
     }
 }
 
@@ -144,33 +144,12 @@ pub struct LandlockRule {
     pub access: FsAccess,
 }
 
-/// How much of the requested ruleset the kernel enforces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnforcementStatus {
-    /// Every right and scope of Landlock ABI 10: the kernel lacks no
-    /// protection.
-    FullyEnforced,
-    /// The rights and scopes of the kernel's ABI; [`landlock_gaps`] names
-    /// the rest.
-    PartiallyEnforced,
-    /// None: the kernel has no Landlock.
-    NotEnforced,
-}
-
-impl std::fmt::Display for EnforcementStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::FullyEnforced => "fully enforced",
-            Self::PartiallyEnforced => "partially enforced",
-            Self::NotEnforced => "not enforced",
-        })
-    }
-}
-
 /// Apply the Landlock sandbox with `rules` to the calling thread and the
 /// threads it starts afterwards: every protection of `required` as a hard
 /// requirement, and every other right and scope of Landlock ABI 10 that the
-/// kernel supports.
+/// kernel supports. Returns the posture the kernel applied: the
+/// enforcement `landlock_restrict_self(2)` reported, and the protections
+/// the kernel lacks ([`landlock_gaps`]).
 ///
 /// Where the kernel enforces the scopes, the sandboxed process can neither
 /// connect to an abstract-namespace Unix socket nor signal a process
@@ -193,7 +172,7 @@ impl std::fmt::Display for EnforcementStatus {
 pub fn apply_landlock(
     rules: &[LandlockRule],
     required: &[SandboxProtection],
-) -> core_types::Result<EnforcementStatus> {
+) -> core_types::Result<LandlockPosture> {
     let abi = SANDBOX_ABI;
     let gaps = landlock_gaps();
     let below = unmet(required, &gaps);
@@ -280,6 +259,19 @@ pub fn apply_landlock(
     let status = ruleset
         .restrict_self()
         .map_err(|e| landlock_error("restrict_self", e))?;
+    Ok(LandlockPosture {
+        enforcement: reported_enforcement(&status, &gaps),
+        unenforced: gaps,
+    })
+}
+
+/// The enforcement `landlock_restrict_self(2)` reported in `status`,
+/// logged with the kernel's Landlock ABI and, below full enforcement,
+/// what the kernel lacks (`gaps`).
+fn reported_enforcement(
+    status: &landlock::RestrictionStatus,
+    gaps: &[SandboxProtection],
+) -> LandlockEnforcement {
     let kernel_abi = match status.landlock {
         LandlockStatus::Available {
             kernel_abi: Some(newer),
@@ -289,27 +281,27 @@ pub fn apply_landlock(
         LandlockStatus::NotEnabled => "not enabled at boot".to_owned(),
         LandlockStatus::NotImplemented => "not built into the kernel".to_owned(),
     };
-    Ok(match status.ruleset {
+    match status.ruleset {
         RulesetStatus::FullyEnforced => {
             tracing::info!(%kernel_abi, "landlock: fully enforced");
-            EnforcementStatus::FullyEnforced
+            LandlockEnforcement::FullyEnforced
         }
         RulesetStatus::PartiallyEnforced => {
             tracing::warn!(
                 %kernel_abi,
-                unenforced = %SandboxProtection::describe(&gaps),
+                unenforced = %SandboxProtection::describe(gaps),
                 "landlock: partially enforced; this kernel does not enforce every protection"
             );
-            EnforcementStatus::PartiallyEnforced
+            LandlockEnforcement::PartiallyEnforced
         }
         RulesetStatus::NotEnforced => {
             tracing::warn!(
                 %kernel_abi,
                 "landlock: not enforced; the process is confined by seccomp and its unit only"
             );
-            EnforcementStatus::NotEnforced
+            LandlockEnforcement::NotEnforced
         }
-    })
+    }
 }
 
 /// Predefined seccomp-bpf profile for a daemon.
@@ -325,10 +317,39 @@ pub struct SeccompProfile {
     pub allowed_syscalls: Vec<String>,
 }
 
+/// The number of system call `name` on the running architecture.
+///
+/// libseccomp resolves a name the architecture's table lacks (`access` on
+/// aarch64) to a negative pseudo-number, for which a filter rule matches
+/// nothing; that is refused here, as is a name no architecture has.
+///
+/// # Errors
+///
+/// `core_types::Error::Platform` naming `name` when it is not a system call
+/// of this architecture.
+pub fn native_syscall(name: &str) -> core_types::Result<i32> {
+    let syscall = libseccomp::ScmpSyscall::from_name(name).map_err(|e| {
+        core_types::Error::Platform(format!("seccomp: unknown system call '{name}': {e}"))
+    })?;
+    let number = syscall.as_raw_syscall();
+    if number < 0 {
+        return Err(core_types::Error::Platform(format!(
+            "seccomp: '{name}' is not a system call of {} (libseccomp pseudo-number {number})",
+            std::env::consts::ARCH
+        )));
+    }
+    Ok(number)
+}
+
 /// Apply a seccomp-bpf syscall filter to every thread of the process.
 ///
 /// Must be called AFTER `apply_landlock()` — landlock setup requires
 /// syscalls that seccomp would block.
+///
+/// Every allowed name is a system call of the running architecture
+/// ([`native_syscall`]) and appears once: an allowlist written for another
+/// architecture, or one that repeats a call, is refused before anything is
+/// loaded.
 ///
 /// A syscall outside the allow-list, or one made through another
 /// architecture's ABI, kills the whole process (`SECCOMP_RET_KILL_PROCESS`).
@@ -345,14 +366,27 @@ pub struct SeccompProfile {
 ///
 /// # Errors
 ///
-/// `core_types::Error::Platform` when a syscall name is unknown or the
-/// filter cannot be built or loaded; the daemon must not start unfiltered.
+/// `core_types::Error::Platform` when a name is not a system call of this
+/// architecture, a name repeats, or the filter cannot be built or loaded;
+/// the daemon must not start unfiltered.
 pub fn apply_seccomp(profile: &SeccompProfile) -> core_types::Result<()> {
     use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall, scmp_cmp};
 
     /// The calls that create sockets, admitted for `AF_UNIX` (argument 0)
     /// only.
     const SOCKET_CALLS: [&str; 2] = ["socket", "socketpair"];
+
+    let mut seen = std::collections::BTreeSet::new();
+    for name in &profile.allowed_syscalls {
+        native_syscall(name)?;
+        if !seen.insert(name.as_str()) {
+            return Err(core_types::Error::Platform(format!(
+                "seccomp: '{name}' is listed twice in the {} allowlist",
+                profile.daemon_name
+            )));
+        }
+    }
+
     let unix_only = [scmp_cmp!($arg0 == u64::from(rustix::net::AddressFamily::UNIX.as_raw()))];
 
     let filter_error = |what: &str, e: libseccomp::error::SeccompError| {
@@ -395,10 +429,11 @@ pub fn apply_seccomp(profile: &SeccompProfile) -> core_types::Result<()> {
 }
 
 /// Apply the full sandbox stack for a daemon: Landlock, then seccomp.
+/// Returns the Landlock posture the kernel applied.
 ///
 /// Landlock restricts the calling thread and the threads it starts later,
 /// not threads that already exist: call this while the calling thread is
-/// the process's only thread (`core_daemon::sandbox::apply` checks).
+/// the process's only thread (`core_daemon::sandbox` checks).
 ///
 /// # Errors
 ///
@@ -409,10 +444,10 @@ pub fn apply_sandbox(
     landlock_rules: &[LandlockRule],
     required: &[SandboxProtection],
     seccomp_profile: &SeccompProfile,
-) -> core_types::Result<EnforcementStatus> {
-    let status = apply_landlock(landlock_rules, required)?;
+) -> core_types::Result<LandlockPosture> {
+    let landlock = apply_landlock(landlock_rules, required)?;
     apply_seccomp(seccomp_profile)?;
-    Ok(status)
+    Ok(landlock)
 }
 
 #[cfg(test)]
@@ -532,22 +567,24 @@ mod tests {
         );
     }
 
-    /// The child exit code of `status`.
-    fn code_of(status: EnforcementStatus) -> i32 {
-        match status {
-            EnforcementStatus::FullyEnforced => FULL,
-            EnforcementStatus::PartiallyEnforced => PARTIAL,
-            EnforcementStatus::NotEnforced => NONE,
+    /// The child exit code of `enforcement`.
+    fn code_of(enforcement: LandlockEnforcement) -> i32 {
+        match enforcement {
+            LandlockEnforcement::FullyEnforced => FULL,
+            LandlockEnforcement::PartiallyEnforced => PARTIAL,
+            LandlockEnforcement::NotEnforced => NONE,
         }
     }
 
-    /// `apply_landlock` succeeds on every kernel without a floor, and its
-    /// status is the one `landlock_enforcement` predicts from the kernel's
-    /// gaps.
+    /// `apply_landlock` succeeds on every kernel without a floor, its
+    /// enforcement is the one `landlock_enforcement` predicts from the
+    /// kernel's gaps, and the gaps it reports are the kernel's.
     #[test]
     fn the_status_is_the_kernels_coverage() {
         if child_input().is_some() {
-            std::process::exit(code_of(apply_landlock(&[], &[]).expect("landlock applies")));
+            let posture = apply_landlock(&[], &[]).expect("landlock applies");
+            assert_eq!(posture.unenforced, landlock_gaps());
+            std::process::exit(code_of(posture.enforcement));
         }
         let gaps = landlock_gaps();
         assert_eq!(
@@ -579,6 +616,36 @@ mod tests {
         }
     }
 
+    /// A name the running architecture's table lacks is refused, not
+    /// silently dropped: `access` exists on `x86_64` and not on aarch64, and
+    /// `faccessat` on both.
+    #[test]
+    fn only_native_system_calls_resolve() {
+        assert!(native_syscall("faccessat").unwrap() >= 0);
+        let legacy = native_syscall("access");
+        #[cfg(target_arch = "x86_64")]
+        assert!(legacy.unwrap() >= 0);
+        #[cfg(target_arch = "aarch64")]
+        assert!(
+            legacy
+                .unwrap_err()
+                .to_string()
+                .contains("not a system call of aarch64")
+        );
+        assert!(native_syscall("no_such_call").is_err());
+    }
+
+    #[test]
+    fn a_repeated_name_is_refused_before_loading() {
+        let error = apply_seccomp(&SeccompProfile {
+            daemon_name: "repeat-test".into(),
+            allowed_syscalls: vec!["read".into(), "read".into()],
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("'read' is listed twice"), "{error}");
+    }
+
     #[test]
     fn unmet_is_the_floor_the_gaps_cover() {
         use SandboxProtection::{Filesystem, PathnameSockets, Scopes, Udp};
@@ -591,14 +658,17 @@ mod tests {
         );
         assert!(unmet(&[Filesystem], &[Udp]).is_empty());
         assert!(unmet(&[], &SandboxProtection::ALL).is_empty());
-        assert_eq!(landlock_enforcement(&[]), EnforcementStatus::FullyEnforced);
+        assert_eq!(
+            landlock_enforcement(&[]),
+            LandlockEnforcement::FullyEnforced
+        );
         assert_eq!(
             landlock_enforcement(&[Udp]),
-            EnforcementStatus::PartiallyEnforced
+            LandlockEnforcement::PartiallyEnforced
         );
         assert_eq!(
             landlock_enforcement(&SandboxProtection::ALL),
-            EnforcementStatus::NotEnforced
+            LandlockEnforcement::NotEnforced
         );
     }
 

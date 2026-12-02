@@ -344,9 +344,11 @@ The rotation protocol uses `KeyRotationPending` and `KeyRotationComplete` events
 
 1. `daemon-profile` generates a new keypair for the target daemon, writes it to disk, and broadcasts
    `KeyRotationPending` with the new public key and a grace period.
-2. The target daemon calls `BusClient::handle_key_rotation`, which reads the new keypair from disk,
+2. The target daemon's client I/O task (`follow_rotation`) reads the new keypair from disk,
    verifies the announced public key matches what is on disk (detecting tampering), reconnects to
-   the bus with the new key, and re-announces via `DaemonStarted`.
+   the bus with the new key, and re-announces via `DaemonStarted` with the `DaemonAnnouncement` it
+   connected with (version, bus capabilities, and the confinement it applied), so the announcement
+   after a rotation is the one before it.
 3. On reconnection, if the server detects a `DaemonStarted` from a verified name that already has an
    active connection, it evicts the stale old connection and registers the new one in
    `name_to_conn`.
@@ -411,7 +413,9 @@ replies use validated pending routes.
 The server maintains a `name_to_conn: HashMap<String, u64>` mapping, populated when `route_frame()`
 processes `DaemonStarted` events from connections with a `verified_sender_name`.
 `send_to_named(daemon_name, frame)` resolves the daemon name to a connection ID for O(1) unicast
-delivery without broadcasting.
+delivery without broadcasting. A name is unbound when its connection closes, however it ended, so
+`connected_daemons()` (the registry's daemons bound now) is the set of daemons whose confinement
+`StatusResponse` reports.
 
 ## Socket Path Resolution
 

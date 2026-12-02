@@ -147,15 +147,17 @@ pub enum DoctorCategory {
     Memory,
     /// The environment proxy policy of git and forge transports.
     Network,
-    /// Seccomp and `no_new_privs` of every daemon.
+    /// Every daemon's announced confinement against its declaration, and
+    /// its seccomp mode and `no_new_privs`.
     Sandbox,
-    /// Kernel, ptrace scope, session type, input group.
+    /// Kernel and Landlock coverage, architecture, ptrace scope, session
+    /// type, input group.
     Platform,
 }
 
-/// Output format of `sesame status --doctor`.
+/// Output format of `sesame status` and `sesame status --doctor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum DoctorFormat {
+pub enum StatusFormat {
     /// Grouped, colored lines.
     Text,
     /// One JSON document.
@@ -199,7 +201,8 @@ pub enum Command {
         auth_policy: AuthPolicyArg,
     },
 
-    /// Show daemon status, active profiles, and lock state.
+    /// Show the vaults' lock state, the profiles, and each daemon's
+    /// confinement.
     Status {
         /// Run diagnostic checks. Takes a comma-separated list of
         /// categories; without a value, every category.
@@ -213,9 +216,9 @@ pub enum Command {
         )]
         doctor: Option<Vec<DoctorCategory>>,
 
-        /// Output format for --doctor results.
-        #[arg(long, value_enum, default_value_t = DoctorFormat::Text, requires = "doctor")]
-        output: DoctorFormat,
+        /// Output format of the status, or of the --doctor results.
+        #[arg(long, value_enum, default_value_t = StatusFormat::Text)]
+        output: StatusFormat,
 
         /// Exit with code 0 if all checks pass, 1 if any fail, 2 if any warn.
         /// Useful for systemd health checks and CI.

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use core_layout::Layout;
 use owo_colors::OwoColorize;
 
-use open_sesame::cli::{DoctorCategory, DoctorFormat};
+use open_sesame::cli::{DoctorCategory, StatusFormat};
 
 /// Result of a single diagnostic check.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -105,7 +105,7 @@ fn expand(selection: &[DoctorCategory]) -> Vec<DoctorCategory> {
 pub async fn cmd_doctor(
     layout: &Layout,
     categories: &[DoctorCategory],
-    format: DoctorFormat,
+    format: StatusFormat,
     exit_code: bool,
     quiet: bool,
 ) -> anyhow::Result<ExitCode> {
@@ -116,7 +116,7 @@ pub async fn cmd_doctor(
             DoctorCategory::Config => config::checks(layout).await,
             DoctorCategory::Memory => memory::checks(layout),
             DoctorCategory::Network => network::checks(),
-            DoctorCategory::Sandbox => sandbox::checks(layout),
+            DoctorCategory::Sandbox => sandbox::checks(layout).await,
             DoctorCategory::Platform => platform::checks(layout),
             DoctorCategory::All => unreachable!("expand resolves All"),
         });
@@ -131,8 +131,8 @@ pub async fn cmd_doctor(
 
     if !quiet {
         match format {
-            DoctorFormat::Text => print_text(&checks, pass, warn, fail),
-            DoctorFormat::Json => print_json(&checks, pass, warn, fail)?,
+            StatusFormat::Text => print_text(&checks, pass, warn, fail),
+            StatusFormat::Json => print_json(&checks, pass, warn, fail)?,
         }
     }
 

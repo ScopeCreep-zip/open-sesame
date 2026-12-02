@@ -5,8 +5,8 @@
 use core_ipc::{BusServer, Message, MessageContext};
 use core_layout::Layout;
 use core_profile::{AuditAction, AuditLogger, ContextEngine, ContextSignal};
-use core_types::{Daemon, DaemonId, EventKind, ProfileId, TrustProfileName};
-use std::collections::HashSet;
+use core_types::{Confinement, Daemon, DaemonId, EventKind, ProfileId, TrustProfileName};
+use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
 use crate::activation::{Transition, TransitionError};
@@ -71,6 +71,60 @@ pub(crate) async fn send_reply(
     zeroize::Zeroize::zeroize(&mut reply_bytes);
 }
 
+/// What each daemon runs confined by: daemon-profile's own, and each
+/// daemon's as it announced it (`DaemonStarted`) under its server-verified
+/// name; a self-declared identity never counts.
+pub(crate) struct Confinements {
+    own: Confinement,
+    announced: HashMap<Daemon, Confinement>,
+}
+
+impl Confinements {
+    pub(crate) fn new(own: Confinement) -> Self {
+        Self {
+            own,
+            announced: HashMap::new(),
+        }
+    }
+
+    /// Record the confinement `msg` announces, when it is a `DaemonStarted`
+    /// from a verified daemon of the registry.
+    pub(crate) fn record(&mut self, msg: &Message<EventKind>) {
+        let EventKind::DaemonStarted { announcement, .. } = &msg.payload else {
+            return;
+        };
+        match msg
+            .verified_sender_name
+            .as_deref()
+            .and_then(Daemon::from_name)
+        {
+            Some(daemon) if daemon != Daemon::Profile => {
+                self.announced
+                    .insert(daemon, announcement.confinement.clone());
+            }
+            _ => tracing::warn!(
+                audit = "security",
+                sender = %msg.sender,
+                "confinement announced by an unverified sender ignored"
+            ),
+        }
+    }
+
+    /// The report `status` gives: daemon-profile's own confinement, then
+    /// that of each daemon of `connected` (connected to the bus now), in
+    /// `Daemon::ALL` order.
+    pub(crate) fn report(&self, connected: &[Daemon]) -> Vec<(Daemon, Confinement)> {
+        std::iter::once((Daemon::Profile, self.own.clone()))
+            .chain(Daemon::ALL.into_iter().filter_map(|daemon| {
+                (daemon != Daemon::Profile && connected.contains(&daemon))
+                    .then(|| self.announced.get(&daemon))
+                    .flatten()
+                    .map(|confinement| (daemon, confinement.clone()))
+            }))
+            .collect()
+    }
+}
+
 /// Profile, lock, and key state served over the bus.
 pub(crate) struct Hub {
     pub(crate) application: core_daemon::ConfigApplicationState,
@@ -93,6 +147,8 @@ pub(crate) struct Hub {
     /// Selects the default profile from context signals.
     pub(crate) context_engine: ContextEngine,
     pub(crate) daemon_tracker: DaemonTracker,
+    /// What each daemon runs confined by, reported by `status`.
+    pub(crate) confinement: Confinements,
     /// Confirmed-RPC route for daemon-secrets' responses.
     pub(crate) confirm_tx: mpsc::Sender<Vec<u8>>,
     pub(crate) confirm_rx: mpsc::Receiver<Vec<u8>>,
@@ -197,6 +253,7 @@ impl Hub {
     async fn handle(&mut self, msg: &Message<EventKind>) -> Option<EventKind> {
         match &msg.payload {
             EventKind::DaemonStarted { daemon_id, .. } => {
+                self.confinement.record(msg);
                 self.daemon_started(msg, *daemon_id).await;
                 None
             }
@@ -507,7 +564,8 @@ impl Hub {
 
     /// The status reply, from the shadow state after reconciling it with
     /// daemon-secrets' authoritative state, with daemon-secrets'
-    /// per-profile lock state when it answered.
+    /// per-profile lock state when it answered, and the confinement of
+    /// every daemon connected to the bus now.
     async fn status(&mut self) -> EventKind {
         let lock_state = self.reconcile_secrets_state().await;
         let uptime_ms = u64::try_from(self.bus.epoch().elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -517,6 +575,7 @@ impl Hub {
             daemon_uptimes_ms: vec![(self.ctx.sender, uptime_ms)],
             locked: self.locked,
             lock_state,
+            confinement: self.confinement.report(&self.bus.connected_daemons().await),
         }
     }
 

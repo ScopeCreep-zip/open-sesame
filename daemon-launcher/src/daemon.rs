@@ -897,6 +897,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     let shutdown = Shutdown::register()?;
     let (layout, config) = core_daemon::startup()?;
+    // daemon-launcher declares no in-process sandbox: its unit's hardening.
+    let confinement = core_daemon::confine(
+        &layout,
+        &config,
+        IDENTITY.daemon,
+        core_daemon::Build::Headless,
+    )?;
     let mut events = EventLoop::new(
         IDENTITY.daemon,
         shutdown,
@@ -921,7 +928,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let engine = SearchEngine::new(entries, cli.profile, frecency)
         .context("failed to read frecency scores")?;
     tracing::info!(entry_count, "desktop entries indexed");
-    let client = core_daemon::connect_bus(&layout, &IDENTITY).await?;
+    let client = core_daemon::connect_bus(&layout, &IDENTITY, confinement).await?;
 
     let session = match zbus::Connection::session().await {
         Ok(session) => Some(session),
@@ -973,7 +980,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         portal,
     };
     initial.applied(&daemon.client).await;
-    core_daemon::announce_started(&daemon.client, &IDENTITY).await;
+    core_daemon::announce_started(&daemon.client).await;
     platform_linux::systemd::notify_ready();
     tracing::info!("daemon-launcher ready, entering event loop");
     daemon.serve(&mut events).await?;

@@ -1,5 +1,5 @@
-//! Platform checks — kernel version, ptrace scope, session type, input
-//! group membership.
+//! Platform checks — kernel version and its Landlock coverage, the
+//! architecture, ptrace scope, session type, input group membership.
 
 use anyhow::Context;
 use core_layout::Layout;
@@ -206,10 +206,23 @@ fn input_group_check(layout: &Layout) -> anyhow::Result<Check> {
     })
 }
 
+/// The architecture: whose system call table the daemons' seccomp filters
+/// are built from (one table per architecture; another does not build).
+fn architecture_check() -> Check {
+    Check::new(
+        "platform.architecture",
+        CATEGORY,
+        Status::Pass,
+        std::env::consts::ARCH,
+        "the system call table the daemons' seccomp filters are built from",
+    )
+}
+
 pub fn checks(layout: &Layout) -> Vec<Check> {
     vec![
         kernel_check(layout)
             .unwrap_or_else(|e| Check::probe_failed("platform.kernel", CATEGORY, &e)),
+        architecture_check(),
         ptrace_check(layout)
             .unwrap_or_else(|e| Check::probe_failed("platform.ptrace_scope", CATEGORY, &e)),
         session_check(layout),

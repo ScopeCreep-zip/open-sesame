@@ -866,8 +866,11 @@ sesame status --doctor
 ```
 
 This checks all 7 daemons (running, memory, restarts, uptime), memory protection (memfd_secret, core dumps, swap),
-sandbox (seccomp, NoNewPrivs), and platform (kernel version, ptrace scope, Wayland session). Run specific categories
-with `sesame status --doctor=daemon` or `sesame status --doctor=memory,sandbox`.
+sandbox (each daemon's announced confinement against the one it declares, seccomp, NoNewPrivs), and platform (kernel
+version and Landlock coverage, architecture, ptrace scope, Wayland session). Run specific categories with
+`sesame status --doctor=daemon` or `sesame status --doctor=memory,sandbox`. `sesame status` lists each daemon's
+confinement (Landlock enforcement, unenforced protections, seccomp allowlist size, capabilities), and
+`sesame status --output json` gives every field, the complete allowlist included.
 
 **When filing a bug report**, include the full doctor output:
 

@@ -109,7 +109,7 @@ async fn run(layout: &Layout, cli: Cli) -> anyhow::Result<ExitCode> {
             (false, Some(categories)) => {
                 doctor::cmd_doctor(layout, &categories, output, exit_code || quiet, quiet).await
             }
-            (false, None) => done(status::cmd_status(layout).await),
+            (false, None) => done(status::cmd_status(layout, output).await),
         },
         Command::Unlock { profile } => done(unlock::cmd_unlock(layout, &profile).await),
         Command::Lock { profile } => done(unlock::cmd_lock(layout, profile).await),

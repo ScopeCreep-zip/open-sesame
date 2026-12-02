@@ -162,12 +162,16 @@ This test verifies filesystem security invariants for daemon keypair storage:
 ## Seccomp Allowlist
 
 Each daemon applies a seccomp filter via `platform_linux::sandbox::apply_seccomp`. The function uses
-`libseccomp` to install a BPF filter with a default-deny policy (`SCMP_ACT_ERRNO(EPERM)`), adding
-only the syscalls required by each daemon's `SeccompProfile`. This prevents an attacker who gains
-code execution within a daemon from making arbitrary system calls.
+`libseccomp` to install a BPF filter whose default action kills the process
+(`SECCOMP_RET_KILL_PROCESS`), admitting only the system calls of the daemon's allowlist. This
+prevents an attacker who gains code execution within a daemon from making arbitrary system calls,
+or from probing the allowlist through error returns.
 
-Seccomp is combined with Landlock filesystem restrictions in the `apply_sandbox` function, which
-each daemon calls during initialization. Per-daemon sandbox configurations are defined in each
-daemon's `sandbox.rs` module (e.g., `daemon-secrets/src/sandbox.rs`, `daemon-wm/src/sandbox.rs`).
-Daemons that do not need network access (e.g., `daemon-secrets`) additionally set
+Seccomp is combined with Landlock in `core_daemon::confine`, which each daemon calls on its only
+thread during initialization. A daemon's sandbox is the capabilities it declares
+(`core_daemon::sandbox::declared`); each capability's grants and system calls, per architecture,
+are in `core-daemon/src/sandbox/`. The capability probes (`core-daemon/tests/sandbox_probes.rs`,
+`daemon-wm/tests/sandbox_probes.rs`) run each capability's work in a child confined under the
+runtime's and its calls, and prove each table entry by removing it: the child must be killed
+without it. Daemons that do not need network access (e.g., `daemon-secrets`) additionally set
 `PrivateNetwork=true` at the systemd level.

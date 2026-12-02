@@ -112,28 +112,36 @@ fn main() -> anyhow::Result<()> {
 
     // The sandbox is applied on the only thread; the configuration
     // watcher starts inside it.
-    #[cfg(target_os = "linux")]
-    apply_sandbox(&layout, &config)?;
+    let confinement = core_daemon::confine(
+        &layout,
+        &config,
+        IDENTITY.daemon,
+        core_daemon::Build::Headless,
+    )?;
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, config))
+        .block_on(run(layout, config, confinement))
 }
 
 /// The daemon, from bus connection to shutdown, inside the sandbox.
-async fn run(layout: core_layout::Layout, config: core_config::Config) -> anyhow::Result<()> {
+async fn run(
+    layout: core_layout::Layout,
+    config: core_config::Config,
+    confinement: core_types::Confinement,
+) -> anyhow::Result<()> {
     let mut events = EventLoop::new(
         IDENTITY.daemon,
         Shutdown::register()?,
         core_daemon::watch_config(&layout, config)?,
     );
-    let mut client = core_daemon::connect_bus(&layout, &IDENTITY).await?;
+    let mut client = core_daemon::connect_bus(&layout, &IDENTITY, confinement).await?;
     let mut snippets = SnippetMap::new();
     events.candidate()?.applied(&client).await;
 
-    core_daemon::announce_started(&client, &IDENTITY).await;
+    core_daemon::announce_started(&client).await;
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
     tracing::info!("daemon-snippets ready, entering event loop");
@@ -161,26 +169,6 @@ async fn run(layout: core_layout::Layout, config: core_config::Config) -> anyhow
 
     tracing::info!("daemon-snippets shut down");
     Ok(())
-}
-
-/// Apply Landlock + seccomp under `config`'s sandbox floor: bus client,
-/// configuration (read), and the systemd notification socket.
-///
-/// # Errors
-///
-/// When a granted location cannot be placed, the kernel is below the
-/// floor, or the sandbox cannot be applied: the daemon does not run.
-#[cfg(target_os = "linux")]
-fn apply_sandbox(layout: &core_layout::Layout, config: &core_config::Config) -> anyhow::Result<()> {
-    use core_daemon::sandbox::{config_rules, ipc_client_rules, notify_rules, seccomp_profile};
-    use platform_linux::sandbox::FsAccess;
-
-    let mut rules = ipc_client_rules(layout)?;
-    rules.extend(config_rules(layout, FsAccess::ReadOnly)?);
-    rules.extend(notify_rules(layout)?);
-
-    let seccomp = seccomp_profile(IDENTITY.daemon, &[]);
-    core_daemon::sandbox::apply(layout, config, &rules, &seccomp)
 }
 
 #[cfg(test)]

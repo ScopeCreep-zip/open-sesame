@@ -22,9 +22,9 @@
 //!
 //! # Security constraints
 //!
-//! - Landlock: bus client files, config dir (read/write: vaults live under
-//!   it), systemd notification socket
-//! - seccomp: restricted syscall set (no network, no ptrace)
+//! - Sandbox (`core_daemon::confine`): the capabilities it declares
+//!   (`core_daemon::sandbox::declared`), applied with Landlock and a
+//!   seccomp allowlist (no network, no ptrace), announced on the bus
 //! - systemd: `PrivateNetwork=yes` (no network access)
 //!
 //! # Key hierarchy (ADR-SEC-002)
@@ -39,7 +39,6 @@ mod acl;
 mod crud;
 mod dispatch;
 mod rate_limit;
-mod sandbox;
 mod unlock;
 mod vault;
 
@@ -49,7 +48,7 @@ use vault::{PARTIAL_UNLOCK_SWEEP_INTERVAL, VaultState};
 
 use anyhow::Context;
 use clap::Parser;
-use core_daemon::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
+use core_daemon::{Build, DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
 use std::time::Duration;
 
 const IDENTITY: DaemonIdentity = DaemonIdentity {
@@ -94,14 +93,13 @@ fn main() -> anyhow::Result<()> {
 
     // The sandbox is applied on the only thread; the runtime's threads
     // and the configuration watcher start inside it.
-    #[cfg(target_os = "linux")]
-    sandbox::apply_sandbox(&layout, &config)?;
+    let confinement = core_daemon::confine(&layout, &config, IDENTITY.daemon, Build::Headless)?;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(cli, layout, config))
+        .block_on(run(cli, layout, config, confinement))
 }
 
 /// The daemon, from bus connection to shutdown, inside the sandbox.
@@ -109,6 +107,7 @@ async fn run(
     cli: Cli,
     layout: core_layout::Layout,
     config: core_config::Config,
+    confinement: core_types::Confinement,
 ) -> anyhow::Result<()> {
     // Authorization requires both accepted observation and consumer adoption.
     let mut events = EventLoop::new(
@@ -116,10 +115,10 @@ async fn run(
         Shutdown::register()?,
         core_daemon::watch_config(&layout, config)?,
     );
-    let mut client = core_daemon::connect_bus(&layout, &IDENTITY).await?;
+    let mut client = core_daemon::connect_bus(&layout, &IDENTITY, confinement).await?;
     events.candidate()?.applied(&client).await;
     tracing::info!("connected to IPC bus (Noise IK encrypted)");
-    core_daemon::announce_started(&client, &IDENTITY).await;
+    core_daemon::announce_started(&client).await;
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
     tracing::info!("daemon-secrets ready (locked, awaiting FactorSubmit)");

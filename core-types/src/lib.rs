@@ -555,14 +555,34 @@ mod tests {
 
     #[test]
     fn event_kind_known_variant_roundtrips() {
-        let event = EventKind::DaemonStarted {
-            daemon_id: DaemonId::from_uuid(Uuid::from_u128(42)),
+        let announcement = DaemonAnnouncement {
             version: "0.1.0".into(),
             capabilities: vec!["wm".into(), "tiling".into()],
+            confinement: Confinement::UnitOnly,
+        };
+        let event = EventKind::DaemonStarted {
+            daemon_id: DaemonId::from_uuid(Uuid::from_u128(42)),
+            announcement: announcement.clone(),
         };
         let json = serde_json::to_string(&event).unwrap();
         let decoded: EventKind = serde_json::from_str(&json).unwrap();
-        assert!(matches!(decoded, EventKind::DaemonStarted { .. }));
+        assert!(
+            matches!(decoded, EventKind::DaemonStarted { announcement: a, .. } if a == announcement)
+        );
+    }
+
+    /// A sandboxed daemon's posture.
+    fn posture() -> SandboxPosture {
+        SandboxPosture {
+            architecture: "x86_64".into(),
+            capabilities: vec!["BusClient".into(), "Notify".into()],
+            landlock: LandlockPosture {
+                enforcement: LandlockEnforcement::PartiallyEnforced,
+                unenforced: vec![SandboxProtection::Udp],
+            },
+            required: vec![SandboxProtection::Filesystem],
+            allowed_calls: vec!["read".into(), "write".into()],
+        }
     }
 
     // -- AgentId --
@@ -1293,20 +1313,34 @@ mod tests {
         lock_state.insert(TrustProfileName::try_from("work").unwrap(), false);
         lock_state.insert(TrustProfileName::try_from("personal").unwrap(), true);
 
+        let confinement = vec![
+            (Daemon::Profile, Confinement::Sandboxed(posture())),
+            (Daemon::Launcher, Confinement::UnitOnly),
+            (Daemon::Snippets, Confinement::Unsupported),
+        ];
         let event = EventKind::StatusResponse {
             active_profiles: vec![TrustProfileName::try_from("work").unwrap()],
             default_profile: TrustProfileName::try_from("work").unwrap(),
             daemon_uptimes_ms: vec![],
             locked: false,
             lock_state: Ok(lock_state.clone()),
+            confinement: confinement.clone(),
         };
         let json = serde_json::to_string(&event).unwrap();
         let decoded: EventKind = serde_json::from_str(&json).unwrap();
-        match decoded {
-            EventKind::StatusResponse { lock_state: ls, .. } => {
-                assert_eq!(ls, Ok(lock_state));
+        let wire = postcard::to_allocvec(&event).unwrap();
+        for decoded in [decoded, postcard::from_bytes::<EventKind>(&wire).unwrap()] {
+            match decoded {
+                EventKind::StatusResponse {
+                    lock_state: ls,
+                    confinement: c,
+                    ..
+                } => {
+                    assert_eq!(ls, Ok(lock_state.clone()));
+                    assert_eq!(c, confinement);
+                }
+                other => panic!("wrong variant: {other:?}"),
             }
-            other => panic!("wrong variant: {other:?}"),
         }
     }
 
@@ -1318,6 +1352,7 @@ mod tests {
             daemon_uptimes_ms: vec![],
             locked: true,
             lock_state,
+            confinement: vec![],
         };
         for lock_state in [
             Err("inventory unavailable".into()),

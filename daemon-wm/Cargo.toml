@@ -38,6 +38,13 @@ rustix = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 
+# The MRU stack's capability probe: its work on the main thread of a child
+# (core_daemon::sandbox::probe::main), which libtest's spawned test thread
+# is not.
+[[test]]
+name = "sandbox_probes"
+harness = false
+
 [package.metadata.deb]
 name = "open-sesame-desktop"
 maintainer = "user <user@example.invalid>"

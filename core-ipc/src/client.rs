@@ -14,7 +14,7 @@
 use crate::message::MessageContext;
 use crate::noise::{BusEndpoint, Connection};
 use core_layout::Layout;
-use core_types::{DaemonId, EventKind, SecurityLevel};
+use core_types::{DaemonAnnouncement, DaemonId, EventKind, SecurityLevel};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -46,8 +46,8 @@ struct RotationConfig {
     daemon_name: String,
     daemon_id: DaemonId,
     endpoint: BusEndpoint,
-    capabilities: Vec<String>,
-    version: String,
+    /// Sent again on the rotated connection (`DaemonStarted`).
+    announcement: DaemonAnnouncement,
 }
 
 /// Connect to the socket at `path` and handshake with `endpoint` as
@@ -74,6 +74,8 @@ pub struct BusClient {
     epoch: Instant,
     /// The I/O task owning the encrypted connection.
     io_handle: tokio::task::JoinHandle<()>,
+    /// A named daemon's announcement; `None` for an ephemeral client.
+    announcement: Option<DaemonAnnouncement>,
 }
 
 impl BusClient {
@@ -97,10 +99,12 @@ impl BusClient {
     /// it, retrying `retry.max_attempts` times. The keypair is re-read on
     /// every attempt (daemon-profile may be issuing it). The I/O task
     /// follows `KeyRotationPending` for this daemon: it reads the rotated
-    /// keypair, reconnects, re-announces `DaemonStarted`, and swaps the
-    /// connection without the caller seeing it.
+    /// keypair, reconnects, re-announces `DaemonStarted` with
+    /// `announcement`, and swaps the connection without the caller seeing
+    /// it.
     ///
-    /// The initial `DaemonStarted` announcement is the caller's.
+    /// The initial `DaemonStarted` announcement is the caller's, with the
+    /// same [`BusClient::announcement`].
     ///
     /// # Errors
     ///
@@ -110,8 +114,7 @@ impl BusClient {
         daemon_name: &str,
         daemon_id: DaemonId,
         endpoint: &BusEndpoint,
-        capabilities: Vec<String>,
-        version: &str,
+        announcement: DaemonAnnouncement,
         retry: RetryConfig,
     ) -> core_types::Result<Self> {
         let socket = layout.bus_socket()?;
@@ -129,8 +132,7 @@ impl BusClient {
                         daemon_name: daemon_name.to_owned(),
                         daemon_id,
                         endpoint: *endpoint,
-                        capabilities,
-                        version: version.to_owned(),
+                        announcement,
                     };
                     return Ok(Self::start(daemon_id, connection, Some(rotation)));
                 }
@@ -160,6 +162,7 @@ impl BusClient {
         let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(256);
         let (inbound_tx, inbound_rx) = mpsc::channel(1024);
         let pending = Pending::default();
+        let announcement = rotation.as_ref().map(|r| r.announcement.clone());
         let io_handle = tokio::spawn(io_loop(
             connection,
             rotation,
@@ -175,7 +178,15 @@ impl BusClient {
             pending,
             epoch: Instant::now(),
             io_handle,
+            announcement,
         }
+    }
+
+    /// The announcement a named daemon connected with; `None` for an
+    /// ephemeral client.
+    #[must_use]
+    pub fn announcement(&self) -> Option<&DaemonAnnouncement> {
+        self.announcement.as_ref()
     }
 
     /// Send a message to the bus server.
@@ -513,8 +524,7 @@ async fn rotated_connection(
         &MessageContext::new(config.daemon_id),
         EventKind::DaemonStarted {
             daemon_id: config.daemon_id,
-            version: config.version.clone(),
-            capabilities: config.capabilities.clone(),
+            announcement: config.announcement.clone(),
         },
         SecurityLevel::Internal,
         Instant::now(),

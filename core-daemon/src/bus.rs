@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use core_ipc::{BusClient, Message, RetryConfig};
 use core_layout::Layout;
-use core_types::{Daemon, EventKind, SecurityLevel};
+use core_types::{Confinement, Daemon, DaemonAnnouncement, EventKind, SecurityLevel};
 
 /// Send `response` correlated to `request`, at the request's security
 /// level. A failed send is logged: the requester's RPC then times out.
@@ -31,13 +31,20 @@ pub struct DaemonIdentity {
     pub capabilities: &'static [&'static str],
 }
 
-/// Connect to the bus as `identity`, with transparent key rotation.
+/// Connect to the bus as `identity`, confined by `confinement` (what
+/// [`crate::confine`] applied), with transparent key rotation. The client
+/// holds the daemon's announcement: [`announce_started`] sends it, and
+/// the client sends it again after each key rotation.
 ///
 /// # Errors
 ///
 /// When the bus endpoint cannot be read (daemon-profile is not running)
 /// or every connection attempt fails.
-pub async fn connect_bus(layout: &Layout, identity: &DaemonIdentity) -> anyhow::Result<BusClient> {
+pub async fn connect_bus(
+    layout: &Layout,
+    identity: &DaemonIdentity,
+    confinement: Confinement,
+) -> anyhow::Result<BusClient> {
     let endpoint = core_ipc::noise::read_bus_endpoint(layout)
         .await
         .context("daemon-profile is not running (no bus endpoint found)")?;
@@ -46,8 +53,15 @@ pub async fn connect_bus(layout: &Layout, identity: &DaemonIdentity) -> anyhow::
         identity.daemon.name(),
         core_types::DaemonId::new(),
         &endpoint,
-        capabilities(identity),
-        identity.version,
+        DaemonAnnouncement {
+            version: identity.version.to_owned(),
+            capabilities: identity
+                .capabilities
+                .iter()
+                .map(|&c| c.to_owned())
+                .collect(),
+            confinement,
+        },
         RetryConfig {
             max_attempts: 5,
             backoff: Duration::from_millis(500),
@@ -57,23 +71,19 @@ pub async fn connect_bus(layout: &Layout, identity: &DaemonIdentity) -> anyhow::
     .context("failed to connect to IPC bus")
 }
 
-fn capabilities(identity: &DaemonIdentity) -> Vec<String> {
-    identity
-        .capabilities
-        .iter()
-        .map(|&c| c.to_owned())
-        .collect()
-}
-
-/// Announce that `identity` started.
-pub async fn announce_started(client: &BusClient, identity: &DaemonIdentity) {
+/// Announce that the daemon of `client` started (`DaemonStarted`), with the
+/// announcement it connected with ([`connect_bus`]).
+pub async fn announce_started(client: &BusClient) {
+    let Some(announcement) = client.announcement() else {
+        tracing::error!("an ephemeral bus client has no daemon announcement; not announced");
+        return;
+    };
     client
         .publish_or_log(
             "DaemonStarted",
             EventKind::DaemonStarted {
                 daemon_id: client.daemon_id(),
-                version: identity.version.into(),
-                capabilities: capabilities(identity),
+                announcement: announcement.clone(),
             },
             SecurityLevel::Internal,
         )
