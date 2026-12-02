@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Build automation: man page, shell completions, rustdoc, mdBook"
+description = "Build automation: man page, shell completions, rustdoc, mdBook, sandbox tables"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,9 @@ clap_mangen = { workspace = true }
 clap_complete = { workspace = true }
 anyhow = { workspace = true }
 flate2 = { workspace = true }
+core-types = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The sandbox tables (both architectures) and the daemons' declarations the
+# sandbox documentation is generated from.
+core-daemon = { workspace = true }

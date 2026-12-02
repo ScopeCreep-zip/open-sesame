@@ -180,8 +180,7 @@ pub enum EventKind {
     // -- System Events --
     DaemonStarted {
         daemon_id: DaemonId,
-        version: String,
-        capabilities: Vec<String>,
+        announcement: crate::DaemonAnnouncement,
     },
     DaemonStopped {
         daemon_id: DaemonId,
@@ -327,6 +326,10 @@ pub enum EventKind {
         /// value = true if locked. Errors preserve inventory acquisition or
         /// responder failure rather than representing an empty inventory.
         lock_state: Result<BTreeMap<TrustProfileName, bool>, String>,
+        /// The confinement of daemon-profile and of every daemon connected
+        /// to the bus now, as each announced it (`DaemonStarted`), in
+        /// `Daemon::ALL` order. A daemon absent from it is not connected.
+        confinement: Vec<(crate::Daemon, crate::Confinement)>,
     },
 
     // -- RPC: Unlock/Lock --
@@ -769,7 +772,7 @@ impl_event_debug! {
         SsoSessionExpired { profile_id, provider },
         AppLaunched { app_id, launch_action, profile_id },
         QuerySubmitted { query, result_count, latency_ms },
-        DaemonStarted { daemon_id, version, capabilities },
+        DaemonStarted { daemon_id, announcement },
         DaemonStopped { daemon_id, reason },
         KeyRotationRequest,
         KeyRotationRequestResponse { success, error },
@@ -795,7 +798,7 @@ impl_event_debug! {
         SetDefaultProfile { profile_name },
         SetDefaultProfileResponse { success },
         StatusRequest,
-        StatusResponse { active_profiles, default_profile, daemon_uptimes_ms, locked, lock_state },
+        StatusResponse { active_profiles, default_profile, daemon_uptimes_ms, locked, lock_state, confinement },
         UnlockRejected { reason, profile },
         VaultUnlocked { profile },
         VaultsLocked { profiles },

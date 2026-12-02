@@ -12,8 +12,6 @@ pub mod hints;
 pub mod ipc_keys;
 pub mod mru;
 pub mod render;
-#[cfg(target_os = "linux")]
-pub mod sandbox;
 pub mod search;
 pub mod serve;
 pub mod surface;

@@ -12,8 +12,9 @@
 //! - [`DaemonIdentity`], [`connect_bus`], [`announce_started`],
 //!   [`announce_stopped`], [`reply`]: the bus connection, lifecycle
 //!   announcements, and correlated responses.
-//! - [`sandbox`] (Linux): Landlock grants derived from the layout, and the
-//!   seccomp allowlists.
+//! - [`confine`]: the daemon's confinement, applied before any other
+//!   thread starts; [`sandbox`] (Linux) is its capabilities, their Landlock
+//!   grants derived from the layout, and their system call tables.
 //! - [`credential_store`]: the platform's credential store, connected.
 #![forbid(unsafe_code)]
 
@@ -65,6 +66,42 @@ pub fn credential_store() -> BoxFuture<'static, Option<Arc<dyn CredentialStore>>
             None
         }
     })
+}
+
+/// A daemon's build: daemon-profile's monitors are in its desktop build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    Headless,
+    Desktop,
+}
+
+/// Confine this process as `daemon` declares, under `config`'s floor, and
+/// return what it runs confined by: on Linux the sandbox of its declared
+/// capabilities (`sandbox::apply`; its unit's hardening only for a daemon
+/// that declares none); on any other platform no in-process sandbox
+/// exists, which is logged. Called on the process's only thread, before
+/// the async runtime starts. The result is what the daemon announces
+/// ([`connect_bus`]).
+///
+/// # Errors
+///
+/// When the sandbox cannot be applied: the daemon does not run.
+pub fn confine(
+    layout: &Layout,
+    config: &core_config::Config,
+    daemon: core_types::Daemon,
+    build: Build,
+) -> anyhow::Result<core_types::Confinement> {
+    #[cfg(target_os = "linux")]
+    {
+        sandbox::apply(layout, config, daemon, build)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (layout, config, build);
+        tracing::warn!(%daemon, "this platform has no in-process sandbox");
+        Ok(core_types::Confinement::Unsupported)
+    }
 }
 
 /// The process layout with its configuration, cache, and runtime

@@ -4,7 +4,11 @@
 //! `open_sesame::cli::Cli`, the definition the `sesame` binary parses with;
 //! its version is the workspace package version. Outputs land in
 //! `target/man` and `target/completions`, where the deb, rpm, AUR, and
-//! tarball packaging pick them up.
+//! tarball packaging pick them up. The user guide's sandbox tables are
+//! rendered from `core_daemon::sandbox` (`sandbox-docs`).
+
+#[cfg(target_os = "linux")]
+mod sandbox_docs;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -39,6 +43,13 @@ enum Task {
     Docs,
     /// Build the mdBook user guide (mdbook from the devshell).
     Book,
+    /// Render the sandbox tables of the user guide from core-daemon's
+    /// capability tables (docs/src/architecture/sandbox-tables.md).
+    SandboxDocs {
+        /// Fail when the committed file differs instead of writing it.
+        #[arg(long)]
+        check: bool,
+    },
     /// Run every generation task.
     All,
     /// Remove all generated documentation.
@@ -51,6 +62,10 @@ fn main() -> Result<()> {
         Task::Completions => generate_completions(),
         Task::Docs => build_rustdoc(),
         Task::Book => build_mdbook(),
+        #[cfg(target_os = "linux")]
+        Task::SandboxDocs { check } => sandbox_docs::sandbox_docs(check),
+        #[cfg(not(target_os = "linux"))]
+        Task::SandboxDocs { .. } => bail!("the sandbox tables are rendered on Linux"),
         Task::All => {
             generate_man_page()?;
             generate_completions()?;

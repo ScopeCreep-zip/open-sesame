@@ -15,10 +15,10 @@
 //! Every other selection is written to the `SQLite` history, skipped when
 //! it repeats the newest entry, and pruned to `clipboard.max_history`.
 //!
-//! Landlock: bus client, configuration (read), the systemd notification
-//! socket, Wayland (the compositor socket and the system libraries
-//! libwayland is loaded from), and the cache directory (history
-//! database). No network access beyond local IPC.
+//! Sandbox (`core_daemon::sandbox`): the bus client, the configuration
+//! (read), the systemd notification, Wayland and the selection pipe, the
+//! cache directory, and `SQLite` (the history database). No network access
+//! beyond local IPC.
 
 use anyhow::Context;
 use clap::Parser;
@@ -505,14 +505,18 @@ fn main() -> anyhow::Result<()> {
 
     // The sandbox is applied on the only thread; the configuration
     // watcher and the capture thread start inside it.
-    #[cfg(target_os = "linux")]
-    apply_sandbox(&layout, &config)?;
+    let confinement = core_daemon::confine(
+        &layout,
+        &config,
+        IDENTITY.daemon,
+        core_daemon::Build::Desktop,
+    )?;
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(&layout, config, History::new(db)))
+        .block_on(run(&layout, config, History::new(db), confinement))
 }
 
 /// The selections captured from the compositor, `None` when capture is
@@ -523,18 +527,28 @@ type Captures = Option<tokio::sync::mpsc::Receiver<platform_linux::clipboard::Ca
 type Captures = ();
 
 /// Start capturing the clipboard of the Wayland session, if there is one
-/// and its compositor offers data-control.
+/// and its compositor offers data-control. A compositor the daemon cannot
+/// reach through its own sandbox or unit, or a capture that fails to start,
+/// is an error (a defect); a session without a compositor or data-control
+/// is a warning (capture is off by the session's limits).
 #[cfg(target_os = "linux")]
 fn start_capture(layout: &core_layout::Layout) -> Captures {
-    if layout.environment().wayland_display.is_none() {
-        tracing::info!("no Wayland session: clipboard capture is off");
-        return None;
-    }
+    let socket = match layout.wayland_socket() {
+        Ok(socket) => socket,
+        Err(e) => {
+            tracing::info!(reason = %e, "no Wayland session: clipboard capture is off");
+            return None;
+        }
+    };
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    match platform_linux::clipboard::spawn_capture(tx) {
+    match platform_linux::clipboard::spawn_capture(&socket, tx) {
         Ok(()) => {
             tracing::info!("clipboard capture started");
             Some(rx)
+        }
+        Err(e) if e.is_defect() => {
+            tracing::error!(error = %e, "clipboard capture failed; history is served");
+            None
         }
         Err(e) => {
             tracing::warn!(error = %e, "clipboard capture is off; history is served");
@@ -592,6 +606,7 @@ async fn run(
     layout: &core_layout::Layout,
     config: Config,
     mut history: History,
+    confinement: core_types::Confinement,
 ) -> anyhow::Result<()> {
     let mut events = EventLoop::new(
         IDENTITY.daemon,
@@ -606,14 +621,14 @@ async fn run(
     };
     let mut config_now = initial.snapshot.config.clone();
     let mut captures = start_capture(layout);
-    let mut client = core_daemon::connect_bus(layout, &IDENTITY).await?;
+    let mut client = core_daemon::connect_bus(layout, &IDENTITY, confinement).await?;
     if let Some(default) = reported_default(&client).await {
         scope.reported_default = scope.id(&default);
         scope.default = default;
     }
     initial.applied(&client).await;
 
-    core_daemon::announce_started(&client, &IDENTITY).await;
+    core_daemon::announce_started(&client).await;
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
     tracing::info!(profile = %scope.default, "daemon-clipboard ready, entering event loop");
@@ -747,38 +762,6 @@ async fn reported_default(client: &BusClient) -> Option<TrustProfileName> {
             None
         }
     }
-}
-
-/// Apply Landlock + seccomp under `config`'s sandbox floor: bus client,
-/// configuration (read), the systemd notification socket, Wayland (the
-/// compositor socket and the system libraries libwayland is loaded from),
-/// and the cache directory holding the history database.
-///
-/// # Errors
-///
-/// When a granted location cannot be placed, the kernel is below the
-/// floor, or the sandbox cannot be applied: the daemon does not run.
-#[cfg(target_os = "linux")]
-fn apply_sandbox(layout: &core_layout::Layout, config: &Config) -> anyhow::Result<()> {
-    use core_daemon::sandbox::{
-        SQLITE_SYSCALLS, config_rules, ipc_client_rules, notify_rules, seccomp_profile,
-        wayland_rules,
-    };
-    use platform_linux::sandbox::{FsAccess, LandlockRule};
-
-    let mut rules = ipc_client_rules(layout)?;
-    rules.extend(config_rules(layout, FsAccess::ReadOnly)?);
-    rules.extend(notify_rules(layout)?);
-    rules.extend(wayland_rules(layout)?);
-    rules.push(LandlockRule {
-        path: layout.cache_dir()?,
-        access: FsAccess::ReadWrite,
-    });
-
-    // The history database.
-    let seccomp = seccomp_profile(IDENTITY.daemon, SQLITE_SYSCALLS);
-
-    core_daemon::sandbox::apply(layout, config, &rules, &seccomp)
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! The protections of the daemons' kernel sandbox: what the running kernel
 //! enforces of them is reported, and the configuration can require them
-//! (`[global.sandbox] require`).
+//! (`[global.sandbox] require`). Each daemon's [`Confinement`], as it
+//! applied it, travels in its `DaemonStarted` announcement and is reported
+//! by `sesame status`.
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +118,125 @@ impl std::fmt::Display for SandboxProtection {
     }
 }
 
+/// How much of a Landlock ruleset the kernel enforces, as
+/// `landlock_restrict_self(2)` reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LandlockEnforcement {
+    /// Every right and scope the ruleset requests: the kernel lacks no
+    /// protection.
+    FullyEnforced,
+    /// The rights and scopes of the kernel's ABI; the rest are named by
+    /// [`LandlockPosture::unenforced`].
+    PartiallyEnforced,
+    /// None: the kernel has no Landlock.
+    NotEnforced,
+}
+
+impl LandlockEnforcement {
+    /// Its name: `fully-enforced`, `partially-enforced`, `not-enforced`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FullyEnforced => "fully-enforced",
+            Self::PartiallyEnforced => "partially-enforced",
+            Self::NotEnforced => "not-enforced",
+        }
+    }
+}
+
+impl std::fmt::Display for LandlockEnforcement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A Landlock ruleset as the kernel applied it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandlockPosture {
+    pub enforcement: LandlockEnforcement,
+    /// The protections the running kernel does not enforce, in ABI order.
+    pub unenforced: Vec<SandboxProtection>,
+}
+
+/// A daemon's in-process sandbox, as the daemon applied it at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPosture {
+    /// The architecture whose system call table the filter was built from.
+    pub architecture: String,
+    /// The capabilities the daemon declares, by name.
+    pub capabilities: Vec<String>,
+    pub landlock: LandlockPosture,
+    /// The configured floor (`[global.sandbox] require`) it was applied
+    /// under.
+    pub required: Vec<SandboxProtection>,
+    /// The system calls its seccomp filter admits, sorted; any other kills
+    /// the process.
+    pub allowed_calls: Vec<String>,
+}
+
+/// What a daemon runs confined by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Confinement {
+    /// Landlock and seccomp, applied in-process before any other thread
+    /// started, under its unit's hardening.
+    Sandboxed(SandboxPosture),
+    /// Its unit's hardening only: the daemon declares no in-process sandbox
+    /// (daemon-launcher, whose work is on the session bus).
+    UnitOnly,
+    /// No in-process sandbox exists on this platform.
+    Unsupported,
+}
+
+impl Confinement {
+    /// Its kind: `sandboxed`, `unit-only`, `unsupported`.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Sandboxed(_) => "sandboxed",
+            Self::UnitOnly => "unit-only",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// `protections` by name, comma-separated; `none` when empty.
+fn names(protections: &[SandboxProtection]) -> String {
+    if protections.is_empty() {
+        "none".to_owned()
+    } else {
+        protections
+            .iter()
+            .map(|p| p.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// One line of space-separated `key=value` fields after the kind
+/// (daemon-snippets on Linux 7.2, `x86_64`):
+/// `sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none
+/// required=none seccomp-calls=52 capabilities=BusClient,ConfigRead,Notify`.
+impl std::fmt::Display for Confinement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind())?;
+        if let Self::Sandboxed(posture) = self {
+            write!(
+                f,
+                " architecture={} landlock={} unenforced={} required={} seccomp-calls={} \
+                 capabilities={}",
+                posture.architecture,
+                posture.landlock.enforcement,
+                names(&posture.landlock.unenforced),
+                names(&posture.required),
+                posture.allowed_calls.len(),
+                posture.capabilities.join(",")
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +262,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("pathname-sockets"), "{error}");
+    }
+
+    #[test]
+    fn a_confinement_is_one_line_of_fields() {
+        let posture = SandboxPosture {
+            architecture: "aarch64".into(),
+            capabilities: vec!["BusClient".into(), "Evdev".into()],
+            landlock: LandlockPosture {
+                enforcement: LandlockEnforcement::PartiallyEnforced,
+                unenforced: vec![SandboxProtection::PathnameSockets, SandboxProtection::Udp],
+            },
+            required: vec![],
+            allowed_calls: vec!["read".into(), "write".into(), "ioctl".into()],
+        };
+        assert_eq!(
+            Confinement::Sandboxed(posture).to_string(),
+            "sandboxed architecture=aarch64 landlock=partially-enforced \
+             unenforced=pathname-sockets,udp required=none seccomp-calls=3 \
+             capabilities=BusClient,Evdev"
+        );
+        assert_eq!(Confinement::UnitOnly.to_string(), "unit-only");
+        assert_eq!(Confinement::Unsupported.to_string(), "unsupported");
     }
 
     #[test]

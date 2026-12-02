@@ -632,12 +632,12 @@ closes.
 - `platform_linux::security::harden_process()` and resource limits (`nofile = 4096`,
   `memlock_bytes = 0`).
 - `core_types::init_secure_memory()` probes `memfd_secret` before the sandbox.
-- `daemon_wm::sandbox::apply_sandbox` applies Landlock and seccomp on the only thread, before
-  the runtime, configuration watcher, Wayland, and overlay threads start. The grants are the
-  bus, the Wayland socket, configuration (read), SSH agent sockets, the systemd notification
-  socket, the cache directory (MRU stack), COSMIC theme configuration, user data, and the system
-  font, library, and XKB paths. There are no DRI or GPU grants (rendering is CPU `wl_shm`) and
-  no D-Bus bus ([Sandbox Model](../architecture/sandbox-model.md)).
+- `core_daemon::confine` applies the capabilities daemon-wm declares (`BusClient`, `Wayland`,
+  `ConfigRead`, `SshAgent`, `Notify`, `Overlay`, `Cache`, `MruStack`) with Landlock and seccomp on
+  the only thread, before the runtime, configuration watcher, Wayland, and overlay threads start,
+  and the daemon announces the confinement it applied (`sesame status`). There are no DRI or GPU
+  grants (rendering is CPU `wl_shm`) and no D-Bus bus
+  ([Sandbox Model](../architecture/sandbox-model.md)).
 - `platform_linux::systemd::notify_ready()` at startup; the event loop sends watchdog
   notifications.
 

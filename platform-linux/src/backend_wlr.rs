@@ -155,15 +155,18 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Dispatcher {
 }
 
 impl WlrBackend {
-    /// Connect, bind the manager and seat, receive the existing toplevels,
-    /// and start the dispatch thread; activations are reported on
-    /// `activations`.
-    pub(crate) fn connect(activations: Activations) -> core_types::Result<Self> {
+    /// On `conn`, bind the manager and seat, receive the existing
+    /// toplevels, and start the dispatch thread; activations are reported
+    /// on `activations`.
+    ///
+    /// # Errors
+    ///
+    /// `core_types::Error::Platform` when the protocol is not offered, a
+    /// roundtrip fails, or the thread cannot be spawned.
+    pub(crate) fn connect(conn: Connection, activations: Activations) -> core_types::Result<Self> {
         let platform = |what: &str, e: &dyn std::fmt::Display| {
             core_types::Error::Platform(format!("{what}: {e}"))
         };
-        let conn =
-            Connection::connect_to_env().map_err(|e| platform("Wayland connection failed", &e))?;
         let (globals, mut event_queue) = registry_queue_init::<Dispatcher>(&conn)
             .map_err(|e| platform("Wayland registry init failed", &e))?;
         let qh = event_queue.handle();

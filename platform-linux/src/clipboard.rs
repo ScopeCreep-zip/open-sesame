@@ -151,20 +151,66 @@ fn watch(watcher: &mut Watcher, tx: &tokio::sync::mpsc::Sender<Capture>) -> Resu
     Ok(())
 }
 
-/// Start capturing the regular clipboard on a dedicated thread, sending
-/// each selection to `tx`. A Wayland failure after the start reconnects
-/// with exponential backoff (1 s to 30 s); the thread ends when `tx`
-/// closes.
+/// Why clipboard capture did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureUnavailable {
+    /// The compositor at the session's socket could not be reached.
+    #[error("{0}")]
+    Connect(#[from] crate::wayland::ConnectFailure),
+    /// The compositor offers no clipboard watching: no data-control
+    /// protocol, or no seat.
+    #[error("the compositor offers no clipboard watching: {0}")]
+    Unsupported(Error),
+    /// The watcher failed on a connection the compositor accepted, or its
+    /// thread could not start.
+    #[error("clipboard capture failed: {0}")]
+    Failed(String),
+}
+
+impl CaptureUnavailable {
+    /// Whether the failure is the daemon's own (its sandbox, its unit, a
+    /// failed start): a defect, not the session's limitation.
+    #[must_use]
+    pub fn is_defect(&self) -> bool {
+        match self {
+            Self::Connect(failure) => failure.is_defect(),
+            Self::Unsupported(_) => false,
+            Self::Failed(_) => true,
+        }
+    }
+}
+
+/// The watcher's start failure, classified: a compositor without
+/// data-control or a seat is unsupported; any other failure, on a
+/// connection that was reachable, is a failure.
+fn watcher_failure(error: Error) -> CaptureUnavailable {
+    match error {
+        Error::MissingProtocol { .. }
+        | Error::NoSeats
+        | Error::SeatNotFound
+        | Error::PrimarySelectionUnsupported => CaptureUnavailable::Unsupported(error),
+        other => CaptureUnavailable::Failed(other.to_string()),
+    }
+}
+
+/// Start capturing the regular clipboard of the compositor at `socket`
+/// (`core_layout::Layout::wayland_socket`) on a dedicated thread, sending
+/// each selection to `tx`. The socket is reached first through
+/// [`crate::wayland::connect`], which names why a connection fails. A
+/// Wayland failure after the start reconnects with exponential backoff
+/// (1 s to 30 s); the thread ends when `tx` closes.
 ///
 /// # Errors
 ///
-/// `core_types::Error::Platform` when the compositor offers no
-/// data-control protocol or no seat, or the thread cannot be started:
-/// clipboard capture is unavailable in this session.
-pub fn spawn_capture(tx: tokio::sync::mpsc::Sender<Capture>) -> core_types::Result<()> {
+/// [`CaptureUnavailable`]: the compositor is unreachable, offers no
+/// data-control protocol or seat, or the watcher or its thread fails.
+pub fn spawn_capture(
+    socket: &std::path::Path,
+    tx: tokio::sync::mpsc::Sender<Capture>,
+) -> Result<(), CaptureUnavailable> {
+    drop(crate::wayland::connect(socket)?);
     let connect = || Watcher::new(ClipboardType::Regular, Seat::Unspecified);
-    let mut watcher = connect()
-        .map_err(|e| core_types::Error::Platform(format!("clipboard capture unavailable: {e}")))?;
+    let mut watcher = connect().map_err(watcher_failure)?;
     std::thread::Builder::new()
         .name("clipboard-capture".into())
         .spawn(move || {
@@ -189,13 +235,37 @@ pub fn spawn_capture(tx: tokio::sync::mpsc::Sender<Capture>) -> core_types::Resu
             }
         })
         .map(drop)
-        .map_err(|e| core_types::Error::Platform(format!("clipboard capture thread: {e}")))
+        .map_err(|e| CaptureUnavailable::Failed(format!("clipboard capture thread: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A compositor without data-control or a seat is unsupported; a
+    /// failure on a reachable connection is a defect.
+    #[test]
+    fn watcher_failures_are_classified() {
+        for unsupported in [
+            Error::NoSeats,
+            Error::SeatNotFound,
+            Error::PrimarySelectionUnsupported,
+            Error::MissingProtocol {
+                name: "ext-data-control",
+                version: 1,
+            },
+        ] {
+            assert!(!watcher_failure(unsupported).is_defect());
+        }
+        assert!(watcher_failure(Error::PipeCreation(std::io::ErrorKind::Other.into())).is_defect());
+        let unreachable = spawn_capture(
+            &tempfile::tempdir().unwrap().path().join("wayland-absent"),
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap_err();
+        assert!(!unreachable.is_defect(), "{unreachable}");
+    }
 
     #[test]
     fn a_pipe_is_read_to_its_end() {

@@ -709,6 +709,10 @@ run = "cargo xtask all"
 description = "Clean generated documentation"
 run = "cargo xtask clean"
 
+[tasks."docs:sandbox"]
+description = "Render the user guide's sandbox tables from core-daemon's capability tables"
+run = "cargo xtask sandbox-docs"
+
 [tasks."docs:serve"]
 description = "Serve documentation locally for preview"
 run = '''
@@ -738,7 +742,12 @@ depends = [
   "qa:shell",
   "qa:actions",
   "qa:deps",
+  "qa:sandbox-docs",
 ]
+
+[tasks."qa:sandbox-docs"]
+description = "Check the user guide's sandbox tables against core-daemon's capability tables"
+run = "cargo xtask sandbox-docs --check"
 
 [tasks."qa:toml"]
 description = "Lint and format TOML files"
@@ -816,7 +825,7 @@ mise run cargo:build:debug
 """
 
 [tasks."ci:qa"]
-description = "CI QA job (TOML, Markdown, links, shell, workflows, dependencies); tools come from the nix devshell"
+description = "CI QA job (TOML, Markdown, links, shell, workflows, dependencies, sandbox tables); tools come from the nix devshell"
 depends = [
   "qa:toml",
   "qa:markdown",
@@ -824,6 +833,7 @@ depends = [
   "qa:shell",
   "qa:actions",
   "qa:deps",
+  "qa:sandbox-docs",
 ]
 
 [tasks."ci:docs"]
@@ -841,6 +851,17 @@ test -f target/completions/_sesame
 test -f target/completions/sesame.fish
 test -d docs/book/
 echo "✓ All documentation artifacts generated successfully"
+"""
+
+[tasks."ci:lifecycle:packaged"]
+description = "CI lifecycle of release binaries built as the packages build them (rustup, system libraries), desktop mode with clipboard capture; TARGET names the triple"
+run = """
+#!/usr/bin/env bash
+set -euxo pipefail
+mise run ci:setup
+cargo build --release --target "${TARGET}"
+bash tests/protocol_validation.sh --check-session
+bash tests/protocol_validation.sh --bin "target/${TARGET}/release" --mode desktop --clipboard
 """
 
 [tasks."ci:build:deb"]
@@ -1287,6 +1308,7 @@ QA (linting, formatting, validation):
   qa:shell:fix            Format shell scripts and scriptlet fragments
   qa:actions              Lint GitHub Actions
   qa:deps                 Check dependency advisories, licenses, sources, bans
+  qa:sandbox-docs         Check the user guide's sandbox tables against core-daemon's
 
 GIT HOOKS:
   hooks:install           Install lefthook git hooks
@@ -1300,6 +1322,7 @@ DOCUMENTATION:
   docs:api                Build rustdoc API docs
   docs:all         (da)   Generate all documentation
   docs:clean              Clean generated documentation
+  docs:sandbox            Render the user guide's sandbox tables from core-daemon
   docs:serve              Serve docs locally for preview
 
 RELEASE (semantic-release automation):
@@ -1313,7 +1336,8 @@ CI (GitHub Actions entry points):
   ci:setup:apt-repo       Install APT repository tools
   ci:setup:rpm-repo       Install RPM repository tools
   ci:test                 Headless quality gates (CI lifecycle job runs test:session)
-  ci:qa                   CI QA job (TOML, Markdown, links, shell, workflows, dependencies)
+  ci:lifecycle:packaged   Release binaries through the desktop lifecycle (TARGET triple)
+  ci:qa                   CI QA job (TOML, Markdown, links, shell, workflows, dependencies, sandbox tables)
   ci:docs                 CI documentation job
   ci:build:deb            CI build .deb package (amd64)
   ci:build:deb:arm64      CI build .deb package (arm64)

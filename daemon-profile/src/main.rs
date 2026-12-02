@@ -13,8 +13,12 @@
 //! the default profile for new unscoped launches — changing the default does
 //! NOT deactivate other active profiles.
 //!
-//! Landlock: see [`sandbox::apply_sandbox`]. No network access beyond local
-//! IPC.
+//! Sandbox: the capabilities it declares (`core_daemon::sandbox::declared`:
+//! the bus server, the configuration read-write, owner-only directories and
+//! atomic files; in the desktop build the system bus and, in a Wayland
+//! session, Wayland), applied by `core_daemon::confine`. Every granted
+//! directory exists first: `core_daemon::startup` creates them, and
+//! Landlock opens each ruleset path. No network access beyond local IPC.
 
 mod activation;
 mod context;
@@ -99,14 +103,25 @@ fn spawn_context_monitors(layout: &core_layout::Layout, tx: mpsc::Sender<Context
             Err(e) => tracing::warn!(error = %e, "SSID monitor unavailable"),
         }
 
+        let socket = match layout.wayland_socket() {
+            Ok(socket) => socket,
+            Err(e) => {
+                tracing::info!(reason = %e, "no Wayland session: no focus context");
+                return;
+            }
+        };
         let (activations, mut activated) = mpsc::unbounded_channel();
-        let backend = match platform_linux::compositor::detect_compositor(&activations) {
+        let backend = match platform_linux::compositor::detect_compositor(&socket, &activations) {
             Ok(backend) => {
                 tracing::info!(
                     backend = backend.name(),
                     "focus context from the compositor backend"
                 );
                 backend
+            }
+            Err(e) if e.is_defect() => {
+                tracing::error!(error = %e, "the compositor is unreachable: no focus context");
+                return;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "no compositor backend: no focus context");
@@ -180,14 +195,18 @@ fn main() -> anyhow::Result<()> {
 
     // The sandbox is applied on the only thread; the runtime's threads
     // start inside it.
-    #[cfg(target_os = "linux")]
-    sandbox::apply_sandbox(&layout, &startup_config)?;
+    let build = if cfg!(feature = "desktop") {
+        core_daemon::Build::Desktop
+    } else {
+        core_daemon::Build::Headless
+    };
+    let confinement = core_daemon::confine(&layout, &startup_config, Daemon::Profile, build)?;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, startup_config))
+        .block_on(run(layout, startup_config, confinement))
 }
 
 /// A fresh keypair for every known daemon, each public key registered
@@ -236,13 +255,15 @@ async fn bind_bus(
 /// serving the bus; `None` on a shutdown signal first.
 ///
 /// While waiting, a temporary in-process subscriber answers
-/// `StatusRequest` as locked with no active profiles, so `sesame status`
-/// does not time out.
+/// `StatusRequest` as locked with no active profiles and the daemons'
+/// confinement, so `sesame status` does not time out, and records each
+/// verified daemon's announced confinement in `confinement`.
 async fn await_installation(
     config_watch: &mut core_daemon::ConfigWatch,
     bus: &BusServer,
     shutdown: &mut Shutdown,
     default_profile: &TrustProfileName,
+    confinement: &mut dispatch::Confinements,
 ) -> anyhow::Result<Option<core_daemon::Reload>> {
     let initial = config_watch.candidate()?;
     if initial.snapshot.installation.is_some() {
@@ -283,6 +304,7 @@ async fn await_installation(
                 let Some(msg) = dispatch::decode_host_frame(&frame, pre_init.sender) else {
                     continue;
                 };
+                confinement.record(&msg);
                 if matches!(msg.payload, EventKind::StatusRequest) {
                     let status = EventKind::StatusResponse {
                         active_profiles: vec![],
@@ -290,6 +312,7 @@ async fn await_installation(
                         daemon_uptimes_ms: vec![],
                         locked: true,
                         lock_state: Err("installation is not initialized; vault inventory unavailable".into()),
+                        confinement: confinement.report(&bus.connected_daemons().await),
                     };
                     let reply = Message::new(&pre_init, status, SecurityLevel::Internal, bus.epoch())
                         .with_correlation(msg.msg_id);
@@ -426,12 +449,14 @@ impl Hub {
 async fn run(
     layout: core_layout::Layout,
     startup_config: core_config::Config,
+    own_confinement: core_types::Confinement,
 ) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::register()?;
     let registry = issue_keys(&layout).await?;
     let bus = bind_bus(&layout, &startup_config, registry).await?;
     let default_profile = startup_config.global.default_profile.clone();
     let mut config_watch = core_daemon::watch_config(&layout, startup_config)?;
+    let mut confinement = dispatch::Confinements::new(own_confinement);
 
     // Registered before the first READY=1: systemd checks for a SIGHUP
     // handler then under Type=notify-reload.
@@ -442,8 +467,14 @@ async fn run(
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
 
-    let Some(initial) =
-        await_installation(&mut config_watch, &bus, &mut shutdown, &default_profile).await?
+    let Some(initial) = await_installation(
+        &mut config_watch,
+        &bus,
+        &mut shutdown,
+        &default_profile,
+        &mut confinement,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -497,6 +528,7 @@ async fn run(
         install_ns,
         context_engine,
         daemon_tracker: DaemonTracker::new(),
+        confinement,
         confirm_tx,
         confirm_rx,
         rotation_done_tx,
@@ -547,6 +579,62 @@ mod tests {
             tracker.track("daemon-input", first),
             None,
             "names are tracked apart"
+        );
+    }
+
+    /// Only a verified daemon's announcement is recorded, and the report is
+    /// daemon-profile's own confinement, then each connected daemon's in
+    /// `Daemon::ALL` order; a daemon no longer connected is absent.
+    #[test]
+    fn the_confinement_report_is_verified_and_connected() {
+        let announce = |name: Option<&str>, confinement: core_types::Confinement| {
+            let mut msg = Message::new(
+                &core_ipc::MessageContext::new(DaemonId::new()),
+                EventKind::DaemonStarted {
+                    daemon_id: DaemonId::new(),
+                    announcement: core_types::DaemonAnnouncement {
+                        version: "0".into(),
+                        capabilities: vec![],
+                        confinement,
+                    },
+                },
+                SecurityLevel::Internal,
+                std::time::Instant::now(),
+            );
+            msg.verified_sender_name = name.map(str::to_owned);
+            msg
+        };
+        let own = core_types::Confinement::Unsupported;
+        let mut confinement = dispatch::Confinements::new(own.clone());
+        confinement.record(&announce(
+            Some(Daemon::Launcher.name()),
+            core_types::Confinement::UnitOnly,
+        ));
+        confinement.record(&announce(
+            Some(Daemon::Wm.name()),
+            core_types::Confinement::Unsupported,
+        ));
+        confinement.record(&announce(None, core_types::Confinement::UnitOnly));
+        confinement.record(&announce(
+            Some(Daemon::Profile.name()),
+            core_types::Confinement::UnitOnly,
+        ));
+        assert_eq!(
+            confinement.report(&[Daemon::Launcher, Daemon::Wm, Daemon::Snippets]),
+            [
+                (Daemon::Profile, own.clone()),
+                (Daemon::Wm, core_types::Confinement::Unsupported),
+                (Daemon::Launcher, core_types::Confinement::UnitOnly),
+            ],
+            "a connected daemon that announced nothing (snippets) is absent"
+        );
+        assert_eq!(
+            confinement.report(&[Daemon::Wm]),
+            [
+                (Daemon::Profile, own),
+                (Daemon::Wm, core_types::Confinement::Unsupported)
+            ],
+            "a disconnected daemon (launcher) is absent"
         );
     }
 

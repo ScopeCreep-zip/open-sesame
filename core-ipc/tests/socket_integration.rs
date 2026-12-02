@@ -86,11 +86,29 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
+/// An announcement of a sandboxed daemon: key rotation must carry its
+/// confinement unchanged.
+fn announcement(version: &str, capabilities: &[&str]) -> core_types::DaemonAnnouncement {
+    core_types::DaemonAnnouncement {
+        version: version.into(),
+        capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+        confinement: core_types::Confinement::Sandboxed(core_types::SandboxPosture {
+            architecture: std::env::consts::ARCH.into(),
+            capabilities: vec!["BusClient".into()],
+            landlock: core_types::LandlockPosture {
+                enforcement: core_types::LandlockEnforcement::FullyEnforced,
+                unenforced: vec![],
+            },
+            required: vec![],
+            allowed_calls: vec!["read".into()],
+        }),
+    }
+}
+
 fn daemon_started(id: DaemonId, version: &str, capabilities: &[&str]) -> EventKind {
     EventKind::DaemonStarted {
         daemon_id: id,
-        version: version.into(),
-        capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+        announcement: announcement(version, capabilities),
     }
 }
 
@@ -112,7 +130,8 @@ async fn silent(client: &mut BusClient) -> bool {
 /// Helper: verify a daemon survived transparent key rotation.
 ///
 /// Asserts the observer receives the daemon's `DaemonStarted`
-/// re-announcement stamped with `expected_name`, then sends a probe from
+/// re-announcement stamped with `expected_name` and carrying the
+/// announcement the daemon connected with, then sends a probe from
 /// `observer_id` and asserts the daemon's `recv()` still delivers it.
 async fn assert_transparent_rotation(
     observer: &mut BusClient,
@@ -122,8 +141,12 @@ async fn assert_transparent_rotation(
 ) {
     let reannounce = next(observer).await;
     assert!(
-        matches!(reannounce.payload, EventKind::DaemonStarted { .. }),
-        "re-announcement should be DaemonStarted, got: {:?}",
+        matches!(
+            &reannounce.payload,
+            EventKind::DaemonStarted { announcement, .. }
+                if Some(announcement) == daemon_client.announcement()
+        ),
+        "re-announcement should be the connected DaemonStarted, got: {:?}",
         reannounce.payload
     );
     assert_eq!(
@@ -979,8 +1002,7 @@ async fn transparent_io_task_rotation() {
         "test-rotator",
         daemon_id,
         &bus.endpoint,
-        vec!["test".into()],
-        "0.1.0",
+        announcement("0.1.0", &["test"]),
         core_ipc::RetryConfig {
             max_attempts: 3,
             backoff: Duration::from_millis(50),

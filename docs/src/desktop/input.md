@@ -114,21 +114,12 @@ selection twice.
 
 On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
 (`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
-and applies a Landlock and seccomp sandbox built from the layout (`core_daemon::sandbox`) plus
-its device paths:
-
-- **Bus client** (`ipc_client_rules`): the per-daemon key directory
-  (`$XDG_RUNTIME_DIR/pds/keys`, read), the bus public key, and the bus socket (connect).
-- **Configuration** (`config_rules`, read-only): `~/.config/pds` and the directories its
-  symlinks resolve into.
-- **systemd notification** (`notify_rules`): the `$NOTIFY_SOCKET` socket when it is a filesystem
-  socket that exists.
-- **Devices** (read-only): `/dev/input`, `/sys/class/input` (enumeration symlinks), and
-  `/sys/devices` (their targets' metadata).
-
-The seccomp allowlist includes `ioctl` for evdev queries, inotify for configuration reload,
-`memfd_secret`, and standard I/O and process lifecycle calls. When the sandbox cannot be applied,
-startup fails with "refusing to run unsandboxed"; the daemon never runs unconfined.
+and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`): `BusClient`,
+`ConfigRead`, `Notify`, and `Evdev` (`/dev/input` with device ioctls, `/sys/class/input` for the
+enumeration symlinks and `/sys/devices` for their targets' metadata; `ioctl` for the evdev
+queries). Each capability's grants and system calls are listed in the
+[sandbox model](../architecture/sandbox-model.md#capabilities). When the sandbox cannot be applied,
+startup fails ("daemon-input refuses to start"); the daemon never runs unconfined.
 
 Reading evdev directly makes the overlay's input independent of compositor focus: exclusive
 layer-shell keyboard interactivity may be granted late or not at all, and the grab request may
@@ -137,9 +128,11 @@ arrive after the triggering keystroke.
 ## Lifecycle
 
 1. **Startup**: process hardening; `core_daemon::startup()` (layout, directory bootstrap,
-   configuration load); the configuration watch; the keyboard readers and XKB context; the bus
-   connection (`core_daemon::connect_bus`, up to 5 attempts 500 ms apart); the sandbox.
-2. **Announcement**: `DaemonStarted { capabilities: ["input", "remap"] }`.
+   configuration load); the XKB context; the sandbox (`core_daemon::confine`, on the only thread);
+   the configuration watch; the keyboard readers; the bus connection (`core_daemon::connect_bus`, up
+   to 5 attempts 500 ms apart).
+2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
+   `["input", "remap"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
 4. **Event loop**: `tokio::select!` over the 15-second watchdog, keyboard events, bus messages,
    configuration reloads (`ConfigReloaded { changed_keys: ["input"] }` is published), and

@@ -60,22 +60,47 @@ pub trait CompositorBackend: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-/// Detect and instantiate the compositor backend, reporting window
+/// Why no compositor backend is available.
+#[derive(Debug, thiserror::Error)]
+pub enum DetectError {
+    /// The connection to the compositor failed.
+    #[error("Wayland connection failed: {0}")]
+    Connect(#[from] crate::wayland::ConnectFailure),
+    /// The compositor offers neither backend's protocols.
+    #[error("no supported compositor backend: {0}")]
+    Unsupported(core_types::Error),
+}
+
+impl DetectError {
+    /// Whether the failure is the daemon's own (its sandbox or unit): a
+    /// defect, not the session's limitation.
+    #[must_use]
+    pub fn is_defect(&self) -> bool {
+        matches!(self, Self::Connect(failure) if failure.is_defect())
+    }
+}
+
+/// Detect and instantiate the compositor backend on the compositor at
+/// `socket` (`core_layout::Layout::wayland_socket`), reporting window
 /// activations on `activations`.
 ///
-/// Detection order:
+/// One connection ([`crate::wayland::connect`]) is offered to each backend
+/// in order:
 /// 1. COSMIC-specific protocols (with the `cosmic` feature);
 /// 2. wlr-foreign-toplevel-management-v1 (Hyprland, sway, niri).
 ///
 /// # Errors
 ///
-/// `core_types::Error::Platform` when no backend can connect.
+/// [`DetectError::Connect`] when the compositor cannot be reached;
+/// [`DetectError::Unsupported`] when it offers neither backend's protocols.
 pub fn detect_compositor(
+    socket: &std::path::Path,
     activations: &Activations,
-) -> core_types::Result<Box<dyn CompositorBackend>> {
+) -> Result<Box<dyn CompositorBackend>, DetectError> {
+    let conn = crate::wayland::connect(socket)?;
     #[cfg(feature = "cosmic")]
     {
-        match crate::backend_cosmic::CosmicBackend::connect(activations.clone()) {
+        match crate::backend_cosmic::CosmicBackend::connect(conn.clone(), activations.clone()) {
             Ok(backend) => {
                 tracing::info!(
                     "compositor backend: cosmic (ext_foreign_toplevel + zcosmic_toplevel)"
@@ -88,13 +113,11 @@ pub fn detect_compositor(
         }
     }
 
-    match crate::backend_wlr::WlrBackend::connect(activations.clone()) {
+    match crate::backend_wlr::WlrBackend::connect(conn, activations.clone()) {
         Ok(backend) => {
             tracing::info!("compositor backend: wlr-foreign-toplevel-management-v1");
             Ok(Box::new(backend))
         }
-        Err(e) => Err(core_types::Error::Platform(format!(
-            "no supported compositor backend: {e}"
-        ))),
+        Err(e) => Err(DetectError::Unsupported(e)),
     }
 }

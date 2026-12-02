@@ -250,14 +250,10 @@ impl VaultState {
             Entry::Occupied(open) => Ok(open.into_mut()),
             Entry::Vacant(slot) => {
                 let db_path = self.layout.vault_file(profile, VaultFile::Database)?;
-                if let Some(parent) = db_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        core_types::Error::Secrets(format!(
-                            "failed to create vault directory {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
+                let vaults = self.layout.vaults_dir()?;
+                core_layout::file::create_private_dir(&vaults).map_err(|e| {
+                    core_types::Error::Secrets(format!("failed to create the vault directory: {e}"))
+                })?;
                 let store = open_vault(db_path.clone(), master_key, profile).await?;
                 tracing::info!(profile = %profile, path = %db_path.display(), "vault opened");
                 Ok(slot.insert(JitDelivery::new(store, self.ttl)))

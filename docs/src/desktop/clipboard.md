@@ -121,28 +121,20 @@ The daemon ignores messages it published itself, and other message kinds.
 
 On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
 (`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
-and applies a Landlock and seccomp sandbox built from the layout (`core_daemon::sandbox`) before
-the runtime and the capture thread start:
+and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`) before the
+runtime and the capture thread start: `BusClient`, `ConfigRead`, `Notify`, `Wayland` (the
+compositor socket, and the directories libwayland-client is loaded from at the first connection),
+`SelectionReceive` (each selection is read from a pipe whose write end the compositor passes to the
+source client; no path is involved), `Cache`, and `Sqlite` (the history database). Each
+capability's grants and system calls are listed in the
+[sandbox model](../architecture/sandbox-model.md#capabilities). When the sandbox cannot be applied,
+startup fails; the daemon never runs unconfined.
 
-- **Bus client** (`ipc_client_rules`): the per-daemon key directory
-  (`$XDG_RUNTIME_DIR/pds/keys`, read), the bus endpoint (`$XDG_RUNTIME_DIR/pds/bus.endpoint`,
-  read), and the bus socket (`$XDG_RUNTIME_DIR/pds/bus.sock`, connect).
-- **Configuration** (`config_rules`, read-only): the configuration directory (`~/.config/pds`,
-  with `installation.toml`) and the directories its symlinks resolve into (for example
-  `/nix/store`).
-- **systemd notification** (`notify_rules`): the `$NOTIFY_SOCKET` socket when it is a filesystem
-  socket that exists.
-- **Wayland** (`wayland_rules`): the compositor socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`,
-  connect), and the system library directories (`/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, read)
-  the libwayland backend loads `libwayland-client.so.0` from at the first connection.
-- **Cache** (read-write): the cache directory holding the database.
-
-The seccomp allowlist is the base set (file I/O, memory, threads, the event loop, Unix sockets,
-pipes, signals, inotify, `memfd_secret`) plus SQLite's (`core_daemon::sandbox::SQLITE_SYSCALLS`:
-`pwrite64`, `fallocate`, `flock`, `fsync`, `fdatasync`, `rename`, `unlink`). A
-selection is received through a pipe whose write end the compositor passes to the source client;
-no file system grant is involved. When the sandbox cannot be applied, startup fails; the daemon
-never runs unconfined.
+Capture that cannot start is reported by whose limit it is. A compositor the daemon's sandbox or
+unit does not admit (a refused connection, libwayland-client not loadable) or a watcher that fails
+on a reachable compositor is logged as an error; a session without a compositor, or a compositor
+without data-control or a seat, is logged as a warning. In both cases the daemon serves its
+history without capturing.
 
 ## Lifecycle
 
@@ -150,7 +142,8 @@ never runs unconfined.
    configuration load); the database; the sandbox; the installation identity; the configuration
    watch; capture; the bus connection (`core_daemon::connect_bus`); the default profile
    (`StatusRequest`).
-2. **Announcement**: `DaemonStarted { capabilities: ["clipboard", "history"] }`.
+2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
+   `["clipboard", "history"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
 4. **Event loop** (`core_daemon::EventLoop`): the 15-second watchdog, bus messages, captured
    selections, the next secret's expiry, configuration reloads (`ConfigReloaded { changed_keys:

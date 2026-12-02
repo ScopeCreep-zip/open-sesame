@@ -91,8 +91,11 @@ mod tests {
     fn encode_decode_roundtrip() {
         let event = EventKind::DaemonStarted {
             daemon_id: DaemonId::from_uuid(Uuid::from_u128(1)),
-            version: "0.1.0".into(),
-            capabilities: vec!["test".into()],
+            announcement: core_types::DaemonAnnouncement {
+                version: "0.1.0".into(),
+                capabilities: vec!["test".into()],
+                confinement: core_types::Confinement::UnitOnly,
+            },
         };
         let ctx = crate::message::MessageContext::new(DaemonId::from_uuid(Uuid::from_u128(1)));
         let msg = crate::message::Message::new(

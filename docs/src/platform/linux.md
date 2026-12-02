@@ -34,9 +34,13 @@ blocking thread.
 
 An unknown window or an undeliverable request is `core_types::Error::Platform`.
 
-`detect_compositor(activations)` returns the first backend that connects: with the `cosmic`
-feature the COSMIC backend, then the wlr backend; neither is `Error::Platform` ("no supported
-compositor backend"). daemon-wm and daemon-profile each detect one at startup.
+`detect_compositor(socket, activations)` connects once to the compositor at `socket`
+(`Layout::wayland_socket`, through `wayland::connect`) and returns the first backend whose
+protocols the compositor offers on that connection: with the `cosmic` feature the COSMIC backend,
+then the wlr backend. Its `DetectError` is `Connect` (the connection failed) or `Unsupported`
+(neither backend's protocols); `is_defect()` is true for a connection the sandbox refuses or a
+libwayland-client it cannot load. daemon-wm and daemon-profile each detect one at startup and log a
+defect as an error, any other failure as a warning.
 
 ### Activation Reports
 
@@ -58,6 +62,12 @@ window, a workspace switch, or an activation request.
 
 `wayland.rs` holds what both backends share:
 
+- `connect(socket)`: the one connection to the compositor every client of the crate makes, on the
+  libwayland backend (`wayland-backend`'s `client_system` and `dlopen`, declared by platform-linux:
+  `libwayland-client.so.0` is loaded at the first connection). Its `ConnectFailure` is
+  `NoCompositor` (no compositor answers: the session's), `Denied` (`EACCES`/`EPERM`: the daemon's
+  sandbox or unit), or `NoLibrary` (libwayland-client not loadable: the daemon's sandbox);
+  `is_defect()` names the latter two.
 - `Toplevels<H>`: the registry, shared between the dispatch thread and the callers. Entries keep
   the compositor's announcement order; `commit` replaces an entry in place or appends it and
   sends the activation report, `close` removes it, `windows()` lists every entry with an app id.
@@ -100,10 +110,13 @@ Hyprland, niri, Wayfire, and cosmic-comp.
 
 ## Clipboard
 
-`clipboard::spawn_capture(tx)` captures the regular clipboard for daemon-clipboard through
-wl-clipboard-rs's `Watcher`, over `ext-data-control-v1` or `wlr-data-control-v1`. cosmic-comp,
-sway, Hyprland, niri, and KWin offer data-control to clients outside a security context; Mutter does
-not, and there `spawn_capture` returns `Error::Platform` ("clipboard capture unavailable").
+`clipboard::spawn_capture(socket, tx)` captures the regular clipboard for daemon-clipboard through
+wl-clipboard-rs's `Watcher`, over `ext-data-control-v1` or `wlr-data-control-v1`, after reaching the
+compositor at `socket` through `wayland::connect`. cosmic-comp, sway, Hyprland, niri, and KWin offer
+data-control to clients outside a security context; Mutter does not. Its `CaptureUnavailable` is
+`Connect` (the `ConnectFailure`), `Unsupported` (no data-control protocol, no seat: the
+compositor's), or `Failed` (the watcher failed on a reachable compositor, or its thread did not
+start); `is_defect()` is true for a defect `ConnectFailure` and for `Failed`.
 
 - **Thread**: the watcher's blocking wait runs on the `clipboard-capture` thread; each selection is
   sent to `tx` as a `Capture { content_type, text, password_manager_hint }` (its `Debug` shows the
@@ -279,8 +292,10 @@ best-effort, so the kernel enforces the part it supports; `landlock_gaps()` name
 `core_types::SandboxProtection` it does not, and the configured floor, `[global.sandbox]
 require`, is a hard requirement) and the seccomp filter
 (default action kill-process, other architectures killed, `socket`/`socketpair` only for `AF_UNIX`,
-synchronized onto every thread). `apply_sandbox(rules, seccomp)` applies both. The grants and
-allowlists each daemon passes are described in [Sandbox Model](../architecture/sandbox-model.md).
+synchronized onto every thread). `apply_sandbox(rules, required, seccomp)` applies both and
+returns the `LandlockPosture` the kernel applied (`restrict_self`'s enforcement and the protections
+the kernel lacks). The capabilities each daemon declares, and their grants and system calls, are
+described in [Sandbox Model](../architecture/sandbox-model.md).
 
 ## Adding a Compositor Backend
 

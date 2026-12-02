@@ -18,20 +18,42 @@ The `sesame status` command in `open-sesame/src/status.rs` connects to the IPC b
   currently activated (vault open, serving secrets).
 - **Global locked flag** (`locked: bool`): whether daemon-secrets holds no master keys. This flag
   cannot replace a failed inventory.
+- **Confinement** (`confinement: Vec<(Daemon, Confinement)>`): daemon-profile's own, then that of
+  every daemon connected to the bus now, as each announced it in its `DaemonStarted`
+  (`DaemonAnnouncement::confinement`) under its server-verified name. A daemon whose connection has
+  closed, however it ended, is absent: the bus keeps a daemon's name bound only while its connection
+  is open (`BusServer::connected_daemons`). `Sandboxed` carries the `SandboxPosture` the daemon
+  applied: the architecture of its system call table, its declared capabilities, the Landlock
+  enforcement `landlock_restrict_self(2)` reported with the protections the kernel lacks, the
+  configured floor, and every system call its seccomp filter admits. `UnitOnly` is a daemon that
+  declares no in-process sandbox (daemon-launcher); `Unsupported` a platform without one.
 
-Example output:
+Example output, from a desktop session on Linux 7.2 (x86_64) with every daemon running:
 
 ```text
 Vaults:
-  personal  unlocked
-  work      locked
-Default profile: personal
+  default  unlocked
+Default profile: default
 Active profiles:
-  - personal (default)
+  - default (default)
+Sandbox:
+  daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusServer,ConfigWrite,Notify,PrivateDirs,AtomicFiles,SystemBus,Wayland
+  daemon-secrets    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=60 capabilities=BusClient,ConfigWrite,Notify,PrivateDirs,Sqlite
+  daemon-wm         sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=64 capabilities=BusClient,Wayland,ConfigRead,SshAgent,Notify,Overlay,Cache,MruStack
+  daemon-launcher   unit-only
+  daemon-clipboard  sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=62 capabilities=BusClient,ConfigRead,Notify,Wayland,SelectionReceive,Cache,Sqlite
+  daemon-input      sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify,Evdev
+  daemon-snippets   sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=52 capabilities=BusClient,ConfigRead,Notify
 ```
 
+A daemon whose connection to the bus is closed is listed as `not-connected`.
+
 A successful empty inventory displays `none found`. An unavailable inventory displays `unknown` with
-its cause, including before installation initialization.
+its cause, including before installation initialization. Each sandbox line is the confinement's
+kind, then space-separated `key=value` fields. `sesame status --output json` gives the same as one
+document: every daemon of the registry with `connected`, its `confinement` kind (`sandboxed`,
+`unit-only`, `unsupported`, or `null` when not connected), and its full `sandbox` posture, the
+complete seccomp allowlist included.
 
 ### Configuration Convergence
 
@@ -103,8 +125,8 @@ Daemons use systemd's `Type=notify` service type. After completing initializatio
 IPC connected, indexes built), each daemon calls `platform_linux::systemd::notify_ready()`, which
 sends `READY=1` to systemd. This tells systemd that the daemon is ready to accept requests.
 
-Every sandboxed daemon's Landlock ruleset grants the `NOTIFY_SOCKET` path
-(`core_daemon::sandbox::notify_rules`) so that `sd_notify` calls succeed after the sandbox is
+Every sandboxed daemon's Landlock ruleset grants the `NOTIFY_SOCKET` path (its declared
+`core_daemon::sandbox::Capability::Notify`) so that `sd_notify` calls succeed after the sandbox is
 applied: from Landlock ABI 9 a pathname socket is reachable only under a rule. The user service
 manager's notification socket is a pathname socket (`$XDG_RUNTIME_DIR/systemd/notify`); an abstract
 one (`@`-prefixed) would be unreachable under the abstract-socket scope every daemon runs with

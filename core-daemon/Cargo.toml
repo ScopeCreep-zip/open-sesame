@@ -1,6 +1,6 @@
 [package]
 name = "core-daemon"
-description = "Daemon lifecycle shared by every PDS daemon: startup, logging, signals, config watch, bus connection, sandbox grants"
+description = "Daemon lifecycle shared by every PDS daemon: startup, logging, signals, config watch, bus connection, sandbox capabilities"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,8 +24,25 @@ uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 platform-linux = { workspace = true }
+# The capability probe harness (sandbox::probe): a fresh directory per run.
+tempfile = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# sandbox tests: a database written under the SQLite allowlist.
+# sandbox probes: a database written under the SQLite capability, a
+# system bus connection under SystemBus.
 rusqlite = { workspace = true }
+zbus = { workspace = true }
+# The runtime probe runs the multi-threaded runtime the daemons run.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# sandbox probes: a Wayland connection (wayland::connect) under Wayland.
+platform-linux = { workspace = true, features = ["desktop"] }
+
+# The capability probes: each probe's work on the main thread of a child
+# (core_daemon::sandbox::probe::main), which libtest's spawned test thread
+# is not.
+[[test]]
+name = "sandbox_probes"
+harness = false

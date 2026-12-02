@@ -1,7 +1,10 @@
-//! Wayland client plumbing shared by the compositor backends: the toplevel
-//! registry both publish into, the dispatch loop of a dedicated event
+//! Wayland client plumbing: the one connection to the compositor every
+//! client of this crate makes ([`connect`]), the toplevel registry both
+//! compositor backends publish into, the dispatch loop of a dedicated event
 //! thread, and decoding of packed toplevel state arrays.
 
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,6 +14,57 @@ use wayland_client::backend::{ReadEventsGuard, WaylandError};
 use wayland_client::{Connection, EventQueue};
 
 use crate::compositor::Activations;
+
+/// Why a connection to the compositor failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectFailure {
+    /// No compositor answers at the socket: no session, or a stale socket.
+    /// The session lacks one; the daemon runs without it.
+    #[error("no compositor at {}: {source}", path.display())]
+    NoCompositor {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// The socket is there and connecting to it is not permitted (`EACCES`,
+    /// `EPERM`): the daemon's sandbox or unit does not admit it.
+    #[error("connecting to {} is not permitted: {source}", path.display())]
+    Denied {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// libwayland-client could not be loaded (`dlopen(3)`): the sandbox does
+    /// not grant the directory it is resolved from.
+    #[error("libwayland-client could not be loaded")]
+    NoLibrary,
+}
+
+impl ConnectFailure {
+    /// Whether the failure is the daemon's own (its sandbox or unit), not
+    /// the session's: a defect to report as an error, not a degraded mode.
+    #[must_use]
+    pub fn is_defect(&self) -> bool {
+        matches!(self, Self::Denied { .. } | Self::NoLibrary)
+    }
+}
+
+/// Connect to the compositor listening at `socket`
+/// (`core_layout::Layout::wayland_socket`).
+///
+/// # Errors
+///
+/// [`ConnectFailure`]: no compositor at the socket, a connection the
+/// sandbox refuses, or libwayland-client not loadable.
+pub fn connect(socket: &Path) -> Result<Connection, ConnectFailure> {
+    let stream = UnixStream::connect(socket).map_err(|source| {
+        let path = socket.to_path_buf();
+        if source.kind() == std::io::ErrorKind::PermissionDenied {
+            ConnectFailure::Denied { path, source }
+        } else {
+            ConnectFailure::NoCompositor { path, source }
+        }
+    })?;
+    Connection::from_socket(stream).map_err(|_| ConnectFailure::NoLibrary)
+}
 
 /// One committed toplevel: the window it lists as, and the protocol handle
 /// requests on it are sent with.
@@ -291,6 +345,26 @@ pub(crate) fn dispatch_forever<D: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No socket is the session's; a refusal and an unloadable library are
+    /// the daemon's own.
+    #[test]
+    fn connection_failures_name_whose_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("wayland-absent");
+        let failure = connect(&absent).unwrap_err();
+        assert!(
+            matches!(failure, ConnectFailure::NoCompositor { .. }),
+            "{failure}"
+        );
+        assert!(!failure.is_defect());
+        let denied = ConnectFailure::Denied {
+            path: absent,
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        };
+        assert!(denied.is_defect());
+        assert!(ConnectFailure::NoLibrary.is_defect());
+    }
 
     #[test]
     fn packed_states_are_native_endian_u32_values() {

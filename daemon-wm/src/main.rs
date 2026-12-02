@@ -6,14 +6,18 @@
 //! [`OverlayController`] — a single owner of all state, timing, and
 //! decisions.
 //!
-//! Landlock: see [`daemon_wm::sandbox::apply_sandbox`].
-//! No network access beyond local IPC.
+//! Sandbox: the capabilities it declares (`core_daemon::sandbox::declared`),
+//! applied by `core_daemon::confine` and announced on the bus. No DRI or
+//! GPU path: the overlay renders to `wl_shm` (CPU shared memory). No D-Bus
+//! bus: the platform keyring factor of an inline unlock is read by
+//! daemon-launcher (`KeyringUnlockRequest`). No network access beyond local
+//! IPC.
 
 use anyhow::Context;
 use clap::Parser;
 use core_config::Config;
 use core_crypto::SecureVec;
-use core_daemon::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
+use core_daemon::{Build, DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
 use daemon_wm::commands::{Pending, Runtime};
 use daemon_wm::controller::{Event, OverlayController};
 use daemon_wm::hints::KeyRegistry;
@@ -63,34 +67,42 @@ fn main() -> anyhow::Result<()> {
 
     // The sandbox is applied on the only thread; the configuration
     // watcher, Wayland, and overlay threads start inside it.
-    #[cfg(target_os = "linux")]
-    daemon_wm::sandbox::apply_sandbox(&layout, &config)?;
+    let confinement = core_daemon::confine(&layout, &config, IDENTITY.daemon, Build::Desktop)?;
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, config, mru_store))
+        .block_on(run(layout, config, mru_store, confinement))
 }
 
 /// Track the compositor's windows in `windows`, the order their apps opened
-/// in `opened`, and their recency in `mru` through the compositor backend:
-/// the list by polling, recency from the activations the backend reports
-/// (the window focused at connection first). Without a backend no window
-/// is listed or activatable; the launcher still works.
+/// in `opened`, and their recency in `mru` through the compositor backend
+/// at `layout`'s Wayland socket: the list by polling, recency from the
+/// activations the backend reports (the window focused at connection
+/// first). Without a backend no window is listed or activatable; the
+/// launcher still works. A compositor the sandbox or unit does not admit is
+/// logged as an error, one without the backends' protocols as a warning.
 ///
 /// # Errors
 ///
-/// When the window list poll thread cannot be spawned.
+/// When the Wayland socket cannot be placed, or the window list poll thread
+/// cannot be spawned.
 #[cfg(target_os = "linux")]
 async fn track_windows(
+    layout: &core_layout::Layout,
     windows: &Windows,
     opened: &Opened,
     mru: &MruStore,
 ) -> anyhow::Result<(daemon_wm::commands::Backend, Option<Refresh>)> {
     let (activations, reported) = tokio::sync::mpsc::unbounded_channel();
-    let backend = match platform_linux::compositor::detect_compositor(&activations) {
+    let socket = layout.wayland_socket()?;
+    let backend = match platform_linux::compositor::detect_compositor(&socket, &activations) {
         Ok(backend) => backend,
+        Err(e) if e.is_defect() => {
+            tracing::error!(error = %e, "the compositor is unreachable: no windows are listed");
+            return Ok((None, None));
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no compositor backend available: no windows are listed");
             return Ok((None, None));
@@ -114,6 +126,7 @@ async fn run(
     layout: core_layout::Layout,
     config: Config,
     mru_store: MruStore,
+    confinement: core_types::Confinement,
 ) -> anyhow::Result<()> {
     let wm_config = wm_config_of(&config);
     tracing::info!(
@@ -127,13 +140,13 @@ async fn run(
         Shutdown::register()?,
         core_daemon::watch_config(&layout, config)?,
     );
-    let client = core_daemon::connect_bus(&layout, &IDENTITY).await?;
-    core_daemon::announce_started(&client, &IDENTITY).await;
+    let client = core_daemon::connect_bus(&layout, &IDENTITY, confinement).await?;
+    core_daemon::announce_started(&client).await;
 
     let windows = Windows::default();
     let opened = Opened::default();
     #[cfg(target_os = "linux")]
-    let (backend, refresh) = track_windows(&windows, &opened, &mru_store).await?;
+    let (backend, refresh) = track_windows(&layout, &windows, &opened, &mru_store).await?;
     #[cfg(not(target_os = "linux"))]
     let refresh = None;
 

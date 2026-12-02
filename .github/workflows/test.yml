@@ -37,8 +37,14 @@ jobs:
           sudo prlimit --pid $$ --memlock=268435456:268435456
           mise run ci:test
 
+      # A sandbox probe killed by its seccomp filter names the system call
+      # only in the kernel's audit record (type=1326, syscall=<nr>).
+      - name: Seccomp audit records
+        if: failure()
+        run: sudo journalctl -k --no-pager | grep 'type=1326' || echo "no seccomp audit records"
+
   qa:
-    name: QA (TOML, Markdown, links, shell, workflows, dependencies)
+    name: QA (TOML, Markdown, links, shell, workflows, dependencies, sandbox tables)
     runs-on: ubuntu-24.04
     env:
       # The repository's .mise.toml is trusted in its own checkout.
@@ -187,6 +193,69 @@ jobs:
 
       - name: Run real-systemd tests and selected lifecycle in the devshell
         run: nix develop --accept-flake-config -c mise run test:session
+
+  # The release binaries as the packages build them (rustup, the system's
+  # libwayland-client, no development shell library path), run through the
+  # desktop lifecycle with clipboard capture on each architecture: a daemon
+  # its sandbox kills (S-02) or one that logs a sandbox defect (S-03) fails.
+  lifecycle-packaged:
+    name: Session (packaged, desktop, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v4
+        with:
+          minimum_release_age: 7d
+          install_args: "rust"
+          cache: true
+
+      - name: Start the user service manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for _ in $(seq 100); do
+            [ -S "/run/user/$uid/bus" ] && break
+            sleep 0.1
+          done
+          [ -S "/run/user/$uid/bus" ]
+          {
+            echo "XDG_RUNTIME_DIR=/run/user/$uid"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+          } >> "$GITHUB_ENV"
+
+      - name: Start a headless Wayland compositor
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sway wl-clipboard jq
+          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+            nohup sway --config /dev/null > "$RUNNER_TEMP/sway.log" 2>&1 &
+          for _ in $(seq 100); do
+            compgen -G "$XDG_RUNTIME_DIR/wayland-*" > /dev/null && break
+            sleep 0.1
+          done
+          compgen -G "$XDG_RUNTIME_DIR/wayland-*" || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
+
+      - name: Build the release binaries and run the desktop lifecycle
+        run: |
+          sudo prlimit --pid $$ --memlock=268435456:268435456
+          mise run ci:lifecycle:packaged
+
+      - name: Seccomp audit records
+        if: failure()
+        run: sudo journalctl -k --no-pager | grep 'type=1326' || echo "no seccomp audit records"
 
   lint-pkgbuild:
     name: Lint PKGBUILDs (namcap)
