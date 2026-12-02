@@ -106,8 +106,16 @@ granted by a rule; every socket a daemon uses is a pathname socket (the user ser
 | `config_rules(access)` | `~/.config/pds` with `access`; read-only access to the declared deployment root `/nix/store`, system policy directory `/etc/pds`, and `SESAME_CONFIG_READ_ROOTS` |
 | `notify_rules` | The systemd notification socket, when it is a filesystem socket that exists |
 | `ssh_agent_rules` | Every SSH agent socket candidate (`$SSH_AUTH_SOCK`, `~/.ssh/agent.sock`) and its directory, and, for a symlink, its resolved target and the target's directory |
-| `wayland_rules` | The Wayland compositor socket |
+| `wayland_rules` | The Wayland compositor socket (connect); read access to the system library directories of `Layout::system_library_dirs` (`/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`) |
 | `system_bus_rules` | The system D-Bus socket of `Layout::system_bus_socket` (`$DBUS_SYSTEM_BUS_ADDRESS`, one `unix:path=` address, or `/var/run/dbus/system_bus_socket`) |
+
+wayland-client runs on the libwayland backend in every daemon: smithay-clipboard, reached through
+cosmic-config's `subscription` feature, enables `wayland-backend`'s `client_system` and `dlopen`,
+and a workspace build unifies features across its binaries. The backend loads
+`libwayland-client.so.0` with dlopen(3) at the first connection, inside the sandbox, so
+`wayland_rules` grants the directories the dynamic loader resolves it from; without them the
+connection fails with `ConnectError::NoWaylandLib` ("The wayland library could not be loaded"). A
+Nix build resolves the library from `/nix/store`, which `config_rules` grants.
 
 No rule function grants the session D-Bus bus, and no sandboxed daemon is granted it. The platform
 keyring factor of the overlay's inline unlock is read by daemon-launcher (`KeyringUnlockRequest`),
@@ -136,7 +144,7 @@ them with `FsAccess::ReadDevice`, `ReadOnly` plus `IoctlDev`.
 | --- | --- |
 | daemon-profile | `config_rules(ReadWrite)`, `<runtime>/pds` (read-write: it binds the bus socket and writes the keys and endpoint), `notify_rules`; with the `desktop` feature `system_bus_rules` (the Wi-Fi monitor) and, in a Wayland session, `wayland_rules` (the focus monitor) |
 | daemon-secrets | `ipc_client_rules`, `config_rules(ReadWrite)` (vault databases, salts, metadata), `notify_rules` |
-| daemon-wm | `ipc_client_rules`, `wayland_rules`, `config_rules(ReadOnly)` (vault salts and enrollments for inline unlock), `ssh_agent_rules`, `notify_rules`; `~/.cache/open-sesame` (read-write: MRU stack); read: `~/.config/cosmic` (the COSMIC theme, opened only where its config directories exist), user data, `/etc/fonts`, `/usr/share/fonts`, `/lib`, `/nix/store`, `/proc`, `/usr/share`, `/usr/share/X11/xkb`. No DRI or GPU paths: rendering is `wl_shm` |
+| daemon-wm | `ipc_client_rules`, `wayland_rules`, `config_rules(ReadOnly)` (vault salts and enrollments for inline unlock), `ssh_agent_rules`, `notify_rules`; `~/.cache/open-sesame` (read-write: MRU stack); read: `~/.config/cosmic` (the COSMIC theme, opened only where its config directories exist), user data, `/etc/fonts`, `/proc`, `/usr/share` (fonts, XKB rules). No DRI or GPU paths: rendering is `wl_shm` |
 | daemon-clipboard | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`, `wayland_rules`, `~/.cache/open-sesame` (read-write: history database) |
 | daemon-input | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules`; `/dev/input` (`ReadDevice`: evdev identifies keyboards with `EVIOCG*` ioctls); read: `/sys/class/input`, `/sys/devices` (evdev metadata) |
 | daemon-snippets | `ipc_client_rules`, `config_rules(ReadOnly)`, `notify_rules` |

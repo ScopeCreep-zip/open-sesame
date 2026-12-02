@@ -272,16 +272,30 @@ pub fn ssh_agent_rules(layout: &Layout) -> anyhow::Result<Vec<LandlockRule>> {
     Ok(rules)
 }
 
-/// The Wayland compositor socket (connect).
+/// Wayland client access: the compositor socket (connect), and the system
+/// library directories (`Layout::system_library_dirs`, read).
+///
+/// wayland-client runs on the libwayland backend in every daemon:
+/// smithay-clipboard (reached through cosmic-config's `subscription`
+/// feature) enables `wayland-backend`'s `client_system` and `dlopen`, and
+/// a workspace build unifies features across its binaries. The backend
+/// loads `libwayland-client.so.0` with dlopen(3) at the first connection,
+/// inside the sandbox; without these directories it reports the library
+/// as not loadable (`ConnectError::NoWaylandLib`). A Nix build resolves
+/// it from the deployment root, which [`config_rules`] grants.
 ///
 /// # Errors
 ///
 /// When `$WAYLAND_DISPLAY` or `$XDG_RUNTIME_DIR` is not set.
 pub fn wayland_rules(layout: &Layout) -> anyhow::Result<Vec<LandlockRule>> {
-    Ok(vec![rule(
-        layout.wayland_socket()?,
-        FsAccess::ReadWriteFile,
-    )])
+    let mut rules = vec![rule(layout.wayland_socket()?, FsAccess::ReadWriteFile)];
+    rules.extend(
+        layout
+            .system_library_dirs()
+            .iter()
+            .map(|dir| rule(dir.clone(), FsAccess::ReadOnly)),
+    );
+    Ok(rules)
 }
 
 /// The system D-Bus socket (connect), the one `Layout::system_bus_socket`
@@ -412,6 +426,27 @@ mod tests {
                 layout.bus_socket().unwrap(),
             ]
         );
+    }
+
+    /// The socket is connected to; the library directories are read (and
+    /// their libraries mapped executable) by the libwayland backend's
+    /// dlopen.
+    #[test]
+    fn wayland_rules_grant_the_socket_and_the_system_libraries() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::under(root.path());
+        let rules = wayland_rules(&layout).unwrap();
+        let mut expected = vec![layout.wayland_socket().unwrap()];
+        expected.extend(layout.system_library_dirs().iter().cloned());
+        assert_eq!(paths(&rules), expected);
+        assert!(matches!(rules[0].access, FsAccess::ReadWriteFile));
+        assert!(
+            rules[1..]
+                .iter()
+                .all(|r| matches!(r.access, FsAccess::ReadOnly)),
+            "{rules:?}"
+        );
+        assert_eq!(rules.len(), 5, "the socket and four library directories");
     }
 
     #[test]

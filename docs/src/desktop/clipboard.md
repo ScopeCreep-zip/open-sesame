@@ -133,7 +133,8 @@ the runtime and the capture thread start:
 - **systemd notification** (`notify_rules`): the `$NOTIFY_SOCKET` socket when it is a filesystem
   socket that exists.
 - **Wayland** (`wayland_rules`): the compositor socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`,
-  connect).
+  connect), and the system library directories (`/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, read)
+  the libwayland backend loads `libwayland-client.so.0` from at the first connection.
 - **Cache** (read-write): the cache directory holding the database.
 
 The seccomp allowlist is the base set (file I/O, memory, threads, the event loop, Unix sockets,
