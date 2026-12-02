@@ -8,11 +8,12 @@ use core_layout::Layout;
 use platform_linux::sandbox::{FsAccess, LandlockRule};
 
 /// Apply Landlock + seccomp under `config`'s sandbox floor: bus client,
-/// Wayland compositor socket,
-/// configuration (read: hot-reload, vault salts and enrollments for inline
-/// unlock), SSH agent sockets, the systemd notification socket, the cache
-/// directory (MRU stack), COSMIC theme configuration, user data, and the
-/// system font, library, and XKB paths.
+/// Wayland (the compositor socket and the system libraries libwayland is
+/// loaded from), configuration (read: hot-reload, vault salts and
+/// enrollments for inline unlock, the Nix store), SSH agent sockets, the
+/// systemd notification socket, the cache directory (MRU stack), COSMIC
+/// theme configuration, user data, fontconfig, `/proc`, and the system
+/// shared data (fonts, XKB rules).
 ///
 /// No D-Bus bus is granted: the platform keyring factor of an inline
 /// unlock is read by daemon-launcher (`KeyringUnlockRequest`), outside
@@ -55,34 +56,15 @@ pub fn apply_sandbox(layout: &Layout, config: &core_config::Config) -> anyhow::R
             path: std::path::PathBuf::from("/etc/fonts"),
             access: FsAccess::ReadOnly,
         },
-        LandlockRule {
-            path: std::path::PathBuf::from("/usr/share/fonts"),
-            access: FsAccess::ReadOnly,
-        },
-        // System shared libraries (read-only, for dlopen of libwayland-client,
-        // libfontconfig, etc. when running patchelf'd binaries without RPATH).
-        LandlockRule {
-            path: std::path::PathBuf::from("/lib"),
-            access: FsAccess::ReadOnly,
-        },
-        // Nix store (read-only, shared libs, schemas, locale data, XKB).
-        LandlockRule {
-            path: std::path::PathBuf::from("/nix/store"),
-            access: FsAccess::ReadOnly,
-        },
         // /proc (read-only, xdg-desktop-portal needs /proc/PID/root for verification).
         LandlockRule {
             path: std::path::PathBuf::from("/proc"),
             access: FsAccess::ReadOnly,
         },
-        // System shared data (fonts, icons, mime, locale).
+        // System shared data: fonts (/usr/share/fonts), XKB rules
+        // (/usr/share/X11/xkb), icons, MIME, locale.
         LandlockRule {
             path: std::path::PathBuf::from("/usr/share"),
-            access: FsAccess::ReadOnly,
-        },
-        // XKB system rules (evdev on non-NixOS).
-        LandlockRule {
-            path: std::path::PathBuf::from("/usr/share/X11/xkb"),
             access: FsAccess::ReadOnly,
         },
         // No DRI or sysfs GPU grants: overlay rendering is wl_shm (CPU

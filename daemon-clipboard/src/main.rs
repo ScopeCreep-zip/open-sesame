@@ -16,8 +16,9 @@
 //! it repeats the newest entry, and pruned to `clipboard.max_history`.
 //!
 //! Landlock: bus client, configuration (read), the systemd notification
-//! socket, the Wayland socket, and the cache directory (history database).
-//! No network access beyond local IPC.
+//! socket, Wayland (the compositor socket and the system libraries
+//! libwayland is loaded from), and the cache directory (history
+//! database). No network access beyond local IPC.
 
 use anyhow::Context;
 use clap::Parser;
@@ -749,8 +750,9 @@ async fn reported_default(client: &BusClient) -> Option<TrustProfileName> {
 }
 
 /// Apply Landlock + seccomp under `config`'s sandbox floor: bus client,
-/// configuration (read), the systemd notification socket, the Wayland
-/// socket, and the cache directory holding the history database.
+/// configuration (read), the systemd notification socket, Wayland (the
+/// compositor socket and the system libraries libwayland is loaded from),
+/// and the cache directory holding the history database.
 ///
 /// # Errors
 ///

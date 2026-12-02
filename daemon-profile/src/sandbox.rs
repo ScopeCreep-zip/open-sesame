@@ -23,8 +23,9 @@ pub(crate) fn register_sighup() -> std::io::Result<tokio::signal::unix::Signal> 
 /// PDS runtime directory
 /// (read-write: bus socket, endpoint, and keys), the systemd notification
 /// socket, and with the `desktop` feature the system D-Bus socket (the
-/// Wi-Fi monitor) and, in a Wayland session, the compositor socket (the
-/// focus monitor).
+/// Wi-Fi monitor) and, in a Wayland session, Wayland (the focus monitor:
+/// the compositor socket and the system libraries libwayland is loaded
+/// from).
 ///
 /// Every granted directory exists: `core_daemon::startup` creates them
 /// (after `sesame init --wipe-reset-destroy-all-data` systemd may restart

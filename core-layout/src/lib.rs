@@ -314,10 +314,13 @@ pub struct Layout {
     flatpak_system_exports: Option<PathBuf>,
     /// snapd's data directory of desktop entries.
     snap_desktop: Option<PathBuf>,
+    /// The system shared library directories.
+    library_dirs: Vec<PathBuf>,
     deployment_root: PathBuf,
 }
 
-/// The platform's system files, or `None` where the platform has none.
+/// The platform's system files, or `None` (an empty list) where the
+/// platform has none.
 struct PlatformFiles {
     system_policy: Option<&'static str>,
     machine_id: Option<&'static str>,
@@ -327,7 +330,13 @@ struct PlatformFiles {
     system_bus: Option<&'static str>,
     flatpak_system_exports: Option<&'static str>,
     snap_desktop: Option<&'static str>,
+    library_dirs: &'static [&'static str],
 }
+
+/// The directories the dynamic loader resolves system shared libraries
+/// from on Linux: ld.so(8)'s default paths (the multiarch directories
+/// beneath them included) in both the split and the merged-`/usr` forms.
+const LINUX_LIBRARY_DIRS: [&str; 4] = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
 
 #[cfg(target_os = "linux")]
 const PLATFORM_FILES: PlatformFiles = PlatformFiles {
@@ -340,6 +349,7 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     system_bus: Some("/var/run/dbus/system_bus_socket"),
     flatpak_system_exports: Some("/var/lib/flatpak/exports/share"),
     snap_desktop: Some("/var/lib/snapd/desktop"),
+    library_dirs: &LINUX_LIBRARY_DIRS,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -352,6 +362,7 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     system_bus: None,
     flatpak_system_exports: None,
     snap_desktop: None,
+    library_dirs: &[],
 };
 
 /// The location name of the system D-Bus socket.
@@ -447,6 +458,11 @@ impl Layout {
             system_bus: PLATFORM_FILES.system_bus.map(PathBuf::from),
             flatpak_system_exports: PLATFORM_FILES.flatpak_system_exports.map(PathBuf::from),
             snap_desktop: PLATFORM_FILES.snap_desktop.map(PathBuf::from),
+            library_dirs: PLATFORM_FILES
+                .library_dirs
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
             deployment_root: PathBuf::from("/nix/store"),
         }
     }
@@ -461,7 +477,9 @@ impl Layout {
     /// `root/runtime/ssh-agent.sock`, system data `root/share`, system
     /// configuration `root/etc/xdg`, Flatpak system exports
     /// `root/var/lib/flatpak/exports/share`, snapd entries
-    /// `root/var/lib/snapd/desktop`, executable search path `root/bin`, no
+    /// `root/var/lib/snapd/desktop`, system libraries `root/lib`,
+    /// `root/lib64`, `root/usr/lib`, `root/usr/lib64`, executable search
+    /// path `root/bin`, no
     /// systemd notification socket, no workspace root override (the
     /// configured root applies), and no session identity (login user,
     /// shell, session type, desktop, locale).
@@ -501,6 +519,10 @@ impl Layout {
             system_bus: Some(root.join("run").join("dbus").join("system_bus_socket")),
             flatpak_system_exports: Some(root.join("var/lib/flatpak/exports/share")),
             snap_desktop: Some(root.join("var/lib/snapd/desktop")),
+            library_dirs: LINUX_LIBRARY_DIRS
+                .iter()
+                .map(|dir| root.join(dir.trim_start_matches('/')))
+                .collect(),
             deployment_root: root.join("nix/store"),
         }
     }
@@ -693,6 +715,17 @@ impl Layout {
     #[must_use]
     pub fn group_database(&self) -> Option<&Path> {
         self.group_database.as_deref()
+    }
+
+    /// The system shared library directories (`/lib`, `/lib64`,
+    /// `/usr/lib`, `/usr/lib64` on Linux): where the dynamic loader
+    /// resolves a library a process loads with dlopen(3). Empty on
+    /// platforms without them. Whether each exists is the reader's concern.
+    /// A Nix build's libraries are in the deployment root
+    /// ([`config_read_roots`](Self::config_read_roots)).
+    #[must_use]
+    pub fn system_library_dirs(&self) -> &[PathBuf] {
+        &self.library_dirs
     }
 
     /// The kernel build configuration of `release` installed by the
@@ -1411,6 +1444,22 @@ mod tests {
         assert_eq!(
             overridden.workspace_root_override(),
             Some(Path::new("/srv/workspace"))
+        );
+    }
+
+    /// The loader's default directories in their split and merged-`/usr`
+    /// forms, beneath the root of a `Layout::under` layout.
+    #[test]
+    fn system_library_dirs_are_the_loader_paths() {
+        let root = Path::new("/r");
+        assert_eq!(
+            Layout::under(root).system_library_dirs(),
+            ["lib", "lib64", "usr/lib", "usr/lib64"].map(|dir| root.join(dir))
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            Layout::new(Environment::default()).system_library_dirs(),
+            ["/lib", "/lib64", "/usr/lib", "/usr/lib64"].map(PathBuf::from)
         );
     }
 
