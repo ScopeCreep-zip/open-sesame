@@ -138,7 +138,8 @@ the runtime and the capture thread start:
 - **Cache** (read-write): the cache directory holding the database.
 
 The seccomp allowlist is the base set (file I/O, memory, threads, the event loop, Unix sockets,
-pipes, signals, inotify, `memfd_secret`) plus SQLite's `flock`, `fsync`, and `fdatasync`. A
+pipes, signals, inotify, `memfd_secret`) plus SQLite's (`core_daemon::sandbox::SQLITE_SYSCALLS`:
+`pwrite64`, `fallocate`, `flock`, `fsync`, `fdatasync`, `rename`, `unlink`). A
 selection is received through a pipe whose write end the compositor passes to the source client;
 no file system grant is involved. When the sandbox cannot be applied, startup fails; the daemon
 never runs unconfined.

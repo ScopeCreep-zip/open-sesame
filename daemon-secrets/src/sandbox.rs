@@ -13,7 +13,9 @@ pub(crate) fn apply_sandbox(
     layout: &core_layout::Layout,
     config: &core_config::Config,
 ) -> anyhow::Result<()> {
-    use core_daemon::sandbox::{config_rules, ipc_client_rules, notify_rules, seccomp_profile};
+    use core_daemon::sandbox::{
+        SQLITE_SYSCALLS, config_rules, ipc_client_rules, notify_rules, seccomp_profile,
+    };
     use platform_linux::sandbox::FsAccess;
 
     let mut rules = ipc_client_rules(layout)?;
@@ -23,21 +25,12 @@ pub(crate) fn apply_sandbox(
     let seccomp = seccomp_profile(
         crate::IDENTITY.daemon,
         &[
-            // SQLCipher: page writes, preallocation, locks, durable commits,
-            // journal rename and unlink.
-            "pwrite64",
-            "fallocate",
-            "flock",
-            "fsync",
-            "fdatasync",
-            "rename",
-            "unlink",
+            // The vault databases (SQLCipher).
+            SQLITE_SYSCALLS,
             // Vectored socket I/O and runtime queries.
-            "writev",
-            "readv",
-            "readlinkat",
-            "uname",
-        ],
+            &["writev", "readv", "readlinkat", "uname"],
+        ]
+        .concat(),
     );
     core_daemon::sandbox::apply(layout, config, &rules, &seccomp)
 }

@@ -27,3 +27,5 @@ platform-linux = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# sandbox tests: a database written under the SQLite allowlist.
+rusqlite = { workspace = true }

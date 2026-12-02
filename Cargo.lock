@@ -829,6 +829,7 @@ dependencies = [
  "core-layout",
  "core-types",
  "platform-linux",
+ "rusqlite",
  "tempfile",
  "tokio",
  "tracing",
