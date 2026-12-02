@@ -193,6 +193,10 @@ off while a transaction publishes, Unix sockets, signals, inotify, `memfd_secret
 `getcwd`, which backtrace capture of an error report makes, and `mlock`/`munlock`: SQLCipher locks
 its private heap at the first database use and unlocks it in its `atexit` shutdown, inside the
 sandbox, as does `ProtectedAlloc` without `memfd_secret`) plus the calls of the daemon's own work.
+A daemon that writes a database adds `core_daemon::sandbox::SQLITE_SYSCALLS`: `pwrite64` (page
+writes), `fallocate`, `flock`, `fsync` and `fdatasync` (durable commits), and `rename` and `unlink`
+(the rollback journal). A test commits a database write in a child under the base allowlist and this
+set.
 Work that needs more than the base only once, before the sandbox, is done before it: daemon-input
 compiles its XKB keymap before the sandbox, so neither the XKB data nor libxkbcommon's
 real-versus-effective ID check (`getgid`, `getegid`) is granted afterwards.
@@ -204,9 +208,9 @@ that publishes files (its keys, the bus endpoint, configuration transactions).
 | Daemon | Calls beyond the base |
 | --- | --- |
 | daemon-profile | `bind`, `listen`, `accept4` (bus server); `unlink`, `renameat`, `chmod`, `fchmod`, `fchown`, `flock`, `fsync`, `fdatasync` (owner-only files written atomically); `getresuid`, `getresgid`, `getgid`, `getegid` (D-Bus credentials); `writev`, `readv`, `readlinkat`, `uname`, `memfd_create`, `sched_yield`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime` |
-| daemon-secrets | `pwrite64`, `fallocate`, `flock`, `fsync`, `fdatasync`, `rename`, `unlink` (SQLCipher); `writev`, `readv`, `readlinkat`, `uname` |
+| daemon-secrets | `SQLITE_SYSCALLS` (the vault databases); `writev`, `readv`, `readlinkat`, `uname` |
 | daemon-wm | `flock`, `rename`, `unlink`, `chmod`, `fchmod`, `fsync`, `fdatasync` (MRU stack); `getresuid`, `getresgid`, `getgid`, `getegid`; `statfs`, `fstatfs`, `memfd_create`, `mlock2`, `mremap`, `writev`, `readv`, `readlinkat`, `uname`, `accept4`, `bind`, `listen`, `sched_yield`, `sched_get_priority_max`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `sysinfo` (Wayland and SCTK runtime) |
-| daemon-clipboard | `flock`, `fsync`, `fdatasync` (SQLite) |
+| daemon-clipboard | `SQLITE_SYSCALLS` (the history database) |
 | daemon-input | none |
 | daemon-snippets | none |
 

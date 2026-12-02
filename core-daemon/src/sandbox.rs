@@ -6,7 +6,8 @@
 //! granted set and the set the daemon opens are one derivation.
 //!
 //! Every daemon's seccomp allowlist is [`BASE_SYSCALLS`] plus the calls
-//! its own work adds ([`seccomp_profile`]).
+//! its own work adds ([`seccomp_profile`]); a daemon with a database adds
+//! [`SQLITE_SYSCALLS`].
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -118,6 +119,22 @@ pub const BASE_SYSCALLS: &[&str] = &[
     // Error reports: backtrace capture (`RUST_BACKTRACE`) reads the working
     // directory, so a daemon reporting an error is not killed doing it.
     "getcwd",
+];
+
+/// The system calls `SQLite` (rusqlite's bundled `SQLCipher`) makes beyond
+/// [`BASE_SYSCALLS`] to write a database: page writes (`pwrite64`),
+/// preallocation (`fallocate`), locks (`flock`), durable commits (`fsync`,
+/// `fdatasync`), and the rollback journal's rename and deletion (`rename`,
+/// `unlink`). Every daemon that writes a database (daemon-secrets'
+/// vaults, daemon-clipboard's history) adds them to its profile.
+pub const SQLITE_SYSCALLS: &[&str] = &[
+    "pwrite64",
+    "fallocate",
+    "flock",
+    "fsync",
+    "fdatasync",
+    "rename",
+    "unlink",
 ];
 
 /// The seccomp profile of `daemon`: [`BASE_SYSCALLS`] and the `extra`
@@ -384,6 +401,64 @@ mod tests {
             Some(GROWN),
             "the child under the base allowlist: {status}"
         );
+    }
+
+    /// A database is created, written, and committed through its rollback
+    /// journal under the base allowlist with [`SQLITE_SYSCALLS`]:
+    /// daemon-clipboard's capture thread was killed (SIGSYS, syscall 18,
+    /// `pwrite64`) recording its first selection.
+    #[test]
+    fn the_sqlite_calls_admit_a_committed_write() {
+        const COMMITTED: i32 = 11;
+        if let Some(dir) = sqlite_child_dir() {
+            platform_linux::sandbox::apply_seccomp(&seccomp_profile(
+                core_types::Daemon::Clipboard,
+                SQLITE_SYSCALLS,
+            ))
+            .expect("seccomp loads");
+            let mut conn =
+                rusqlite::Connection::open(Path::new(&dir).join("history.db")).expect("open");
+            conn.execute_batch("CREATE TABLE entries (id INTEGER PRIMARY KEY, text TEXT)")
+                .expect("schema");
+            let tx = conn.transaction().expect("begin");
+            tx.execute("INSERT INTO entries (text) VALUES (?1)", ["copied"])
+                .expect("insert");
+            tx.commit().expect("commit");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+                .expect("count");
+            assert_eq!(count, 1);
+            drop(conn);
+            std::process::exit(COMMITTED);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "sandbox::tests::the_sqlite_calls_admit_a_committed_write",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(SQLITE_CHILD, dir.path())
+            .status()
+            .expect("run child test");
+        assert_eq!(
+            status.code(),
+            Some(COMMITTED),
+            "the child under the base allowlist and SQLITE_SYSCALLS: {status}"
+        );
+    }
+
+    /// Marks the re-run child of the `SQLite` test and names its database
+    /// directory.
+    const SQLITE_CHILD: &str = "PDS_CORE_DAEMON_SQLITE_CHILD";
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PDS_CORE_DAEMON_SQLITE_CHILD is this module's test marker"
+    )]
+    fn sqlite_child_dir() -> Option<std::ffi::OsString> {
+        std::env::var_os(SQLITE_CHILD)
     }
 
     #[test]

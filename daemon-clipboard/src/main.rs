@@ -761,7 +761,8 @@ async fn reported_default(client: &BusClient) -> Option<TrustProfileName> {
 #[cfg(target_os = "linux")]
 fn apply_sandbox(layout: &core_layout::Layout, config: &Config) -> anyhow::Result<()> {
     use core_daemon::sandbox::{
-        config_rules, ipc_client_rules, notify_rules, seccomp_profile, wayland_rules,
+        SQLITE_SYSCALLS, config_rules, ipc_client_rules, notify_rules, seccomp_profile,
+        wayland_rules,
     };
     use platform_linux::sandbox::{FsAccess, LandlockRule};
 
@@ -774,8 +775,8 @@ fn apply_sandbox(layout: &core_layout::Layout, config: &Config) -> anyhow::Resul
         access: FsAccess::ReadWrite,
     });
 
-    // SQLite: file locks and durable writes.
-    let seccomp = seccomp_profile(IDENTITY.daemon, &["flock", "fsync", "fdatasync"]);
+    // The history database.
+    let seccomp = seccomp_profile(IDENTITY.daemon, SQLITE_SYSCALLS);
 
     core_daemon::sandbox::apply(layout, config, &rules, &seccomp)
 }
