@@ -123,7 +123,7 @@ On Linux the daemon calls `platform_linux::security::harden_process()`, sets res
 (`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
 and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`) before the
 runtime and the capture thread start: `BusClient`, `ConfigRead`, `Notify`, `Wayland` (the
-compositor socket, and the directories libwayland-client is loaded from at the first connection),
+compositor socket; libwayland-client is loaded before the sandbox),
 `SelectionReceive` (each selection is read from a pipe whose write end the compositor passes to the
 source client; no path is involved), `Cache`, and `Sqlite` (the history database). Each
 capability's grants and system calls are listed in the
@@ -131,10 +131,10 @@ capability's grants and system calls are listed in the
 startup fails; the daemon never runs unconfined.
 
 Capture that cannot start is reported by whose limit it is. A compositor the daemon's sandbox or
-unit does not admit (a refused connection, libwayland-client not loadable) or a watcher that fails
-on a reachable compositor is logged as an error; a session without a compositor, or a compositor
-without data-control or a seat, is logged as a warning. In both cases the daemon serves its
-history without capturing.
+unit does not admit (a refused connection), a libwayland-client the installation lacks, or a watcher
+that fails on a reachable compositor is logged as an error; a session without a compositor, or a
+compositor without data-control or a seat, is logged as a warning. In both cases the daemon serves
+its history without capturing.
 
 ## Lifecycle
 

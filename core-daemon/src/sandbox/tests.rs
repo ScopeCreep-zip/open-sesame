@@ -180,25 +180,16 @@ fn bus_client_rules_come_from_the_layout() {
     );
 }
 
-/// The compositor socket is connected to; the library directories and the
-/// deployment root are read (and their libraries mapped executable) by the
-/// libwayland backend's dlopen.
+/// The compositor socket alone: libwayland-client is loaded before the
+/// sandbox (`platform_linux::sandbox::apply_sandbox`), so no library
+/// directory is granted.
 #[test]
-fn wayland_rules_grant_the_socket_and_the_libraries() {
+fn wayland_rules_grant_the_socket_alone() {
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     let rules = Capability::Wayland.rules(&layout).unwrap();
-    let mut expected = vec![layout.wayland_socket().unwrap()];
-    expected.extend(layout.system_library_dirs().iter().cloned());
-    expected.push(layout.deployment_root().to_path_buf());
-    assert_eq!(paths(&rules), expected);
+    assert_eq!(paths(&rules), [layout.wayland_socket().unwrap()]);
     assert!(matches!(rules[0].access, FsAccess::ReadWriteFile));
-    assert!(
-        rules[1..]
-            .iter()
-            .all(|r| matches!(r.access, FsAccess::ReadOnly)),
-        "{rules:?}"
-    );
 }
 
 #[test]

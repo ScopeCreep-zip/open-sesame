@@ -201,11 +201,11 @@ the selection.
 
 ### Alt+Space (Launcher Mode)
 
-Opens the full overlay immediately with all windows and their letter hints, and an input line naming its commands.
-Held, it works like Alt+Tab: type a letter to narrow to that app's windows; Space, Tab, or the letter again cycles
-within them; release commits. Released before any key, the card stays, and a letter then goes straight to its app:
-focused when open, launched when not, with your configured secrets, env vars, and optionally inside a Nix devshell.
-`/` searches, `?` shows every assigned key, `??` the help.
+Alt+Tab with an input line naming its commands: the same dwell, quick-switch, and release. Held, type a letter to
+narrow to that app's windows; Space, Tab, or the letter again cycles within them; release commits. `/` (search) or
+`?` (every assigned key, `??` the help) pressed while held disarm the release commit: let go, and the card persists, a
+letter then going straight to its app: focused when open, launched when not, with your configured secrets, env vars,
+and optionally inside a Nix devshell.
 
 Each desktop role has a key following your default application (`t` terminal, `w` web browser, `n` files, `x` text
 editor, ...), other apps take the first free letter of their name in the order they open, and `config.toml` can rebind
@@ -1057,12 +1057,11 @@ full security posture.
 <details>
 <summary><b>Overlay feels slow</b></summary>
 
-Reduce the delays in your config:
+Shorten the dwell in your config:
 
 ```toml
 [profiles.default.wm]
-overlay_delay_ms = 0             # Show the picker immediately
-quick_switch_threshold_ms = 150  # Shorter window for an instant Alt+Tab switch
+dwell_ms = 150  # Alt+Tab and Alt+Space draw the card sooner; a faster release still switches
 ```
 
 </details>

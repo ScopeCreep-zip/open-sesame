@@ -15,6 +15,7 @@ default = []
 desktop = [
   "dep:wayland-client",
   "dep:wayland-backend",
+  "dep:wayland-sys",
   "dep:wayland-protocols",
   "dep:wayland-protocols-wlr",
   "dep:wl-clipboard-rs",
@@ -50,10 +51,12 @@ thiserror = { workspace = true }
 # Desktop-only (optional, behind `desktop` feature)
 evdev = { workspace = true, optional = true }
 wayland-client = { workspace = true, optional = true }
-# Every Wayland client runs on libwayland-client, loaded with dlopen(3) at
-# the first connection (wayland::connect); the sandbox grants the
-# directories it is resolved from.
+# Every Wayland client runs on libwayland-client, loaded with dlopen(3) by
+# its soname. sandbox::apply_sandbox loads it (wayland-sys) while the
+# process is unconfined: no library is resolved inside the sandbox, and the
+# Wayland grant is the compositor socket alone.
 wayland-backend = { workspace = true, optional = true, features = ["client_system", "dlopen"] }
+wayland-sys = { workspace = true, optional = true, features = ["client", "dlopen"] }
 wayland-protocols = { workspace = true, optional = true }
 wayland-protocols-wlr = { workspace = true, optional = true }
 wl-clipboard-rs = { workspace = true, optional = true }

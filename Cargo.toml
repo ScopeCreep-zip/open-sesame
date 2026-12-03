@@ -87,6 +87,9 @@ uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "time", "signal", "fs"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 async-trait = "0.1"
+# The lock tokio is built on in this graph (its `parking_lot` feature): the
+# runtime probe contends one (core-daemon/tests/sandbox_probes.rs).
+parking_lot = "0.12"
 
 # -- Crypto --
 # >= 0.10.3 required: CVE-2023-42811. `zeroize` also enables
@@ -155,10 +158,13 @@ evdev = { version = "0.13", features = ["tokio", "stream-trait"] }
 # crosses into smithay-client-toolkit, which links its own xkbcommon 0.8).
 xkbcommon = "0.9"
 wayland-client = "0.31"
-# The libwayland backend, declared by platform-linux (client_system, dlopen):
-# the sandbox grants the directories libwayland-client is loaded from
-# (core_daemon::sandbox::Capability::Wayland).
+# The libwayland backend, declared by platform-linux (client_system, dlopen;
+# smithay-clipboard's default features enable dlopen as well).
 wayland-backend = "0.3"
+# libwayland-client's loader (client, dlopen): platform-linux loads the
+# library before the sandbox applies, so a confined process never resolves
+# a library (platform_linux::sandbox::apply_sandbox).
+wayland-sys = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # daemon-clipboard's capture (platform-linux::clipboard): ext-data-control-v1,

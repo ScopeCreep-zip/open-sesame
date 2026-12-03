@@ -314,8 +314,6 @@ pub struct Layout {
     flatpak_system_exports: Option<PathBuf>,
     /// snapd's data directory of desktop entries.
     snap_desktop: Option<PathBuf>,
-    /// The system shared library directories.
-    library_dirs: Vec<PathBuf>,
     /// The system fontconfig configuration directory.
     fontconfig_dir: Option<PathBuf>,
     /// The system shared data directory.
@@ -338,7 +336,6 @@ struct PlatformFiles {
     system_bus: Option<&'static str>,
     flatpak_system_exports: Option<&'static str>,
     snap_desktop: Option<&'static str>,
-    library_dirs: &'static [&'static str],
     fontconfig_dir: Option<&'static str>,
     system_share_dir: Option<&'static str>,
     input_device_dir: Option<&'static str>,
@@ -348,11 +345,6 @@ struct PlatformFiles {
 /// The sysfs directories evdev enumeration reads on Linux: the input class
 /// (device symlinks) and the device tree the symlinks resolve into.
 const LINUX_INPUT_SYSFS_DIRS: [&str; 2] = ["/sys/class/input", "/sys/devices"];
-
-/// The directories the dynamic loader resolves system shared libraries
-/// from on Linux: ld.so(8)'s default paths (the multiarch directories
-/// beneath them included) in both the split and the merged-`/usr` forms.
-const LINUX_LIBRARY_DIRS: [&str; 4] = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
 
 #[cfg(target_os = "linux")]
 const PLATFORM_FILES: PlatformFiles = PlatformFiles {
@@ -365,7 +357,6 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     system_bus: Some("/var/run/dbus/system_bus_socket"),
     flatpak_system_exports: Some("/var/lib/flatpak/exports/share"),
     snap_desktop: Some("/var/lib/snapd/desktop"),
-    library_dirs: &LINUX_LIBRARY_DIRS,
     fontconfig_dir: Some("/etc/fonts"),
     system_share_dir: Some("/usr/share"),
     input_device_dir: Some("/dev/input"),
@@ -382,7 +373,6 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     system_bus: None,
     flatpak_system_exports: None,
     snap_desktop: None,
-    library_dirs: &[],
     fontconfig_dir: None,
     system_share_dir: None,
     input_device_dir: None,
@@ -482,11 +472,6 @@ impl Layout {
             system_bus: PLATFORM_FILES.system_bus.map(PathBuf::from),
             flatpak_system_exports: PLATFORM_FILES.flatpak_system_exports.map(PathBuf::from),
             snap_desktop: PLATFORM_FILES.snap_desktop.map(PathBuf::from),
-            library_dirs: PLATFORM_FILES
-                .library_dirs
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
             fontconfig_dir: PLATFORM_FILES.fontconfig_dir.map(PathBuf::from),
             system_share_dir: PLATFORM_FILES.system_share_dir.map(PathBuf::from),
             input_device_dir: PLATFORM_FILES.input_device_dir.map(PathBuf::from),
@@ -509,14 +494,12 @@ impl Layout {
     /// `root/runtime/ssh-agent.sock`, system data `root/share`, system
     /// configuration `root/etc/xdg`, Flatpak system exports
     /// `root/var/lib/flatpak/exports/share`, snapd entries
-    /// `root/var/lib/snapd/desktop`, system libraries `root/lib`,
-    /// `root/lib64`, `root/usr/lib`, `root/usr/lib64`, fontconfig
-    /// `root/etc/fonts`, shared data `root/usr/share`, input devices
-    /// `root/dev/input` with sysfs `root/sys/class/input` and
-    /// `root/sys/devices`, executable search path `root/bin`, no
-    /// systemd notification socket, no workspace root override (the
-    /// configured root applies), and no session identity (login user,
-    /// shell, session type, desktop, locale).
+    /// `root/var/lib/snapd/desktop`, fontconfig `root/etc/fonts`, shared
+    /// data `root/usr/share`, input devices `root/dev/input` with sysfs
+    /// `root/sys/class/input` and `root/sys/devices`, executable search
+    /// path `root/bin`, no systemd notification socket, no workspace root
+    /// override (the configured root applies), and no session identity
+    /// (login user, shell, session type, desktop, locale).
     /// For tests and isolated runs: every location is beneath `root`.
     #[must_use]
     pub fn under(root: &Path) -> Self {
@@ -553,10 +536,6 @@ impl Layout {
             system_bus: Some(root.join("run").join("dbus").join("system_bus_socket")),
             flatpak_system_exports: Some(root.join("var/lib/flatpak/exports/share")),
             snap_desktop: Some(root.join("var/lib/snapd/desktop")),
-            library_dirs: LINUX_LIBRARY_DIRS
-                .iter()
-                .map(|dir| root.join(dir.trim_start_matches('/')))
-                .collect(),
             fontconfig_dir: Some(root.join("etc/fonts")),
             system_share_dir: Some(root.join("usr/share")),
             input_device_dir: Some(root.join("dev/input")),
@@ -756,25 +735,6 @@ impl Layout {
     #[must_use]
     pub fn group_database(&self) -> Option<&Path> {
         self.group_database.as_deref()
-    }
-
-    /// The system shared library directories (`/lib`, `/lib64`,
-    /// `/usr/lib`, `/usr/lib64` on Linux): where the dynamic loader
-    /// resolves a library a process loads with dlopen(3). Empty on
-    /// platforms without them. Whether each exists is the reader's concern.
-    /// A Nix build's libraries are in the deployment root
-    /// ([`config_read_roots`](Self::config_read_roots)).
-    #[must_use]
-    pub fn system_library_dirs(&self) -> &[PathBuf] {
-        &self.library_dirs
-    }
-
-    /// The deployment root (`/nix/store`): the immutable tree a Nix build's
-    /// libraries, schemas, and configuration targets live in. Configuration
-    /// reads include it ([`config_read_roots`](Self::config_read_roots)).
-    #[must_use]
-    pub fn deployment_root(&self) -> &Path {
-        &self.deployment_root
     }
 
     /// The system fontconfig configuration directory (`/etc/fonts` on
@@ -1525,22 +1485,6 @@ mod tests {
         );
     }
 
-    /// The loader's default directories in their split and merged-`/usr`
-    /// forms, beneath the root of a `Layout::under` layout.
-    #[test]
-    fn system_library_dirs_are_the_loader_paths() {
-        let root = Path::new("/r");
-        assert_eq!(
-            Layout::under(root).system_library_dirs(),
-            ["lib", "lib64", "usr/lib", "usr/lib64"].map(|dir| root.join(dir))
-        );
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            Layout::new(Environment::default()).system_library_dirs(),
-            ["/lib", "/lib64", "/usr/lib", "/usr/lib64"].map(PathBuf::from)
-        );
-    }
-
     /// The system directories sandbox grants derive from, beneath the root
     /// of a `Layout::under` layout and at their platform locations.
     #[test]
@@ -1563,7 +1507,6 @@ mod tests {
             under.input_sysfs_dirs(),
             ["sys/class/input", "sys/devices"].map(|dir| root.join(dir))
         );
-        assert_eq!(under.deployment_root(), root.join("nix/store"));
         #[cfg(target_os = "linux")]
         {
             let platform = Layout::new(Environment::default());
@@ -1574,7 +1517,6 @@ mod tests {
                 platform.input_sysfs_dirs(),
                 ["/sys/class/input", "/sys/devices"].map(PathBuf::from)
             );
-            assert_eq!(platform.deployment_root(), Path::new("/nix/store"));
         }
     }
 

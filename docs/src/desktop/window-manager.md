@@ -42,13 +42,12 @@ decisions. `Runtime::handle` feeds it an `Event`, and `Runtime::execute` perform
   pending `LaunchRequest`.
 - **Picking** -- The picker is visible. The user cycles through the windows or types an app
   key to narrow them to its family. Carries the `Snapshot`, `selection`, `family`, an optional
-  pending launch, `reveal` (while `?` shows the assigned hints, the selection before it did),
-  `held` (the shortcut's modifier is still held: its release is still to come), and `engaged`
-  (a row was chosen, by a key or a move, while it was held).
+  pending launch, `reveal` (while `?` shows the assigned hints, the selection before it did), and
+  `held` (the shortcut's modifier is still held: its release is still to come).
 - **Searching** -- `/` was typed: the picker searches ([Search](#search)). Carries the
   `Snapshot`, the `search::Search` (query, merged rows, answered applications, selection,
   launch query serial, deferred commit), the picker state it returns to (`PickerState`:
-  selection, family, reveal, held, engaged), and `recall`, the earlier query ↑ recalled.
+  selection, family, reveal, held), and `recall`, the earlier query ↑ recalled.
 - **Help** -- `??`: Open Sesame's help ([Help](#help)), and the `PickerState` it returns to.
 - **Launching** -- A `LaunchExecute` request is in flight to `daemon-launcher`.
 - **LaunchError** -- A launch failed. The overlay shows the reason; Enter retries the
@@ -94,19 +93,19 @@ Platform](../platform/linux.md#overlay-shortcuts)).
 ```text
 Idle ──Activate──> Armed ──DwellTimeout──> Picking (held)
                      |                        |
-                     |──Activate──> Picking   |──Activate──> Picking (selection cycles, engaged)
+                     |──Activate──> Picking   |──Activate──> Picking (selection cycles)
                      |                        |
-                     |──Char / Selection──> Picking (engaged)
+                     |──Char / Selection──> Picking
                      |                        |──?──> Picking (assigned hints) ──?──> Help
                      |──/──> Searching        |──/──> Searching
                      |                        |──ModifierReleased──> Idle (activate selection),
-                     |                        |    or, the launcher not engaged, Picking (released)
+                     |                        |    or, the assigned hints shown, Picking (released)
                      |                        |──Confirm──> Idle (activate selection)
                      |                        |──ConfirmNewInstance──> Launching (new instance)
                      |                        |──Escape──> Idle
                      |
                      |──ModifierReleased──> Idle (quick-switch or selection),
-                     |    or, the launcher, Picking (released)
+                     |    or, no window, Picking (released)
                      +──staged launch + ModifierReleased / Confirm──> Launching
 
 Picking (released) ──app key──> Idle (its window) or Launching (its app): one commit
@@ -160,7 +159,8 @@ lifecycle:
 6. Those key bindings are copied for families and focus-or-launch, and, with `pinned_first`,
    the applications they launch are the search's pins (`pins_of`).
 7. A launcher activation (Alt+Space) marks the snapshot `launcher`: its card has the input
-   line, and its release commits only what was chosen while it was held.
+   line, and it activates with no window. Its dwell, quick-switch, and release are the
+   switcher's.
 
 Every entry is drawn as one `PickerRow` (`Snapshot::entry_row`): its badge, its app name
 (`hints::display_name`), its title (a launch, having no window, names the application), and
@@ -205,13 +205,17 @@ lists each input's effect.
 
 ## Launcher Command Line
 
-The launcher (Alt+Space) is the picker with an input line, a command line rather than a text
-field. Released with a row chosen while it was held (`engaged`: a key, a move), it commits that
-row as the Alt+Tab picker does. Released untouched, the card stays (`held: false`), its input
-line naming its commands (`hint · / search · ? hints · ?? help`), and from then on an app key
-goes straight to its app in one commit (`Snapshot::hint_target`): its window focused when one is
-open, its binding's launch otherwise. A later release commits nothing. `/` turns the line into a
-search; until then, letters are commands, never text.
+The launcher (Alt+Space) is the Alt+Tab picker with an input line, a command line rather than a
+text field, naming its activators (`hint · / search · ? hints · ?? help`). Its dwell,
+quick-switch, cycling, and release are the switcher's: the release commits the selection in the
+plain picker. An activator pressed while the shortcut is held disarms the release commit: `?`
+(the assigned hints, then help) and `/` (search). Released there, the card persists (`held:
+false`), and an app key goes straight to its app in one commit (`Snapshot::hint_target`): its
+window focused when one is open, its binding's launch otherwise. Whether the release commits is
+the mode the card is in when it comes, not a latch: Backspace back to the plain picker while the
+shortcut is held arms it again. With no window to switch to, the release has nothing to commit and
+the card persists too. Shift is the backward direction, as with Alt+Tab. Until `/`, letters are
+commands, never text.
 
 With Control held, an app key (`Event::Hint`) goes to its app from a search or help too, though
 the query has filtered it out; in the picker it is the key itself. An app key commits a switch,
@@ -335,18 +339,16 @@ window) when all of these hold:
 2. No app key has been typed (the picker is not narrowed).
 3. The selection has not moved from `initial_forward()`.
 
-Otherwise it activates the current selection. A fast Alt+Tab release therefore switches to the
-previous window without the picker ever drawing. The launcher's release in Armed commits
-nothing: its card is shown, released ([Launcher Command Line](#launcher-command-line)).
+Otherwise it activates the current selection. A fast Alt+Tab or Alt+Space release therefore
+switches to the previous window without the picker ever drawing; with no window to switch to, the
+card is shown, released ([Launcher Command Line](#launcher-command-line)).
 
 ## Dwell
 
-`controller.next_deadline()` returns `entered_at + dwell_ms` in Armed. `dwell_ms` is:
-
-- `quick_switch_threshold_ms` (default 250) for forward and backward activation.
-- `min(overlay_delay_ms, 100)` for launcher activation: a short dwell that lets the compositor
-  grant keyboard exclusivity before the first keypress. Launcher mode activates even with no
-  windows; the switcher modes require at least one.
+`controller.next_deadline()` returns `entered_at + dwell_ms` in Armed. `dwell_ms` (default 250) is
+the one dwell of every shortcut, Alt+Tab and Alt+Space, forward and backward: a practiced release
+inside it switches without the card interrupting. The launcher activates even with no windows; the
+switcher requires at least one.
 
 At the deadline, `on_dwell_timeout()` enters Picking and shows the picker.
 
@@ -648,8 +650,7 @@ closes.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `hint_keys` | String | `"asdfghjkl"` | Keys for apps with no key binding and no free letter in their name |
-| `overlay_delay_ms` | u32 | 150 | Launcher dwell bound (the launcher dwell is `min(overlay_delay_ms, 100)`) |
-| `quick_switch_threshold_ms` | u32 | 250 | Release within this time switches instantly; the switcher dwell |
+| `dwell_ms` | u32 | 250 | The dwell of Alt+Tab and Alt+Space: released within it, the shortcut switches without drawing the card |
 | `border_color` | String | `"#89b4fa"` | Card outline color |
 | `card_color` | String | `"#1e1e1ef0"` | Card background color |
 | `text_color` | String | `"#ffffff"` | Text color |

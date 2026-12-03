@@ -31,13 +31,18 @@
 //! every window, and a key with no window stages its binding's launch. The
 //! release or Enter commits either way.
 //!
-//! The launcher (Alt+Space) is the same card with an input line, a command
-//! line rather than a text field. Its release commits only what was chosen
-//! while it was held (a key, a move); released untouched, the card stays,
-//! and from then on a key goes straight to its app, focused or launched,
-//! in one commit (`Snapshot::hint_target`). With Control held, a key goes
-//! straight to its app anywhere, a search included, even when the query
-//! has filtered it out.
+//! The launcher (Alt+Space) is the switcher (Alt+Tab): the same card,
+//! dwell, quick-switch, cycling, and release, with an input line, a
+//! command line rather than a text field, that names the activators. The
+//! release commits the selection in the plain picker. An activator pressed
+//! while the shortcut is held, `?` (the assigned hints, then help) or `/`
+//! (search), disarms the release commit: released there, the card persists,
+//! and a key goes straight to its app, focused or launched, in one commit
+//! (`Snapshot::hint_target`). Whether the release commits is the mode the
+//! card is in when it comes, not a latch: Backspace back to the plain picker
+//! while the shortcut is held arms it again. With Control held, a key goes
+//! straight to its app from a search or help, even when the query has
+//! filtered it out.
 //!
 //! Assigned hints: `?` shows, after the window rows, a row for each app a
 //! statically assigned key launches (no window of its family is open), its
@@ -165,7 +170,7 @@ pub enum Event {
     Activate,
     /// Alt+Shift+Tab / backward activation.
     ActivateBackward,
-    /// Alt+Space / launcher mode (brief Armed dwell for keyboard focus, then Picking).
+    /// Alt+Space / the launcher: the switcher with its input line.
     ActivateLauncher,
     /// Alt+Shift+Space / launcher mode with backward initial selection.
     ActivateLauncherBackward,
@@ -258,7 +263,7 @@ struct Snapshot {
     /// Key bindings snapshot for launch-or-focus.
     key_bindings: BTreeMap<String, core_config::WmKeyBinding>,
     /// Whether the activation is the launcher (Alt+Space): the card shows
-    /// its input line, and its release commits only what was chosen.
+    /// its input line, and it activates with no window.
     launcher: bool,
     /// The applications that rank first in a search (`pins_of`).
     pins: Pins,
@@ -901,15 +906,14 @@ pub struct LaunchRequest {
 }
 
 /// The picker a search or help was entered from, restored when it is left:
-/// its selection, the family it was narrowed to, its reveal, whether the
-/// shortcut is still held, and whether a row was chosen while it was.
+/// its selection, the family it was narrowed to, its reveal, and whether
+/// the shortcut is still held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PickerState {
     selection: usize,
     family: Option<char>,
     reveal: Option<usize>,
     held: bool,
-    engaged: bool,
 }
 
 /// Sub-mode within the vault unlock flow.
@@ -949,9 +953,6 @@ enum Phase {
         /// Whether the shortcut's modifier is still held: its release is
         /// still to come.
         held: bool,
-        /// Whether a row was chosen (a key, a move) while it was held: the
-        /// launcher's release commits only then.
-        engaged: bool,
     },
     /// The picker's search (`/`): the query, its rows and selection, the
     /// picker it returns to, and the earlier query recalled (`↑`), by its
@@ -995,7 +996,7 @@ enum ActivationMode {
     Forward,
     /// Alt+Shift+Tab: Armed, selection at least-recently-used non-origin.
     Backward,
-    /// Alt+Space: brief Armed dwell for keyboard focus, then Picking.
+    /// Alt+Space: Forward, with the launcher's input line.
     Launcher,
     /// Alt+Shift+Space: launcher mode with backward initial selection.
     LauncherBackward,
@@ -1145,7 +1146,6 @@ impl OverlayController {
             pending_launch: None,
             reveal: None,
             held: true,
-            engaged: false,
         };
     }
 
@@ -1235,14 +1235,13 @@ impl OverlayController {
         }
     }
 
-    /// Enter Armed with `snap` for a fresh activation in `mode`.
+    /// Enter Armed with `snap` for a fresh activation in `mode`, for the
+    /// one dwell of every shortcut (`dwell_ms`): a release
+    /// within it quick-switches without drawing the card, so a practiced
+    /// switch never flashes it.
     ///
-    /// Launcher mode always activates — it's a launcher, not just a
-    /// switcher, and zero windows is a valid state for launching apps — with
-    /// a short dwell that lets the compositor grant keyboard exclusivity
-    /// before the user's first keypress (`on_char` works in Armed, so fast
-    /// typists are handled; `DwellTimeout` then transitions to Picking).
-    /// The switcher modes require at least one target.
+    /// The launcher activates with zero windows too (it launches); the
+    /// switcher requires at least one target.
     fn arm(&mut self, mut snap: Snapshot, config: &WmConfig, mode: ActivationMode) -> Vec<Command> {
         let launcher = mode.is_launcher();
         if !launcher && !snap.has_targets() {
@@ -1250,17 +1249,12 @@ impl OverlayController {
         }
         snap.launcher = launcher;
         let zero_window_launcher = launcher && !snap.has_targets();
-        let dwell_ms = if launcher {
-            config.overlay_delay_ms.min(100)
-        } else {
-            config.quick_switch_threshold_ms
-        };
         self.phase = Phase::Armed {
             entered_at: Instant::now(),
             selection: snap.initial(mode.direction()),
             snap,
             family: None,
-            dwell_ms,
+            dwell_ms: config.dwell_ms,
             pending_launch: None,
         };
         vec![
@@ -1273,7 +1267,7 @@ impl OverlayController {
 
     /// Cycle a re-activated overlay's selection in `mode`'s direction within
     /// `family`'s rows and enter Picking, the launches revealed as `reveal`
-    /// says: the shortcut is held, and the move chose a row. An advance is
+    /// says, the shortcut held. An advance is
     /// recorded so the duplicate `SelectionDown`/`SelectionUp` from the
     /// keyboard handler is suppressed.
     fn reactivate(
@@ -1301,7 +1295,6 @@ impl OverlayController {
             pending_launch,
             reveal,
             held: true,
-            engaged: true,
         };
         cmds
     }
@@ -1325,9 +1318,9 @@ impl OverlayController {
                     return self.launch_staged(launch);
                 }
 
-                // The launcher released untouched, or with no window to
-                // switch to, keeps its card: a key now goes to its app.
-                if snap.launcher || snap.windows.is_empty() {
+                // With no window to switch to, the release has nothing to
+                // commit: the card stays, and a key now goes to its app.
+                if snap.windows.is_empty() {
                     let cmds = vec![snap.show(family, selection, false, None)];
                     self.phase = Phase::Picking {
                         snap,
@@ -1336,7 +1329,6 @@ impl OverlayController {
                         pending_launch: None,
                         reveal: None,
                         held: false,
-                        engaged: false,
                     };
                     return cmds;
                 }
@@ -1357,14 +1349,13 @@ impl OverlayController {
                 family,
                 reveal,
                 held,
-                engaged,
             } => {
                 let revealed = reveal.is_some();
-                // The release already came; the launcher released
-                // untouched; nothing to launch and no window: the card
-                // stays, its release spent.
+                // The release already came; `?` disarmed it (the assigned
+                // hints are shown); nothing to launch and no window: the
+                // card stays, its release spent.
                 if !held
-                    || (snap.launcher && !engaged)
+                    || revealed
                     || (pending_launch.is_none()
                         && snap.launch_at(selection, revealed).is_none()
                         && snap.windows.is_empty())
@@ -1376,7 +1367,6 @@ impl OverlayController {
                         pending_launch,
                         reveal,
                         held: false,
-                        engaged,
                     };
                     return Vec::new();
                 }
@@ -1467,7 +1457,7 @@ impl OverlayController {
     // -----------------------------------------------------------------------
 
     fn on_dwell_timeout(&mut self) -> Vec<Command> {
-        self.transition_armed_to_picking(false)
+        self.transition_armed_to_picking()
     }
 
     // -----------------------------------------------------------------------
@@ -1569,8 +1559,7 @@ impl OverlayController {
     /// binding's launch; a key with neither changes nothing. Nothing
     /// commits here: the modifier release or Enter does, which leaves the
     /// user time to see the selection, widen with Backspace, or dismiss
-    /// with Escape. The key chose a row: the launcher's release commits it.
-    /// From Armed, the picker is shown.
+    /// with Escape. From Armed, the picker is shown.
     fn select_family(&mut self, key: char) -> Vec<Command> {
         let revealed = matches!(
             self.phase,
@@ -1626,18 +1615,16 @@ impl OverlayController {
             staged = ?pending_launch.as_ref().map(|launch| &launch.command),
             "family selected"
         );
-        if let Phase::Picking { engaged, .. } = &mut self.phase {
-            *engaged = true;
+        if matches!(self.phase, Phase::Picking { .. }) {
             vec![update]
         } else {
-            self.transition_armed_to_picking(true)
+            self.transition_armed_to_picking()
         }
     }
 
     /// Show the armed overlay's picker at its family and selection and
-    /// enter Picking, the shortcut held, `engaged` when a row was chosen;
-    /// any other phase is left as it is.
-    fn transition_armed_to_picking(&mut self, engaged: bool) -> Vec<Command> {
+    /// enter Picking, the shortcut held; any other phase is left as it is.
+    fn transition_armed_to_picking(&mut self) -> Vec<Command> {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Armed {
                 snap,
@@ -1654,7 +1641,6 @@ impl OverlayController {
                     pending_launch,
                     reveal: None,
                     held: true,
-                    engaged,
                 };
                 cmds
             }
@@ -1665,8 +1651,9 @@ impl OverlayController {
         }
     }
 
-    /// `?`: the assigned hints after the picker's rows; with them shown,
-    /// Open Sesame's help. From Armed, the picker is shown with them.
+    /// `?`: the assigned hints after the picker's rows, which disarms the
+    /// release commit while they are shown; with them shown, Open Sesame's
+    /// help. From Armed, the picker is shown with them.
     fn on_reveal(&mut self) -> Vec<Command> {
         if matches!(
             self.phase,
@@ -1677,7 +1664,7 @@ impl OverlayController {
         ) {
             return self.enter_help();
         }
-        let mut cmds = self.transition_armed_to_picking(false);
+        let mut cmds = self.transition_armed_to_picking();
         let Phase::Picking {
             snap,
             selection,
@@ -1728,7 +1715,6 @@ impl OverlayController {
                 family,
                 reveal,
                 held,
-                engaged,
                 ..
             } => {
                 tracing::debug!("help shown");
@@ -1739,7 +1725,6 @@ impl OverlayController {
                         family,
                         reveal,
                         held,
-                        engaged,
                     },
                 };
                 vec![Command::ShowPicker(help_view())]
@@ -1773,7 +1758,6 @@ impl OverlayController {
             family,
             reveal,
             held,
-            engaged,
         } = picker;
         let cmds = vec![snap.show(family, selection, reveal.is_some(), None)];
         self.phase = Phase::Picking {
@@ -1783,7 +1767,6 @@ impl OverlayController {
             pending_launch: None,
             reveal,
             held,
-            engaged,
         };
         cmds
     }
@@ -1816,7 +1799,6 @@ impl OverlayController {
                     family,
                     reveal: None,
                     held: true,
-                    engaged: false,
                 },
             ),
             Phase::Picking {
@@ -1825,7 +1807,6 @@ impl OverlayController {
                 family,
                 reveal,
                 held,
-                engaged,
                 ..
             } => (
                 snap,
@@ -1834,7 +1815,6 @@ impl OverlayController {
                     family,
                     reveal,
                     held,
-                    engaged,
                 },
             ),
             other => {
@@ -2088,7 +2068,7 @@ impl OverlayController {
                 ..
             } => {
                 *selection = snap.step(*family, *selection, direction, false);
-                self.transition_armed_to_picking(true)
+                self.transition_armed_to_picking()
             }
             Phase::Picking {
                 selection,
@@ -2096,12 +2076,10 @@ impl OverlayController {
                 family,
                 reveal,
                 pending_launch,
-                engaged,
                 ..
             } => {
                 let revealed = reveal.is_some();
                 *selection = snap.step(*family, *selection, direction, revealed);
-                *engaged = true;
                 vec![snap.show(*family, *selection, revealed, pending_launch.as_ref())]
             }
             Phase::Searching { .. } => {
@@ -2700,7 +2678,7 @@ mod tests {
 
     fn test_config() -> WmConfig {
         WmConfig {
-            quick_switch_threshold_ms: 250,
+            dwell_ms: 250,
             max_visible_windows: 20,
             hint_keys: "asdfghjkl".into(),
             key_bindings: [
@@ -3242,14 +3220,22 @@ mod tests {
 
     // === Launcher activation ===
 
+    /// Alt+Space arms for the switcher's dwell: one `dwell_ms` for every
+    /// shortcut.
     #[test]
-    fn launcher_enters_armed_with_short_dwell() {
-        let (_mru, mut ctrl) = test_controller();
-        let cmds = ctrl.handle(Event::ActivateLauncher, &test_windows(), &test_config());
-        assert!(cmds.iter().any(|c| matches!(c, Command::ShowBorder { .. })));
-        assert!(matches!(ctrl.phase, Phase::Armed { .. }));
-        // Short dwell means a deadline is set.
-        assert!(ctrl.next_deadline().is_some());
+    fn launcher_enters_armed_with_the_switchers_dwell() {
+        let config = test_config();
+        let dwell_of = |event: Event| {
+            let (_mru, mut ctrl) = test_controller();
+            let cmds = ctrl.handle(event, &test_windows(), &config);
+            assert!(cmds.iter().any(|c| matches!(c, Command::ShowBorder { .. })));
+            match ctrl.phase {
+                Phase::Armed { dwell_ms, .. } => dwell_ms,
+                ref other => panic!("expected Armed, got {other:?}"),
+            }
+        };
+        assert_eq!(dwell_of(Event::ActivateLauncher), config.dwell_ms);
+        assert_eq!(dwell_of(Event::Activate), config.dwell_ms);
     }
 
     #[test]
@@ -3521,8 +3507,10 @@ mod tests {
         ));
     }
 
+    /// Cycling reaches a revealed launch row; `?` disarmed the release, so
+    /// the card persists, and Enter launches it.
     #[test]
-    fn cycling_reaches_a_revealed_launch_and_the_release_launches_it() {
+    fn cycling_reaches_a_revealed_launch_and_enter_launches_it_after_the_release() {
         let (_mru, mut ctrl) = test_controller();
         let windows = without_firefox();
         let config = test_config();
@@ -3540,7 +3528,12 @@ mod tests {
             "the launch row is a row"
         );
         ctrl.handle(Event::SelectionUp, &windows, &config);
-        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert!(
+            ctrl.handle(Event::ModifierReleased, &windows, &config)
+                .is_empty(),
+            "`?` disarmed the release"
+        );
+        let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         assert!(
             cmds.iter().any(
                 |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
@@ -3596,8 +3589,8 @@ mod tests {
         assert_eq!(displayed_selection(&cmds), Some(on_window));
     }
 
-    /// Revealed, a key without a window selects its launch row; the release
-    /// launches it, as it does hidden.
+    /// Revealed, a key without a window selects its launch row; `?`
+    /// disarmed the release, and Enter launches it.
     #[test]
     fn a_launch_key_selects_its_revealed_row() {
         let (_mru, mut ctrl) = test_controller();
@@ -3611,7 +3604,12 @@ mod tests {
         assert_eq!(view.family, Some('f'));
         assert_eq!(displayed_titles(&cmds), Some(vec!["Firefox".into()]));
         assert_eq!(view.selection, Some(0), "its launch row: {cmds:?}");
-        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert!(
+            ctrl.handle(Event::ModifierReleased, &windows, &config)
+                .is_empty(),
+            "`?` disarmed the release"
+        );
+        let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         assert!(cmds.iter().any(
             |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
         ));
@@ -3632,8 +3630,8 @@ mod tests {
         );
     }
 
-    /// With no window open, `?` reveals every launch and the release
-    /// launches the selected one.
+    /// With no window open, `?` reveals every launch; the card persists
+    /// past the release, and Enter launches the selected one.
     #[test]
     fn with_no_windows_the_revealed_launches_are_the_rows() {
         let (_mru, mut ctrl) = test_controller();
@@ -3651,7 +3649,12 @@ mod tests {
             "e, f, g"
         );
         ctrl.handle(Event::SelectionDown, &[], &config);
-        let cmds = ctrl.handle(Event::ModifierReleased, &[], &config);
+        assert!(
+            ctrl.handle(Event::ModifierReleased, &[], &config)
+                .is_empty(),
+            "`?` disarmed the release"
+        );
+        let cmds = ctrl.handle(Event::Confirm, &[], &config);
         assert!(
             cmds.iter().any(
                 |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
@@ -5346,41 +5349,82 @@ mod tests {
         })
     }
 
-    /// Alt+Space released untouched keeps its card, a command line: the
-    /// release commits nothing, and a key then goes straight to its app in
-    /// one commit, focused when open, launched when not; a later release
-    /// commits nothing more.
+    /// Alt+Space is Alt+Tab: released untouched, within the dwell or after
+    /// it, it commits what Alt+Tab commits, the previous window.
     #[test]
-    fn the_launcher_released_untouched_keeps_its_card_and_a_key_goes_to_its_app() {
+    fn the_launcher_release_commits_as_the_switchers_does() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (without_firefox(), test_config());
+        ctrl.handle(Event::Activate, &windows, &config);
+        let switched = activated(&ctrl.handle(Event::ModifierReleased, &windows, &config));
+        assert!(switched.is_some(), "Alt+Tab quick-switches");
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        assert_eq!(
+            activated(&ctrl.handle(Event::ModifierReleased, &windows, &config)),
+            switched,
+            "within the dwell, Alt+Space quick-switches as Alt+Tab does"
+        );
+        assert!(ctrl.is_idle());
+        ctrl.handle(Event::ActivateLauncher, &windows, &config);
+        ctrl.handle(Event::DwellTimeout, &windows, &config);
+        assert_eq!(
+            activated(&ctrl.handle(Event::ModifierReleased, &windows, &config)),
+            switched,
+            "after the dwell, the selection"
+        );
+    }
+
+    /// An activator pressed while the shortcut is held disarms the release
+    /// commit: released with `?`'s assigned hints shown, the card persists,
+    /// its input line naming them, and a key goes straight to its app in one
+    /// commit, focused when open, launched when not.
+    #[test]
+    fn an_activator_disarms_the_release_and_a_key_then_goes_to_its_app() {
+        let (_mru, mut ctrl) = test_controller();
+        let (windows, config) = (without_firefox(), test_config());
+        for (key, focused, launch) in [
+            ('E', Some("microsoft-edge"), None),
+            ('f', None, Some("firefox")),
+        ] {
+            ctrl.handle(Event::ActivateLauncher, &windows, &config);
+            ctrl.handle(Event::Char('?'), &windows, &config);
+            let released = ctrl.handle(Event::ModifierReleased, &windows, &config);
+            assert!(
+                released.is_empty(),
+                "`?` disarmed the release: {released:?}"
+            );
+            assert!(matches!(ctrl.phase, Phase::Picking { held: false, .. }));
+            let cmds = ctrl.handle(Event::Char(key), &windows, &config);
+            assert_eq!(activated(&cmds).as_deref(), focused);
+            assert_eq!(launched(&cmds).map(|l| l.command).as_deref(), launch);
+            assert!(
+                ctrl.handle(Event::ModifierReleased, &windows, &config)
+                    .iter()
+                    .all(|c| !matches!(c, Command::ActivateWindow { .. } | Command::LaunchApp(_))),
+                "one commit"
+            );
+            ctrl.force_idle();
+        }
+    }
+
+    /// Whether the release commits is the mode the card is in when it
+    /// comes: `?`, then Backspace back to the plain picker while the
+    /// shortcut is held, and the release commits again.
+    #[test]
+    fn leaving_the_activator_while_held_arms_the_release_again() {
         let (_mru, mut ctrl) = test_controller();
         let (windows, config) = (without_firefox(), test_config());
         ctrl.handle(Event::ActivateLauncher, &windows, &config);
-        let card = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        ctrl.handle(Event::Char('?'), &windows, &config);
+        let hidden = ctrl.handle(Event::Backspace, &windows, &config);
         assert_eq!(
-            shown_input(&card).map(|input| input.ghost),
+            shown_input(&hidden).map(|input| input.ghost),
             Some(LAUNCHER_PROMPT.to_owned()),
-            "the card stays, its input line naming its commands"
+            "back to the plain launcher card"
         );
-        assert!(activated(&card).is_none() && launched(&card).is_none());
-        assert!(
-            ctrl.handle(Event::ModifierReleased, &windows, &config)
-                .is_empty(),
-            "the release is spent"
-        );
-        let cmds = ctrl.handle(Event::Char('E'), &windows, &config);
-        assert_eq!(activated(&cmds).as_deref(), Some("microsoft-edge"));
-        assert!(ctrl.is_idle(), "one commit");
-        ctrl.handle(Event::ActivateLauncher, &windows, &config);
-        ctrl.handle(Event::DwellTimeout, &windows, &config);
-        assert!(
-            ctrl.handle(Event::ModifierReleased, &windows, &config)
-                .is_empty()
-        );
-        let cmds = ctrl.handle(Event::Char('f'), &windows, &config);
-        assert_eq!(
-            launched(&cmds).map(|launch| launch.command).as_deref(),
-            Some("firefox")
-        );
+        let cmds = ctrl.handle(Event::ModifierReleased, &windows, &config);
+        assert!(activated(&cmds).is_some(), "{cmds:?}");
+        assert!(ctrl.is_idle());
     }
 
     /// With the launcher's shortcut held, a key narrows and the release

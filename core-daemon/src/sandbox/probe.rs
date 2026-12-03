@@ -10,14 +10,26 @@
 //! child is the target binary re-run with the probe's name in its
 //! environment; it confines itself as a daemon does
 //! (`apply_capabilities`, the path of [`super::apply`]: one thread, then
-//! Landlock, then seccomp), runs the work, and exits
-//! [`COMPLETED`]. A call the filter refuses kills it (`SIGSYS`).
+//! Landlock, then seccomp), runs the work, and exits [`COMPLETED`].
+//!
+//! The child's filter is the daemon's allowlist with one difference: a
+//! refused call is told to the parent (`Violation::Notify`) instead of
+//! killing the child. The parent takes the filter's listener from the
+//! child's descriptors (`platform_linux::sandbox::Supervisor`), names
+//! every refused call with the thread that made it, and kills the child.
+//! The child starts its work only once the parent holds the listener: it
+//! reads one byte from its standard input, which the parent writes after
+//! attaching. Every run is watched; every failure is reported by the call
+//! that caused it, on every kernel, without the audit log.
 
 use std::any::Any;
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::OnceLock;
+
+use platform_linux::sandbox::{Refused, Supervisor, Violation};
 
 use super::{Capability, Need, allowed_calls, apply_capabilities, runtime_calls};
 
@@ -97,7 +109,7 @@ fn marker(name: &str) -> Option<OsString> {
 
 /// The layout of a probe rooted at `dir`: every per-user location beneath
 /// it, a Wayland display beneath its runtime directory, and the platform's
-/// system locations (library directories, deployment root) as they are.
+/// system locations as they are.
 #[must_use]
 pub fn layout(dir: &Path) -> core_layout::Layout {
     core_layout::Layout::new(core_layout::Environment {
@@ -115,14 +127,15 @@ pub fn layout(dir: &Path) -> core_layout::Layout {
 /// The `main` of a probe target. In a child, run the probe it names and
 /// exit. Otherwise prove each probe whose name contains one of the
 /// arguments that are not flags (every probe when there is none): its
-/// child completes with every call, and is killed without each call it
-/// proves. Failure when any probe does not hold.
+/// child completes with every call, and without each call it proves is
+/// refused that call. Failure when any probe does not hold. With `--trace`,
+/// every run is printed: its status and each refused call with its trace.
 ///
 /// # Panics
 ///
 /// In a child, when the probe it names is not in `probes` or the sandbox
 /// cannot be applied; in the parent, when a run's directory cannot be
-/// created or its child cannot be started.
+/// created or its child cannot be started or reaped.
 #[must_use]
 pub fn main(probes: &[Probe]) -> ExitCode {
     if let Some(name) = marker(PROBE) {
@@ -141,9 +154,10 @@ pub fn main(probes: &[Probe]) -> ExitCode {
         .iter()
         .filter(|probe| filters.is_empty() || filters.iter().any(|f| probe.name.contains(f)))
         .collect();
+    let traced = std::env::args().any(|arg| arg == "--trace");
     let mut failed = 0usize;
     for probe in &selected {
-        match probe.prove() {
+        match probe.prove(traced) {
             Ok(()) => println!("probe {} ... ok", probe.name),
             Err(failure) => {
                 failed += 1;
@@ -162,6 +176,44 @@ pub fn main(probes: &[Probe]) -> ExitCode {
     }
 }
 
+/// One child run: how it ended, and every call its filter refused.
+#[derive(Debug)]
+struct Run {
+    status: ExitStatus,
+    refused: Vec<Refused>,
+    /// Why the parent could not watch the child's filter.
+    unwatched: Option<String>,
+}
+
+impl Run {
+    /// Whether the watched child completed its work with nothing refused.
+    fn completed(&self) -> bool {
+        self.unwatched.is_none() && self.refused.is_empty() && self.status.code() == Some(COMPLETED)
+    }
+
+    /// Whether the watched child was stopped by its filter refusing `call`,
+    /// and nothing else.
+    fn refused_only(&self, call: &str) -> bool {
+        self.unwatched.is_none()
+            && !self.refused.is_empty()
+            && self.refused.iter().all(|refused| refused.call == call)
+    }
+}
+
+impl std::fmt::Display for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.status)?;
+        if !self.refused.is_empty() {
+            let refused: Vec<String> = self.refused.iter().map(ToString::to_string).collect();
+            write!(f, "; refused {}", refused.join(", "))?;
+        }
+        if let Some(why) = &self.unwatched {
+            write!(f, "; filter unwatched: {why}")?;
+        }
+        Ok(())
+    }
+}
+
 impl Probe {
     /// The child: confine this process as a daemon does, with the
     /// runtime's and [`Probe::capabilities`]' calls less the one a removal
@@ -174,8 +226,19 @@ impl Probe {
         if let Some(without) = marker(WITHOUT) {
             allowed.remove(without.to_string_lossy().as_ref());
         }
-        let posture = apply_capabilities(&layout, &[], "sandbox-probe", self.capabilities, allowed)
-            .expect("the probe's sandbox applies");
+        let posture = apply_capabilities(
+            &layout,
+            &[],
+            "sandbox-probe",
+            self.capabilities,
+            allowed,
+            Violation::Notify,
+        )
+        .expect("the probe's sandbox applies");
+        // The parent writes one byte once it holds the filter's listener.
+        std::io::stdin()
+            .read_exact(&mut [0u8])
+            .expect("the parent starts the work");
         POSTURE
             .set(posture)
             .expect("a probe child confines itself once");
@@ -183,52 +246,105 @@ impl Probe {
         std::process::exit(COMPLETED);
     }
 
-    /// One run with every call, which must complete, then one without each
-    /// call [`Probe::proves`] proves, which must not.
-    fn prove(&self) -> Result<(), String> {
+    /// One run with every call, which must complete with nothing refused,
+    /// then one without each call [`Probe::proves`] proves, which must be
+    /// refused that call and nothing else. `traced`: each run is printed.
+    fn prove(&self, traced: bool) -> Result<(), String> {
+        let trace = |without: Option<&str>, run: &Run| {
+            if traced {
+                println!(
+                    "probe {} without {}: {run}",
+                    self.name,
+                    without.unwrap_or("nothing")
+                );
+            }
+        };
         let full = self.run(None);
-        if full.code() != Some(COMPLETED) {
+        trace(None, &full);
+        if !full.completed() {
             return Err(format!(
                 "the probe does not complete under the runtime's and {:?}'s calls: {full}",
                 self.capabilities
             ));
         }
-        let complete_without: Vec<&str> = self
+        let failures: Vec<String> = self
             .proves
             .calls()
             .into_iter()
-            .filter(|call| self.run(Some(call)).code() == Some(COMPLETED))
+            .filter_map(|call| {
+                let run = self.run(Some(call));
+                trace(Some(call), &run);
+                (!run.refused_only(call)).then(|| format!("without {call}: {run}"))
+            })
             .collect();
-        if complete_without.is_empty() {
+        if failures.is_empty() {
             Ok(())
         } else {
             Err(format!(
-                "{complete_without:?} listed for {:?} as proven by this probe, but it \
-                 completes without each",
-                self.proves
+                "calls listed for {:?} as proven by this probe, but their removal runs are not \
+                 refused them alone:\n  {}",
+                self.proves,
+                failures.join("\n  ")
             ))
         }
     }
 
-    /// One child run in a fresh directory, without `without`.
-    fn run(&self, without: Option<&str>) -> ExitStatus {
+    /// One child run in a fresh directory, without `without`, its filter
+    /// watched by this process.
+    fn run(&self, without: Option<&str>) -> Run {
         let dir = tempfile::tempdir().expect("probe directory");
         let guard = (self.prepare)(dir.path());
         let probe_layout = layout(dir.path());
-        let mut child = Command::new(std::env::current_exe().expect("probe binary"));
-        child
+        let mut command = Command::new(std::env::current_exe().expect("probe binary"));
+        command
             .env(PROBE, self.name)
             .env(DIR, dir.path())
             .env("NOTIFY_SOCKET", dir.path().join("notify"))
-            .env("XDG_RUNTIME_DIR", dir.path().join("runtime"));
+            .env("XDG_RUNTIME_DIR", dir.path().join("runtime"))
+            .stdin(Stdio::piped());
         if let Ok(socket) = probe_layout.wayland_socket() {
-            child.env("WAYLAND_DISPLAY", socket);
+            command.env("WAYLAND_DISPLAY", socket);
         }
         if let Some(without) = without {
-            child.env(WITHOUT, without);
+            command.env(WITHOUT, without);
         }
-        let status = child.status().expect("run the probe child");
+        let mut child = command.spawn().expect("start the probe child");
+        let mut start = child.stdin.take().expect("the child's piped input");
+        let proc_root = probe_layout
+            .proc_root()
+            .expect("the probe platform has a process filesystem")
+            .to_path_buf();
+        let (watcher, unwatched) = match Supervisor::attach(child.id(), &proc_root) {
+            Ok(Some(supervisor)) => {
+                let watcher = std::thread::spawn(move || supervisor.watch(&proc_root));
+                // A failed write is a child already gone: the watcher killed
+                // it at a refused call (its read of this byte among them),
+                // and the run is told by that refusal and its status.
+                start.write_all(&[1]).ok();
+                (Some(watcher), None)
+            }
+            Ok(None) => (
+                None,
+                Some("the child exited before loading its filter".to_owned()),
+            ),
+            Err(e) => {
+                // A refused call would wait for a response no one sends.
+                child.kill().expect("end the unwatched probe child");
+                (None, Some(e.to_string()))
+            }
+        };
+        drop(start);
+        let status = child.wait().expect("reap the probe child");
+        let (refused, unwatched) = match watcher.map(|w| w.join().expect("the watcher ends")) {
+            Some(Ok(refused)) => (refused, unwatched),
+            Some(Err(e)) => (Vec::new(), Some(e.to_string())),
+            None => (Vec::new(), unwatched),
+        };
         drop(guard);
-        status
+        Run {
+            status,
+            refused,
+            unwatched,
+        }
     }
 }

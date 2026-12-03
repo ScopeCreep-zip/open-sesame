@@ -360,10 +360,47 @@ pub fn source_revision(layout: &Layout) -> core_types::Result<core_types::Config
     Ok(Capture::of(layout)?.revision())
 }
 
+/// Keys of a profile's `[wm]` table that no longer exist, each with what
+/// replaces it. The schema ignores keys it does not know, so a retired key
+/// is refused by name rather than dropped unnoticed.
+const RETIRED_WM_KEYS: [(&str, &str); 2] = [
+    (
+        "quick_switch_threshold_ms",
+        "renamed wm.dwell_ms, the dwell of Alt+Tab and Alt+Space",
+    ),
+    (
+        "overlay_delay_ms",
+        "removed: wm.dwell_ms is the one dwell of Alt+Tab and Alt+Space",
+    ),
+];
+
 /// One configuration file as a TOML table, checked against the schema on
-/// its own so a schema error names the file that holds it.
+/// its own so a schema error names the file that holds it. A retired key
+/// ([`RETIRED_WM_KEYS`]) is refused, each named with its replacement.
 fn parse_layer(contents: &str) -> Result<toml::Table, String> {
     let layer: toml::Table = toml::from_str(contents).map_err(|e| format!("not TOML: {e}"))?;
+    let retired: Vec<String> = layer
+        .get("profiles")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(profile, table)| {
+            let wm = table.get("wm")?.as_table()?;
+            Some(
+                RETIRED_WM_KEYS
+                    .iter()
+                    .filter(|(key, _)| wm.contains_key(*key))
+                    .map(move |(key, replacement)| {
+                        format!("profiles.{profile}.wm.{key} is {replacement}")
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect();
+    if !retired.is_empty() {
+        return Err(retired.join("; "));
+    }
     layer
         .clone()
         .try_into::<Config>()
@@ -582,13 +619,28 @@ mod tests {
         let config = merged(&[
             "[profiles.work]\ncolor = \"#00ff00\"\n",
             "[profiles.work.secrets.access]\n\"daemon-launcher\" = [\"api-key\"]\n\
-             [profiles.work.wm]\nshow_title = false\nquick_switch_threshold_ms = 400\n",
+             [profiles.work.wm]\nshow_title = false\ndwell_ms = 400\n",
         ]);
         let work = &config.profiles["work"];
         assert_eq!(work.color.as_deref(), Some("#00ff00"));
         assert_eq!(work.secrets.access["daemon-launcher"], ["api-key"]);
         assert!(!work.wm.show_title);
-        assert_eq!(work.wm.quick_switch_threshold_ms, 400);
+        assert_eq!(work.wm.dwell_ms, 400);
+    }
+
+    /// A layer setting a retired key is refused, naming the key and its
+    /// replacement, rather than having the key ignored.
+    #[test]
+    fn a_retired_wm_key_is_refused_naming_its_replacement() {
+        for retired in ["quick_switch_threshold_ms", "overlay_delay_ms"] {
+            let error = parse_layer(&format!("[profiles.work.wm]\n{retired} = 400\n")).unwrap_err();
+            assert!(
+                error.contains(&format!("profiles.work.wm.{retired}")),
+                "{error}"
+            );
+            assert!(error.contains("dwell_ms"), "{error}");
+        }
+        assert!(parse_layer("[profiles.work.wm]\ndwell_ms = 400\n").is_ok());
     }
 
     #[test]

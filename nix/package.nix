@@ -6,9 +6,7 @@
   installShellFiles,
   perl,
   openssl,
-  libgit2,
   libseccomp,
-  sqlcipher,
 }:
 
 let
@@ -41,14 +39,16 @@ common.rustPlatform.buildRustPackage {
     perl
   ];
 
-  # cargoUseSystemLibs sets OPENSSL_NO_VENDOR, LIBGIT2_NO_VENDOR, and
-  # LIBSQLITE3_SYS_USE_PKG_CONFIG: git2's vendored-openssl and
-  # vendored-libgit2 and rusqlite's bundled-sqlcipher yield to these.
+  # The sources the deb, rpm, and Arch packages build: rusqlite's bundled
+  # SQLCipher, git2's vendored libgit2 and OpenSSL. nixpkgs' cargoUseSystemLibs
+  # hook would link nixpkgs' sqlcipher instead (LIBSQLITE3_SYS_USE_PKG_CONFIG
+  # overrides bundled-sqlcipher, libsqlite3-sys build.rs), whose system calls
+  # differ (fdatasync where the bundled build calls fsync). openssl is the
+  # libcrypto the bundled SQLCipher links.
+  dontCargoUseSystemLibs = true;
   buildInputs = [
     openssl
-    libgit2
     libseccomp
-    sqlcipher
   ];
 
   # Build headless crates with desktop features disabled.

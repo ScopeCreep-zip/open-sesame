@@ -39,8 +39,8 @@ An unknown window or an undeliverable request is `core_types::Error::Platform`.
 protocols the compositor offers on that connection: with the `cosmic` feature the COSMIC backend,
 then the wlr backend. Its `DetectError` is `Connect` (the connection failed) or `Unsupported`
 (neither backend's protocols); `is_defect()` is true for a connection the sandbox refuses or a
-libwayland-client it cannot load. daemon-wm and daemon-profile each detect one at startup and log a
-defect as an error, any other failure as a warning.
+libwayland-client the installation lacks. daemon-wm and daemon-profile each detect one at startup
+and log a defect as an error, any other failure as a warning.
 
 ### Activation Reports
 
@@ -64,10 +64,10 @@ window, a workspace switch, or an activation request.
 
 - `connect(socket)`: the one connection to the compositor every client of the crate makes, on the
   libwayland backend (`wayland-backend`'s `client_system` and `dlopen`, declared by platform-linux:
-  `libwayland-client.so.0` is loaded at the first connection). Its `ConnectFailure` is
-  `NoCompositor` (no compositor answers: the session's), `Denied` (`EACCES`/`EPERM`: the daemon's
-  sandbox or unit), or `NoLibrary` (libwayland-client not loadable: the daemon's sandbox);
-  `is_defect()` names the latter two.
+  `libwayland-client.so.0` is loaded by `sandbox::apply_sandbox` before the sandbox applies). Its
+  `ConnectFailure` is `NoLibrary` (the dynamic loader found no libwayland-client: the
+  installation's), `NoCompositor` (no compositor answers: the session's), or `Denied`
+  (`EACCES`/`EPERM`: the daemon's sandbox or unit); `is_defect()` names `NoLibrary` and `Denied`.
 - `Toplevels<H>`: the registry, shared between the dispatch thread and the callers. Entries keep
   the compositor's announcement order; `commit` replaces an entry in place or appends it and
   sends the activation report, `close` removes it, `windows()` lists every entry with an app id.

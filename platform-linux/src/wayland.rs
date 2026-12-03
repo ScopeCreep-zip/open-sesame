@@ -32,8 +32,10 @@ pub enum ConnectFailure {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// libwayland-client could not be loaded (`dlopen(3)`): the sandbox does
-    /// not grant the directory it is resolved from.
+    /// libwayland-client is not loaded: the dynamic loader found no
+    /// `libwayland-client.so.0` when the sandbox was applied
+    /// (`crate::sandbox::apply_sandbox` loads it first): the installation
+    /// lacks the library.
     #[error("libwayland-client could not be loaded")]
     NoLibrary,
 }
@@ -47,14 +49,31 @@ impl ConnectFailure {
     }
 }
 
+/// Load libwayland-client: `dlopen(3)` of its soname
+/// (`libwayland-client.so.0`), resolved through the dynamic loader's
+/// search (`RUNPATH`, `LD_LIBRARY_PATH`, the loader cache, the default
+/// directories). wayland-sys loads it once per process and keeps the
+/// handle, so every later connection, from this crate or a toolkit on the
+/// same backend, uses it. `crate::sandbox::apply_sandbox` calls this while
+/// the process is unconfined: the search (`openat` and `newfstatat` on each
+/// directory, elf/dl-load.c `open_path`) never runs under Landlock or
+/// seccomp. Whether the library was found, [`connect`] reports
+/// ([`ConnectFailure::NoLibrary`]).
+pub(crate) fn load_client_library() -> bool {
+    wayland_sys::client::is_lib_available()
+}
+
 /// Connect to the compositor listening at `socket`
 /// (`core_layout::Layout::wayland_socket`).
 ///
 /// # Errors
 ///
-/// [`ConnectFailure`]: no compositor at the socket, a connection the
-/// sandbox refuses, or libwayland-client not loadable.
+/// [`ConnectFailure`]: libwayland-client not loaded, no compositor at the
+/// socket, or a connection the sandbox refuses.
 pub fn connect(socket: &Path) -> Result<Connection, ConnectFailure> {
+    if !load_client_library() {
+        return Err(ConnectFailure::NoLibrary);
+    }
     let stream = UnixStream::connect(socket).map_err(|source| {
         let path = socket.to_path_buf();
         if source.kind() == std::io::ErrorKind::PermissionDenied {

@@ -13,7 +13,7 @@
 | `Notify` | the systemd notification socket (`$NOTIFY_SOCKET`), when it is a filesystem socket that exists |
 | `SshAgent` | every SSH agent socket candidate (`$SSH_AUTH_SOCK`, `~/.ssh/agent.sock`) and its directory; for a symlink, its target and the target's directory |
 | `SystemBus` | the system D-Bus socket (`$DBUS_SYSTEM_BUS_ADDRESS`, or `/var/run/dbus/system_bus_socket`) |
-| `Wayland` | the compositor socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, connect); `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/nix/store` (read: libwayland-client) |
+| `Wayland` | the compositor socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, connect); libwayland-client is loaded before the sandbox |
 | `SelectionReceive` | no path: a pipe the compositor's source client writes |
 | `Overlay` | `~/.config/cosmic`, user data, `/etc/fonts`, `/proc`, `/usr/share` (read: theme, fonts, XKB rules) |
 | `Cache` | `~/.cache/open-sesame` (read-write) |
@@ -43,10 +43,10 @@ without it on every CI architecture.
 
 | Table | Calls proven by the probe |
 | --- | --- |
-| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `exit_group`, `getrandom`, `epoll_wait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
+| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `sched_yield`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `exit_group`, `getrandom`, `epoll_wait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
 | `BusServer` | `bind`, `listen`, `accept4` |
 | `SystemBus` | `sendmsg`, `recvmsg`, `geteuid` |
-| `Wayland` | `sendmsg`, `recvmsg`, `ppoll`, `newfstatat` |
+| `Wayland` | `sendmsg`, `recvmsg`, `ppoll` |
 | `SelectionReceive` | none |
 | `Overlay` | none |
 | `MruStack` | `flock`, `lseek` |
@@ -83,10 +83,10 @@ without it on every CI architecture.
 
 | Table | Calls proven by the probe |
 | --- | --- |
-| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `exit_group`, `getrandom`, `epoll_pwait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
+| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `sched_yield`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `exit_group`, `getrandom`, `epoll_pwait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
 | `BusServer` | `bind`, `listen`, `accept4` |
 | `SystemBus` | `sendmsg`, `recvmsg`, `geteuid` |
-| `Wayland` | `sendmsg`, `recvmsg`, `ppoll`, `newfstatat` |
+| `Wayland` | `sendmsg`, `recvmsg`, `ppoll` |
 | `SelectionReceive` | none |
 | `Overlay` | none |
 | `MruStack` | `flock`, `lseek` |

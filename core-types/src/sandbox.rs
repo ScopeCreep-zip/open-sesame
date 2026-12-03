@@ -216,7 +216,7 @@ fn names(protections: &[SandboxProtection]) -> String {
 /// One line of space-separated `key=value` fields after the kind
 /// (daemon-snippets on Linux 7.2, `x86_64`):
 /// `sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none
-/// required=none seccomp-calls=52 capabilities=BusClient,ConfigRead,Notify`.
+/// required=none seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify`.
 impl std::fmt::Display for Confinement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.kind())?;
