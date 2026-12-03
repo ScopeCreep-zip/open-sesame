@@ -477,9 +477,32 @@ pub struct Refused {
     pub thread_name: String,
     /// Where it was made: the calling instruction, then the return-address
     /// candidates on the thread's stack, nearest first (a stack scan, not
-    /// an unwind), each as `file+offset` with its function and source line
-    /// where binutils' `addr2line` is installed.
-    pub trace: Vec<String>,
+    /// an unwind); why it could not be read otherwise.
+    pub trace: Result<Vec<Frame>, String>,
+}
+
+/// One address of a [`Refused`] call's trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub address: u64,
+    /// The executable file mapping it falls in, and its offset from the
+    /// file's load bias.
+    pub location: Option<(String, u64)>,
+    /// Its function and source line, once [`Refused::symbolize`] looked it
+    /// up.
+    pub symbol: Option<String>,
+}
+
+impl Refused {
+    /// Look up each frame's function and source line with binutils'
+    /// `addr2line`, where it is installed. It reads each file's debug
+    /// information, seconds for a debug test binary: a caller symbolizes
+    /// only the refusals it shows.
+    pub fn symbolize(&mut self) {
+        if let Ok(frames) = &mut self.trace {
+            symbolize(frames);
+        }
+    }
 }
 
 impl std::fmt::Display for Refused {
@@ -489,8 +512,19 @@ impl std::fmt::Display for Refused {
             "{} (thread {} {})",
             self.call, self.thread, self.thread_name
         )?;
-        for frame in &self.trace {
-            write!(f, "\n      {frame}")?;
+        let frames = match &self.trace {
+            Ok(frames) => frames,
+            Err(why) => return write!(f, "\n      <{why}>"),
+        };
+        for (i, frame) in frames.iter().enumerate() {
+            let role = if i == 0 { "pc" } else { "ret?" };
+            match &frame.location {
+                Some((file, offset)) => write!(f, "\n      {role} {file}+{offset:#x}")?,
+                None => write!(f, "\n      {role} {:#x}", frame.address)?,
+            }
+            if let Some(symbol) = &frame.symbol {
+                write!(f, " {symbol}")?;
+            }
         }
         Ok(())
     }
@@ -516,52 +550,31 @@ const TRACE_FRAMES: usize = 48;
 /// (`<proc_root>/<tid>/syscall`, read through `<proc_root>/<tid>/mem`)
 /// that falls in an executable file mapping (`<proc_root>/<tid>/maps`),
 /// nearest first. This is a stack scan, not an unwind: a word that points
-/// into code is a return-address candidate. Each is `file+offset` from the
-/// file's load bias, with its function and source line when binutils'
-/// `addr2line` is on the path. A step that cannot be read is told in the
-/// trace instead.
-fn trace(proc_root: &Path, tid: u32, pc: u64) -> Vec<String> {
+/// into code is a return-address candidate. Each is located in its file
+/// from the file's load bias; nothing is symbolized here
+/// ([`Refused::symbolize`]). A step that cannot be read is the error.
+fn trace(proc_root: &Path, tid: u32, pc: u64) -> Result<Vec<Frame>, String> {
     let task = proc_root.join(tid.to_string());
-    let maps = match std::fs::read_to_string(task.join("maps")) {
-        Ok(maps) => executable_mappings(&maps),
-        Err(e) => return vec![format!("<maps unreadable: {e}>")],
-    };
-    let mut addresses = vec![pc];
-    match stack_pointer(&task).and_then(|sp| read_stack(&task, sp)) {
-        Ok(words) => addresses.extend(
+    let maps = std::fs::read_to_string(task.join("maps"))
+        .map(|maps| executable_mappings(&maps))
+        .map_err(|e| format!("maps unreadable: {e}"))?;
+    let words = stack_pointer(&task)
+        .and_then(|sp| read_stack(&task, sp))
+        .map_err(|e| format!("stack unreadable: {e}"))?;
+    let mapping = |address: u64| maps.iter().find(|m| (m.start..m.end).contains(&address));
+    Ok(std::iter::once(pc)
+        .chain(
             words
                 .into_iter()
-                .filter(|word| maps.iter().any(|m| (m.start..m.end).contains(word)))
+                .filter(|&word| mapping(word).is_some())
                 .take(TRACE_FRAMES),
-        ),
-        Err(e) => return vec![format!("<stack unreadable: {e}>")],
-    }
-    let located: Vec<(u64, Option<&Mapping>)> = addresses
-        .iter()
-        .map(|&address| {
-            (
-                address,
-                maps.iter().find(|m| (m.start..m.end).contains(&address)),
-            )
+        )
+        .map(|address| Frame {
+            address,
+            location: mapping(address).map(|m| (m.path.clone(), address - m.bias)),
+            symbol: None,
         })
-        .collect();
-    let symbols = symbolize(&located);
-    located
-        .iter()
-        .zip(symbols)
-        .enumerate()
-        .map(|(i, ((address, mapping), symbol))| {
-            let place = mapping.map_or_else(
-                || format!("{address:#x}"),
-                |m| format!("{}+{:#x}", m.path, address - m.bias),
-            );
-            let role = if i == 0 { "pc" } else { "ret?" };
-            match symbol {
-                Some(symbol) => format!("{role} {place} {symbol}"),
-                None => format!("{role} {place}"),
-            }
-        })
-        .collect()
+        .collect())
 }
 
 /// The executable file mappings of `maps`, each with its file's load bias.
@@ -631,31 +644,34 @@ fn read_stack(task: &Path, sp: u64) -> Result<Vec<u64>, String> {
         .collect())
 }
 
-/// Each located address's function and source line, by binutils'
-/// `addr2line` over its file (a return address is looked up one byte
-/// back, inside its call); `None` where it is unavailable.
-fn symbolize(located: &[(u64, Option<&Mapping>)]) -> Vec<Option<String>> {
-    let mut symbols = vec![None; located.len()];
-    let mut files: Vec<&str> = located
+/// Each located frame's function and source line, by binutils' `addr2line`
+/// over its file (a return address is looked up one byte back, inside its
+/// call); left `None` where `addr2line` is unavailable.
+fn symbolize(frames: &mut [Frame]) {
+    let mut files: Vec<String> = frames
         .iter()
-        .filter_map(|(_, m)| m.map(|m| m.path.as_str()))
+        .filter_map(|frame| frame.location.as_ref().map(|(file, _)| file.clone()))
         .collect();
     files.sort_unstable();
     files.dedup();
     for file in files {
-        let indices: Vec<usize> = (0..located.len())
-            .filter(|&i| located[i].1.is_some_and(|m| m.path == file))
+        let indices: Vec<usize> = (0..frames.len())
+            .filter(|&i| {
+                frames[i]
+                    .location
+                    .as_ref()
+                    .is_some_and(|(of, _)| *of == file)
+            })
             .collect();
         let offsets: Vec<String> = indices
             .iter()
             .map(|&i| {
-                let (address, mapping) = located[i];
-                let back = u64::from(i > 0);
-                format!("{:#x}", address - mapping.map_or(0, |m| m.bias) - back)
+                let offset = frames[i].location.as_ref().map_or(0, |(_, offset)| *offset);
+                format!("{:#x}", offset - u64::from(i > 0))
             })
             .collect();
         let Ok(output) = std::process::Command::new("addr2line")
-            .args(["-f", "-C", "-e", file])
+            .args(["-f", "-C", "-e", &file])
             .args(&offsets)
             .output()
         else {
@@ -665,11 +681,24 @@ fn symbolize(located: &[(u64, Option<&Mapping>)]) -> Vec<Option<String>> {
         let lines: Vec<&str> = text.lines().collect();
         for (k, &i) in indices.iter().enumerate() {
             if let (Some(function), Some(line)) = (lines.get(2 * k), lines.get(2 * k + 1)) {
-                symbols[i] = Some(format!("{function} at {line}"));
+                frames[i].symbol = Some(format!("{function} at {line}"));
             }
         }
     }
-    symbols
+}
+
+/// In a [`Violation::Notify`] child, before its filter: end with the
+/// thread that started it (`PR_SET_PDEATHSIG`, `SIGKILL`). Once its
+/// [`Supervisor`] is gone, a refused call is answered `ENOSYS`
+/// (kernel/seccomp.c, `seccomp_do_user_notification`), and a child refused
+/// `exit` would otherwise outlive its parent, parked.
+///
+/// # Errors
+///
+/// `core_types::Error::Platform` when the signal cannot be set.
+pub fn end_with_parent() -> core_types::Result<()> {
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+        .map_err(|e| core_types::Error::Platform(format!("PR_SET_PDEATHSIG: {e}")))
 }
 
 /// The parent of a [`Violation::Notify`] child, holding the child's filter

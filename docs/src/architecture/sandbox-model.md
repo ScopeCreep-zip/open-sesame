@@ -241,10 +241,11 @@ descriptors (`/proc/<pid>/fd`, `anon_inode:seccomp notify`), takes it (`pidfd_ge
 then lets the child start its work (one byte on its standard input). For each refused call it
 records the call, the thread and its name, and a trace read while the thread waits: the calling
 instruction, then the return-address candidates on the thread's stack (`/proc/<tid>/syscall`,
-`/proc/<tid>/mem`, `/proc/<tid>/maps`), each as `file+offset` and, where binutils' `addr2line` is
-installed, function and source line. It then kills the child. A run that completes, or one stopped
-by a refused call, is reported by that evidence on every kernel, without the audit log; `--trace`
-prints every run.
+`/proc/<tid>/mem`, `/proc/<tid>/maps`), each as `file+offset`. It then kills the child. A run that
+completes, or one stopped by a refused call, is reported by that evidence on every kernel, without
+the audit log; `--trace` prints every run. A run that is printed, a failure or a traced run, has its
+frames named by function and source line where binutils' `addr2line` is installed. The child is
+killed with the thread that started it (`PR_SET_PDEATHSIG`), so none outlives its parent.
 
 `platform-linux/src/sandbox.rs` tests each property in a child process, since both layers last for
 the process's life, and expects of each kernel what it enforces: an ungranted pathname socket is

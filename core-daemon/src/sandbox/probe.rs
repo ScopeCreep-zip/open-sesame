@@ -221,6 +221,8 @@ impl Probe {
     fn child(&self) -> ! {
         let dir = marker(DIR).expect("a probe child names its directory");
         let layout = layout(Path::new(&dir));
+        // A parent gone before this is told by its closed start pipe.
+        platform_linux::sandbox::end_with_parent().expect("the probe child ends with its parent");
         core_types::init_secure_memory();
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
@@ -249,8 +251,16 @@ impl Probe {
     /// One run with every call, which must complete with nothing refused,
     /// then one without each call [`Probe::proves`] proves, which must be
     /// refused that call and nothing else. `traced`: each run is printed.
+    /// Only a run that is shown (a failure, or every run when `traced`) has
+    /// its traces symbolized, which takes seconds on a debug binary.
     fn prove(&self, traced: bool) -> Result<(), String> {
-        let trace = |without: Option<&str>, run: &Run| {
+        let shown = |without: Option<&str>, mut run: Run, failed: bool| -> Option<String> {
+            if !(traced || failed) {
+                return None;
+            }
+            for refused in &mut run.refused {
+                refused.symbolize();
+            }
             if traced {
                 println!(
                     "probe {} without {}: {run}",
@@ -258,10 +268,11 @@ impl Probe {
                     without.unwrap_or("nothing")
                 );
             }
+            failed.then(|| run.to_string())
         };
         let full = self.run(None);
-        trace(None, &full);
-        if !full.completed() {
+        let completed = full.completed();
+        if let Some(full) = shown(None, full, !completed) {
             return Err(format!(
                 "the probe does not complete under the runtime's and {:?}'s calls: {full}",
                 self.capabilities
@@ -273,8 +284,8 @@ impl Probe {
             .into_iter()
             .filter_map(|call| {
                 let run = self.run(Some(call));
-                trace(Some(call), &run);
-                (!run.refused_only(call)).then(|| format!("without {call}: {run}"))
+                let refused = run.refused_only(call);
+                shown(Some(call), run, !refused).map(|run| format!("without {call}: {run}"))
             })
             .collect();
         if failures.is_empty() {
@@ -295,7 +306,8 @@ impl Probe {
         let dir = tempfile::tempdir().expect("probe directory");
         let guard = (self.prepare)(dir.path());
         let probe_layout = layout(dir.path());
-        let mut command = Command::new(std::env::current_exe().expect("probe binary"));
+        let exe = std::env::current_exe().expect("probe binary");
+        let mut command = Command::new(&exe);
         command
             .env(PROBE, self.name)
             .env(DIR, dir.path())
@@ -308,7 +320,15 @@ impl Probe {
         if let Some(without) = without {
             command.env(WITHOUT, without);
         }
-        let mut child = command.spawn().expect("start the probe child");
+        // exec(2) reports a missing ELF interpreter as a missing file: the
+        // path and whether it exists tell the two apart.
+        let mut child = command.spawn().unwrap_or_else(|e| {
+            panic!(
+                "start the probe child {} (exists: {}): {e}",
+                exe.display(),
+                exe.exists()
+            )
+        });
         let mut start = child.stdin.take().expect("the child's piped input");
         let proc_root = probe_layout
             .proc_root()
