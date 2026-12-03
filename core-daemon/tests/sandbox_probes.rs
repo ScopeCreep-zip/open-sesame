@@ -20,6 +20,12 @@ mod linux {
     use core_daemon::sandbox::probe::{self, Probe, Proves};
     use core_layout::Layout;
 
+    /// The runtime probe's mapped chunk: above glibc's ceiling on the
+    /// dynamic mmap threshold (32 MiB), a thread arena's heap (64 MiB), and
+    /// the main arena's retained top (at most 64 MiB), so it is mapped
+    /// whatever ran before ([`runtime`]).
+    const MAPPED: usize = 128 << 20;
+
     /// A bus client the runtime probe connects as.
     const PROBE_IDENTITY: core_daemon::DaemonIdentity = core_daemon::DaemonIdentity {
         daemon: core_types::Daemon::Snippets,
@@ -86,6 +92,8 @@ mod linux {
                 prepare: nothing,
                 work: system_bus,
             }),
+            // Reported by the parent alone: each probe child runs this main.
+            Ok(_) | Err(_) if probe::in_child() => {}
             Ok(socket) => println!("probe system_bus ... no system bus at {}", socket.display()),
             Err(e) => println!("probe system_bus ... no system bus address: {e}"),
         }
@@ -175,8 +183,16 @@ mod linux {
     /// The future `block_on` polls runs on the main thread, whose
     /// allocations are glibc's main arena: chunks below the mmap threshold
     /// beyond its top grow it with `brk` (`sysmalloc`, malloc/malloc.c). A
-    /// blocking task's large chunk is mapped, and `realloc` moves it with
-    /// `mremap`.
+    /// blocking task grows a mapped chunk, which `realloc` moves with
+    /// `mremap` (`mremap_chunk`; a heap chunk grows without it).
+    ///
+    /// The chunk is [`MAPPED`] bytes: glibc 2.44 raises the mmap threshold
+    /// to the size of each mapped chunk freed, up to
+    /// `DEFAULT_MMAP_THRESHOLD_MAX` (32 MiB on 64-bit, malloc/malloc.c
+    /// `__libc_free`), so a smaller request lands on a heap after an
+    /// earlier free; a thread arena's heap holds at most `HEAP_MAX_SIZE`
+    /// (64 MiB, malloc/arena.c) and the main arena keeps at most its trim
+    /// threshold (twice the mmap threshold) free at its top.
     fn runtime(layout: &Layout) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -212,8 +228,10 @@ mod linux {
             drop(main_arena);
             tokio::time::sleep(Duration::from_millis(20)).await;
             tokio::task::spawn_blocking(|| {
-                let mut buffer = vec![1u8; 1 << 20];
-                buffer.resize(16 << 20, 2);
+                // Reserved with one byte written: no other page is touched.
+                let mut buffer: Vec<u8> = Vec::with_capacity(MAPPED);
+                buffer.push(1);
+                buffer.reserve_exact(2 * MAPPED);
                 std::hint::black_box(&buffer);
             })
             .await
