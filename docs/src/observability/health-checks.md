@@ -37,16 +37,20 @@ Default profile: default
 Active profiles:
   - default (default)
 Sandbox:
-  daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusServer,ConfigWrite,Notify,PrivateDirs,AtomicFiles,SystemBus,Wayland
-  daemon-secrets    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=61 capabilities=BusClient,ConfigWrite,Notify,PrivateDirs,Sqlite
-  daemon-wm         sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=65 capabilities=BusClient,Wayland,ConfigRead,SshAgent,Notify,Overlay,Cache,MruStack
-  daemon-launcher   unit-only
-  daemon-clipboard  sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=63 capabilities=BusClient,ConfigRead,Notify,Wayland,SelectionReceive,Cache,Sqlite
-  daemon-input      sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=54 capabilities=BusClient,ConfigRead,Notify,Evdev
-  daemon-snippets   sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify
+  ✓ daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusServer,ConfigWrite,Notify,PrivateDirs,AtomicFiles,SystemBus,Wayland
+  ✓ daemon-secrets    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=61 capabilities=BusClient,ConfigWrite,Notify,PrivateDirs,Sqlite
+  ✓ daemon-wm         sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=65 capabilities=BusClient,Wayland,ConfigRead,SshAgent,Notify,Overlay,Cache,MruStack
+  ✓ daemon-launcher   unit-only
+  ✓ daemon-clipboard  sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=63 capabilities=BusClient,ConfigRead,Notify,Wayland,SelectionReceive,Cache,Sqlite
+  ✓ daemon-input      sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=54 capabilities=BusClient,ConfigRead,Notify,Evdev
+  ✓ daemon-snippets   sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify
 ```
 
-A daemon whose connection to the bus is closed is listed as `not-connected`.
+Each sandbox line carries the doctor's verdict on it (`sandbox.<daemon>.confinement`) as a mark,
+`✓` pass, `⚠` warn, `✗` fail, colored green, yellow, and red: the mark alone tells the verdict, so
+nothing depends on color. A daemon confined as it declares passes (daemon-launcher's `unit-only`
+included); a partially enforcing kernel warns; a daemon whose connection to the bus is closed is
+listed as `✗ not-connected`, and one confined other than it declares fails.
 
 A successful empty inventory displays `none found`. An unavailable inventory displays `unknown` with
 its cause, including before installation initialization. Each sandbox line is the confinement's

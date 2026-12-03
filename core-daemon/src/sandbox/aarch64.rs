@@ -37,7 +37,10 @@ pub const RUNTIME: &[Call] = &[
     probe("gettid"),
     probe("getuid"),
     probe("exit"),
-    probe("exit_group"),
+    path(
+        "exit_group",
+        "every process exit: the end of main, std::process::exit, the abort of a panic",
+    ),
     probe("getrandom"),
     // The tokio event loop and timers (epoll_wait(3) is epoll_pwait).
     probe("epoll_pwait"),

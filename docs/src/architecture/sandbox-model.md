@@ -231,21 +231,28 @@ the configuration watch over existing drop-in and profile directories, the signa
 systemd notification, a timer, the blocking pool, allocation growth, and a secure allocation; the
 `SQLite` probe commits through the rollback journal; the Wayland probe connects through
 `platform_linux::wayland::connect` and exchanges a request with a stand-in compositor. Every call a
-table marks as proven is then removed in turn, and the child must be refused exactly that call: a
-call the work does not need fails the build, on x86_64 and aarch64 alike.
+table marks as proven is then removed in turn, and the child must be refused exactly that call
+during its work: a call the work does not need fails the build, on x86_64 and aarch64 alike. A call
+every process makes when it ends (`exit_group`) is listed by its code path: a removal run would be
+refused it at the harness's own exit, which proves nothing of the work.
 
 A probe child's filter is the daemon's allowlist with one difference: a refused call notifies the
 parent (`Violation::Notify`, `SECCOMP_RET_USER_NOTIF`) instead of killing the child
-(`Violation::KillProcess`, every daemon). The parent finds the filter's listener among the child's
-descriptors (`/proc/<pid>/fd`, `anon_inode:seccomp notify`), takes it (`pidfd_getfd(2)`), and only
-then lets the child start its work (one byte on its standard input). For each refused call it
-records the call, the thread and its name, and a trace read while the thread waits: the calling
-instruction, then the return-address candidates on the thread's stack (`/proc/<tid>/syscall`,
-`/proc/<tid>/mem`, `/proc/<tid>/maps`), each as `file+offset`. It then kills the child. A run that
-completes, or one stopped by a refused call, is reported by that evidence on every kernel, without
-the audit log; `--trace` prints every run. A run that is printed, a failure or a traced run, has its
-frames named by function and source line where binutils' `addr2line` is installed. The child is
-killed with the thread that started it (`PR_SET_PDEATHSIG`), so none outlives its parent.
+(`Violation::KillProcess`, every daemon). The filter's first call is the start gate
+(`platform_linux::sandbox::START_GATE`, `getppid`, in no table on either architecture), so the
+child waits there while the parent finds the filter's listener among the child's descriptors
+(`/proc/<pid>/fd`, `anon_inode:seccomp notify`) and takes it (`pidfd_getfd(2)`); the parent lets the
+gate continue (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`), and the work starts. For each other refused call
+it records the call, the thread and its name, whether the work had started, and a trace read while
+the thread waits: the calling instruction, then the return-address candidates on the thread's stack
+(`/proc/<tid>/syscall`, `/proc/<tid>/mem`, `/proc/<tid>/maps`), each as `file+offset`. It then kills
+the child. A call refused before the gate is the harness's own and fails the probe; it never counts
+as proof. A run that completes, or one stopped by a refused call, is reported by that evidence on
+every kernel, without the audit log; `--trace` prints every run. A run that is printed, a failure or
+a traced run, has its frames named by function and source line where binutils' `addr2line` is
+installed. Each run is bounded by one minute from its start to its reaping: a run past it is killed
+and fails its probe, naming the call it left out. The child is killed with the thread that started
+it (`PR_SET_PDEATHSIG`), so none outlives its parent.
 
 `platform-linux/src/sandbox.rs` tests each property in a child process, since both layers last for
 the process's life, and expects of each kernel what it enforces: an ungranted pathname socket is

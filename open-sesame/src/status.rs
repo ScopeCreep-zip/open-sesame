@@ -5,6 +5,7 @@ use core_types::{Confinement, Daemon, EventKind, SecurityLevel, TrustProfileName
 use open_sesame::cli::StatusFormat;
 use owo_colors::OwoColorize;
 
+use crate::doctor::Status;
 use crate::helpers::unexpected;
 use crate::ipc::{connect, rpc};
 
@@ -86,20 +87,24 @@ fn print_text(
         .max()
         .unwrap_or_default();
     for daemon in Daemon::ALL {
-        let line = match confinement_of(confinement, daemon) {
-            Some(confinement @ Confinement::Sandboxed(posture)) => {
-                let line = confinement.to_string();
-                if posture.landlock.unenforced.is_empty() {
-                    line.green().to_string()
-                } else {
-                    line.yellow().to_string()
-                }
-            }
-            Some(confinement) => confinement.to_string().yellow().to_string(),
-            None => "not-connected".dimmed().to_string(),
-        };
-        println!("  {:width$}  {line}", daemon.name());
+        let (status, line) = sandbox_line(daemon, confinement_of(confinement, daemon));
+        println!(
+            "  {} {:width$}  {}",
+            status.mark(),
+            daemon.name(),
+            status.paint(&line)
+        );
     }
+}
+
+/// `daemon`'s sandbox line and its severity: the doctor's verdict on the
+/// confinement it reported against the one it declares
+/// (`sandbox.<daemon>.confinement`), so the two never disagree. The line
+/// is the confinement, or `not-connected`.
+fn sandbox_line(daemon: Daemon, reported: Option<&Confinement>) -> (Status, String) {
+    let (status, ..) = crate::doctor::sandbox::confinement_verdict(daemon, reported);
+    let line = reported.map_or_else(|| "not-connected".to_owned(), ToString::to_string);
+    (status, line)
 }
 
 /// Each vault of `lock_state` with whether it is locked.
@@ -193,6 +198,34 @@ pub(crate) async fn cmd_rotate_keys(layout: &Layout) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each sandbox line's severity is the doctor's verdict, carried by a
+    /// mark as well as a color: daemon-launcher's unit-only confinement is
+    /// what it declares (pass), a daemon not connected fails, a sandboxed
+    /// daemon reporting unit-only fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_lines_carry_the_doctors_verdict() {
+        assert_eq!(
+            sandbox_line(Daemon::Launcher, Some(&Confinement::UnitOnly)),
+            (Status::Pass, "unit-only".to_owned())
+        );
+        assert_eq!(
+            sandbox_line(Daemon::Secrets, None),
+            (Status::Fail, "not-connected".to_owned())
+        );
+        assert_eq!(
+            sandbox_line(Daemon::Secrets, Some(&Confinement::UnitOnly)).0,
+            Status::Fail
+        );
+        for status in [Status::Pass, Status::Warn, Status::Fail] {
+            let mark = status.mark();
+            assert!(
+                ["✓", "⚠", "✗"].iter().any(|glyph| mark.contains(glyph)),
+                "{mark:?}"
+            );
+        }
+    }
 
     /// Every daemon is in the document once, connected or not, with its
     /// posture only when sandboxed.
