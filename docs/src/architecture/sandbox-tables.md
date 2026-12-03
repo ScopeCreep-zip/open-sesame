@@ -38,12 +38,12 @@
 ### System calls: x86_64
 
 Every sandboxed daemon's allowlist is the runtime's calls and its capabilities'
-calls. A call listed as proven is in its capability probe, which is killed
-without it on every CI architecture.
+calls. A call listed as proven is made by its capability probe's work, which
+is refused that call during the work without it on every CI architecture.
 
 | Table | Calls proven by the probe |
 | --- | --- |
-| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `sched_yield`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `exit_group`, `getrandom`, `epoll_wait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
+| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `sched_yield`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `getrandom`, `epoll_wait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
 | `BusServer` | `bind`, `listen`, `accept4` |
 | `SystemBus` | `sendmsg`, `recvmsg`, `geteuid` |
 | `Wayland` | `sendmsg`, `recvmsg`, `ppoll` |
@@ -57,6 +57,7 @@ without it on every CI architecture.
 
 | Table | Call | The code path that makes it |
 | --- | --- | --- |
+| runtime | `exit_group` | every process exit: the end of main, std::process::exit, the abort of a panic |
 | runtime | `rt_sigreturn` | returning from a signal handler: SIGTERM and SIGINT (shutdown), SIGHUP (daemon-profile's reload) |
 | runtime | `restart_syscall` | a sleep or wait interrupted by a stop (SIGSTOP and SIGCONT, the cgroup freezer) resumes through restart_syscall |
 | runtime | `memfd_secret` | core-memory maps each secure allocation (key material, SensitiveBytes) from memfd_secret(2) where the kernel offers it (alloc.rs) |
@@ -78,12 +79,12 @@ without it on every CI architecture.
 ### System calls: aarch64
 
 Every sandboxed daemon's allowlist is the runtime's calls and its capabilities'
-calls. A call listed as proven is in its capability probe, which is killed
-without it on every CI architecture.
+calls. A call listed as proven is made by its capability probe's work, which
+is refused that call during the work without it on every CI architecture.
 
 | Table | Calls proven by the probe |
 | --- | --- |
-| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `sched_yield`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `exit_group`, `getrandom`, `epoll_pwait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
+| runtime | `read`, `write`, `close`, `openat`, `fcntl`, `fstat`, `statx`, `getdents64`, `brk`, `mmap`, `mprotect`, `munmap`, `madvise`, `mremap`, `futex`, `clone3`, `set_robust_list`, `rseq`, `sched_getaffinity`, `sched_yield`, `prctl`, `getpid`, `gettid`, `getuid`, `exit`, `getrandom`, `epoll_pwait`, `epoll_ctl`, `epoll_create1`, `eventfd2`, `clock_nanosleep`, `socket`, `connect`, `sendto`, `recvfrom`, `getsockopt`, `socketpair`, `shutdown`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` |
 | `BusServer` | `bind`, `listen`, `accept4` |
 | `SystemBus` | `sendmsg`, `recvmsg`, `geteuid` |
 | `Wayland` | `sendmsg`, `recvmsg`, `ppoll` |
@@ -97,6 +98,7 @@ without it on every CI architecture.
 
 | Table | Call | The code path that makes it |
 | --- | --- | --- |
+| runtime | `exit_group` | every process exit: the end of main, std::process::exit, the abort of a panic |
 | runtime | `rt_sigreturn` | returning from a signal handler: SIGTERM and SIGINT (shutdown), SIGHUP (daemon-profile's reload) |
 | runtime | `restart_syscall` | a sleep or wait interrupted by a stop (SIGSTOP and SIGCONT, the cgroup freezer) resumes through restart_syscall |
 | runtime | `memfd_secret` | core-memory maps each secure allocation (key material, SensitiveBytes) from memfd_secret(2) where the kernel offers it (alloc.rs) |

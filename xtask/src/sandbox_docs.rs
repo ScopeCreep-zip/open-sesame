@@ -98,8 +98,8 @@ fn render() -> String {
             out,
             "\n### System calls: {arch}\n\n\
              Every sandboxed daemon's allowlist is the runtime's calls and its capabilities'\n\
-             calls. A call listed as proven is in its capability probe, which is killed\n\
-             without it on every CI architecture.\n\n\
+             calls. A call listed as proven is made by its capability probe's work, which\n\
+             is refused that call during the work without it on every CI architecture.\n\n\
              | Table | Calls proven by the probe |\n| --- | --- |\n",
             arch = table.arch
         );

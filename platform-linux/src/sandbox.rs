@@ -323,9 +323,18 @@ pub enum Violation {
     /// call (`SECCOMP_RET_USER_NOTIF`, Linux 5.7 with `TSYNC`): a
     /// capability probe's child, whose parent names each refused call and
     /// ends the child ([`Supervisor`]). The allowlist is the same; only
-    /// what a refusal yields differs.
+    /// what a refusal yields differs. The filter starts with the
+    /// [`START_GATE`] call.
     Notify,
 }
+
+/// The call a [`Violation::Notify`] filter's process makes as soon as the
+/// filter is loaded: in no allowlist, so it is refused, and the thread
+/// waits until the [`Supervisor`] holds the listener and lets the call
+/// continue (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`). Nothing the process does
+/// after it runs unwatched, and a call refused before it is the harness's
+/// own, never the work's ([`Refused::during_work`]).
+pub const START_GATE: &str = "getppid";
 
 /// Predefined seccomp-bpf profile for a daemon.
 ///
@@ -385,8 +394,10 @@ pub fn native_syscall(name: &str) -> core_types::Result<i32> {
 /// [`Violation::Notify`] the calling thread waits for the filter's
 /// listener, which libseccomp keeps open for the life of the process
 /// (`state.notify_fd`, src/system.c) and the parent takes
-/// ([`Supervisor::attach`]). A call made through another architecture's
-/// ABI kills the process under either.
+/// ([`Supervisor::attach`]); the first call after the load is
+/// [`START_GATE`], which returns once the parent holds the listener. A
+/// call made through another architecture's ABI kills the process under
+/// either.
 ///
 /// The filter is synchronized onto every existing thread (`TSYNC`): threads
 /// started before this call (the async runtime's workers and blocking pool)
@@ -396,8 +407,9 @@ pub fn native_syscall(name: &str) -> core_types::Result<i32> {
 /// # Errors
 ///
 /// `core_types::Error::Platform` when a name is not a system call of this
-/// architecture, a name repeats, or the filter cannot be built or loaded;
-/// the daemon must not start unfiltered.
+/// architecture, a name repeats, a [`Violation::Notify`] allowlist admits
+/// [`START_GATE`], or the filter cannot be built or loaded; the daemon must
+/// not start unfiltered.
 pub fn apply_seccomp(profile: &SeccompProfile) -> core_types::Result<()> {
     use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall, scmp_cmp};
 
@@ -414,6 +426,13 @@ pub fn apply_seccomp(profile: &SeccompProfile) -> core_types::Result<()> {
                 profile.daemon_name
             )));
         }
+    }
+    if profile.violation == Violation::Notify && seen.contains(START_GATE) {
+        return Err(core_types::Error::Platform(format!(
+            "seccomp: the {} allowlist admits the start gate '{START_GATE}', which a notifying \
+             filter must refuse",
+            profile.daemon_name
+        )));
     }
 
     let unix_only = [scmp_cmp!($arg0 == u64::from(rustix::net::AddressFamily::UNIX.as_raw()))];
@@ -450,6 +469,10 @@ pub fn apply_seccomp(profile: &SeccompProfile) -> core_types::Result<()> {
     }
 
     filter.load().map_err(|e| filter_error("load", e))?;
+    if profile.violation == Violation::Notify {
+        // The start gate: waits until the supervisor holds the listener.
+        let _parent = rustix::process::getppid();
+    }
 
     tracing::info!(
         daemon = %profile.daemon_name,
@@ -479,6 +502,10 @@ pub struct Refused {
     /// candidates on the thread's stack, nearest first (a stack scan, not
     /// an unwind); why it could not be read otherwise.
     pub trace: Result<Vec<Frame>, String>,
+    /// Whether it was made after the [`START_GATE`] returned, by the work;
+    /// `false` for a call the harness made between the filter's load and
+    /// the gate.
+    pub during_work: bool,
 }
 
 /// One address of a [`Refused`] call's trace.
@@ -509,8 +536,15 @@ impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} (thread {} {})",
-            self.call, self.thread, self.thread_name
+            "{} (thread {} {}{})",
+            self.call,
+            self.thread,
+            self.thread_name,
+            if self.during_work {
+                ""
+            } else {
+                ", before the work started"
+            }
         )?;
         let frames = match &self.trace {
             Ok(frames) => frames,
@@ -571,13 +605,15 @@ fn trace(proc_root: &Path, tid: u32, pc: u64) -> Result<Vec<Frame>, String> {
         )
         .map(|address| Frame {
             address,
-            location: mapping(address).map(|m| (m.path.clone(), address - m.bias)),
+            location: mapping(address)
+                .and_then(|m| Some((m.path.clone(), address.checked_sub(m.bias)?))),
             symbol: None,
         })
         .collect())
 }
 
-/// The executable file mappings of `maps`, each with its file's load bias.
+/// The executable file mappings of `maps`, each with its file's load bias
+/// (a mapping whose bias would fall below address 0 is left out).
 fn executable_mappings(maps: &str) -> Vec<Mapping> {
     let parse = |line: &str| -> Option<(u64, u64, bool, u64, String)> {
         let mut fields = line.split_whitespace();
@@ -596,14 +632,17 @@ fn executable_mappings(maps: &str) -> Vec<Mapping> {
     let all: Vec<_> = maps.lines().filter_map(parse).collect();
     all.iter()
         .filter(|(_, _, exec, _, path)| *exec && path.starts_with('/'))
-        .map(|(start, end, _, offset, path)| Mapping {
-            start: *start,
-            end: *end,
-            bias: all
-                .iter()
-                .find(|(_, _, _, o, p)| *o == 0 && p == path)
-                .map_or(start - offset, |(s, ..)| *s),
-            path: path.clone(),
+        .filter_map(|(start, end, _, offset, path)| {
+            let bias = match all.iter().find(|(_, _, _, o, p)| *o == 0 && p == path) {
+                Some((first, ..)) => *first,
+                None => start.checked_sub(*offset)?,
+            };
+            Some(Mapping {
+                start: *start,
+                end: *end,
+                bias,
+                path: path.clone(),
+            })
         })
         .collect()
 }
@@ -646,7 +685,8 @@ fn read_stack(task: &Path, sp: u64) -> Result<Vec<u64>, String> {
 
 /// Each located frame's function and source line, by binutils' `addr2line`
 /// over its file (a return address is looked up one byte back, inside its
-/// call); left `None` where `addr2line` is unavailable.
+/// call; one at offset 0 has no byte back and is not looked up); left
+/// `None` where `addr2line` is unavailable.
 fn symbolize(frames: &mut [Frame]) {
     let mut files: Vec<String> = frames
         .iter()
@@ -655,31 +695,23 @@ fn symbolize(frames: &mut [Frame]) {
     files.sort_unstable();
     files.dedup();
     for file in files {
-        let indices: Vec<usize> = (0..frames.len())
-            .filter(|&i| {
-                frames[i]
-                    .location
-                    .as_ref()
-                    .is_some_and(|(of, _)| *of == file)
-            })
-            .collect();
-        let offsets: Vec<String> = indices
-            .iter()
-            .map(|&i| {
-                let offset = frames[i].location.as_ref().map_or(0, |(_, offset)| *offset);
-                format!("{:#x}", offset - u64::from(i > 0))
+        let lookups: Vec<(usize, u64)> = (0..frames.len())
+            .filter_map(|i| {
+                let (of, offset) = frames[i].location.as_ref()?;
+                (*of == file).then_some(())?;
+                Some((i, offset.checked_sub(u64::from(i > 0))?))
             })
             .collect();
         let Ok(output) = std::process::Command::new("addr2line")
             .args(["-f", "-C", "-e", &file])
-            .args(&offsets)
+            .args(lookups.iter().map(|(_, offset)| format!("{offset:#x}")))
             .output()
         else {
             continue;
         };
         let text = String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = text.lines().collect();
-        for (k, &i) in indices.iter().enumerate() {
+        for (k, &(i, _)) in lookups.iter().enumerate() {
             if let (Some(function), Some(line)) = (lines.get(2 * k), lines.get(2 * k + 1)) {
                 frames[i].symbol = Some(format!("{function} at {line}"));
             }
@@ -691,14 +723,25 @@ fn symbolize(frames: &mut [Frame]) {
 /// thread that started it (`PR_SET_PDEATHSIG`, `SIGKILL`). Once its
 /// [`Supervisor`] is gone, a refused call is answered `ENOSYS`
 /// (kernel/seccomp.c, `seccomp_do_user_notification`), and a child refused
-/// `exit` would otherwise outlive its parent, parked.
+/// `exit` would otherwise outlive its parent, parked. `parent` is the
+/// process that started the child: a parent gone before the signal was set
+/// is seen as a different parent process.
 ///
 /// # Errors
 ///
-/// `core_types::Error::Platform` when the signal cannot be set.
-pub fn end_with_parent() -> core_types::Result<()> {
+/// `core_types::Error::Platform` when the signal cannot be set, or the
+/// parent is no longer `parent`.
+pub fn end_with_parent(parent: u32) -> core_types::Result<()> {
     rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
-        .map_err(|e| core_types::Error::Platform(format!("PR_SET_PDEATHSIG: {e}")))
+        .map_err(|e| core_types::Error::Platform(format!("PR_SET_PDEATHSIG: {e}")))?;
+    let now = rustix::process::getppid().map_or(0, |pid| pid.as_raw_nonzero().get().unsigned_abs());
+    if now == parent {
+        Ok(())
+    } else {
+        Err(core_types::Error::Platform(format!(
+            "the parent {parent} is gone (the parent is now {now})"
+        )))
+    }
 }
 
 /// The parent of a [`Violation::Notify`] child, holding the child's filter
@@ -716,16 +759,21 @@ impl Supervisor {
     /// (`<proc_root>/<pid>/fd`) are read every millisecond until one is the
     /// listener (`anon_inode:seccomp notify`), which is duplicated into this
     /// process (`pidfd_getfd(2)`, ptrace access to the child: a parent has
-    /// it under Yama `ptrace_scope` 0 and 1). The child runs nothing for this.
-    /// `None` when the child exits first (its sandbox did not apply).
+    /// it under Yama `ptrace_scope` 0 and 1). The child runs nothing for this:
+    /// it waits in [`START_GATE`]. `None` when the child exits first (its
+    /// sandbox did not apply).
     ///
     /// # Errors
     ///
     /// `core_types::Error::Platform` when the child cannot be opened, its
-    /// descriptors cannot be read while it runs, or its listener cannot be
-    /// duplicated. The caller ends the child: a refused call waits for a
-    /// response no one will send.
-    pub fn attach(pid: u32, proc_root: &Path) -> core_types::Result<Option<Self>> {
+    /// descriptors cannot be read while it runs, it has no listener by
+    /// `deadline`, or its listener cannot be duplicated. The caller ends the
+    /// child: a refused call waits for a response no one will send.
+    pub fn attach(
+        pid: u32,
+        proc_root: &Path,
+        deadline: std::time::Instant,
+    ) -> core_types::Result<Option<Self>> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         use rustix::process::{Pid, PidfdFlags, PidfdGetfdFlags, pidfd_getfd, pidfd_open};
         const INTERVAL: Timespec = Timespec {
@@ -753,6 +801,11 @@ impl Supervisor {
             if gone {
                 return Ok(None);
             }
+            if std::time::Instant::now() >= deadline {
+                return Err(platform(
+                    "no filter listener among its descriptors by the deadline".to_owned(),
+                ));
+            }
             let entries =
                 std::fs::read_dir(&fds).map_err(|e| platform(format!("{}: {e}", fds.display())))?;
             for entry in entries {
@@ -773,19 +826,30 @@ impl Supervisor {
     }
 
     /// Receive every call the child's filter refuses until the child is
-    /// reaped (the listener then reports `POLLHUP`): each is named (the
-    /// thread's `comm` from `proc_root`, read while the thread waits), and
-    /// the child is killed. No response is sent: the refused call never
-    /// returns, so the child cannot run past it. Runs alongside the child's
-    /// reaping.
+    /// reaped (the listener then reports `POLLHUP`). The first
+    /// [`START_GATE`] call is let continue, which starts the work. Every
+    /// other refused call is named (the thread's `comm` from `proc_root` and
+    /// its trace, read while the thread waits), marked as made before or
+    /// during the work, and the child is killed. No response is sent to a
+    /// refused call: it never returns, so the child cannot run past it. Runs
+    /// alongside the child's reaping.
+    ///
+    /// libseccomp reports every failed receive as `ECANCELED`
+    /// (src/system.c, `sys_notify_receive`), a notification whose thread
+    /// died before it was received among them: a failed receive records and
+    /// kills nothing, and the listener is polled again.
     ///
     /// # Errors
     ///
-    /// `core_types::Error::Platform` when the listener cannot be polled.
+    /// `core_types::Error::Platform` when the listener cannot be polled,
+    /// receiving fails eight times in a row, or the start gate cannot be
+    /// answered.
     pub fn watch(self, proc_root: &Path) -> core_types::Result<Vec<Refused>> {
-        use libseccomp::ScmpNotifReq;
+        use libseccomp::{ScmpNotifReq, ScmpNotifResp, ScmpNotifRespFlags};
         use rustix::event::{PollFd, PollFlags, poll};
         let mut refused = Vec::new();
+        let mut started = false;
+        let mut failed_receives = 0usize;
         loop {
             let mut fds = [PollFd::new(&self.listener, PollFlags::IN)];
             match poll(&mut fds, None) {
@@ -801,30 +865,57 @@ impl Supervisor {
                 // POLLHUP: no task of the filter remains.
                 return Ok(refused);
             }
-            // A notification whose thread died before it was received is
-            // gone (ENOENT); the loop polls again.
-            if let Ok(request) = ScmpNotifReq::receive(self.listener.as_raw_fd()) {
-                let syscall = request.data.syscall;
-                let call = syscall
-                    .get_name()
-                    .unwrap_or_else(|_| format!("#{}", syscall.as_raw_syscall()));
-                let thread_name =
-                    std::fs::read_to_string(proc_root.join(request.pid.to_string()).join("comm"))
-                        .map_or_else(|e| format!("<{e}>"), |name| name.trim_end().to_owned());
-                // Read while the thread waits in the refused call.
-                let trace = trace(proc_root, request.pid, request.data.instr_pointer);
-                refused.push(Refused {
-                    call,
-                    thread: request.pid,
-                    thread_name,
-                    trace,
-                });
+            let request = match ScmpNotifReq::receive(self.listener.as_raw_fd()) {
+                Ok(request) => {
+                    failed_receives = 0;
+                    request
+                }
+                Err(e) => {
+                    failed_receives += 1;
+                    if failed_receives >= RECEIVE_ATTEMPTS {
+                        return Err(core_types::Error::Platform(format!(
+                            "seccomp listener receive failed {failed_receives} times in a row: \
+                             {e}"
+                        )));
+                    }
+                    continue;
+                }
+            };
+            let syscall = request.data.syscall;
+            let call = syscall
+                .get_name()
+                .unwrap_or_else(|_| format!("#{}", syscall.as_raw_syscall()));
+            if !started && call == START_GATE {
+                ScmpNotifResp::new_continue(request.id, ScmpNotifRespFlags::empty())
+                    .respond(self.listener.as_raw_fd())
+                    .map_err(|e| {
+                        core_types::Error::Platform(format!("start gate not answered: {e}"))
+                    })?;
+                started = true;
+                continue;
             }
+            let thread_name =
+                std::fs::read_to_string(proc_root.join(request.pid.to_string()).join("comm"))
+                    .map_or_else(|e| format!("<{e}>"), |name| name.trim_end().to_owned());
+            // Read while the thread waits in the refused call.
+            let trace = trace(proc_root, request.pid, request.data.instr_pointer);
+            refused.push(Refused {
+                call,
+                thread: request.pid,
+                thread_name,
+                trace,
+                during_work: started,
+            });
             // A child already gone (ESRCH) needs no signal.
             let _ = rustix::process::pidfd_send_signal(&self.child, rustix::process::Signal::KILL);
         }
     }
 }
+
+/// The failed receives in a row after which [`Supervisor::watch`] reports
+/// the listener as failing: a dead thread's notification fails one receive
+/// and is gone, so only a failing listener repeats.
+const RECEIVE_ATTEMPTS: usize = 8;
 
 /// Apply the full sandbox stack for a daemon: the libraries this crate
 /// loads with `dlopen(3)` (desktop builds: libwayland-client,

@@ -30,8 +30,12 @@ fn declared_kind(daemon: Daemon) -> &'static str {
 }
 
 /// The verdict on `daemon` reporting `reported` (`None`: not connected to
-/// the bus): the severity, the value, and the description.
-fn confinement_verdict(daemon: Daemon, reported: Option<&Confinement>) -> (Status, String, String) {
+/// the bus): the severity, the value, and the description. `sesame status`
+/// marks each daemon's line with the same severity.
+pub(crate) fn confinement_verdict(
+    daemon: Daemon,
+    reported: Option<&Confinement>,
+) -> (Status, String, String) {
     let declared = declared_kind(daemon);
     let Some(confinement) = reported else {
         return (

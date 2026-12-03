@@ -96,6 +96,33 @@ fn every_unprobed_entry_names_its_code_path() {
     }
 }
 
+/// The probes' start gate is refused by every allowlist on every
+/// architecture, so a probe child's first call after its filter always
+/// reaches the parent.
+#[test]
+fn the_start_gate_is_in_no_table() {
+    use platform_linux::sandbox::START_GATE;
+    /// An architecture's name, runtime table, and capability tables.
+    type Table = (
+        &'static str,
+        &'static [Call],
+        fn(Capability) -> &'static [Call],
+    );
+    let tables: [Table; 2] = [
+        ("x86_64", x86_64::RUNTIME, x86_64::calls),
+        ("aarch64", aarch64::RUNTIME, aarch64::calls),
+    ];
+    for (arch, runtime, calls) in tables {
+        for call in runtime.iter().chain(
+            Capability::ALL
+                .iter()
+                .flat_map(|capability| calls(*capability)),
+        ) {
+            assert_ne!(call.name, START_GATE, "{arch} lists the start gate");
+        }
+    }
+}
+
 #[test]
 fn allowlists_are_the_runtime_and_the_capabilities_once_each() {
     let allowed = allowed_calls(&[Capability::Sqlite, Capability::Sqlite, Capability::Cache]);

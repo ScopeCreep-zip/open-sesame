@@ -10,7 +10,7 @@ mod memory;
 mod network;
 mod platform;
 mod probe;
-mod sandbox;
+pub(crate) mod sandbox;
 
 use std::process::ExitCode;
 
@@ -74,6 +74,29 @@ pub enum Status {
     Pass,
     Warn,
     Fail,
+}
+
+impl Status {
+    /// The severity's mark, `✓`, `⚠`, or `✗`, in its color: the mark alone
+    /// tells the severity, without the color.
+    #[must_use]
+    pub fn mark(self) -> String {
+        match self {
+            Self::Pass => "✓".green().to_string(),
+            Self::Warn => "⚠".yellow().to_string(),
+            Self::Fail => "✗".red().to_string(),
+        }
+    }
+
+    /// `text` in the severity's color.
+    #[must_use]
+    pub fn paint(self, text: &str) -> String {
+        match self {
+            Self::Pass => text.green().to_string(),
+            Self::Warn => text.yellow().to_string(),
+            Self::Fail => text.red().to_string(),
+        }
+    }
 }
 
 /// The categories `selection` names, in their canonical order, each once.
@@ -153,12 +176,12 @@ fn print_text(checks: &[Check], pass: usize, warn: usize, fail: usize) {
             println!("{}", check.category.to_uppercase().bold());
             current_category = check.category;
         }
-        let (icon, value) = match check.status {
-            Status::Pass => ("✓".green().to_string(), check.value.green().to_string()),
-            Status::Warn => ("⚠".yellow().to_string(), check.value.yellow().to_string()),
-            Status::Fail => ("✗".red().to_string(), check.value.red().to_string()),
-        };
-        println!("  {icon} {:<32} {value}", check.id);
+        println!(
+            "  {} {:<32} {}",
+            check.status.mark(),
+            check.id,
+            check.status.paint(&check.value)
+        );
         if check.status != Status::Pass && !check.description.is_empty() {
             println!("    {}", check.description.dimmed());
         }

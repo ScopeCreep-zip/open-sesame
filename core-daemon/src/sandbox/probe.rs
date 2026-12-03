@@ -17,17 +17,21 @@
 //! killing the child. The parent takes the filter's listener from the
 //! child's descriptors (`platform_linux::sandbox::Supervisor`), names
 //! every refused call with the thread that made it, and kills the child.
-//! The child starts its work only once the parent holds the listener: it
-//! reads one byte from its standard input, which the parent writes after
-//! attaching. Every run is watched; every failure is reported by the call
-//! that caused it, on every kernel, without the audit log.
+//! The child starts its work only once the parent holds the listener: the
+//! filter's first call is the start gate
+//! (`platform_linux::sandbox::START_GATE`), in no table, which the parent
+//! lets continue. A run proves a call only by a refusal during the work; a
+//! refusal before the gate is the harness's own and fails the probe. Every
+//! run is watched and bounded by [`RUN_DEADLINE`]; every failure is
+//! reported by the call that caused it, on every kernel, without the audit
+//! log.
 
 use std::any::Any;
 use std::ffi::OsString;
-use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use platform_linux::sandbox::{Refused, Supervisor, Violation};
 
@@ -35,6 +39,10 @@ use super::{Capability, Need, allowed_calls, apply_capabilities, runtime_calls};
 
 /// The child's exit status when its work completed inside the sandbox.
 pub const COMPLETED: i32 = 42;
+
+/// How long one child run may take, from its start to its reaping; a run
+/// past it is killed and fails its probe.
+pub const RUN_DEADLINE: Duration = Duration::from_mins(1);
 
 /// The posture this process's probe child applied.
 static POSTURE: OnceLock<core_types::SandboxPosture> = OnceLock::new();
@@ -52,6 +60,8 @@ const PROBE: &str = "PDS_SANDBOX_PROBE";
 const DIR: &str = "PDS_SANDBOX_PROBE_DIR";
 /// Names the call a removal run leaves out.
 const WITHOUT: &str = "PDS_SANDBOX_PROBE_WITHOUT";
+/// Names the process that started the child.
+const PARENT: &str = "PDS_SANDBOX_PROBE_PARENT";
 
 /// The Wayland display name a probe's compositor stand-in listens at,
 /// beneath the probe's runtime directory.
@@ -128,14 +138,16 @@ pub fn layout(dir: &Path) -> core_layout::Layout {
 /// exit. Otherwise prove each probe whose name contains one of the
 /// arguments that are not flags (every probe when there is none): its
 /// child completes with every call, and without each call it proves is
-/// refused that call. Failure when any probe does not hold. With `--trace`,
-/// every run is printed: its status and each refused call with its trace.
+/// refused that call during its work. Failure when any probe does not
+/// hold. With `--trace`, every run is printed: its status and each refused
+/// call with its trace.
 ///
 /// # Panics
 ///
-/// In a child, when the probe it names is not in `probes` or the sandbox
-/// cannot be applied; in the parent, when a run's directory cannot be
-/// created or its child cannot be started or reaped.
+/// In a child, when the probe it names is not in `probes`, its parent is
+/// gone, or the sandbox cannot be applied; in the parent, when a run's
+/// directory cannot be created or its child cannot be started, killed, or
+/// reaped.
 #[must_use]
 pub fn main(probes: &[Probe]) -> ExitCode {
     if let Some(name) = marker(PROBE) {
@@ -181,22 +193,28 @@ pub fn main(probes: &[Probe]) -> ExitCode {
 struct Run {
     status: ExitStatus,
     refused: Vec<Refused>,
-    /// Why the parent could not watch the child's filter.
-    unwatched: Option<String>,
+    /// Why the run's evidence is incomplete: its filter was not watched,
+    /// the watcher failed, or the run passed its deadline.
+    incomplete: Option<String>,
 }
 
 impl Run {
     /// Whether the watched child completed its work with nothing refused.
     fn completed(&self) -> bool {
-        self.unwatched.is_none() && self.refused.is_empty() && self.status.code() == Some(COMPLETED)
+        self.incomplete.is_none()
+            && self.refused.is_empty()
+            && self.status.code() == Some(COMPLETED)
     }
 
-    /// Whether the watched child was stopped by its filter refusing `call`,
-    /// and nothing else.
+    /// Whether the watched child was stopped by its filter refusing `call`
+    /// during its work, and nothing else.
     fn refused_only(&self, call: &str) -> bool {
-        self.unwatched.is_none()
+        self.incomplete.is_none()
             && !self.refused.is_empty()
-            && self.refused.iter().all(|refused| refused.call == call)
+            && self
+                .refused
+                .iter()
+                .all(|refused| refused.during_work && refused.call == call)
     }
 }
 
@@ -207,22 +225,62 @@ impl std::fmt::Display for Run {
             let refused: Vec<String> = self.refused.iter().map(ToString::to_string).collect();
             write!(f, "; refused {}", refused.join(", "))?;
         }
-        if let Some(why) = &self.unwatched {
-            write!(f, "; filter unwatched: {why}")?;
+        if let Some(why) = &self.incomplete {
+            write!(f, "; incomplete: {why}")?;
         }
         Ok(())
     }
 }
 
+/// Why a run is incomplete: `earlier` with `why` added.
+fn note(earlier: Option<String>, why: String) -> String {
+    match earlier {
+        Some(earlier) => format!("{earlier}; {why}"),
+        None => why,
+    }
+}
+
+/// The message of a panic's payload.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a payload that is not a string")
+}
+
+/// The child's status once it is reaped, or `None` when `deadline` passes
+/// first.
+///
+/// # Panics
+///
+/// When the child cannot be waited for.
+fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for the probe child") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Probe {
-    /// The child: confine this process as a daemon does, with the
-    /// runtime's and [`Probe::capabilities`]' calls less the one a removal
-    /// run leaves out, run [`Probe::work`], and exit [`COMPLETED`].
+    /// The child: end with its parent, confine this process as a daemon
+    /// does, with the runtime's and [`Probe::capabilities`]' calls less the
+    /// one a removal run leaves out (the filter's start gate returns once
+    /// the parent holds its listener), run [`Probe::work`], and exit
+    /// [`COMPLETED`].
     fn child(&self) -> ! {
         let dir = marker(DIR).expect("a probe child names its directory");
+        let parent = marker(PARENT)
+            .and_then(|pid| pid.to_string_lossy().parse().ok())
+            .expect("a probe child names its parent");
+        platform_linux::sandbox::end_with_parent(parent)
+            .expect("the probe child ends with its parent");
         let layout = layout(Path::new(&dir));
-        // A parent gone before this is told by its closed start pipe.
-        platform_linux::sandbox::end_with_parent().expect("the probe child ends with its parent");
         core_types::init_secure_memory();
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
@@ -237,10 +295,6 @@ impl Probe {
             Violation::Notify,
         )
         .expect("the probe's sandbox applies");
-        // The parent writes one byte once it holds the filter's listener.
-        std::io::stdin()
-            .read_exact(&mut [0u8])
-            .expect("the parent starts the work");
         POSTURE
             .set(posture)
             .expect("a probe child confines itself once");
@@ -250,9 +304,10 @@ impl Probe {
 
     /// One run with every call, which must complete with nothing refused,
     /// then one without each call [`Probe::proves`] proves, which must be
-    /// refused that call and nothing else. `traced`: each run is printed.
-    /// Only a run that is shown (a failure, or every run when `traced`) has
-    /// its traces symbolized, which takes seconds on a debug binary.
+    /// refused that call during the work and nothing else. `traced`: each
+    /// run is printed. Only a run that is shown (a failure, or every run
+    /// when `traced`) has its traces symbolized, which takes seconds on a
+    /// debug binary.
     fn prove(&self, traced: bool) -> Result<(), String> {
         let shown = |without: Option<&str>, mut run: Run, failed: bool| -> Option<String> {
             if !(traced || failed) {
@@ -293,7 +348,7 @@ impl Probe {
         } else {
             Err(format!(
                 "calls listed for {:?} as proven by this probe, but their removal runs are not \
-                 refused them alone:\n  {}",
+                 refused them alone during the work:\n  {}",
                 self.proves,
                 failures.join("\n  ")
             ))
@@ -301,8 +356,9 @@ impl Probe {
     }
 
     /// One child run in a fresh directory, without `without`, its filter
-    /// watched by this process.
+    /// watched by this process, within [`RUN_DEADLINE`].
     fn run(&self, without: Option<&str>) -> Run {
+        let deadline = Instant::now() + RUN_DEADLINE;
         let dir = tempfile::tempdir().expect("probe directory");
         let guard = (self.prepare)(dir.path());
         let probe_layout = layout(dir.path());
@@ -311,9 +367,9 @@ impl Probe {
         command
             .env(PROBE, self.name)
             .env(DIR, dir.path())
+            .env(PARENT, std::process::id().to_string())
             .env("NOTIFY_SOCKET", dir.path().join("notify"))
-            .env("XDG_RUNTIME_DIR", dir.path().join("runtime"))
-            .stdin(Stdio::piped());
+            .env("XDG_RUNTIME_DIR", dir.path().join("runtime"));
         if let Ok(socket) = probe_layout.wayland_socket() {
             command.env("WAYLAND_DISPLAY", socket);
         }
@@ -329,42 +385,57 @@ impl Probe {
                 exe.exists()
             )
         });
-        let mut start = child.stdin.take().expect("the child's piped input");
         let proc_root = probe_layout
             .proc_root()
             .expect("the probe platform has a process filesystem")
             .to_path_buf();
-        let (watcher, unwatched) = match Supervisor::attach(child.id(), &proc_root) {
-            Ok(Some(supervisor)) => {
-                let watcher = std::thread::spawn(move || supervisor.watch(&proc_root));
-                // A failed write is a child already gone: the watcher killed
-                // it at a refused call (its read of this byte among them),
-                // and the run is told by that refusal and its status.
-                start.write_all(&[1]).ok();
-                (Some(watcher), None)
-            }
+        let (watcher, mut incomplete) = match Supervisor::attach(child.id(), &proc_root, deadline) {
+            Ok(Some(supervisor)) => (
+                Some(std::thread::spawn(move || supervisor.watch(&proc_root))),
+                None,
+            ),
             Ok(None) => (
                 None,
                 Some("the child exited before loading its filter".to_owned()),
             ),
             Err(e) => {
-                // A refused call would wait for a response no one sends.
+                // A child waiting in its start gate waits for a response
+                // no one sends.
                 child.kill().expect("end the unwatched probe child");
                 (None, Some(e.to_string()))
             }
         };
-        drop(start);
-        let status = child.wait().expect("reap the probe child");
-        let (refused, unwatched) = match watcher.map(|w| w.join().expect("the watcher ends")) {
-            Some(Ok(refused)) => (refused, unwatched),
-            Some(Err(e)) => (Vec::new(), Some(e.to_string())),
-            None => (Vec::new(), unwatched),
+        let status = wait_until(&mut child, deadline).unwrap_or_else(|| {
+            child.kill().expect("end the probe child past its deadline");
+            incomplete = Some(note(
+                incomplete.take(),
+                format!(
+                    "the run passed its {} s deadline and was killed",
+                    RUN_DEADLINE.as_secs()
+                ),
+            ));
+            child.wait().expect("reap the probe child")
+        });
+        let refused = match watcher.map(std::thread::JoinHandle::join) {
+            Some(Ok(Ok(refused))) => refused,
+            Some(Ok(Err(e))) => {
+                incomplete = Some(note(incomplete, format!("the watcher failed: {e}")));
+                Vec::new()
+            }
+            Some(Err(payload)) => {
+                incomplete = Some(note(
+                    incomplete,
+                    format!("the watcher panicked: {}", panic_message(&*payload)),
+                ));
+                Vec::new()
+            }
+            None => Vec::new(),
         };
         drop(guard);
         Run {
             status,
             refused,
-            unwatched,
+            incomplete,
         }
     }
 }
