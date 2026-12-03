@@ -138,6 +138,10 @@ const OVERLAY: &[Call] = &[
         "newfstatat",
         "stat(3) during overlay setup (font discovery, the keymap context)",
     ),
+    path(
+        "mkdir",
+        "cosmic-config's Config::new runs create_dir_all on each COSMIC theme config it opens (cosmic-config lib.rs), which makes mkdir on the existing directory first (EEXIST); Landlock grants ~/.config/cosmic read-only, so nothing is created",
+    ),
 ];
 
 const MRU_STACK: &[Call] = &[probe("flock"), probe("lseek")];

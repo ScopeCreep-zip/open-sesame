@@ -361,8 +361,10 @@ pub fn source_revision(layout: &Layout) -> core_types::Result<core_types::Config
 }
 
 /// Keys of a profile's `[wm]` table that no longer exist, each with what
-/// replaces it. The schema ignores keys it does not know, so a retired key
-/// is refused by name rather than dropped unnoticed.
+/// replaces it. The schema ignores keys it does not know: a retired key is
+/// named in a warning rather than dropped unnoticed, and never stops a
+/// configuration from loading (a configuration `sesame init` wrote before
+/// the key was retired holds it).
 const RETIRED_WM_KEYS: [(&str, &str); 2] = [
     (
         "quick_switch_threshold_ms",
@@ -374,12 +376,10 @@ const RETIRED_WM_KEYS: [(&str, &str); 2] = [
     ),
 ];
 
-/// One configuration file as a TOML table, checked against the schema on
-/// its own so a schema error names the file that holds it. A retired key
-/// ([`RETIRED_WM_KEYS`]) is refused, each named with its replacement.
-fn parse_layer(contents: &str) -> Result<toml::Table, String> {
-    let layer: toml::Table = toml::from_str(contents).map_err(|e| format!("not TOML: {e}"))?;
-    let retired: Vec<String> = layer
+/// The retired keys ([`RETIRED_WM_KEYS`]) `layer` sets, each as
+/// `profiles.<name>.wm.<key> is <replacement>`.
+fn retired_keys(layer: &toml::Table) -> Vec<String> {
+    layer
         .get("profiles")
         .and_then(toml::Value::as_table)
         .into_iter()
@@ -397,9 +397,17 @@ fn parse_layer(contents: &str) -> Result<toml::Table, String> {
             )
         })
         .flatten()
-        .collect();
-    if !retired.is_empty() {
-        return Err(retired.join("; "));
+        .collect()
+}
+
+/// One configuration file as a TOML table, checked against the schema on
+/// its own so a schema error names the file that holds it. Each retired
+/// key it sets ([`retired_keys`]) is logged as a warning naming its
+/// replacement, and ignored.
+fn parse_layer(contents: &str) -> Result<toml::Table, String> {
+    let layer: toml::Table = toml::from_str(contents).map_err(|e| format!("not TOML: {e}"))?;
+    for retired in retired_keys(&layer) {
+        tracing::warn!(%retired, "retired configuration key ignored");
     }
     layer
         .clone()
@@ -628,19 +636,31 @@ mod tests {
         assert_eq!(work.wm.dwell_ms, 400);
     }
 
-    /// A layer setting a retired key is refused, naming the key and its
-    /// replacement, rather than having the key ignored.
+    /// A configuration `sesame init` wrote before `wm.dwell_ms` (its `[wm]`
+    /// table sets `overlay_delay_ms` and `quick_switch_threshold_ms`)
+    /// loads: each retired key is named with its replacement and ignored,
+    /// and `dwell_ms` keeps its default.
     #[test]
-    fn a_retired_wm_key_is_refused_naming_its_replacement() {
+    fn a_retired_wm_key_is_named_and_ignored() {
+        let written_before = "[profiles.default.wm]\nhint_keys = \"asdfghjkl\"\n\
+                              overlay_delay_ms = 150\nquick_switch_threshold_ms = 400\n";
+        let named = retired_keys(&toml::from_str(written_before).unwrap());
+        assert_eq!(named.len(), 2, "{named:?}");
         for retired in ["quick_switch_threshold_ms", "overlay_delay_ms"] {
-            let error = parse_layer(&format!("[profiles.work.wm]\n{retired} = 400\n")).unwrap_err();
             assert!(
-                error.contains(&format!("profiles.work.wm.{retired}")),
-                "{error}"
+                named
+                    .iter()
+                    .any(|n| n.contains(&format!("profiles.default.wm.{retired}"))
+                        && n.contains("dwell_ms")),
+                "{named:?}"
             );
-            assert!(error.contains("dwell_ms"), "{error}");
         }
-        assert!(parse_layer("[profiles.work.wm]\ndwell_ms = 400\n").is_ok());
+        let config = merged(&[written_before]);
+        assert_eq!(config.profiles["default"].wm.dwell_ms, 250);
+        assert!(
+            retired_keys(&toml::from_str("[profiles.work.wm]\ndwell_ms = 400\n").unwrap())
+                .is_empty()
+        );
     }
 
     #[test]

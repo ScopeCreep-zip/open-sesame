@@ -74,6 +74,7 @@ is refused that call during the work without it on every CI architecture.
 | `Overlay` | `getgid` | glibc's euidaccess(3) compares the real and effective group IDs |
 | `Overlay` | `getegid` | glibc's euidaccess(3) compares the real and effective group IDs |
 | `Overlay` | `newfstatat` | stat(3) during overlay setup (font discovery, the keymap context) |
+| `Overlay` | `mkdir` | cosmic-config's Config::new runs create_dir_all on each COSMIC theme config it opens (cosmic-config lib.rs), which makes mkdir on the existing directory first (EEXIST); Landlock grants ~/.config/cosmic read-only, so nothing is created |
 | `Evdev` | `ioctl` | evdev identifies each input device by ioctl (EVIOCGNAME, EVIOCGBIT, EVIOCGID) |
 
 ### System calls: aarch64
@@ -115,4 +116,5 @@ is refused that call during the work without it on every CI architecture.
 | `Overlay` | `getgid` | glibc's euidaccess(3) compares the real and effective group IDs |
 | `Overlay` | `getegid` | glibc's euidaccess(3) compares the real and effective group IDs |
 | `Overlay` | `newfstatat` | stat(3) during overlay setup (font discovery, the keymap context) |
+| `Overlay` | `mkdirat` | cosmic-config's Config::new runs create_dir_all on each COSMIC theme config it opens (cosmic-config lib.rs), which makes mkdir (mkdirat) on the existing directory first (EEXIST); Landlock grants ~/.config/cosmic read-only, so nothing is created |
 | `Evdev` | `ioctl` | evdev identifies each input device by ioctl (EVIOCGNAME, EVIOCGBIT, EVIOCGID) |

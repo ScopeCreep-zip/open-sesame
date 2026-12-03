@@ -39,7 +39,7 @@ Active profiles:
 Sandbox:
   ✓ daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusServer,ConfigWrite,Notify,PrivateDirs,AtomicFiles,SystemBus,Wayland
   ✓ daemon-secrets    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=61 capabilities=BusClient,ConfigWrite,Notify,PrivateDirs,Sqlite
-  ✓ daemon-wm         sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=65 capabilities=BusClient,Wayland,ConfigRead,SshAgent,Notify,Overlay,Cache,MruStack
+  ✓ daemon-wm         sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusClient,Wayland,ConfigRead,SshAgent,Notify,Overlay,Cache,MruStack
   ✓ daemon-launcher   unit-only
   ✓ daemon-clipboard  sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=63 capabilities=BusClient,ConfigRead,Notify,Wayland,SelectionReceive,Cache,Sqlite
   ✓ daemon-input      sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=54 capabilities=BusClient,ConfigRead,Notify,Evdev
