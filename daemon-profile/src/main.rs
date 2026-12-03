@@ -251,33 +251,50 @@ async fn bind_bus(
     Ok(bus)
 }
 
+/// What [`await_installation`] hands to full mode: the configuration with
+/// the installation identity, and the request that found it (a frame of
+/// the host channel), which full mode answers first.
+struct Installed {
+    reload: core_daemon::Reload,
+    pending: Option<Vec<u8>>,
+}
+
 /// The installation identity, waiting for `sesame init` to write it while
-/// serving the bus; `None` on a shutdown signal first.
+/// serving the bus as the host `host`, whose messages arrive on `host_rx`;
+/// `None` on a shutdown signal first. The host stays registered into full
+/// mode, so a message sent across the transition waits on `host_rx`.
 ///
-/// While waiting, a temporary in-process subscriber answers
-/// `StatusRequest` as locked with no active profiles and the daemons'
-/// confinement, so `sesame status` does not time out, and records each
-/// verified daemon's announced confinement in `confinement`.
+/// While waiting, `StatusRequest` is answered as locked with no active
+/// profiles and the daemons' confinement, so `sesame status` does not time
+/// out, and `ConfigStatusRequest` with the configuration's status; each
+/// verified daemon's announced confinement is recorded in `confinement`.
+/// Any other request reads the configuration now (`ConfigWatch::reconcile`)
+/// instead of waiting for the watcher: `sesame init` writes
+/// `installation.toml` and its next request can arrive first. With the
+/// installation found, full mode answers that request; without it, the
+/// request is refused at once (`AccessDenied`), never left to its timeout.
 async fn await_installation(
     config_watch: &mut core_daemon::ConfigWatch,
     bus: &BusServer,
+    host: DaemonId,
+    host_rx: &mut mpsc::Receiver<Vec<u8>>,
     shutdown: &mut Shutdown,
     default_profile: &TrustProfileName,
     confinement: &mut dispatch::Confinements,
-) -> anyhow::Result<Option<core_daemon::Reload>> {
+) -> anyhow::Result<Option<Installed>> {
     let initial = config_watch.candidate()?;
     if initial.snapshot.installation.is_some() {
-        return Ok(Some(initial));
+        return Ok(Some(Installed {
+            reload: initial,
+            pending: None,
+        }));
     }
     tracing::info!("waiting for sesame init — installation.toml not found");
 
-    let pre_init = core_ipc::MessageContext::new(DaemonId::new());
-    let _ = initial.applied_event(pre_init.sender);
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-    bus.register(pre_init.sender, SecurityLevel::Internal, tx)
-        .await;
+    let pre_init = core_ipc::MessageContext::new(host);
+    let _ = initial.applied_event(host);
     let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
-    let installation = loop {
+    loop {
         tokio::select! {
             candidate = config_watch.reload() => {
                 let reload = match candidate {
@@ -291,51 +308,107 @@ async fn await_installation(
                     tracing::info!("installation.toml found, transitioning to full mode");
                     #[cfg(target_os = "linux")]
                     platform_linux::systemd::notify_reloading();
-                    break Some(reload);
+                    return Ok(Some(Installed { reload, pending: None }));
                 }
-                let _ = reload.applied_event(pre_init.sender);
+                let _ = reload.applied_event(host);
             }
             _ = watchdog.tick() => {
                 #[cfg(target_os = "linux")]
                 platform_linux::systemd::notify_watchdog();
             }
             never = bus.run() => match never {},
-            Some(frame) = rx.recv() => {
-                let Some(msg) = dispatch::decode_host_frame(&frame, pre_init.sender) else {
+            Some(frame) = host_rx.recv() => {
+                let Some(msg) = dispatch::decode_host_frame(&frame, host) else {
                     continue;
                 };
+                tracing::info!(
+                    msg_id = %msg.msg_id,
+                    sender = ?msg.verified_sender_name,
+                    payload = ?msg.payload,
+                    "host message received before installation"
+                );
                 confinement.record(&msg);
-                if matches!(msg.payload, EventKind::StatusRequest) {
-                    let status = EventKind::StatusResponse {
-                        active_profiles: vec![],
-                        default_profile: default_profile.clone(),
-                        daemon_uptimes_ms: vec![],
-                        locked: true,
-                        lock_state: Err("installation is not initialized; vault inventory unavailable".into()),
-                        confinement: confinement.report(&bus.connected_daemons().await),
-                    };
-                    let reply = Message::new(&pre_init, status, SecurityLevel::Internal, bus.epoch())
-                        .with_correlation(msg.msg_id);
-                    dispatch::send_reply(bus, &msg.msg_id, reply).await;
-                }
-                if matches!(msg.payload, EventKind::ConfigStatusRequest { daemon: Daemon::Profile }) {
-                    let response = EventKind::ConfigStatusResponse {
-                        daemon: Daemon::Profile,
-                        status: config_watch.application().status()?,
-                    };
-                    let reply = Message::new(&pre_init, response, SecurityLevel::Internal, bus.epoch())
-                        .with_correlation(msg.msg_id);
-                    dispatch::send_reply(bus, &msg.msg_id, reply).await;
+                match &msg.payload {
+                    EventKind::StatusRequest => {
+                        let status = EventKind::StatusResponse {
+                            active_profiles: vec![],
+                            default_profile: default_profile.clone(),
+                            daemon_uptimes_ms: vec![],
+                            locked: true,
+                            lock_state: Err("installation is not initialized; vault inventory unavailable".into()),
+                            confinement: confinement.report(&bus.connected_daemons().await),
+                        };
+                        let reply = Message::new(&pre_init, status, SecurityLevel::Internal, bus.epoch())
+                            .with_correlation(msg.msg_id);
+                        dispatch::send_reply(bus, &msg.msg_id, reply).await;
+                    }
+                    EventKind::ConfigStatusRequest { daemon: Daemon::Profile } => {
+                        let response = EventKind::ConfigStatusResponse {
+                            daemon: Daemon::Profile,
+                            status: config_watch.application().status()?,
+                        };
+                        let reply = Message::new(&pre_init, response, SecurityLevel::Internal, bus.epoch())
+                            .with_correlation(msg.msg_id);
+                        dispatch::send_reply(bus, &msg.msg_id, reply).await;
+                    }
+                    _ if msg.expects_response => match configuration_now(config_watch).await {
+                        Ok(reload) if reload.snapshot.installation.is_some() => {
+                            tracing::info!(
+                                msg_id = %msg.msg_id,
+                                "installation.toml found on a request, transitioning to full mode"
+                            );
+                            #[cfg(target_os = "linux")]
+                            platform_linux::systemd::notify_reloading();
+                            return Ok(Some(Installed { reload, pending: Some(frame) }));
+                        }
+                        Ok(reload) => {
+                            let _ = reload.applied_event(host);
+                            refuse(bus, &pre_init, &msg, "installation is not initialized: run `sesame init`".to_owned()).await;
+                        }
+                        Err(error) => {
+                            refuse(bus, &pre_init, &msg, format!("the configuration is not accepted: {error:#}")).await;
+                        }
+                    },
+                    _ => {}
                 }
             }
             signal = shutdown.wait() => {
                 tracing::info!(signal = ?signal?, "shutting down while waiting for installation.toml");
-                break None;
+                return Ok(None);
             }
         }
-    };
-    bus.unregister(&pre_init.sender).await;
-    Ok(installation)
+    }
+}
+
+/// The configuration as it is on disk now: reconciled first, so a file
+/// `sesame init` has just written is seen before the watcher reports it.
+///
+/// # Errors
+///
+/// The reconciliation fails or the configuration is not accepted.
+async fn configuration_now(
+    config_watch: &mut core_daemon::ConfigWatch,
+) -> anyhow::Result<core_daemon::Reload> {
+    config_watch.reconcile().await?;
+    config_watch.candidate()
+}
+
+/// Answer request `msg` with `AccessDenied` naming `reason`.
+async fn refuse(
+    bus: &BusServer,
+    ctx: &core_ipc::MessageContext,
+    msg: &Message<EventKind>,
+    reason: String,
+) {
+    tracing::info!(msg_id = %msg.msg_id, %reason, "host request refused before installation");
+    let reply = Message::new(
+        ctx,
+        EventKind::AccessDenied { reason },
+        SecurityLevel::Internal,
+        bus.epoch(),
+    )
+    .with_correlation(msg.msg_id);
+    dispatch::send_reply(bus, &msg.msg_id, reply).await;
 }
 
 /// The audit log, its chain verified, recording under `agent`.
@@ -467,9 +540,23 @@ async fn run(
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
 
-    let Some(initial) = await_installation(
+    // daemon-profile is an in-process bus subscriber: it receives the
+    // messages clients send to the bus host (StatusRequest, ProfileActivate,
+    // ProfileList, ...). Internal: the host handles no secrets. One
+    // registration serves pre-init and full mode, so no message falls
+    // between them.
+    let host = DaemonId::new();
+    let (host_tx, mut host_rx) = mpsc::channel::<Vec<u8>>(256);
+    bus.register(host, SecurityLevel::Internal, host_tx).await;
+
+    let Some(Installed {
+        reload: initial,
+        pending,
+    }) = await_installation(
         &mut config_watch,
         &bus,
+        host,
+        &mut host_rx,
         &mut shutdown,
         &default_profile,
         &mut confinement,
@@ -494,18 +581,12 @@ async fn run(
     ));
     let audit = open_audit(&layout, &config, agent)?;
 
-    // daemon-profile is an in-process bus subscriber: it receives the
-    // messages clients send to the bus host (StatusRequest, ProfileActivate,
-    // ProfileList, ...). Internal: the host handles no secrets.
     let ctx = core_ipc::MessageContext {
-        sender: DaemonId::new(),
+        sender: host,
         installation: Some(installation.identity()?),
         agent_id: Some(agent),
         trust_snapshot: None,
     };
-    let (host_tx, host_rx) = mpsc::channel::<Vec<u8>>(256);
-    bus.register(ctx.sender, SecurityLevel::Internal, host_tx)
-        .await;
 
     let (ctx_tx, ctx_rx) = mpsc::channel::<ContextSignal>(64);
     spawn_context_monitors(&layout, ctx_tx);
@@ -540,6 +621,10 @@ async fn run(
     #[cfg(target_os = "linux")]
     platform_linux::systemd::notify_ready();
     tracing::info!("daemon-profile ready");
+    // The request that found the installation is answered first.
+    if let Some(frame) = pending {
+        hub.host_frame(&frame).await;
+    }
 
     hub.serve(Sources {
         shutdown,
@@ -636,6 +721,153 @@ mod tests {
             ],
             "a disconnected daemon (launcher) is absent"
         );
+    }
+
+    /// A daemon-profile waiting for `sesame init` under an isolated layout:
+    /// its bus bound, its host registered, its configuration watched.
+    struct PreInit {
+        _root: tempfile::TempDir,
+        layout: core_layout::Layout,
+        bus: BusServer,
+        config_watch: core_daemon::ConfigWatch,
+        host: DaemonId,
+        host_rx: mpsc::Receiver<Vec<u8>>,
+        shutdown: Shutdown,
+        default_profile: TrustProfileName,
+        confinement: dispatch::Confinements,
+    }
+
+    impl PreInit {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let layout = core_layout::Layout::under(root.path());
+            layout.bootstrap().unwrap();
+            let config_watch =
+                core_daemon::watch_config(&layout, core_config::Config::default()).unwrap();
+            let bus = BusServer::bind(
+                &layout.bus_socket().unwrap(),
+                core_ipc::noise::generate_keypair().unwrap().into_inner(),
+                ClearanceRegistry::new(),
+                core_ipc::noise::NoiseSuite::default(),
+            )
+            .unwrap();
+            let host = DaemonId::new();
+            let (host_tx, host_rx) = mpsc::channel(256);
+            bus.register(host, SecurityLevel::Internal, host_tx).await;
+            Self {
+                _root: root,
+                layout,
+                bus,
+                config_watch,
+                host,
+                host_rx,
+                shutdown: Shutdown::register().unwrap(),
+                default_profile: TrustProfileName::try_from("default").unwrap(),
+                confinement: dispatch::Confinements::new(core_types::Confinement::Unsupported),
+            }
+        }
+
+        /// An ephemeral client (the CLI's kind) of the bus; the bus accepts
+        /// it only while `await_installation` serves it.
+        async fn client(socket: &std::path::Path, bus: &BusServer) -> core_ipc::BusClient {
+            core_ipc::BusClient::connect_encrypted(
+                DaemonId::new(),
+                socket,
+                &bus.endpoint(),
+                &core_ipc::noise::generate_keypair().unwrap().into_inner(),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    /// A request before `sesame init` is answered at once, refused naming
+    /// `sesame init`, instead of being dropped to its requester's timeout.
+    #[tokio::test]
+    async fn a_request_before_installation_is_refused_at_once() {
+        let mut pre = PreInit::new().await;
+        let socket = pre.layout.bus_socket().unwrap();
+        let request = async {
+            let client = PreInit::client(&socket, &pre.bus).await;
+            client
+                .request(
+                    EventKind::ProfileList,
+                    SecurityLevel::Internal,
+                    Duration::from_secs(5),
+                )
+                .await
+        };
+        tokio::select! {
+            installed = await_installation(
+                &mut pre.config_watch,
+                &pre.bus,
+                pre.host,
+                &mut pre.host_rx,
+                &mut pre.shutdown,
+                &pre.default_profile,
+                &mut pre.confinement,
+            ) => panic!(
+                "no installation exists, yet waiting ended: {:?}",
+                installed.map(|installed| installed.is_some())
+            ),
+            response = request => match response.expect("answered, not left to time out").payload {
+                EventKind::AccessDenied { reason } => {
+                    assert!(reason.contains("sesame init"), "{reason}");
+                }
+                other => panic!("expected AccessDenied, got {other:?}"),
+            },
+        }
+    }
+
+    /// `sesame init` writes `installation.toml` and sends its next request
+    /// at once. Whichever sees the file first, the request or the watcher,
+    /// waiting ends with the installation and the request is left for full
+    /// mode (handed over, or queued on the host channel): never refused,
+    /// never dropped.
+    #[tokio::test]
+    async fn a_request_after_installation_is_left_for_full_mode() {
+        let mut pre = PreInit::new().await;
+        let socket = pre.layout.bus_socket().unwrap();
+        let installation =
+            core_config::InstallationConfig::new(uuid::Uuid::from_u128(7), None, None);
+        let request = async {
+            let client = PreInit::client(&socket, &pre.bus).await;
+            core_config::write_installation(&pre.layout, &installation).unwrap();
+            // No full mode runs in this test: the request waits until its
+            // timeout unless something refuses it.
+            let response = client
+                .request(
+                    EventKind::ProfileList,
+                    SecurityLevel::Internal,
+                    Duration::from_millis(500),
+                )
+                .await;
+            (client, response)
+        };
+        let (installed, (_client, response)) = tokio::join!(
+            await_installation(
+                &mut pre.config_watch,
+                &pre.bus,
+                pre.host,
+                &mut pre.host_rx,
+                &mut pre.shutdown,
+                &pre.default_profile,
+                &mut pre.confinement,
+            ),
+            request
+        );
+        let installed = installed.unwrap().expect("the installation is found");
+        assert!(installed.reload.snapshot.installation.is_some());
+        assert!(
+            matches!(response, Err(core_types::Error::Timeout { .. })),
+            "the request is left for full mode, not answered here: {response:?}"
+        );
+        let left = match installed.pending {
+            Some(frame) => frame,
+            None => pre.host_rx.try_recv().expect("queued on the host channel"),
+        };
+        let msg = dispatch::decode_host_frame(&left, pre.host).expect("the request");
+        assert!(matches!(msg.payload, EventKind::ProfileList));
     }
 
     #[test]

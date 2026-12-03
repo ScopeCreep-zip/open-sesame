@@ -36,3 +36,5 @@ platform-linux = { workspace = true }
 
 [dev-dependencies]
 toml = { workspace = true }
+# The pre-init tests' isolated layout (bus socket, configuration).
+tempfile = { workspace = true }

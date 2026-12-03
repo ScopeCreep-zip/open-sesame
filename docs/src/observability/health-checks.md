@@ -110,6 +110,13 @@ cryptography, and an already-adopted installation identity as restart-required. 
 snapshot remains available, but these changes cannot report convergence. First-time installation
 identity adoption is supported without restarting pre-init daemons.
 
+Before `sesame init`, daemon-profile answers `StatusRequest` (locked, inventory unavailable) and its
+own `ConfigStatusRequest`. Any other request reads the configuration from disk at once rather than
+waiting for the watcher: `sesame init` writes `installation.toml` and its next request can arrive
+first. With the installation found, daemon-profile enters full mode and answers that request there;
+without it, the request is refused at once (`AccessDenied`, naming `sesame init`). One host
+registration serves both modes, so a request sent across the transition waits for full mode.
+
 Clipboard retains the latest authenticated default-profile announcement across configuration
 notifications. Recording pauses while that identity cannot be resolved in the applied configuration,
 then resumes when its profile becomes available. A configuration notification does not overwrite an
