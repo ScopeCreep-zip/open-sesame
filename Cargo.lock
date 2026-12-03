@@ -1389,6 +1389,7 @@ dependencies = [
  "core-types",
  "platform-linux",
  "rustix 1.1.6",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
