@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "core-auth"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "async-trait",
  "core-crypto",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "blake3",
  "core-layout",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "core-crypto"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "core-daemon"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "core-fuzzy"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "core-types",
  "criterion",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "core-ipc"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "blake3",
  "core-layout",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "core-layout"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "core-types",
  "dirs",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "core-memory"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "core-profile"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "blake3",
  "core-types",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "core-secrets"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "core-crypto",
  "core-types",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "core-memory",
  "postcard",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "core-workspace-types"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-clipboard"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-input"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-launcher"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-profile"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-secrets"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-snippets"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-wm"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1804,11 +1804,11 @@ dependencies = [
 
 [[package]]
 name = "extension-host"
-version = "1.27.0"
+version = "1.27.1"
 
 [[package]]
 name = "extension-sdk"
-version = "1.27.0"
+version = "1.27.1"
 
 [[package]]
 name = "fallible-iterator"
@@ -4206,7 +4206,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "open-sesame"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -4525,7 +4525,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform-linux"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "ashpd",
  "core-layout",
@@ -4558,11 +4558,11 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "1.27.0"
+version = "1.27.1"
 
 [[package]]
 name = "platform-windows"
-version = "1.27.0"
+version = "1.27.1"
 
 [[package]]
 name = "plotters"
@@ -5366,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "core-config",
  "core-layout",
@@ -6969,7 +6969,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.27.0"
+version = "1.27.1"
 dependencies = [
  "anyhow",
  "clap",
