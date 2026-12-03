@@ -828,6 +828,7 @@ dependencies = [
  "core-ipc",
  "core-layout",
  "core-types",
+ "parking_lot 0.12.5",
  "platform-linux",
  "rusqlite",
  "tempfile",
@@ -4549,6 +4550,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-sys",
  "wl-clipboard-rs",
  "zbus",
 ]

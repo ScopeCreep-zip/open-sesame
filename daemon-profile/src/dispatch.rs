@@ -176,15 +176,30 @@ impl Hub {
 
     /// Handle a frame from the host channel: a request is answered by
     /// unicast to its sender (a broadcast would leak secret values to
-    /// non-requesting clients).
+    /// non-requesting clients). Each message is logged when it arrives
+    /// (`EventKind`'s `Debug` redacts secret values) and each answer with
+    /// the milliseconds it took: a request that was never received, or
+    /// never answered, is visible in the journal.
     pub(crate) async fn host_frame(&mut self, frame: &[u8]) {
         let Some(msg) = decode_host_frame(frame, self.ctx.sender) else {
             return;
         };
+        tracing::info!(
+            msg_id = %msg.msg_id,
+            sender = ?msg.verified_sender_name,
+            payload = ?msg.payload,
+            "host message received"
+        );
+        let started = std::time::Instant::now();
         if let Some(response) = self.handle(&msg).await {
             let reply = Message::new(&self.ctx, response, msg.security_level, self.bus.epoch())
                 .with_correlation(msg.msg_id);
             send_reply(&self.bus, &msg.msg_id, reply).await;
+            tracing::info!(
+                msg_id = %msg.msg_id,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "host request answered"
+            );
         }
     }
 

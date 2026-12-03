@@ -33,8 +33,10 @@ tempfile = { workspace = true }
 # system bus connection under SystemBus.
 rusqlite = { workspace = true }
 zbus = { workspace = true }
-# The runtime probe runs the multi-threaded runtime the daemons run.
+# The runtime probe runs the multi-threaded runtime the daemons run, and
+# contends the lock that runtime is built on.
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+parking_lot = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # sandbox probes: a Wayland connection (wayland::connect) under Wayland.

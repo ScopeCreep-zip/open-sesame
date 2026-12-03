@@ -7,14 +7,12 @@
   makeWrapper,
   perl,
   openssl,
-  libgit2,
   fontconfig,
   wayland,
   wayland-protocols,
   libxkbcommon,
   xkeyboard-config,
   libseccomp,
-  sqlcipher,
   makeFontsConf,
   dejavu_fonts,
   open-sesame,
@@ -49,18 +47,20 @@ common.rustPlatform.buildRustPackage {
     perl
   ];
 
-  # cargoUseSystemLibs sets OPENSSL_NO_VENDOR, LIBGIT2_NO_VENDOR, and
-  # LIBSQLITE3_SYS_USE_PKG_CONFIG: git2's vendored-openssl and
-  # vendored-libgit2 and rusqlite's bundled-sqlcipher yield to these.
+  # The sources the deb, rpm, and Arch packages build: rusqlite's bundled
+  # SQLCipher, git2's vendored libgit2 and OpenSSL. nixpkgs' cargoUseSystemLibs
+  # hook would link nixpkgs' sqlcipher instead (LIBSQLITE3_SYS_USE_PKG_CONFIG
+  # overrides bundled-sqlcipher, libsqlite3-sys build.rs), whose system calls
+  # differ (fdatasync where the bundled build calls fsync). openssl is the
+  # libcrypto the bundled SQLCipher links.
+  dontCargoUseSystemLibs = true;
   buildInputs = [
     openssl
-    libgit2
     fontconfig
     wayland
     wayland-protocols
     libxkbcommon
     libseccomp
-    sqlcipher
   ];
 
   # Build desktop crates with default features (desktop enabled).
@@ -69,11 +69,14 @@ common.rustPlatform.buildRustPackage {
   cargoTestFlags = [ "--workspace" ];
 
   # daemon-wm's text tests shape with real fonts; daemon-input's XKB tests
-  # compile the default keymap.
+  # compile the default keymap. platform-linux loads libwayland-client by
+  # its soname (dlopen), which nothing in a build resolves: the tests find it
+  # on the library path, the installed daemons in their RUNPATH (postFixup).
   preCheck = ''
     export HOME=$(mktemp -d)
     export XKB_CONFIG_ROOT=${xkeyboard-config}/etc/X11/xkb
     export FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
+    export LD_LIBRARY_PATH=${lib.makeLibraryPath [ wayland ]}
   '';
 
   # The headless package provides the base binaries on PATH.
@@ -110,6 +113,16 @@ common.rustPlatform.buildRustPackage {
     done
 
     runHook postInstall
+  '';
+
+  # The Wayland clients load libwayland-client with dlopen(3) by its soname
+  # (platform-linux, before the sandbox): their RUNPATH names it. Added after
+  # fixupPhase's RUNPATH shrinking, which keeps only the directories of
+  # linked (DT_NEEDED) libraries.
+  postFixup = ''
+    for bin in daemon-wm daemon-clipboard; do
+      patchelf --add-rpath ${lib.makeLibraryPath [ wayland ]} "$out/bin/$bin"
+    done
   '';
 
   meta = lib.recursiveUpdate common.meta {

@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use core_layout::Layout;
 use core_types::{Confinement, SandboxPosture};
-use platform_linux::sandbox::{FsAccess, LandlockRule, SeccompProfile};
+use platform_linux::sandbox::{FsAccess, LandlockRule, SeccompProfile, Violation};
 
 use crate::Build;
 
@@ -50,8 +50,8 @@ use crate::Build;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     /// The capability's probe ([`probe`]; `core-daemon/tests/sandbox_probes.rs`
-    /// and daemon-wm's) is killed without it: a removal run proves it on
-    /// every CI architecture.
+    /// and daemon-wm's) makes it: a removal run's child is refused exactly
+    /// this call, named by the parent, on every CI architecture.
     Probe,
     /// The code path that makes it, which no probe runs (a compositor's
     /// overlay, an evdev device, a kernel fallback).
@@ -103,9 +103,9 @@ pub enum Capability {
     SshAgent,
     /// The system D-Bus socket (zbus).
     SystemBus,
-    /// A Wayland client: the compositor socket, and the directories
-    /// libwayland-client is loaded from (the system library directories and
-    /// the deployment root).
+    /// A Wayland client: the compositor socket. libwayland-client is loaded
+    /// before the sandbox applies (`platform_linux::sandbox::apply_sandbox`),
+    /// so no library directory is granted.
     Wayland,
     /// Receiving a clipboard selection through a pipe (wl-clipboard-rs).
     SelectionReceive,
@@ -182,7 +182,7 @@ impl Capability {
                 "the system D-Bus socket (`$DBUS_SYSTEM_BUS_ADDRESS`, or `/var/run/dbus/system_bus_socket`)"
             }
             Self::Wayland => {
-                "the compositor socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, connect); `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/nix/store` (read: libwayland-client)"
+                "the compositor socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, connect); libwayland-client is loaded before the sandbox"
             }
             Self::SelectionReceive => "no path: a pipe the compositor's source client writes",
             Self::Overlay => {
@@ -294,17 +294,7 @@ impl Capability {
             },
             Self::SshAgent => ssh_agent_rules(layout)?,
             Self::SystemBus => vec![rule(layout.system_bus_socket()?, FsAccess::ReadWriteFile)],
-            Self::Wayland => {
-                let mut rules = vec![rule(layout.wayland_socket()?, FsAccess::ReadWriteFile)];
-                rules.extend(
-                    layout
-                        .system_library_dirs()
-                        .iter()
-                        .chain(std::iter::once(&layout.deployment_root().to_path_buf()))
-                        .map(|dir| rule(dir.clone(), FsAccess::ReadOnly)),
-                );
-                rules
-            }
+            Self::Wayland => vec![rule(layout.wayland_socket()?, FsAccess::ReadWriteFile)],
             Self::Overlay => {
                 let mut rules = vec![
                     rule(layout.cosmic_config_dir()?, FsAccess::ReadOnly),
@@ -407,10 +397,12 @@ fn thread_count(layout: &Layout) -> anyhow::Result<usize> {
 }
 
 /// Confine this process as `name`: the Landlock rules of `capabilities`
-/// with the floor `required`, then the seccomp filter of `allowed`, and
-/// the posture the kernel applied. The one confinement path: [`apply`]
-/// runs it for a daemon, and a capability probe's child ([`probe`]) for
-/// its work.
+/// with the floor `required`, then the seccomp filter of `allowed`
+/// refusing every other call as `violation` says, and the posture the
+/// kernel applied. The one confinement path: [`apply`] runs it for a
+/// daemon ([`Violation::KillProcess`]), and a capability probe's child
+/// ([`probe`]) for its work ([`Violation::Notify`]: the same allowlist,
+/// each refusal named by the parent).
 ///
 /// Landlock restricts the calling thread and the threads it starts
 /// afterwards, never a thread that already exists, so this runs while the
@@ -428,6 +420,7 @@ fn apply_capabilities(
     name: &str,
     capabilities: &[Capability],
     allowed: BTreeSet<&str>,
+    violation: Violation,
 ) -> anyhow::Result<SandboxPosture> {
     let threads = thread_count(layout)?;
     anyhow::ensure!(
@@ -440,6 +433,7 @@ fn apply_capabilities(
     let seccomp = SeccompProfile {
         daemon_name: name.to_owned(),
         allowed_syscalls: allowed_calls.clone(),
+        violation,
     };
     let landlock = platform_linux::sandbox::apply_sandbox(&rules, required, &seccomp)
         .with_context(|| format!("{name} refuses to start"))?;
@@ -483,6 +477,7 @@ pub fn apply(
         daemon.name(),
         &capabilities,
         allowed_calls(&capabilities),
+        Violation::KillProcess,
     )?;
     tracing::info!(
         %daemon,

@@ -30,7 +30,7 @@ pub struct ConfigDiagnostic {
 /// - Profile map keys are valid trust profile names
 /// - Circular profile inheritance (`extends` chains must be acyclic)
 /// - Referenced profiles in `extends` fields exist
-/// - `wm.hint_keys` is a non-empty set; `wm.overlay_delay_ms` is in range
+/// - `wm.hint_keys` is a non-empty set
 /// - Every `wm.key_bindings` key is one character, the key typed
 /// - Key binding tags name defined launch profiles, at most one devshell
 #[must_use]
@@ -153,20 +153,6 @@ fn check_wm_config(config: &Config, diagnostics: &mut Vec<ConfigDiagnostic>) {
                     )),
                 });
             }
-        }
-
-        if !(10..=2000).contains(&wm.overlay_delay_ms) {
-            diagnostics.push(ConfigDiagnostic {
-                severity: DiagnosticSeverity::Warning,
-                file: None,
-                line: None,
-                column: None,
-                message: format!(
-                    "profile '{name}': wm.overlay_delay_ms={} outside recommended range [10, 2000]",
-                    wm.overlay_delay_ms
-                ),
-                remediation: Some("set wm.overlay_delay_ms between 10 and 2000".into()),
-            });
         }
     }
 }
@@ -415,18 +401,6 @@ mod tests {
             empty.iter().any(|d| d.severity == DiagnosticSeverity::Error
                 && d.message.contains("exactly one character")),
             "{empty:?}"
-        );
-    }
-
-    #[test]
-    fn an_extreme_overlay_delay_warns() {
-        let diags = wm_diagnostics(|wm| wm.overlay_delay_ms = 5000);
-        assert!(
-            diags
-                .iter()
-                .any(|d| d.severity == DiagnosticSeverity::Warning
-                    && d.message.contains("overlay_delay_ms")),
-            "{diags:?}"
         );
     }
 

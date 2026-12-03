@@ -132,7 +132,7 @@ async fn run(
     tracing::info!(
         profile = %config.global.default_profile,
         hint_keys = %wm_config.hint_keys,
-        overlay_delay_ms = wm_config.overlay_delay_ms,
+        dwell_ms = wm_config.dwell_ms,
         "wm config loaded"
     );
     let mut events = EventLoop::new(

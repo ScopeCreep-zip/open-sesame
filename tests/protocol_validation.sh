@@ -905,4 +905,12 @@ done
 echo "========================================"
 echo " Results: PASS=$PASS  FAIL=$FAIL"
 echo "========================================"
-((FAIL == 0)) || exit 1
+# A failed run prints every daemon's whole journal: the evidence of each
+# failure, at every level, before the run's root is removed.
+if ((FAIL > 0)); then
+    for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+        echo "======== journal: $daemon ========"
+        log_of "$daemon"
+    done
+    exit 1
+fi

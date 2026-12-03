@@ -162,7 +162,15 @@ mod linux {
     /// The runtime every daemon runs: the multi-threaded runtime and its
     /// blocking pool, the configuration watch, the signal handlers, the
     /// bus connection and its announcement, the systemd notification, a
-    /// timer, allocation growth, and a secure allocation.
+    /// timer, a contended lock, allocation growth, and a secure allocation.
+    ///
+    /// tokio is built on `parking_lot` here (its `parking_lot` feature): a
+    /// contended lock spins, then yields the thread (`SpinWait::spin`,
+    /// `parking_lot_core` `spinwait.rs`; `thread_yield`,
+    /// `thread_parker/linux.rs`, `sched_yield(2)`) before it parks, as the
+    /// blocking pool's lock did in a traced run (`LockedImpl::run_worker`,
+    /// `runtime/blocking/pool.rs`). A lock held by one thread while another
+    /// takes it yields every time.
     ///
     /// The future `block_on` polls runs on the main thread, whose
     /// allocations are glibc's main arena: chunks below the mmap threshold
@@ -189,6 +197,16 @@ mod linux {
             core_daemon::announce_started(&client).await;
             reload.applied(&client).await;
             platform_linux::systemd::notify_ready();
+            let lock = std::sync::Arc::new(parking_lot::Mutex::new(0u32));
+            let held = lock.lock();
+            let contender = {
+                let lock = std::sync::Arc::clone(&lock);
+                std::thread::spawn(move || *lock.lock() += 1)
+            };
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+            contender.join().expect("the contending thread");
+            assert_eq!(*lock.lock(), 1);
             let main_arena: Vec<Vec<u8>> = (0..64).map(|i| vec![i; 64 << 10]).collect();
             std::hint::black_box(&main_arena);
             drop(main_arena);

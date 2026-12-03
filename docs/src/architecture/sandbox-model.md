@@ -38,8 +38,8 @@ system call where the generic table (aarch64) lacks the legacy one, `faccessat` 
 `readlinkat` for readlink(3), `mkdirat` for mkdir(3), `unlinkat` for unlink(3), `fchmodat` for
 chmod(3), and `epoll_pwait` for epoll_wait(3) (glibc 2.39, `sysdeps/unix/sysv/linux`), and each
 table lists what its architecture makes. Every entry names why it is listed: the capability's probe,
-which is killed without it, or the code path that makes it. A Linux architecture without a table
-does not build.
+whose run without it is refused exactly that call, or the code path that makes it. A Linux
+architecture without a table does not build.
 
 The tables below are generated from those sources (`cargo xtask sandbox-docs`; `mise run
 qa:sandbox-docs` fails when they differ).
@@ -137,13 +137,17 @@ granted by a rule; every socket a daemon uses is a pathname socket (the user ser
 ### Rules
 
 wayland-client runs on the libwayland backend: platform-linux declares `wayland-backend`'s
-`client_system` and `dlopen`, and every connection to the compositor goes through
-`platform_linux::wayland::connect`. The backend loads `libwayland-client.so.0` with dlopen(3) at the
-first connection, inside the sandbox, so the `Wayland` capability grants the directories the
-dynamic loader resolves it from: the system library directories and, for a Nix build, the
-deployment root. A connection the sandbox refuses (`EACCES`, `EPERM`) and a library it cannot load
-are the daemon's own defects, logged as errors; a session without a compositor or without the
-protocols a daemon needs is logged as a warning, and the daemon runs without it.
+`client_system` and `dlopen` (smithay-clipboard's default features enable `dlopen` as well), and
+every connection to the compositor goes through `platform_linux::wayland::connect`. The backend
+loads `libwayland-client.so.0` by its soname with dlopen(3); `platform_linux::sandbox::apply_sandbox`
+loads it (wayland-sys keeps the handle for the process) before Landlock and seccomp apply, through
+the dynamic loader's own search (`RUNPATH`, `LD_LIBRARY_PATH`, the loader cache, the default
+directories). No library is resolved inside the sandbox, so the `Wayland` capability grants the
+compositor socket alone, the same on every distribution and under Nix. A desktop build logs whether
+the library was found; an installation without it fails each connection (`NoLibrary`). A
+connection the sandbox refuses (`EACCES`, `EPERM`) and a missing library are the daemon's own
+defects, logged as errors; a session without a compositor or without the protocols a daemon needs
+is logged as a warning, and the daemon runs without it.
 
 No capability grants the session D-Bus bus, and no sandboxed daemon is granted it. The platform
 keyring factor of the overlay's inline unlock is read by daemon-launcher (`KeyringUnlockRequest`),
@@ -193,7 +197,7 @@ ask. No launcher log records a query's text, only its word count.
 
 ## seccomp-bpf
 
-`apply_seccomp` loads a libseccomp filter whose default action kills the process
+`apply_seccomp` loads a libseccomp filter whose default action, for every daemon, kills the process
 (`SECCOMP_RET_KILL_PROCESS`): killing a thread would leave the daemon running without it, and an
 error return would let a compromised process probe the allowlist. A system call through another
 architecture's ABI also kills the process (`set_act_badarch`), which closes `socketcall(2)`
@@ -225,10 +229,22 @@ runs every test on a thread it spawns, whose allocations are a glibc arena of it
 main arena that grows with `brk`. The runtime probe connects to a bus server as a daemon does, with
 the configuration watch over existing drop-in and profile directories, the signal handlers, the
 systemd notification, a timer, the blocking pool, allocation growth, and a secure allocation; the
-`SQLite` probe commits through the rollback journal; the Wayland probe loads libwayland-client and
-exchanges a request with a stand-in compositor. Every call a table marks as proven is then removed
-in turn, and the child must be killed without it: a call the work does not need fails the build, on
-x86_64 and aarch64 alike.
+`SQLite` probe commits through the rollback journal; the Wayland probe connects through
+`platform_linux::wayland::connect` and exchanges a request with a stand-in compositor. Every call a
+table marks as proven is then removed in turn, and the child must be refused exactly that call: a
+call the work does not need fails the build, on x86_64 and aarch64 alike.
+
+A probe child's filter is the daemon's allowlist with one difference: a refused call notifies the
+parent (`Violation::Notify`, `SECCOMP_RET_USER_NOTIF`) instead of killing the child
+(`Violation::KillProcess`, every daemon). The parent finds the filter's listener among the child's
+descriptors (`/proc/<pid>/fd`, `anon_inode:seccomp notify`), takes it (`pidfd_getfd(2)`), and only
+then lets the child start its work (one byte on its standard input). For each refused call it
+records the call, the thread and its name, and a trace read while the thread waits: the calling
+instruction, then the return-address candidates on the thread's stack (`/proc/<tid>/syscall`,
+`/proc/<tid>/mem`, `/proc/<tid>/maps`), each as `file+offset` and, where binutils' `addr2line` is
+installed, function and source line. It then kills the child. A run that completes, or one stopped
+by a refused call, is reported by that evidence on every kernel, without the audit log; `--trace`
+prints every run.
 
 `platform-linux/src/sandbox.rs` tests each property in a child process, since both layers last for
 the process's life, and expects of each kernel what it enforces: an ungranted pathname socket is

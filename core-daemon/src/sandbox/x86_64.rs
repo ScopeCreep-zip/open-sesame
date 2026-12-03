@@ -28,6 +28,8 @@ pub const RUNTIME: &[Call] = &[
     probe("set_robust_list"),
     probe("rseq"),
     probe("sched_getaffinity"),
+    // A contended lock of tokio's (parking_lot) yields before it parks.
+    probe("sched_yield"),
     probe("prctl"),
     probe("getpid"),
     probe("gettid"),
@@ -97,12 +99,7 @@ const BUS_SERVER: &[Call] = &[probe("bind"), probe("listen"), probe("accept4")];
 
 const SYSTEM_BUS: &[Call] = &[probe("sendmsg"), probe("recvmsg"), probe("geteuid")];
 
-const WAYLAND: &[Call] = &[
-    probe("sendmsg"),
-    probe("recvmsg"),
-    probe("ppoll"),
-    probe("newfstatat"),
-];
+const WAYLAND: &[Call] = &[probe("sendmsg"), probe("recvmsg"), probe("ppoll")];
 
 const SELECTION_RECEIVE: &[Call] = &[path(
     "pipe2",

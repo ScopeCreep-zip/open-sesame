@@ -210,8 +210,6 @@ pub struct WmConfig {
     /// Keys for apps with no key binding and no free letter in their name,
     /// taken in order, each at most once.
     pub hint_keys: String,
-    /// Delay (ms) before transitioning from border-only to full overlay.
-    pub overlay_delay_ms: u32,
     /// Card border color as hex (e.g., "#89b4fa").
     pub border_color: String,
     /// Card background color (hex).
@@ -223,9 +221,10 @@ pub struct WmConfig {
     /// Hint badge color (hex) of the rows of the family the picker is
     /// narrowed to.
     pub hint_matched_color: String,
-    /// Quick-switch threshold in ms -- Alt+Tab released within this time
-    /// activates the previous window instantly (v1 default: 250ms).
-    pub quick_switch_threshold_ms: u32,
+    /// The dwell of every shortcut (Alt+Tab, Alt+Space), in ms: released
+    /// within it, the shortcut switches to the previous window without
+    /// drawing the card; held past it, the card is drawn.
+    pub dwell_ms: u32,
     /// Per-key app bindings for hint assignment and launch-or-focus: the
     /// compiled defaults ([`WmConfig::default`]) with each configured
     /// binding's fields over them ([`WmKeyBinding`]).
@@ -386,13 +385,12 @@ impl Default for WmConfig {
     fn default() -> Self {
         Self {
             hint_keys: "asdfghjkl".into(),
-            overlay_delay_ms: 150,
             border_color: "#89b4fa".into(),
             card_color: "#1e1e1ef0".into(),
             text_color: "#ffffff".into(),
             hint_color: "#646464".into(),
             hint_matched_color: "#4caf50".into(),
-            quick_switch_threshold_ms: 250,
+            dwell_ms: 250,
             key_bindings: default_key_bindings(),
             show_title: true,
             show_app_id: false,

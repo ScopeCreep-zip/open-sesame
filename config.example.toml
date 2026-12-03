@@ -73,8 +73,7 @@ mode = "any"
 
 [profiles.default.wm]
 hint_keys = "asdfghjkl" # keys for apps with no key binding and no free letter in their name
-overlay_delay_ms = 150 # ms before full overlay appears (border-only until then)
-quick_switch_threshold_ms = 250 # Alt+Tab released within this = instant switch
+dwell_ms = 250 # Alt+Tab and Alt+Space: released within this, switch without drawing the card
 border_color = "#89b4fa" # card outline
 card_color = "#1e1e1ef0"
 text_color = "#ffffff"
