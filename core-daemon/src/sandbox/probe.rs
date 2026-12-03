@@ -117,6 +117,14 @@ fn marker(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// Whether this process is a probe child: a probe target's `main` runs in
+/// the parent and in every child it starts, so what only the parent
+/// reports is skipped here.
+#[must_use]
+pub fn in_child() -> bool {
+    marker(PROBE).is_some()
+}
+
 /// The layout of a probe rooted at `dir`: every per-user location beneath
 /// it, a Wayland display beneath its runtime directory, and the platform's
 /// system locations as they are.
