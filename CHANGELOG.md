@@ -100,6 +100,129 @@ gh attestation verify "open-sesame-desktop-v${TAG#v}-$(uname -m).tar.gz" --owner
 
 ---
 
+## [1.27.0](https://github.com/ScopeCreep-zip/open-sesame/compare/v1.26.1...v1.27.0) (2026-12-03)
+
+### ⚠ BREAKING CHANGES
+
+* wm.quick_switch_threshold_ms is renamed wm.dwell_ms and
+wm.overlay_delay_ms is removed; a configuration file setting either is
+refused at load, naming the key and wm.dwell_ms.
+
+### ✨ Features
+
+* one release and dwell for alt+tab and alt+space; probes name each refused call ([fe09f33](https://github.com/ScopeCreep-zip/open-sesame/commit/fe09f33d41f259c461648bf56ccd740fb6545fce))
+* **sandbox:** declare per-architecture capabilities and report each daemon's confinement ([5bf64b4](https://github.com/ScopeCreep-zip/open-sesame/commit/5bf64b4eb62181ce8b93b6e6fa21a6e18b783a19))
+
+### 🐛 Bug Fixes
+
+* **profile:** answer requests sent before installation is detected ([6155175](https://github.com/ScopeCreep-zip/open-sesame/commit/6155175bae1e77407e837c511ed6995eec64871a))
+* **sandbox:** admit sqlite page writes in daemon-clipboard ([1bc46c2](https://github.com/ScopeCreep-zip/open-sesame/commit/1bc46c292a097787a1c8196f8c5b29c870ce74d7))
+* **sandbox:** gate probe work on a refused call, bound each run, mark status lines ([3d3ff9f](https://github.com/ScopeCreep-zip/open-sesame/commit/3d3ff9f5284bb01db267a0d51921a5f915b1c9ca))
+* **sandbox:** grow a chunk glibc always maps in the runtime probe ([5c90ae1](https://github.com/ScopeCreep-zip/open-sesame/commit/5c90ae17f56d8d41f471f16d0a748be57eec42e8))
+* **sandbox:** symbolize only shown probe runs and end probe children with their parent ([958294c](https://github.com/ScopeCreep-zip/open-sesame/commit/958294c7cac5d529c851e8b31fa556333429175c))
+
+## Quick Install
+
+### APT Repository (Pop!_OS / Ubuntu / Debian)
+
+```bash
+curl -fsSL https://scopecreep-zip.github.io/open-sesame/gpg.key \
+  | sudo gpg --dearmor -o /usr/share/keyrings/open-sesame.gpg
+echo "deb [signed-by=/usr/share/keyrings/open-sesame.gpg] https://scopecreep-zip.github.io/open-sesame noble main" \
+  | sudo tee /etc/apt/sources.list.d/open-sesame.list
+sudo apt update
+```
+
+**Desktop** (window switcher + clipboard + input + headless):
+```bash
+sudo apt install -y open-sesame open-sesame-desktop
+```
+
+**Headless** (secrets, profiles, launcher, snippets — no GUI):
+```bash
+sudo apt install -y open-sesame
+```
+
+### DNF Repository (Fedora / RHEL)
+
+```bash
+sudo curl -fsSL https://scopecreep-zip.github.io/open-sesame/RPM-GPG-KEY \
+  -o /etc/pki/rpm-gpg/RPM-GPG-KEY-open-sesame
+sudo tee /etc/yum.repos.d/open-sesame.repo << 'EOF'
+[open-sesame]
+name=Open Sesame RPMs (GitHub Pages)
+baseurl=https://scopecreep-zip.github.io/open-sesame/repo/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-open-sesame
+EOF
+```
+
+**Desktop** (window switcher + clipboard + input + headless):
+```bash
+sudo dnf install -y open-sesame open-sesame-desktop
+```
+
+**Headless** (secrets, profiles, launcher, snippets — no GUI):
+```bash
+sudo dnf install -y open-sesame
+```
+
+### AUR (Arch Linux)
+
+```bash
+yay -S open-sesame-bin open-sesame-desktop-bin
+```
+
+Or from the self-hosted pacman repo:
+```bash
+curl -fsSL https://scopecreep-zip.github.io/open-sesame/gpg.key | sudo pacman-key --add -
+sudo pacman-key --lsign-key 2B8C6081C58479B3FB7DA66F8581D8C7DCEF93E3
+# Add to /etc/pacman.conf:
+# [open-sesame]
+# SigLevel = Required DatabaseRequired
+# Server = https://scopecreep-zip.github.io/open-sesame/arch/$arch
+sudo pacman -Syu open-sesame-bin open-sesame-desktop-bin
+```
+
+### Direct Download
+
+See release assets below for `.deb` and `.rpm` packages (amd64/arm64) with SHA256 checksums.
+
+## What You Get
+
+### open-sesame (headless)
+- **Encrypted secret vaults** with multi-factor auth (password + SSH agent)
+- **Trust profiles** with context-driven activation
+- **Application launcher** with fuzzy search and secret injection
+- **Snippet expansion** with variable substitution
+
+### open-sesame-desktop (requires open-sesame)
+- **Alt+Space** — Window switcher overlay with Vimium-style letter hints
+- **Alt+Tab** — Quick-switch to previous window
+- **Clipboard manager** with security classification
+- **Keyboard input capture** for compositor-independent shortcuts
+
+## Documentation
+
+- **[User Guide](https://scopecreep-zip.github.io/open-sesame/book/)** — Configuration, keybindings, theming
+- **[API Docs](https://scopecreep-zip.github.io/open-sesame/doc/open_sesame/)** — Library reference
+
+## Supply Chain Security
+
+All release artifacts include [SLSA Build Provenance](https://slsa.dev/) attestations. Verify with:
+```bash
+gh attestation verify "open-sesame-linux-$(uname -m).deb" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-desktop-linux-$(uname -m).deb" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-linux-$(uname -m).rpm" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-desktop-linux-$(uname -m).rpm" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-v${TAG#v}-$(uname -m).tar.gz" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-desktop-v${TAG#v}-$(uname -m).tar.gz" --owner ScopeCreep-zip
+```
+
+---
+
 ## [1.26.1](https://github.com/ScopeCreep-zip/open-sesame/compare/v1.26.0...v1.26.1) (2026-12-02)
 
 ### 🐛 Bug Fixes
