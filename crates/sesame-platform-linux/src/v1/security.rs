@@ -150,7 +150,7 @@ fn apply(resource: Resource, name: &'static str, wanted: u64) -> Rlimit {
     after
 }
 
-/// Apply resource limits via setrlimit ([`apply`]).
+/// Apply resource limits via setrlimit.
 ///
 /// Called in daemon startup before secure memory is initialized and before
 /// the sandbox. A limit the kernel does not grant in full is logged with
