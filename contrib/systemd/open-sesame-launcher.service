@@ -9,7 +9,7 @@ StartLimitIntervalSec=300
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/daemon-launcher
+ExecStart=/usr/bin/sesame-daemon-launcher
 Restart=on-failure
 RestartSec=5
 # Stopping lets requests in progress finish (3 s), then stops the
@@ -18,7 +18,7 @@ TimeoutStopSec=10
 WatchdogSec=30
 NoNewPrivileges=yes
 
-# daemon-launcher starts desktop applications as transient services of the
+# The launcher starts desktop applications as transient services of the
 # user manager (app-sesame-<id>@<random>.service in app.slice): the manager
 # forks them from its own environment, limits and namespaces, and no
 # setting of this unit reaches them. The launcher has no child processes.
@@ -46,7 +46,7 @@ RestrictSUIDSGID=yes
 # default) denies, failing the start with 218/CAPABILITIES. The service
 # holds no capability in the initial user namespace to drop.
 
-# Owner-only, as daemon-secrets keeps it (see open-sesame-profile.service):
+# Owner-only, as the secrets daemon keeps it (see open-sesame-profile.service):
 # the per-profile frecency databases are under it (pds/launcher).
 ConfigurationDirectory=pds
 ConfigurationDirectoryMode=0700

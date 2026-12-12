@@ -1,158 +1,124 @@
-# IPC Integration Tests
+# Bus Integration Tests
 
-The `core-ipc` crate includes a comprehensive integration test suite in
-`core-ipc/tests/socket_integration.rs`. All tests exercise the full Noise IK
-encrypted transport -- there is no plaintext transport path in the codebase.
+`crates/sesame-bus/tests/v1/sessions.rs` holds 32 tests. Each one runs the bus over a real Unix socket: a hub, plus
+daemons and the user's CLI that dial it, each under the key the hub issued it. Every session is Noise-encrypted on
+`rekindle-transport-ipc`; the bus has no plaintext path.
 
 ## Test Infrastructure
 
-### Helpers
+**`Bus`** opens a hub under a `Layout` of its own (a `tempfile::TempDir`), so no test shares state with another. The
+hub writes and registers a key for each daemon the test names and for the user, then serves on a task until `stop`. The
+constructors differ in what they let a test set:
 
-The test suite provides three helper functions:
+- **`Bus::with`** admits each daemon at its own level, and the user at the highest level, as the CLI asks for secrets.
+- **`Bus::with_inboxes`** also sets the hub's bounds (`Inboxes`).
+- **`Bus::under`** also sets the Noise cipher and hash the hub handshakes under.
 
-- **`start_server_with_clients(n)`** -- Creates a temporary directory,
-  generates a server keypair, registers `n` client keypairs at
-  `SecurityLevel::Internal` in a `ClearanceRegistry`, binds a `BusServer`
-  to a Unix socket, and returns the server, temp directory, server public
-  key, and client keypairs.
+**`join`** dials as a principal, with `Attempts::ONCE`.
 
-- **`start_server()`** -- Convenience wrapper that registers a single client
-  at Internal clearance.
+**`refuses`** states whether a dial as a principal is refused a session.
 
-- **`connect_with_keypair(id, sock, server_pub, kp)`** -- Connects a
-  `BusClient` via `connect_encrypted` with the given `DaemonId` and keypair.
+**`key`**, **`public`** and **`put`** read and write the keypair on disk for a principal, so a test can put back a
+revoked or foreign key.
 
-All tests create isolated Unix sockets in `tempfile::TempDir` instances,
-ensuring no shared state between tests.
+**`rotate_to`** publishes `KeyRotationPending` and waits until the dialler's daemon id changes, which happens when the
+dialler has swapped sessions.
 
 ## Test Coverage
 
-### Server Lifecycle
+### Requests
 
-**`server_bind_creates_socket_file`** -- Verifies that `BusServer::bind`
-creates the Unix socket file on disk, including parent directory creation.
+- **`a_request_is_carried_to_the_daemon_that_serves_it_with_its_asker_stated_and_its_reply_carried_back`**: the CLI
+  asks `SnippetExpand`. The snippets daemon is asked it with the asker stated as `user`, at `Internal`. Its reply
+  reaches the CLI.
+- **`a_request_whose_daemon_is_absent_is_refused_at_once_with_why`**: a request whose daemon has no session is refused
+  `ServerAbsent` at once; the asker does not wait out its timeout.
+- **`a_daemons_refusal_is_its_askers_error`**: a daemon's `refuse(Unauthorized, detail)` reaches the asker as
+  `AskError::Refused`, with the same refusal and detail.
+- **`a_request_another_end_serves_is_refused_where_it_arrives_and_not_handed_on`**: a session reading requests of a
+  type it does not serve refuses the request `NotServed`, naming it, and hands nothing to its reader.
+- **`a_request_every_daemon_serves_is_carried_to_the_daemon_it_names`**: `DaemonRequest::ConfigStatus`, which every
+  daemon serves, reaches the daemon it names as `Served::OfItself`. That holds when the CLI asks it and when the hub
+  does (`ask_of_itself`). Asked of a daemon with no session, it is refused `ServerAbsent`.
+- **`the_hub_answers_its_own_requests_and_is_told_who_asked`**: `HubRequest::ProfileList`, and `ConfigStatus` asked of
+  the profile daemon, both reach the hub's own application (`Hub::asked`) with the asker stated.
+- **`a_request_its_daemon_does_not_answer_is_unanswered_within_the_time_given`**: a daemon that never reads its request
+  leaves its asker with `AskError::Unanswered` within the asker's time. That is not a refusal.
+- **`leaving_waits_for_the_call_another_handle_has_in_flight_and_then_ends_the_session`**: `leave` on one handle does
+  not end the session while another handle's call is in flight. The call is answered, then the session ends.
 
-**`client_connect_and_server_accept`** -- Verifies that after a client
-performs a Noise IK handshake, the server reports a connection count of 1.
+### Who May Ask and Publish
 
-### Publish-Subscribe
+- **`a_request_is_refused_from_an_end_that_is_not_one_of_its_askers`**: the hub refuses a request from a session that is
+  not one of its askers, `Unauthorized`. The request reaches neither the serving daemon nor the hub's application. The
+  cases are:
+  - the clipboard daemon asking a secret or a key rotation;
+  - any daemon asking what only the hub asks (`SecretsState`).
 
-**`publish_subscribe_roundtrip`** -- Client A publishes a `DaemonStarted`
-event at Internal level. Client B receives it and verifies the event kind
-matches. Confirms that broadcast delivery works end-to-end over encrypted
-transport.
+  The secrets daemon's first request is the launcher's own, which shows none of the refused ones reached it.
+- **`the_hub_asks_a_daemon_as_itself_and_is_told_when_the_daemon_is_absent`**: `Hub::ask` reaches the secrets daemon
+  with the asker stated as the profile daemon. A request whose daemon has no session is `HubAskError::Absent`.
+- **`an_event_is_carried_from_its_publisher_and_from_no_other_end`**: an event reaches the hub's application
+  (`Hub::told`) and every subscribed session only from its publisher. These reach nobody:
+  - the window manager's `LayerChanged`;
+  - the user's `DaemonStopped`;
+  - a daemon's `DaemonStopped` under an id that is not its own.
+- **`an_end_does_not_hear_the_event_it_told`**: a publisher subscribed to its own topic does not hear its own event;
+  every other subscriber does.
+- **`an_event_told_before_leaving_is_carried`**: an event published just before `leave` reaches the hub.
+- **`a_refusal_of_what_an_end_may_not_send_is_handed_to_the_hubs_application_to_record`**: every such refusal reaches
+  `Hub::refused` with the principal as its admission established, the sender as its session's key names it, and what
+  was refused: a request with the daemon it was asked of, or an event.
+- **`a_session_that_causes_more_refusals_than_a_session_may_is_closed_and_the_close_recorded`**: past `most_refusals`,
+  the session that caused them is closed by the hub, and the close is recorded as `RefusedWhat::Session`. Another end's
+  session is untouched.
 
-**`sender_does_not_receive_own_message`** -- A client publishes a message
-and then attempts to receive. The receive times out, confirming that the bus
-server does not echo messages back to the sender.
+### Levels
 
-**`multiple_clients_receive_broadcast`** -- One sender, two receivers. Both
-receivers get the `ConfigReloaded` event, verifying fan-out broadcast.
+- **`a_request_above_its_askers_level_is_not_sent`**: a daemon admitted at `Internal` that asks at `SecretsOnly` gets
+  `AskError::NotSent`; nothing is carried.
+- **`the_hubs_event_reaches_subscribers_at_its_level_and_none_below`**: a `SecretsOnly` event reaches the secrets
+  daemon's session and is withheld from the snippets daemon's (`Internal`). An `Internal` event reaches both. A
+  withheld event is not counted as missed.
 
-### Request-Response
+### Keys, Endpoint and Noise Protocol
 
-**`request_response_correlation`** -- Client A sends a `SecretList` request
-via `client.request()`. Client B receives it, constructs a
-`SecretListResponse` with `.with_correlation(request_msg.msg_id)`, and sends
-it back. Client A's `request()` future resolves with the correlated response.
-Verifies that correlation ID routing works correctly.
+- **`the_hub_publishes_its_endpoint_and_writes_no_key_of_its_own`**: the runtime directory holds `bus.endpoint`,
+  `bus.sock` and `keys`, with one key directory per admitted principal. The hub's private key is never written. An
+  endpoint that names another key is one no end joins.
+- **`every_cipher_and_hash_serves_ends_that_read_the_hubs_endpoint`**: under each of `ChaChaPoly`/`AesGcm` and
+  `Blake2s`/`Sha256`, the endpoint names the protocol, and ends that read it join and are served.
+- **`an_end_under_another_noise_protocol_is_refused`**: an end dialling under another cipher or hash than the hub's is
+  refused a session.
+- **`a_key_the_hub_did_not_issue_is_admitted_nowhere`**: a key of an end's own making is admitted under no name and at
+  no level. A daemon that cannot read the user's key therefore cannot ask as the user.
+- **`an_end_does_not_join_where_no_hub_is`**: with no published endpoint there is nothing to join, and the error says
+  the endpoint was not read.
 
-**`launch_execute_response_roundtrip`** -- End-to-end test of the
-`LaunchExecute` / `LaunchExecuteResponse` request-response pair, simulating
-the CLI sending a launch command and daemon-launcher responding with a PID.
+### Sessions
 
-**`launch_execute_error_roundtrip`** -- Same as above, but the launcher
-responds with `error: Some("desktop entry 'nonexistent' not found")` and
-`denial: Some(LaunchDenial::EntryNotFound)`. Verifies error propagation
-through the correlated response path.
+- **`a_wait_for_a_daemon_ends_at_its_admission_and_at_once_for_one_in_session`**: `Hub::in_session` waits until the
+  daemon is admitted, and returns at once for a daemon already in session.
+- **`the_user_holds_a_session_for_each_command_run_at_once`**: two CLI processes hold a session each under the user's
+  key. One joining ends no other.
+- **`a_daemon_that_dials_again_replaces_the_session_it_had`**: a daemon that dials again takes over its name's session,
+  and the requests it serves go to the new one.
 
-**`request_timeout`** -- A client sends a `StatusRequest` with a 100 ms
-timeout. No responder exists. The `request()` call returns an error
-containing "timed out".
+### Key Rotation
 
-### Unicast Routing
-
-**`secret_response_not_received_by_bystander`** -- Three clients: a
-requester, a bystander, and a simulated secrets daemon. The requester sends
-a `SecretList` request. Both the bystander and the secrets daemon receive
-the broadcast request. The secrets daemon responds with a correlated
-`SecretListResponse`. The requester receives it, but the bystander does not.
-This verifies that correlated responses are unicast-routed to the original
-requester, not broadcast.
-
-**`uncorrelated_response_is_dropped`** -- A client sends a response message
-with a fabricated correlation ID that matches no pending request. The bus
-server drops it; no other client receives it. This prevents response
-injection attacks.
-
-### Noise Handshake Security
-
-**`noise_handshake_rejects_wrong_key`** -- A client attempts to connect
-using a server public key that does not match the actual server. The Noise IK
-handshake fails, and `connect_encrypted` returns an error. This is a
-fundamental authentication property of the IK pattern: the initiator pins
-the responder's static key.
-
-**`client_connect_retry_on_missing_socket`** -- A client attempts to connect
-to a nonexistent socket path. The connection fails with an error containing
-"failed to connect" rather than hanging or panicking.
-
-### Clearance Enforcement
-
-**`clearance_escalation_blocked`** -- Two clients are registered: one at
-`SecurityLevel::Open`, one at `SecurityLevel::Internal`. The Open-clearance
-client publishes a message at Internal level. The Internal-clearance client
-does not receive it. The bus server silently drops frames that exceed the
-sender's clearance.
-
-**`secrets_only_message_not_delivered_to_internal_daemon`** -- A client
-registered at `SecurityLevel::SecretsOnly` publishes at SecretsOnly level.
-A client registered at `SecurityLevel::Internal` does not receive it. This
-verifies the lattice property: Internal clearance is below SecretsOnly, so
-Internal recipients are excluded from SecretsOnly-level messages. This
-isolation ensures that daemon-secrets traffic is partitioned from general
-daemon traffic.
-
-**`ephemeral_client_gets_secrets_only_clearance`** -- A client connects with
-an unregistered keypair (not in the `ClearanceRegistry`). The connection
-succeeds via UCred same-UID validation, and the server reports 1 connection.
-Ephemeral clients (typically `sesame` CLI invocations) receive SecretsOnly
-clearance, allowing them to interact with daemon-secrets without being
-pre-registered.
-
-### Sender Identity
-
-**`sender_identity_change_blocked`** -- A client sends a first message with
-`DaemonId(20)`, binding that identity to the connection. It then sends a
-second message with `DaemonId(99)`. The receiver gets the first message but
-not the second. The bus server drops messages where the sender's `DaemonId`
-does not match the identity bound on the first message, preventing identity
-spoofing mid-session.
-
-**`verified_sender_name_stamped`** -- A client registered as
-`"test-client-0"` sends a message. The receiver inspects
-`msg.verified_sender_name` and finds it set to `Some("test-client-0")`. This
-field is stamped by the server from the Noise IK registry lookup, not
-self-declared by the sender. Recipients can trust this field for
-authorization decisions.
-
-### Cross-Daemon Routing
-
-**`registered_client_overlay_reaches_daemon_wm`** -- A CLI client registered
-at Internal clearance publishes `WmActivateOverlay`. A simulated daemon-wm
-client receives it. Verifies the overlay activation path from CLI to window
-manager.
-
-### Graceful Shutdown
-
-**`shutdown_flushes_publish_before_disconnect`** -- A CLI client publishes
-`WmActivateOverlay` then calls `client.shutdown().await`. A daemon-wm
-client receives the event after the CLI has disconnected. This verifies that
-`shutdown()` flushes outbound frames before closing the connection.
-
-**`drop_without_shutdown_may_lose_message`** -- A CLI client publishes then
-immediately `drop`s the client handle without calling `shutdown()`. The test
-documents that this races the I/O task and message delivery is
-non-deterministic. This test exists as a regression companion to the
-`shutdown_flushes` test: it demonstrates the data loss that `shutdown()` was
-introduced to prevent.
+- **`a_key_reissued_replaces_the_one_revoked_which_is_admitted_no_longer`**: `Hub::reissue` raises the generation by
+  one, and the revoked key is refused.
+- **`a_key_in_rotation_is_admitted_beside_the_one_before_until_the_rotation_is_finalized`**: between `begin_rotation`
+  and `finalize_rotation` both keys are admitted; after it, only the new one. A daemon with no registered key has none
+  to rotate.
+- **`a_daemon_in_session_dials_again_under_its_rotated_key_and_serves_from_there`**: on `KeyRotationPending`, the
+  dialler's own task dials under the new key and replaces the session. The daemon id changes with the key, and the old
+  key is refused once the rotation is finalized.
+- **`a_daemon_is_announced_again_under_its_rotated_key_with_what_it_announced_before`**: the dialler re-announces
+  `DaemonStarted` with the same announcement under the new key's id.
+- **`a_request_in_flight_when_its_daemons_key_is_rotated_is_answered_and_the_next_goes_to_the_new_session`**: a request
+  carried before the swap is answered on the session it arrived on, and the next request goes to the new session.
+- **`a_subscription_follows_its_dialler_to_the_session_under_the_rotated_key`**: an `Events` subscription goes on
+  across the swap.
+- **`a_session_still_under_the_key_before_is_closed_when_its_rotation_ends`**: `finalize_rotation` closes a session
+  still under the old key. Other principals' sessions stay open.

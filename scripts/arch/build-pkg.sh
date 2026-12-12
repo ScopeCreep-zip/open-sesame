@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build-pkg.sh — build .pkg.tar.zst packages using Ubuntu's makepkg.
-# Called by ci:build:arch mise task after build-tarball.sh.
+# Called by the ci:package:arch mise task after build-tarball.sh.
 #
 # Environment:
 #   ARCH    — x86_64 or aarch64 (required)

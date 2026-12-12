@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # build-rpm.sh — build both open-sesame RPMs with version-locked desktop requires and optional signing.
-# Called by ci:build:rpm and ci:build:rpm:arm64 mise tasks.
+# Called by the ci:package:rpm mise task in the devshell, after ci:build (the
+# executables, and the assets and scripts `cargo xtask package-inputs` renders
+# under target/).
 #
 # Environment:
 #   TARGET                 — cargo target triple (required)
@@ -27,13 +29,13 @@ open-sesame = ">= ${VERSION}"
 EOF
 
 echo "==> Building headless .rpm (open-sesame) v${VERSION}..."
-cargo generate-rpm -p open-sesame \
+cargo generate-rpm -p sesame-cli \
     --payload-compress gzip \
     --target "${TARGET}" \
     "${SIGN_ARGS[@]}"
 
 echo "==> Building desktop .rpm (open-sesame-desktop) v${VERSION} requires open-sesame >= ${VERSION}..."
-cargo generate-rpm -p daemon-wm \
+cargo generate-rpm -p sesame-daemon-wm \
     --payload-compress gzip \
     --target "${TARGET}" \
     --metadata-overwrite "$OVERRIDES" \

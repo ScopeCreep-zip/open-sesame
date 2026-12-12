@@ -8,7 +8,7 @@ StartLimitIntervalSec=300
 [Service]
 Type=notify-reload
 NotifyAccess=main
-ExecStart=/usr/bin/daemon-profile
+ExecStart=/usr/bin/sesame-daemon-profile
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5

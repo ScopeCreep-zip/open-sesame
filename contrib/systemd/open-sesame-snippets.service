@@ -9,7 +9,7 @@ StartLimitIntervalSec=300
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/daemon-snippets
+ExecStart=/usr/bin/sesame-daemon-snippets
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5

@@ -1,46 +1,102 @@
 # Packaging for New Distributions
 
-This guide covers the requirements for packaging Open Sesame on distributions
-not yet officially supported. For existing packages see:
-[Debian](deb.md), [RPM](rpm.md), [Arch](arch.md), [Nix](nix.md).
+This guide covers what a package of Open Sesame must provide on a distribution that is not yet
+officially supported. For the existing packages, see [Debian](deb.md), [RPM](rpm.md),
+[Arch](arch.md) and [Nix](nix.md).
 
 ## Common Requirements
 
-Regardless of distribution, all packages must satisfy the following.
+Every package, on any distribution, must satisfy the following.
 
 ### Two-Package Split
 
 Open Sesame ships as two logical packages:
 
-- **open-sesame** (headless) -- Contains the `sesame` CLI, `daemon-profile`,
-  `daemon-secrets`, `daemon-launcher`, `daemon-snippets`, and their systemd
-  user service units. Has no GUI dependencies.
-- **open-sesame-desktop** (requires open-sesame) -- Contains `daemon-wm`,
-  `daemon-clipboard`, `daemon-input`, and the COSMIC/Wayland compositor
-  integration. Depends on `libwayland-client`, `libxkbcommon`, `fontconfig`,
-  `freetype`.
+- **open-sesame** (headless), with no GUI dependencies. It contains:
+  - the `sesame` CLI;
+  - the `sesame-daemon-profile`, `sesame-daemon-secrets`, `sesame-daemon-launcher` and
+    `sesame-daemon-snippets` daemons, with their systemd user units;
+  - the `sesame-storage-helper` and its system artifacts.
+- **open-sesame-desktop**, which requires open-sesame. It contains:
+  - the `sesame-daemon-wm`, `sesame-daemon-clipboard` and `sesame-daemon-input` daemons, with their
+    user units;
+  - dependencies on `libwayland-client`, `libxkbcommon`, `fontconfig` and `freetype`.
+
+The tests in `crates/xtask/src/v1/package.rs` hold the deb and rpm manifests to this split. They
+check that each daemon's executable, unit, target and preset ship in its own package and in no
+other. The split itself is defined by `Daemon::desktop()` in `sesame-types`.
+
+### What the Build Renders
+
+Every file a package needs beyond the executables and `contrib/systemd/` is rendered by one
+command:
+
+```bash
+cargo build --release --locked --package sesame-storage-helper
+cargo xtask package-inputs --helper target/release/sesame-storage-helper
+```
+
+| Directory | Contents |
+| --- | --- |
+| `target/helper/` | The storage helper's socket and service, tmpfiles configuration, polkit actions, system preset and `product-identity.json`. The built helper renders them itself, under names derived from its `OPEN_SESAME_DOMAIN` |
+| `target/man/` | `sesame.1.gz` and one page for each subcommand |
+| `target/completions/` | bash, zsh, fish, elvish, PowerShell and Nushell |
+| `target/package-scripts/` | The deb maintainer scripts and the rpm scriptlets |
+
+The helper's unit names are fixed at build time, so a package must take them from `target/helper/`
+and never write them by hand. `scripts/arch/build-tarball.sh` is the reference for a packager that
+needs only a file tree: it lays out every file at its installed path.
 
 ### systemd User Services
 
-All daemons run as systemd user services (`systemctl --user`). Packages must
-install unit files to `/usr/lib/systemd/user/`. The services use:
+All daemons run as systemd user services (`systemctl --user`). A package installs their unit files
+to `/usr/lib/systemd/user/`. The services use:
 
-- `Type=notify` with `sd_notify` readiness.
-- `Restart=on-failure` with `RestartSec=2`.
-- Ordering via `After=` and `Requires=` (daemon-profile starts first as the
-  IPC bus host; all others depend on it).
-- `BindsTo=graphical-session.target` on the desktop target (not `Requires=`)
-  to tear down desktop services when the compositor exits unexpectedly.
+- `Type=notify` with `sd_notify` readiness. The profile daemon uses `Type=notify-reload`.
+- `WatchdogSec=30`.
+- `Restart=on-failure` with `RestartSec=5`.
+- `Requires=` and `After=` on `open-sesame-profile.service`, which hosts the IPC bus and starts
+  first.
+- On the desktop target, `BindsTo=graphical-session.target` rather than `Requires=`, so the desktop
+  services stop when the compositor exits unexpectedly.
 
-Preset files ship under `/usr/lib/systemd/user-preset/` -- one per package
-to avoid file conflicts between headless and desktop.
+The user presets go under `/usr/lib/systemd/user-preset/`, one per package, so the headless and
+desktop packages never claim the same file.
+
+### The Storage Helper
+
+The storage helper is a system service activated by its socket, and it asks polkit for each right.
+A package must:
+
+- install the socket and service to `/usr/lib/systemd/system/`;
+- install the tmpfiles configuration to `/usr/lib/tmpfiles.d/`;
+- install the polkit actions to `/usr/share/polkit-1/actions/`;
+- install the system preset to `/usr/lib/systemd/system-preset/`;
+- depend on polkit;
+- create the tmpfiles entries on install;
+- leave enabling the socket to the distribution's convention. The preset enables it where presets
+  apply (Fedora); Debian's packages enable it; Arch leaves it to the administrator.
+
+`sesame init` needs the helper's socket.
+
+### Lifecycle Scripts
+
+Use the distribution's own systemd integration rather than hand-written `systemctl` calls:
+
+- debhelper's user-unit fragments on Debian;
+- the bodies of systemd's RPM macros (`systemd-update-helper`) on RPM distributions;
+- pacman's systemd hooks on Arch.
+
+A new format that needs install, upgrade or removal handling for the units should get its own
+renderer in `crates/xtask/src/v1/package.rs`. That renderer must take the unit names from
+`Daemon::unit`, `Daemon::target_of` and the helper's rendered files, and must be held by the same
+tests.
 
 ### LimitMEMLOCK
 
-daemon-secrets requires `mlock` for secret memory. The systemd unit sets
-`LimitMEMLOCK=64M`. Packages that install systemd overrides or distributions
-that set system-wide limits below this threshold will cause vault operations
-to fail. The corresponding PAM/security limit is:
+The daemons keep secrets in `mlock`ed memory, so every unit sets `LimitMEMLOCK=64M`. Vault
+operations fail if a package installs systemd overrides below that threshold, or if the
+distribution sets a lower system-wide limit. The corresponding PAM limit is:
 
 ```text
 # /etc/security/limits.d/open-sesame.conf
@@ -50,102 +106,87 @@ to fail. The corresponding PAM/security limit is:
 
 ### Binary Paths
 
-All binaries install to `/usr/bin/`. Configuration lives under
-`~/.config/pds/` (per XDG Base Directory specification).
-
-### Scriptlet Helpers
-
-Deb and RPM scriptlets share a common helper library at
-`scripts/common/scriptlet-helpers.sh` containing `active_user_uids()` and
-`reload_user_managers()`. New packaging formats that need systemd lifecycle
-management during install/upgrade/removal should use the same functions.
-The helpers are concatenated into scriptlets at build time by the
-`cargo:assemble-scriptlets` mise task. `SESAME_BUS_TIMEOUT=15s` matches the
-upstream systemd-update-helper default (`UPDATE_HELPER_USER_TIMEOUT_SEC`).
+All executables install to `/usr/bin/`, which is the `ExecStart=` path every unit names.
+Configuration lives under `~/.config/pds/`, following the XDG Base Directory specification.
 
 ### Patchelf (nix devShell builds only)
 
-Binaries built inside the nix devShell have nix store interpreters and RPATHs.
-The `cargo:patchelf` mise task strips these before packaging. CI builds use
-rustup and produce FHS-standard binaries. New packaging formats that build
-from the nix devShell must run patchelf; formats that build from rustup or
-system Rust do not.
+Binaries built inside the nix devShell carry Nix store interpreters and RPATHs. The
+`cargo:patchelf` mise task strips these before packaging.
+
+CI builds the executables on the runner's rustup toolchain instead, which produces FHS-standard
+binaries. A new packaging format that builds from the nix devShell must run patchelf; one that
+builds with rustup or the system's Rust does not.
 
 ## Alpine Linux
 
 ### Static Linking and musl
 
-Alpine uses musl libc. Open Sesame compiles against musl with the
-`x86_64-unknown-linux-musl` target. Considerations:
+Alpine uses musl libc, so Open Sesame compiles for the `x86_64-unknown-linux-musl` target. Points to
+consider:
 
-- **SQLCipher**: Must be compiled against musl. Alpine's `sqlcipher` package
-  provides this.
-- **OpenSSL vs. rustls**: If the build uses OpenSSL for TLS, link against
-  Alpine's `openssl-dev` (which is musl-compatible). Alternatively,
-  `rustls` avoids the system OpenSSL dependency entirely.
-- **Static binary**: For maximum portability, build fully static binaries
-  with `RUSTFLAGS='-C target-feature=+crt-static'`. This produces binaries
-  that run on any Linux kernel >= 3.17 (for `mlock2` and Landlock).
-- **No systemd**: Alpine uses OpenRC by default. Provide OpenRC init scripts
-  as an alternative to systemd user services. The init scripts must set
-  the `MEMLOCK` ulimit and run daemons as the logged-in user, not root.
+- **SQLCipher**: must be compiled against musl. Alpine's `sqlcipher` package provides this.
+- **OpenSSL vs. rustls**: a build that uses OpenSSL for TLS links against Alpine's `openssl-dev`,
+  which is musl-compatible. `rustls` avoids the system OpenSSL dependency entirely.
+- **Static binary**: for maximum portability, build fully static binaries with
+  `RUSTFLAGS='-C target-feature=+crt-static'`. The result runs on any Linux kernel that provides
+  `mlock2` and Landlock.
+- **No systemd**: Alpine uses OpenRC by default, so provide OpenRC init scripts in place of the
+  systemd user services. The scripts must set the `MEMLOCK` ulimit and run the daemons as the
+  logged-in user, not root. The storage helper's socket activation needs an OpenRC equivalent.
 
 ### APKBUILD
 
-The APKBUILD follows the same two-package split. Use `subpackages` for
-the desktop variant. Alpine's Rust packaging infrastructure supports
-`cargo auditable build` for SBOM embedding.
+The APKBUILD follows the same two-package split, with `subpackages` for the desktop variant.
+Alpine's Rust packaging infrastructure supports `cargo auditable build` for SBOM embedding.
 
 ## Flatpak: Not Applicable
 
-Open Sesame is a host-level system integration tool. The Flatpak sandbox model
-is architecturally incompatible with the project's design:
+Open Sesame integrates with the host system. The Flatpak sandbox model is incompatible with that
+design:
 
-1. **Wayland privileged protocols.** `daemon-wm` requires toplevel-info/management,
-   layer-shell, keyboard-shortcut-inhibit, and `ext_background_effect_v1` (blur).
-   Flatpak 1.16+ routes sandboxed clients through a security-context-tagged
-   Wayland socket so compositors can filter these privileged globals.
-2. **No systemd user units.** Flatpak exports `.desktop` files and D-Bus services
-   but never installs systemd unit files. Open Sesame's lifecycle model (targets,
-   presets, `BindsTo=`, per-user restart on upgrade) has no Flatpak equivalent.
-3. **`/dev/input` access.** `daemon-input` requires `/dev/input` for keyboard
-   capture. Flatpak's `--device=input` permission exposes this but defeats the
-   sandbox's purpose.
-4. **IPC in `XDG_RUNTIME_DIR`.** The `sesame` CLI communicates with daemons via
-   Unix sockets in `XDG_RUNTIME_DIR`. Flatpak remaps this path inside the sandbox.
-   The CLI would require `flatpak run --command=sesame` invocations, which is
-   unusable for a CLI-first tool without host-side wrappers that reintroduce
-   host packaging.
+1. **Wayland privileged protocols.** `sesame-daemon-wm` needs several privileged Wayland
+   protocols:
+   - toplevel info and management;
+   - layer-shell;
+   - keyboard-shortcut-inhibit;
+   - `ext_background_effect_v1` (blur).
 
-The correct relationship between Open Sesame and Flatpak is provider, not tenant.
-Future work: implement `org.freedesktop.impl.portal.Secret` backed by
-`daemon-secrets` so sandboxed Flatpak apps get per-app secrets from the vault
-through the XDG Secret portal. That is a host-installed D-Bus service shipped by
-existing deb/rpm/pacman/nix packages.
+   Flatpak 1.16 and later route sandboxed clients through a Wayland socket tagged with a security
+   context, so compositors can withhold these privileged globals.
+2. **No systemd units.** Flatpak exports `.desktop` files and D-Bus services, but never installs
+   systemd unit files. Open Sesame's lifecycle has no Flatpak equivalent: its targets, presets,
+   `BindsTo=`, per-user restart on upgrade, and the storage helper's system socket.
+3. **IPC in `XDG_RUNTIME_DIR`.** The `sesame` CLI talks to the daemons over Unix sockets in
+   `XDG_RUNTIME_DIR`, which Flatpak remaps inside the sandbox. Every CLI call would then need
+   `flatpak run --command=sesame`. That is unusable for a CLI-first tool unless host-side wrappers
+   are added, and those wrappers bring back host packaging.
 
-Users on immutable desktops (Fedora Silverblue/Kinoite) can layer the RPM package
-via `rpm-ostree install` from the DNF repository.
+Open Sesame's relationship to Flatpak is that of a provider, not a tenant. A planned extension is
+an implementation of `org.freedesktop.impl.portal.Secret`, backed by the secrets daemon. Sandboxed
+Flatpak apps would then get per-app secrets from the vault through the XDG Secret portal. That
+service would be a host-installed D-Bus service, shipped by the existing deb, rpm, pacman and nix
+packages.
 
-See [issue #34](https://github.com/ScopeCreep-zip/open-sesame/issues/34) for the
-full evaluation.
+On immutable desktops (Fedora Silverblue/Kinoite), users can layer the RPM package with
+`rpm-ostree install` from the DNF repository.
+
+See [issue #34](https://github.com/ScopeCreep-zip/open-sesame/issues/34) for the full evaluation.
 
 ## Homebrew (macOS)
 
-### When platform-macos Is Implemented
+### When sesame-platform-macos Is Implemented
 
-Open Sesame currently targets Linux with COSMIC/Wayland. A `platform-macos`
-crate is planned but not yet implemented. When it becomes available:
+Open Sesame currently targets Linux with COSMIC/Wayland. The `sesame-platform-macos` crate exists
+in the workspace, but the macOS platform is not yet functional. Once it is:
 
-- **Formula structure**: A single formula covering the headless components
-  (there is no separate desktop package on macOS; window management uses
-  native Accessibility APIs).
-- **launchd**: Replace systemd user services with `launchd` plist files
-  installed to `~/Library/LaunchAgents/`.
-- **Keychain integration**: The macOS keychain can serve as an auth backend
-  (similar to SSH agent), replacing `mlock`-based secret memory with Secure
-  Enclave operations where available.
-- **Dependencies**: `sqlcipher` is available via Homebrew. No Wayland
-  dependencies are needed.
+- **Formula structure**: a single formula covers the headless components. macOS needs no separate
+  desktop package, because window management uses the native Accessibility APIs.
+- **launchd**: `launchd` plist files installed to `~/Library/LaunchAgents/` replace the systemd
+  user services.
+- **Keychain integration**: the macOS keychain can serve as an auth backend, similar to the SSH
+  agent. Where the Secure Enclave is available, its operations replace `mlock`-based secret
+  memory.
+- **Dependencies**: Homebrew provides `sqlcipher`. No Wayland dependencies are needed.
 
-This section will be expanded when `platform-macos` reaches a functional
-state.
+This section will be expanded when the macOS platform is functional.

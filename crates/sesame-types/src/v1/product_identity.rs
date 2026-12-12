@@ -1,0 +1,322 @@
+//! Product identity: the single source of truth for signing,
+//! service registration, authorization rights, and packaging.
+//!
+//! `build.rs` validates exactly two inputs, `OPEN_SESAME_TEAM_ID` and
+//! `OPEN_SESAME_DOMAIN`, derives every identifier from the domain,
+//! and generates literal constants plus a machine-readable manifest
+//! (`OUT_DIR/product-identity.json`, also available as
+//! [`IDENTITY_MANIFEST_JSON`]). No identifier can be overridden
+//! independently.
+//!
+//! Without both inputs the build uses explicitly marked development
+//! identity ([`IS_DEVELOPMENT_IDENTITY`] is `true`). Release and
+//! packaging builds set `OPEN_SESAME_REQUIRE_PRODUCTION_IDENTITY=1`,
+//! which turns development identity into a build failure.
+
+/// The constants `build.rs` generates, alone in their module: generated
+/// source and hand-written items stay apart.
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/product_identity.rs"));
+}
+
+pub use generated::*;
+
+// ============================================================================
+// Fixed operational constants
+// ============================================================================
+
+/// Canonical managed workspace mount point.
+pub const CANONICAL_WORKSPACE_MOUNT: &str = "/workspace";
+
+/// Installed path of the storage helper's executable on FHS Linux: what
+/// its service unit starts. The Nix package rewrites
+/// `/usr/bin/` to its store path, as it does for every other unit in
+/// `contrib/systemd`.
+pub const LINUX_HELPER_INSTALL_PATH: &str = "/usr/bin/sesame-storage-helper";
+
+// Every identity-bearing location and systemd name
+// (`MACOS_HELPER_STATE_DIR`, `LINUX_HELPER_STATE_DIR`,
+// `LINUX_HELPER_RUNTIME_DIR`, `LINUX_HELPER_SOCKET_PATH`,
+// `LINUX_HELPER_SERVICE_UNIT`, `LINUX_HELPER_SOCKET_UNIT`,
+// `LINUX_HELPER_FD_NAME`) is generated from `OPEN_SESAME_DOMAIN` by
+// `build.rs`. The fixed names a derivation is built from
+// (`LINUX_HELPER_SOCKET_FILENAME`, the macOS system directories) are
+// `sesame_product_identity::v1`'s; the storage helper's own filenames
+// live here.
+
+/// Journal filename.
+pub const JOURNAL_FILENAME: &str = "workspace-journal.jsonl";
+
+/// APFS enrollment filename.
+pub const ENROLLMENT_FILENAME: &str = "workspace-enrollment.toml";
+
+// ============================================================================
+// Typed authorization rights
+// ============================================================================
+
+/// The rights the storage helper's platform authority decides, one per
+/// operation class, each shown to the administrator with its own message.
+///
+/// Authority flows one way: typed class → compiled right name. There
+/// is no parsing, `Display`, or arbitrary-string constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationRight {
+    /// Non-destructive administrative operations on the workspace storage.
+    Administrative,
+    /// Destructive operations on the workspace storage (purge volume and
+    /// all data).
+    Destructive,
+    /// Enrolling an installation's audit history in the helper's custody.
+    AuditEnrollment,
+}
+
+impl AuthorizationRight {
+    /// Every right, as the platform's policy installs them.
+    pub const ALL: [Self; 3] = [
+        Self::Administrative,
+        Self::Destructive,
+        Self::AuditEnrollment,
+    ];
+
+    /// The right's name: the Authorization Services right on macOS and the
+    /// polkit action on Linux.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Administrative => AUTH_RIGHT_WORKSPACE_ADMIN,
+            Self::Destructive => AUTH_RIGHT_WORKSPACE_DESTROY,
+            Self::AuditEnrollment => AUTH_RIGHT_AUDIT_ENROLL,
+        }
+    }
+
+    /// The right a grant of `self` also grants: the destructive right
+    /// implies the administrative one; nothing implies the destructive, and
+    /// the audit enrollment right neither implies nor is implied by another.
+    #[must_use]
+    pub const fn implies(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Administrative, Self::Administrative)
+                | (Self::Destructive, Self::Administrative | Self::Destructive)
+                | (Self::AuditEnrollment, Self::AuditEnrollment)
+        )
+    }
+}
+
+/// Whether the platform's authority may interact with the user to decide
+/// a request: an authentication dialog or prompt. The requester states it;
+/// without it a decision that needs the user is its own outcome, never a
+/// prompt nobody answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum AuthorizationInteraction {
+    /// No interaction.
+    #[default]
+    Refused,
+    /// The authority may ask the user.
+    Allowed,
+}
+
+// ============================================================================
+// Build identity queries
+// ============================================================================
+
+/// Whether production identity was supplied at build time.
+#[must_use]
+pub const fn has_production_identity() -> bool {
+    !IS_DEVELOPMENT_IDENTITY
+}
+
+/// Whether this build uses development identity.
+#[must_use]
+pub const fn is_development_build() -> bool {
+    IS_DEVELOPMENT_IDENTITY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sesame_product_identity::v1::{
+        self as identity, validate_domain, validate_reverse_dns, validate_team_id,
+    };
+
+    #[test]
+    fn generated_identity_is_valid() {
+        validate_team_id(APPLE_TEAM_ID).unwrap();
+        validate_domain(PRODUCT_DOMAIN).unwrap();
+        for value in [
+            CLI_SIGNING_ID,
+            HELPER_SIGNING_ID,
+            MOUNTER_SIGNING_ID,
+            HELPER_MACH_SERVICE,
+            HELPER_LAUNCHD_LABEL,
+            MOUNTER_LAUNCHD_LABEL,
+            PACKAGE_IDENTIFIER,
+            AUTH_RIGHT_WORKSPACE_ADMIN,
+            AUTH_RIGHT_WORKSPACE_DESTROY,
+            AUTH_RIGHT_AUDIT_ENROLL,
+        ] {
+            validate_reverse_dns("generated", value, 3).unwrap();
+            assert!(value.starts_with(PRODUCT_DOMAIN));
+        }
+    }
+
+    #[test]
+    fn rights_are_distinct_and_typed() {
+        let names = AuthorizationRight::ALL.map(AuthorizationRight::name);
+        assert_eq!(
+            names,
+            [
+                AUTH_RIGHT_WORKSPACE_ADMIN,
+                AUTH_RIGHT_WORKSPACE_DESTROY,
+                AUTH_RIGHT_AUDIT_ENROLL
+            ]
+        );
+        for (index, name) in names.iter().enumerate() {
+            assert!(!names[index + 1..].contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_destructive_right_implies_the_administrative_and_nothing_implies_the_destructive() {
+        use AuthorizationRight::{Administrative, AuditEnrollment, Destructive};
+        assert!(Destructive.implies(Administrative));
+        assert!(Destructive.implies(Destructive));
+        assert!(Administrative.implies(Administrative));
+        assert!(!Administrative.implies(Destructive));
+        assert!(AuditEnrollment.implies(AuditEnrollment));
+        for workspace in [Administrative, Destructive] {
+            assert!(!AuditEnrollment.implies(workspace));
+            assert!(!workspace.implies(AuditEnrollment));
+        }
+    }
+
+    #[test]
+    fn interaction_is_refused_unless_requested() {
+        assert_eq!(
+            AuthorizationInteraction::default(),
+            AuthorizationInteraction::Refused
+        );
+    }
+
+    #[test]
+    fn helper_and_mounter_identities_differ() {
+        assert_ne!(HELPER_SIGNING_ID, MOUNTER_SIGNING_ID);
+        assert_ne!(HELPER_LAUNCHD_LABEL, MOUNTER_LAUNCHD_LABEL);
+        assert_ne!(CLI_SIGNING_ID, HELPER_SIGNING_ID);
+    }
+
+    #[test]
+    fn manifest_is_structurally_exact() {
+        let parsed: serde_json::Value = serde_json::from_str(IDENTITY_MANIFEST_JSON).unwrap();
+        let object = parsed.as_object().unwrap();
+        let expected = generated_fields();
+        assert_eq!(object.len(), expected.len() + 2, "unexpected manifest keys");
+        assert_eq!(
+            object["schema_version"],
+            serde_json::json!(identity::MANIFEST_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            object["development"],
+            serde_json::json!(IS_DEVELOPMENT_IDENTITY)
+        );
+        for (name, value) in expected {
+            assert_eq!(object[name], serde_json::json!(value), "{name}");
+        }
+    }
+
+    fn generated_fields() -> [(&'static str, &'static str); 23] {
+        [
+            ("APPLE_TEAM_ID", APPLE_TEAM_ID),
+            ("PRODUCT_DOMAIN", PRODUCT_DOMAIN),
+            ("CLI_SIGNING_ID", CLI_SIGNING_ID),
+            ("HELPER_SIGNING_ID", HELPER_SIGNING_ID),
+            ("MOUNTER_SIGNING_ID", MOUNTER_SIGNING_ID),
+            ("HELPER_MACH_SERVICE", HELPER_MACH_SERVICE),
+            ("HELPER_LAUNCHD_LABEL", HELPER_LAUNCHD_LABEL),
+            ("MOUNTER_LAUNCHD_LABEL", MOUNTER_LAUNCHD_LABEL),
+            ("PACKAGE_IDENTIFIER", PACKAGE_IDENTIFIER),
+            ("AUTH_RIGHT_WORKSPACE_ADMIN", AUTH_RIGHT_WORKSPACE_ADMIN),
+            ("AUTH_RIGHT_WORKSPACE_DESTROY", AUTH_RIGHT_WORKSPACE_DESTROY),
+            ("AUTH_RIGHT_AUDIT_ENROLL", AUTH_RIGHT_AUDIT_ENROLL),
+            ("MACOS_HELPER_STATE_DIR", MACOS_HELPER_STATE_DIR),
+            ("MACOS_HELPER_INSTALL_PATH", MACOS_HELPER_INSTALL_PATH),
+            ("MACOS_MOUNTER_INSTALL_PATH", MACOS_MOUNTER_INSTALL_PATH),
+            ("MACOS_HELPER_LAUNCHD_PLIST", MACOS_HELPER_LAUNCHD_PLIST),
+            ("MACOS_MOUNTER_LAUNCHD_PLIST", MACOS_MOUNTER_LAUNCHD_PLIST),
+            ("LINUX_HELPER_STATE_DIR", LINUX_HELPER_STATE_DIR),
+            ("LINUX_HELPER_RUNTIME_DIR", LINUX_HELPER_RUNTIME_DIR),
+            ("LINUX_HELPER_SOCKET_PATH", LINUX_HELPER_SOCKET_PATH),
+            ("LINUX_HELPER_SERVICE_UNIT", LINUX_HELPER_SERVICE_UNIT),
+            ("LINUX_HELPER_SOCKET_UNIT", LINUX_HELPER_SOCKET_UNIT),
+            ("LINUX_HELPER_FD_NAME", LINUX_HELPER_FD_NAME),
+        ]
+    }
+
+    #[test]
+    fn development_flag_is_consistent() {
+        assert_eq!(is_development_build(), !has_production_identity());
+        if IS_DEVELOPMENT_IDENTITY {
+            assert_eq!(APPLE_TEAM_ID, identity::DEVELOPMENT_TEAM_ID);
+        } else {
+            assert_ne!(APPLE_TEAM_ID, identity::DEVELOPMENT_TEAM_ID);
+        }
+    }
+
+    #[test]
+    fn fixed_filenames_are_plain_names() {
+        for name in [
+            JOURNAL_FILENAME,
+            ENROLLMENT_FILENAME,
+            identity::LINUX_HELPER_SOCKET_FILENAME,
+        ] {
+            assert!(!name.contains('/') && !name.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn locations_derive_from_the_complete_domain() {
+        assert_eq!(LINUX_HELPER_STATE_DIR, format!("/var/lib/{PRODUCT_DOMAIN}"));
+        assert_eq!(LINUX_HELPER_RUNTIME_DIR, format!("/run/{PRODUCT_DOMAIN}"));
+        assert_eq!(
+            LINUX_HELPER_SOCKET_PATH,
+            format!(
+                "{LINUX_HELPER_RUNTIME_DIR}/{}",
+                identity::LINUX_HELPER_SOCKET_FILENAME
+            )
+        );
+        assert_eq!(
+            MACOS_HELPER_STATE_DIR,
+            format!("/Library/Application Support/{PRODUCT_DOMAIN}")
+        );
+        assert_eq!(
+            MACOS_HELPER_INSTALL_PATH,
+            format!("/Library/PrivilegedHelperTools/{HELPER_LAUNCHD_LABEL}")
+        );
+        assert_eq!(
+            MACOS_MOUNTER_INSTALL_PATH,
+            format!("/Library/PrivilegedHelperTools/{MOUNTER_LAUNCHD_LABEL}")
+        );
+        assert_eq!(
+            MACOS_HELPER_LAUNCHD_PLIST,
+            format!("/Library/LaunchDaemons/{HELPER_LAUNCHD_LABEL}.plist")
+        );
+        assert_eq!(
+            MACOS_MOUNTER_LAUNCHD_PLIST,
+            format!("/Library/LaunchDaemons/{MOUNTER_LAUNCHD_LABEL}.plist")
+        );
+        assert_eq!(
+            LINUX_HELPER_SERVICE_UNIT,
+            format!("{PRODUCT_DOMAIN}.{LINUX_HELPER_FD_NAME}.service")
+        );
+        assert_eq!(
+            LINUX_HELPER_SOCKET_UNIT,
+            format!("{PRODUCT_DOMAIN}.{LINUX_HELPER_FD_NAME}.socket")
+        );
+        assert!(LINUX_HELPER_SOCKET_PATH.len() <= identity::MAX_UNIX_SOCKET_PATH_LENGTH);
+    }
+
+    #[test]
+    fn canonical_mount_is_workspace() {
+        assert_eq!(CANONICAL_WORKSPACE_MOUNT, "/workspace");
+    }
+}

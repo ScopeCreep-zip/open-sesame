@@ -7,15 +7,15 @@ set -euo pipefail
 : "${SSH_AUTH_SOCK:?SSH_AUTH_SOCK must be set by the systemd unit or Docker ENV}"
 export SSH_AUTH_SOCK
 
-echo "Waiting for daemon-profile..."
+echo "Waiting for the profile daemon..."
 MAX_WAIT=30
 for attempt in $(seq 1 "${MAX_WAIT}"); do
     if /usr/bin/sesame status 2>/dev/null; then
-        echo "  daemon-profile reachable (attempt ${attempt}/${MAX_WAIT})"
+        echo "  the profile daemon is reachable (attempt ${attempt}/${MAX_WAIT})"
         break
     fi
     if [[ "${attempt}" -eq "${MAX_WAIT}" ]]; then
-        echo "ERROR: daemon-profile not reachable after ${MAX_WAIT}s" >&2
+        echo "ERROR: the profile daemon is not reachable after ${MAX_WAIT}s" >&2
         exit 1
     fi
     echo "  Waiting (attempt ${attempt}/${MAX_WAIT})..."

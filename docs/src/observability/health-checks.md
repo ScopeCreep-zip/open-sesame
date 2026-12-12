@@ -5,28 +5,47 @@ integration.
 
 ## sesame status
 
-The `sesame status` command in `open-sesame/src/status.rs` connects to the IPC bus and sends a
-`StatusRequest` message to daemon-profile. The response (`StatusResponse`) includes:
+Request: `HubRequest::Status`, asked of sesame-daemon-profile by the user's session
+(`crates/sesame-cli/src/v1/status.rs`). Reply: `Reply::Status`.
 
-- **Per-vault lock state** (`lock_state: Result<BTreeMap<TrustProfileName, bool>, String>`):
-  daemon-secrets inventories persisted vault artifacts and held runtime state. Configuration
-  profiles do not define this inventory. A successful inventory is displayed with profile names and
-  lock indicators; acquisition and responder errors are displayed as unknown.
-- **Default profile** (`default_profile: TrustProfileName`): the currently active default profile
-  for new unscoped launches.
-- **Active profiles** (`active_profiles: Vec<TrustProfileName>`): the list of profiles that are
-  currently activated (vault open, serving secrets).
-- **Global locked flag** (`locked: bool`): whether daemon-secrets holds no master keys. This flag
-  cannot replace a failed inventory.
-- **Confinement** (`confinement: Vec<(Daemon, Confinement)>`): daemon-profile's own, then that of
-  every daemon connected to the bus now, as each announced it in its `DaemonStarted`
-  (`DaemonAnnouncement::confinement`) under its server-verified name. A daemon whose connection has
-  closed, however it ended, is absent: the bus keeps a daemon's name bound only while its connection
-  is open (`BusServer::connected_daemons`). `Sandboxed` carries the `SandboxPosture` the daemon
-  applied: the architecture of its system call table, its declared capabilities, the Landlock
-  enforcement `landlock_restrict_self(2)` reported with the protections the kernel lacks, the
-  configured floor, and every system call its seccomp filter admits. `UnitOnly` is a daemon that
-  declares no in-process sandbox (daemon-launcher); `Unsupported` a platform without one.
+| Field | Type | Content |
+| --- | --- | --- |
+| `default_profile` | `TrustProfileName` | Default profile for unscoped launches |
+| `daemon_uptimes_ms` | `Vec<(DaemonId, u64)>` | sesame-daemon-profile's uptime |
+| `vaults` | `VaultsObserved` | The secrets daemon's account of its vaults, or `Unknown { reason }` |
+| `posture` | `Vec<(Daemon, DaemonPosture)>` | Confinement and process posture per daemon in session |
+
+`VaultsObserved::Observed` fields:
+
+| Field | Type | Content |
+| --- | --- | --- |
+| `observed_ms_ago` | `u64` | Age of the account |
+| `locked` | `bool` | The secrets daemon holds no master key |
+| `active_profiles` | `Vec<TrustProfileName>` | Profiles with an open vault |
+| `lock_state` | `Result<BTreeMap<TrustProfileName, bool>, String>` | Per-vault lock state from the secrets daemon's inventory; `Err` is an inventory failure |
+
+Account lifecycle (`crates/sesame-daemon-profile/src/v1/dispatch.rs`):
+
+- Asked of the secrets daemon (`SecretsRequest::SecretsState`) at each status request and every
+  30 s (`RECONCILE_INTERVAL`).
+- `VaultUnlocked` and `VaultsLocked` events update the held account.
+- An unanswered request keeps the held account; its reason replaces the stored reason.
+- An account older than 90 s (`ACCOUNT_STANDS_FOR`) is reported as `Unknown` with the last
+  stored reason.
+- A secrets daemon restart discards the account: `Unknown`, "the secrets daemon started again and
+  has given no account of its vaults yet".
+`posture` holds sesame-daemon-profile's own entry first, then one per daemon in session with the
+hub (`Hub::connected`, `Daemon::ALL` order), from the daemon's `DaemonStarted` announcement. A
+daemon in session that announced nothing is absent.
+
+| `DaemonPosture` field | Values |
+| --- | --- |
+| `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, configured floor, seccomp allowlist. `UnitOnly`: no in-process sandbox declared (sesame-daemon-launcher). `Unsupported`: no in-process sandbox on the platform |
+| `process.transport_io` | `Ring`, or `Blocking { cause }` with the kernel's refusal of `io_uring` |
+| `process.user_namespace` | `Initial` (inode of `/proc/self/ns/user` is the initial namespace's), `Private { mapped }` (uids in `/proc/self/uid_map`), `Unsupported` |
+| `process.custody_home` | Home directory from the account database that bounds custody's user policy; `None` |
+
+The process posture is read once, before the sandbox applies.
 
 Example output, from a desktop session on Linux 7.2 (x86_64) with every daemon running:
 
@@ -37,27 +56,39 @@ Default profile: default
 Active profiles:
   - default (default)
 Sandbox:
-  ✓ daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusServer,ConfigWrite,Notify,PrivateDirs,AtomicFiles,SystemBus,Wayland
-  ✓ daemon-secrets    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=61 capabilities=BusClient,ConfigWrite,Notify,PrivateDirs,Sqlite
-  ✓ daemon-wm         sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=66 capabilities=BusClient,Wayland,ConfigRead,SshAgent,Notify,Overlay,Cache,MruStack
-  ✓ daemon-launcher   unit-only
-  ✓ daemon-clipboard  sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=63 capabilities=BusClient,ConfigRead,Notify,Wayland,SelectionReceive,Cache,Sqlite
-  ✓ daemon-input      sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=54 capabilities=BusClient,ConfigRead,Notify,Evdev
-  ✓ daemon-snippets   sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify
+  ✓ sesame-daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=… capabilities=…
+                             io=ring namespace=private:1 custody-home=/home/alice
+  ⚠ sesame-daemon-launcher   unit-only
+                             io=ring namespace=private:1 custody-home=/home/alice
+  ✗ sesame-daemon-wm         not-connected
 ```
 
-Each sandbox line carries the doctor's verdict on it (`sandbox.<daemon>.confinement`) as a mark,
-`✓` pass, `⚠` warn, `✗` fail, colored green, yellow, and red: the mark alone tells the verdict, so
-nothing depends on color. A daemon confined as it declares passes (daemon-launcher's `unit-only`
-included); a partially enforcing kernel warns; a daemon whose connection to the bus is closed is
-listed as `✗ not-connected`, and one confined other than it declares fails.
+`seccomp-calls` and `capabilities` values are elided above. Marks: `✓` pass, `⚠` warn, `✗` fail,
+colored green, yellow, red; the glyph alone carries the verdict. A line's mark is the more severe of
+`sandbox.<daemon>.confinement` and `sandbox.<daemon>.process`. The indented line is the process
+posture.
+
+| Condition | Verdict | Check |
+| --- | --- | --- |
+| Sandboxed, every declared protection enforced | pass | `sandbox.<daemon>.confinement` |
+| Sandboxed, protections unenforced; gaps listed by `platform.kernel` | warn | `sandbox.<daemon>.confinement` |
+| `unit-only` (sesame-daemon-launcher): holds the session bus, which starts any command through `StartTransientUnit`; unit hardening only | warn | `sandbox.<daemon>.confinement` |
+| Confinement kind differs from the declared kind | fail | `sandbox.<daemon>.confinement` |
+| Not in session: `not-connected` | fail | `sandbox.<daemon>.confinement` |
+| `namespace=initial`: `ProtectSystem=`, `ProtectHome=`, `PrivateNetwork=`, `InaccessiblePaths=` without effect in a per-user unit; host controls in `platform.user_namespaces` | warn | `sandbox.<daemon>.process` |
+| `custody-home=none` on Unix: custody judges every directory from `/` | warn | `sandbox.<daemon>.process` |
+| `io=blocking`: cause in the description | pass | `sandbox.<daemon>.process` |
+
+`platform.user_namespaces` value: `max_user_namespaces=<n|absent>
+apparmor_restrict_unprivileged_userns=<0|1|absent>`. It warns when the kernel has no user
+namespaces or `user.max_user_namespaces` is 0.
 
 A successful empty inventory displays `none found`. An unavailable inventory displays `unknown` with
 its cause, including before installation initialization. Each sandbox line is the confinement's
 kind, then space-separated `key=value` fields. `sesame status --output json` gives the same as one
 document: every daemon of the registry with `connected`, its `confinement` kind (`sandboxed`,
-`unit-only`, `unsupported`, or `null` when not connected), and its full `sandbox` posture, the
-complete seccomp allowlist included.
+`unit-only`, `unsupported`, or `null` when not connected), its full `sandbox` posture, the complete
+seccomp allowlist included, and its `process` posture (`null` when not connected).
 
 ### Configuration Convergence
 
@@ -77,8 +108,9 @@ failure.
 
 Source acceptance and consumer application are independent. Each response reports the last accepted
 revision, last applied revision, latest observation result, watcher health, and application outcome.
-Pending application, rejected or unreadable observations, failed resource application,
-restart-required changes, and unavailable responders fail convergence. An applied current revision
+Pending application, rejected or unreadable observations, failed resource application, and
+restart-required changes fail convergence. A daemon with no session (`Refusal::ServerAbsent`)
+fails with value `not connected` and description `systemctl --user status <unit>`. An applied current revision
 with degraded native watches is a warning: timer reconciliation continues. Native watches with
 accepted, applied current sources pass.
 
@@ -110,12 +142,15 @@ cryptography, and an already-adopted installation identity as restart-required. 
 snapshot remains available, but these changes cannot report convergence. First-time installation
 identity adoption is supported without restarting pre-init daemons.
 
-Before `sesame init`, daemon-profile answers `StatusRequest` (locked, inventory unavailable) and its
-own `ConfigStatusRequest`. Any other request reads the configuration from disk at once rather than
-waiting for the watcher: `sesame init` writes `installation.toml` and its next request can arrive
-first. With the installation found, daemon-profile enters full mode and answers that request there;
-without it, the request is refused at once (`AccessDenied`, naming `sesame init`). One host
-registration serves both modes, so a request sent across the transition waits for full mode.
+Before `sesame init` (no `installation.toml`), sesame-daemon-profile answers:
+
+| Request | Answer |
+| --- | --- |
+| `HubRequest::Status` | `vaults: Unknown` ("installation is not initialized: no vault exists yet"), `posture` of the daemons in session |
+| `DaemonRequest::ConfigStatus` | The configuration's status |
+| Any other `HubRequest` | Configuration reconciled from disk (`ConfigWatch::reconcile`). Installation present: full mode answers the request. Absent: `Refusal::Failed`, "installation is not initialized: run `sesame init`" |
+
+One hub serves both modes; a request asked across the transition is answered in full mode.
 
 Clipboard retains the latest authenticated default-profile announcement across configuration
 notifications. Recording pauses while that identity cannot be resolved in the applied configuration,
@@ -124,60 +159,45 @@ already reported default.
 
 ### Liveness Check
 
-The `sesame status` command implicitly tests daemon-profile liveness. If the IPC bus is unreachable
-(daemon-profile is not running or the socket is missing), the `connect()` call fails with an error.
-This makes `sesame status` usable as a basic health check in scripts and monitoring systems.
+`sesame status` exits non-zero with "cannot join the bus; is the profile daemon running?" when the
+hub's endpoint or the user's key is unreadable or the hub does not admit the key.
 
 ## systemd Integration
 
 ### Type=notify and sd_notify
 
-Daemons use systemd's `Type=notify` service type. After completing initialization (config loaded,
-IPC connected, indexes built), each daemon calls `platform_linux::systemd::notify_ready()`, which
-sends `READY=1` to systemd. This tells systemd that the daemon is ready to accept requests.
+| Daemon | Unit type | Notifications |
+| --- | --- | --- |
+| sesame-daemon-profile | `Type=notify-reload` | `READY=1` before waiting for `installation.toml`; on `SIGHUP`: `RELOADING=1`, configuration reconciled, `READY=1` |
+| Other daemons | `Type=notify` | `READY=1` after initialization |
+
+Notifications go through `sesame_platform_linux::v1::systemd`.
 
 Every sandboxed daemon's Landlock ruleset grants the `NOTIFY_SOCKET` path (its declared
-`core_daemon::sandbox::Capability::Notify`) so that `sd_notify` calls succeed after the sandbox is
-applied: from Landlock ABI 9 a pathname socket is reachable only under a rule. The user service
+`sesame_daemon::v1::sandbox::Capability::Notify`) so that `sd_notify` calls succeed after the
+sandbox is applied: from Landlock ABI 9 a pathname socket is reachable only under a rule. The user service
 manager's notification socket is a pathname socket (`$XDG_RUNTIME_DIR/systemd/notify`); an abstract
 one (`@`-prefixed) would be unreachable under the abstract-socket scope every daemon runs with
 ([Sandbox Model](../architecture/sandbox-model.md)).
 
 ### WatchdogSec=30
 
-Daemon-profile runs a tokio interval timer at half the watchdog interval (15 seconds) and calls
-`platform_linux::systemd::notify_watchdog()` on each tick, which sends `WATCHDOG=1` to systemd.
+`WATCHDOG=1` every 15 s (`WATCHDOG_INTERVAL`), half of `WatchdogSec=30`:
 
-If a daemon fails to send a watchdog notification within 30 seconds (two missed ticks), systemd
-considers the daemon unresponsive and restarts it according to the unit's `Restart=` policy.
+| Daemon | Sent from |
+| --- | --- |
+| sesame-daemon-profile | Its own loop, before and after installation |
+| Other daemons | `sesame_daemon::v1::EventLoop`: `next`, `serving`, `finishing` |
 
-The watchdog tick in daemon-profile also serves as the reconciliation driver -- every other tick
-(every 30 seconds), it reconciles state with daemon-secrets.
+A daemon silent for 30 s is restarted under its unit's `Restart=` policy.
 
-### Reconciliation
+## Restart Detection
 
-Daemon-profile reconciles with daemon-secrets every 30 seconds (every other watchdog tick). The
-reconciliation RPC updates:
+`DaemonTracker` (`crates/sesame-daemon-profile/src/v1/dispatch.rs`) holds the last
+`DaemonAnnouncement::incarnation` per daemon. An incarnation is made once per process; key rotation
+keeps it. A `DaemonStarted` under a different incarnation is a restart:
 
-- The global `locked` flag.
-- The `active_profiles` set.
-- Per-profile lock state.
-
-This ensures that `sesame status` reports current state even if an IPC event was lost or a daemon
-restarted between reconciliation cycles.
-
-## Crash-Restart Detection
-
-Daemon-profile tracks daemon identities via `DaemonTracker` in `daemon-profile/src/main.rs`. The
-tracker maintains a `HashMap<String, DaemonId>` mapping daemon names to their last known identity.
-
-When a `DaemonStarted` event arrives from a daemon name that already has a registered `DaemonId`,
-the `track()` method detects a crash-restart: the old ID differs from the new one. It returns
-`Some(old_id)`, allowing daemon-profile to clean up stale state associated with the previous
-instance.
-
-## Watchdog Logging
-
-Watchdog ticks are logged at `info` level for the first three ticks and then every 20th tick
-(controlled by `watchdog_tick_count <= 3 || watchdog_tick_count.is_multiple_of(20)`). This provides
-startup confirmation without flooding the journal during steady-state operation.
+- Secrets daemon: the vault account is discarded.
+- The daemon's key is revoked and reissued under the next generation (`Hub::reissue`), recorded as
+  `AuditAction::KeyRevoked`, reason `crash-restart-detected`. A failed reissue is logged and the
+  daemon keeps its key.

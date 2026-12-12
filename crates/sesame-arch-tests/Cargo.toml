@@ -1,0 +1,27 @@
+[package]
+name = "sesame-arch-tests"
+description = "Executable architecture rules for Open Sesame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The resolved workspace: members, targets and the dependency graph Cargo
+# itself builds, which a reading of the manifests alone does not give.
+cargo_metadata = "0.23"
+toml = { workspace = true }
+# full, visit: every item and expression of a source file is walked.
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+# span-locations: a finding names its line.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

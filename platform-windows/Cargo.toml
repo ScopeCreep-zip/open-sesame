@@ -1,8 +1,0 @@
-[package]
-name = "platform-windows"
-description = "Windows API wrappers: Win32 hooks, UI Automation, Credential Manager, Group Policy"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-publish.workspace = true

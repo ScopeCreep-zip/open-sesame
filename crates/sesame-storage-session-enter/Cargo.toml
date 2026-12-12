@@ -1,0 +1,36 @@
+[package]
+name = "sesame-storage-session-enter"
+description = "Unprivileged storage session attachment and execution stage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sesame-storage-session-enter"
+path = "src/main.rs"
+
+[dependencies]
+sesame-storage-protocol = { workspace = true }
+sesame-storage-types = { workspace = true }
+sesame-types = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+# `fs`: the handoff's close-on-exec; `net`, `process`: the tests' helper.
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+# The helper's socket and the boot's identity, as every client of the
+# helper has them.
+sesame-platform-linux = { workspace = true }
+# The boot's identity as `BootId`.
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

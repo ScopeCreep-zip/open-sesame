@@ -1,0 +1,58 @@
+[package]
+name = "sesame-daemon"
+description = "Daemon lifecycle shared by every PDS daemon: startup, logging, signals, config watch, bus session, sandbox capabilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-layout = { workspace = true }
+sesame-config = { workspace = true }
+sesame-bus = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-platform-linux = { workspace = true }
+# The capability probe harness (v1::sandbox::probe): a fresh directory per run.
+tempfile = { workspace = true }
+# The probe child's parent and parent-death signal (Pid, Signal), as
+# sesame_platform_linux::v1::process::end_with_parent takes them.
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(unix)'.dependencies]
+# v1::posture: custody's home bound, read before the sandbox. The Custody
+# capability is held to custody's own statement of its calls.
+sesame-platform-unix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# sandbox probes: a database written under the SQLite capability, a
+# system bus connection under SystemBus.
+rusqlite = { workspace = true }
+zbus = { workspace = true }
+# The runtime probe runs the multi-threaded runtime the daemons run, and
+# contends the lock that runtime is built on.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+parking_lot = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# sandbox probes: a Wayland connection (wayland::connect) under Wayland.
+sesame-platform-linux = { workspace = true, features = ["desktop"] }
+
+# The capability probes: each probe's work on the main thread of a child
+# (sesame_daemon::v1::sandbox::probe::main), which libtest's spawned test
+# thread is not.
+[[test]]
+name = "v1_sandbox_probes"
+harness = false

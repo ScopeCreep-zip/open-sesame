@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Containers</key>
+    <array>
+        <dict>
+            <key>ContainerReference</key>
+            <string>disk3</string>
+            <key>ContainerUUID</key>
+            <string>C621463F-3A0E-4B83-B07C-3E3F1A12B7D9</string>
+            <key>Volumes</key>
+            <array>
+                <dict>
+                    <key>Name</key>
+                    <string>Workspace</string>
+                    <key>APFSVolumeUUID</key>
+                    <string>D0000000-0000-4000-8000-00000000000A</string>
+                    <key>DeviceIdentifier</key>
+                    <string>disk3s5</string>
+                    <key>Roles</key>
+                    <array/>
+                </dict>
+                <dict>
+                    <key>Name</key>
+                    <string>Workspace</string>
+                    <key>APFSVolumeUUID</key>
+                    <string>D0000000-0000-4000-8000-00000000000B</string>
+                    <key>DeviceIdentifier</key>
+                    <string>disk3s8</string>
+                    <key>Roles</key>
+                    <array/>
+                </dict>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

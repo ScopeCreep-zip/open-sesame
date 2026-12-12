@@ -1,0 +1,12 @@
+{
+  "request_id": "fixture-recover",
+  "operation": {
+    "AuthorizeRecovery": {
+      "operation_id": "0190a5d8-0000-7000-8000-000000000002",
+      "authorization": {
+        "proof": null,
+        "interaction": "Allowed"
+      }
+    }
+  }
+}

@@ -1,0 +1,76 @@
+[package]
+name = "sesame-storage-helper"
+description = "Privileged host-local storage helper for Open Sesame consumers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sesame-storage-helper"
+path = "src/main.rs"
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-storage-types = { workspace = true }
+sesame-storage-protocol = { workspace = true }
+sesame-storage-engine = { workspace = true }
+# The contract of the backend the helper composes (`StorageBackend`,
+# `BackendError`, the account resolver).
+sesame-storage-backend = { workspace = true }
+# The audit log's file custody and the custodian's signing authority.
+sesame-profile = { workspace = true }
+# The target-independent Authorization Services ABI constants, used by the
+# validator and its recording-fake tests on every target.
+sesame-platform-macos = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+uuid = { workspace = true, features = ["v7"] }
+zeroize = { workspace = true }
+getrandom = { workspace = true }
+# Lease identities (`leases.rs`).
+blake3 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+sesame-platform-unix = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-platform-linux = { workspace = true }
+sesame-storage-linux = { workspace = true }
+# The system bus socket (`Layout::system_bus_socket`).
+sesame-layout = { workspace = true }
+# The runtime polkit's calls run on: multi-threaded, so its workers drive
+# the bus connection while a connection's thread waits on a decision.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+# `pipe`: the lease keeper's wake pipe.
+rustix = { workspace = true, features = ["fs", "process", "net", "event", "pipe"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sesame-storage-macos = { workspace = true }
+# The directory launchd scans for system daemons (`install.rs`).
+sesame-product-identity = { workspace = true }
+# The enrollment record the macOS backend is composed with.
+sesame-storage-enrollment = { workspace = true }
+security-framework-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# The engine's deterministic clock and entropy (`v1::test_seams`), which
+# the lease custody's tests drive its seams with.
+sesame-storage-engine = { workspace = true, features = ["test-seams"] }
+# A directory custody accepts, for the tests of the state the helper keeps.
+sesame-platform-unix = { workspace = true, features = ["test-seams"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Test fixtures set SO_PASSPIDFD as systemd does for the listener.
+libc = { workspace = true }
+# The bus errors the Linux authorizer's tests answer with.
+zbus = { workspace = true }

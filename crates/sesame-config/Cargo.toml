@@ -1,0 +1,26 @@
+[package]
+name = "sesame-config"
+description = "Configuration schema, validation, hot-reload, and policy override for PDS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-layout = { workspace = true }
+sesame-workspace-types = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+notify = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

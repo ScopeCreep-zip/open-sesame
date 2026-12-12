@@ -1,85 +1,99 @@
 #!/usr/bin/env bash
-# build-tarball.sh — assemble headless and desktop tarballs for Arch/AUR packaging.
-# Called by ci:build:arch mise task after cargo build + man + completions.
+# build-tarball.sh — assemble the headless and desktop tarballs the Arch
+# packages (aur/open-sesame-bin) unpack: the same files the deb and rpm
+# packages install, taken from the build (target/<triple>/release) and from
+# `cargo xtask package-inputs` (target/helper, target/man, target/completions).
+# Called by the ci:package:arch mise task after ci:build.
 #
 # Environment:
-#   TARGET  — cargo target triple (required)
-#   ARCH    — release architecture label: x86_64 or aarch64 (required)
-#   VERSION — package version without v prefix (required)
+#   TARGET            — cargo target triple (required)
+#   ARCH              — release architecture label: x86_64 or aarch64 (required)
+#   VERSION           — package version without v prefix (required)
+#   SOURCE_DATE_EPOCH — the time every file carries (required): a rebuild of
+#                       the same source makes the same tarballs
 set -euo pipefail
 
 : "${TARGET:?TARGET must be set}"
 : "${ARCH:?ARCH must be set (x86_64 or aarch64)}"
 : "${VERSION:?VERSION must be set}"
+: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH must be set: the time the files carry}"
 
-RELEASE_DIR="target/${TARGET}/release"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+RELEASE_DIR="${ROOT}/target/${TARGET}/release"
+HELPER_DIR="${ROOT}/target/helper"
+MAN_DIR="${ROOT}/target/man"
+COMPLETIONS_DIR="${ROOT}/target/completions"
+UNITS_DIR="${ROOT}/contrib/systemd"
 
-# ── Headless tarball ─────────────────────────────────────────────────────────
 HEADLESS_STAGING="$(mktemp -d)"
 DESKTOP_STAGING="$(mktemp -d)"
 trap 'rm -rf "$HEADLESS_STAGING" "$DESKTOP_STAGING"' EXIT
 
-mkdir -p \
-    "${HEADLESS_STAGING}/usr/bin" \
-    "${HEADLESS_STAGING}/usr/lib/systemd/user" \
-    "${HEADLESS_STAGING}/usr/lib/systemd/user-preset" \
-    "${HEADLESS_STAGING}/usr/share/man/man1" \
-    "${HEADLESS_STAGING}/usr/share/bash-completion/completions" \
-    "${HEADLESS_STAGING}/usr/share/zsh/site-functions" \
-    "${HEADLESS_STAGING}/usr/share/fish/vendor_completions.d" \
-    "${HEADLESS_STAGING}/usr/share/doc/open-sesame" \
-    "${HEADLESS_STAGING}/usr/share/licenses/open-sesame"
+# The one file matching a glob, or a failure naming the glob.
+one() {
+    local matches=("$@")
+    if [ "${#matches[@]}" -ne 1 ] || [ ! -f "${matches[0]}" ]; then
+        echo "expected exactly one file, found: ${matches[*]}" >&2
+        exit 1
+    fi
+    printf '%s\n' "${matches[0]}"
+}
 
-install -Dm755 "${RELEASE_DIR}/sesame" "${HEADLESS_STAGING}/usr/bin/sesame"
-install -Dm755 "${RELEASE_DIR}/daemon-profile" "${HEADLESS_STAGING}/usr/bin/daemon-profile"
-install -Dm755 "${RELEASE_DIR}/daemon-secrets" "${HEADLESS_STAGING}/usr/bin/daemon-secrets"
-install -Dm755 "${RELEASE_DIR}/daemon-launcher" "${HEADLESS_STAGING}/usr/bin/daemon-launcher"
-install -Dm755 "${RELEASE_DIR}/daemon-snippets" "${HEADLESS_STAGING}/usr/bin/daemon-snippets"
+# A tarball of a staging directory, every entry owned by root and carrying
+# SOURCE_DATE_EPOCH, in name order, gzip without a name or time stamp.
+pack() {
+    local staging="$1" tarball="$2"
+    tar --sort=name --owner=0 --group=0 --numeric-owner \
+        --mtime="@${SOURCE_DATE_EPOCH}" \
+        -cf - -C "${staging}" . | gzip -n >"${tarball}"
+    echo "Created ${tarball}"
+}
 
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-headless.target" "${HEADLESS_STAGING}/usr/lib/systemd/user/open-sesame-headless.target"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-profile.service" "${HEADLESS_STAGING}/usr/lib/systemd/user/open-sesame-profile.service"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-secrets.service" "${HEADLESS_STAGING}/usr/lib/systemd/user/open-sesame-secrets.service"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-launcher.service" "${HEADLESS_STAGING}/usr/lib/systemd/user/open-sesame-launcher.service"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-snippets.service" "${HEADLESS_STAGING}/usr/lib/systemd/user/open-sesame-snippets.service"
-install -Dm644 "${ROOT}/contrib/systemd/user-preset/90-open-sesame.preset" "${HEADLESS_STAGING}/usr/lib/systemd/user-preset/90-open-sesame.preset"
+# ── Headless: the command line, the headless daemons, the storage helper ────
+H="${HEADLESS_STAGING}"
+for bin in sesame sesame-daemon-profile sesame-daemon-secrets sesame-daemon-launcher sesame-daemon-snippets sesame-storage-helper; do
+    install -Dm755 "${RELEASE_DIR}/${bin}" "${H}/usr/bin/${bin}"
+done
 
-install -Dm644 "${ROOT}/target/man/sesame.1.gz" "${HEADLESS_STAGING}/usr/share/man/man1/sesame.1.gz"
-install -Dm644 "${ROOT}/target/completions/sesame.bash" "${HEADLESS_STAGING}/usr/share/bash-completion/completions/sesame"
-install -Dm644 "${ROOT}/target/completions/_sesame" "${HEADLESS_STAGING}/usr/share/zsh/site-functions/_sesame"
-install -Dm644 "${ROOT}/target/completions/sesame.fish" "${HEADLESS_STAGING}/usr/share/fish/vendor_completions.d/sesame.fish"
-install -Dm644 "${ROOT}/config.example.toml" "${HEADLESS_STAGING}/usr/share/doc/open-sesame/config.example.toml"
-install -Dm644 "${ROOT}/LICENSE" "${HEADLESS_STAGING}/usr/share/licenses/open-sesame/LICENSE"
+install -Dm644 -t "${H}/usr/lib/systemd/system" \
+    "$(one "${HELPER_DIR}"/*.socket)" "$(one "${HELPER_DIR}"/*.service)"
+install -Dm644 -t "${H}/usr/lib/tmpfiles.d" "$(one "${HELPER_DIR}"/*.conf)"
+install -Dm644 -t "${H}/usr/share/polkit-1/actions" "$(one "${HELPER_DIR}"/*.policy)"
+install -Dm644 -t "${H}/usr/lib/systemd/system-preset" "$(one "${HELPER_DIR}"/*.preset)"
+install -Dm644 "${HELPER_DIR}/product-identity.json" "${H}/usr/share/open-sesame/product-identity.json"
 
-: "${SOURCE_DATE_EPOCH:=$(date +%s)}"
-export SOURCE_DATE_EPOCH
+for unit in open-sesame-headless.target open-sesame-profile.service open-sesame-secrets.service open-sesame-launcher.service open-sesame-snippets.service; do
+    install -Dm644 "${UNITS_DIR}/${unit}" "${H}/usr/lib/systemd/user/${unit}"
+done
+install -Dm644 "${UNITS_DIR}/user-preset/90-open-sesame.preset" "${H}/usr/lib/systemd/user-preset/90-open-sesame.preset"
 
-HEADLESS_TAR="open-sesame-v${VERSION}-${ARCH}.tar.gz"
-tar --sort=name --owner=0 --group=0 --numeric-owner \
-    --mtime="@${SOURCE_DATE_EPOCH}" \
-    -cf - -C "${HEADLESS_STAGING}" . | gzip -n >"${HEADLESS_TAR}"
-echo "Created ${HEADLESS_TAR}"
+pages=("${MAN_DIR}"/*.1.gz)
+[ -f "${pages[0]}" ] || {
+    echo "no man pages in ${MAN_DIR}: run cargo xtask package-inputs" >&2
+    exit 1
+}
+install -Dm644 -t "${H}/usr/share/man/man1" "${pages[@]}"
 
-# ── Desktop tarball ──────────────────────────────────────────────────────────
-mkdir -p \
-    "${DESKTOP_STAGING}/usr/bin" \
-    "${DESKTOP_STAGING}/usr/lib/systemd/user" \
-    "${DESKTOP_STAGING}/usr/lib/systemd/user-preset" \
-    "${DESKTOP_STAGING}/usr/share/licenses/open-sesame-desktop"
+install -Dm644 "${COMPLETIONS_DIR}/sesame.bash" "${H}/usr/share/bash-completion/completions/sesame"
+install -Dm644 "${COMPLETIONS_DIR}/_sesame" "${H}/usr/share/zsh/site-functions/_sesame"
+install -Dm644 "${COMPLETIONS_DIR}/sesame.fish" "${H}/usr/share/fish/vendor_completions.d/sesame.fish"
+install -Dm644 "${COMPLETIONS_DIR}/sesame.elv" "${H}/usr/share/elvish/lib/sesame.elv"
+install -Dm644 "${COMPLETIONS_DIR}/sesame.nu" "${H}/usr/share/nushell/vendor/autoload/sesame.nu"
 
-install -Dm755 "${RELEASE_DIR}/daemon-wm" "${DESKTOP_STAGING}/usr/bin/daemon-wm"
-install -Dm755 "${RELEASE_DIR}/daemon-clipboard" "${DESKTOP_STAGING}/usr/bin/daemon-clipboard"
-install -Dm755 "${RELEASE_DIR}/daemon-input" "${DESKTOP_STAGING}/usr/bin/daemon-input"
+install -Dm644 "${ROOT}/config.example.toml" "${H}/usr/share/doc/open-sesame/config.example.toml"
+install -Dm644 "${ROOT}/LICENSE" "${H}/usr/share/licenses/open-sesame/LICENSE"
 
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-desktop.target" "${DESKTOP_STAGING}/usr/lib/systemd/user/open-sesame-desktop.target"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-wm.service" "${DESKTOP_STAGING}/usr/lib/systemd/user/open-sesame-wm.service"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-clipboard.service" "${DESKTOP_STAGING}/usr/lib/systemd/user/open-sesame-clipboard.service"
-install -Dm644 "${ROOT}/contrib/systemd/open-sesame-input.service" "${DESKTOP_STAGING}/usr/lib/systemd/user/open-sesame-input.service"
-install -Dm644 "${ROOT}/contrib/systemd/user-preset/90-open-sesame-desktop.preset" "${DESKTOP_STAGING}/usr/lib/systemd/user-preset/90-open-sesame-desktop.preset"
-install -Dm644 "${ROOT}/LICENSE" "${DESKTOP_STAGING}/usr/share/licenses/open-sesame-desktop/LICENSE"
+pack "${H}" "open-sesame-v${VERSION}-${ARCH}.tar.gz"
 
-DESKTOP_TAR="open-sesame-desktop-v${VERSION}-${ARCH}.tar.gz"
-tar --sort=name --owner=0 --group=0 --numeric-owner \
-    --mtime="@${SOURCE_DATE_EPOCH}" \
-    -cf - -C "${DESKTOP_STAGING}" . | gzip -n >"${DESKTOP_TAR}"
-echo "Created ${DESKTOP_TAR}"
+# ── Desktop: the desktop daemons ─────────────────────────────────────────────
+D="${DESKTOP_STAGING}"
+for bin in sesame-daemon-wm sesame-daemon-clipboard sesame-daemon-input; do
+    install -Dm755 "${RELEASE_DIR}/${bin}" "${D}/usr/bin/${bin}"
+done
+for unit in open-sesame-desktop.target open-sesame-wm.service open-sesame-clipboard.service open-sesame-input.service; do
+    install -Dm644 "${UNITS_DIR}/${unit}" "${D}/usr/lib/systemd/user/${unit}"
+done
+install -Dm644 "${UNITS_DIR}/user-preset/90-open-sesame-desktop.preset" "${D}/usr/lib/systemd/user-preset/90-open-sesame-desktop.preset"
+install -Dm644 "${ROOT}/LICENSE" "${D}/usr/share/licenses/open-sesame-desktop/LICENSE"
+
+pack "${D}" "open-sesame-desktop-v${VERSION}-${ARCH}.tar.gz"

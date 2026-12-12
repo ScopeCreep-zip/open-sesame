@@ -1,9 +1,9 @@
 # Sandbox Model
 
-Every daemon but daemon-launcher runs inside three layers of containment on Linux: Landlock
+Every daemon but sesame-daemon-launcher runs inside three layers of containment on Linux: Landlock
 (filesystem, sockets, scopes), seccomp-bpf (system calls and socket families), and systemd unit
-hardening; daemon-launcher runs under the unit hardening alone
-([daemon-launcher](#daemon-launcher)). Each daemon is granted what its work needs and nothing else.
+hardening; sesame-daemon-launcher runs under the unit hardening alone
+([sesame-daemon-launcher](#sesame-daemon-launcher)). Each daemon is granted what its work needs and nothing else.
 Every daemon runs under the strongest sandbox the running kernel enforces: Landlock's rights and
 scopes are requested best-effort, so a newer kernel tightens the sandbox and an older one runs with
 its own subset, reported at startup and by `sesame status --doctor`. seccomp and the unit hardening
@@ -12,27 +12,28 @@ a failed system call) is fatal.
 
 ## Process Hardening
 
-Before the sandbox, every daemon calls `platform_linux::security::harden_process()`
+Before the sandbox, every daemon calls `sesame_platform_linux::v1::security::harden_process()`
 (`PR_SET_DUMPABLE(0)`: no `ptrace` attach by other processes of the user, no core dump content;
 `RLIMIT_CORE` 0) and `apply_resource_limits()` (`RLIMIT_NOFILE` 4096). These log a failure and
 continue; Landlock and seccomp are the boundary.
 
 ## Applying the Sandbox
 
-`core_daemon::sandbox::apply(layout, config, daemon, build)` applies the capabilities the daemon
-declares (`core_daemon::sandbox::declared`): Landlock with their rules, then seccomp with their
-system calls. It runs in `main` while the process has exactly one thread, before the async runtime,
+`sesame_daemon::v1::sandbox::apply(layout, config, daemon, build)` applies the capabilities the daemon
+declares (`sesame_daemon::v1::sandbox::declared`): Landlock with their rules, then the
+[io_uring restriction](#io_uring-restriction) of their operations, then seccomp with their system
+calls. It runs in `main` while the process has exactly one thread, before the async runtime,
 the configuration watcher, or any other thread starts, so every thread of the daemon is inside the
 sandbox: a second thread is an error, not a partial sandbox. Everything a daemon opens afterwards
 (the bus, Wayland, its keys, the vaults) is reached through a capability's rule.
-`core_types::init_secure_memory()` probes `memfd_secret` before the sandbox.
+`sesame_types::v1::init_secure_memory()` probes `memfd_secret` before the sandbox.
 
 ## Capabilities
 
 A daemon lists no path and no system call. It declares the capabilities its work uses, and each
-capability (`core_daemon::sandbox::Capability`) owns its Landlock rules, derived from
-`core_layout::Layout` so the granted paths and the paths the daemon opens are one derivation, and
-its system calls, written per architecture (`core-daemon/src/sandbox/x86_64.rs`, `aarch64.rs`).
+capability (`sesame_daemon::v1::sandbox::Capability`) owns its Landlock rules, derived from
+`sesame_layout::v1::Layout` so the granted paths and the paths the daemon opens are one derivation, and
+its system calls, written per architecture (`crates/sesame-daemon/src/v1/sandbox/x86_64.rs`, `aarch64.rs`).
 The tables are never translated from one architecture to the other: glibc makes a different
 system call where the generic table (aarch64) lacks the legacy one, `faccessat` for access(3),
 `readlinkat` for readlink(3), `mkdirat` for mkdir(3), `unlinkat` for unlink(3), `fchmodat` for
@@ -48,7 +49,7 @@ qa:sandbox-docs` fails when they differ).
 
 ## Landlock
 
-`platform-linux/src/sandbox.rs` holds the one Landlock ruleset definition; each daemon's rules are
+`crates/sesame-platform-linux/src/v1/sandbox.rs` holds the one Landlock ruleset definition; each daemon's rules are
 its capabilities' rules.
 
 ### Coverage: Every Right the Kernel Enforces
@@ -58,12 +59,14 @@ The ruleset requests every access right and scope of Landlock ABI 10 (Linux 7.2)
 and forward compatibility") and of the landlock crate: the kernel enforces the rights of its own ABI
 and the rest are dropped. The daemons therefore run on every kernel, and inherit each protection a
 newer kernel adds without a change to the code. `restrict_self` reports the result
-(`core_types::LandlockEnforcement`): `fully-enforced`, `partially-enforced`, or `not-enforced` (no
+(`sesame_types::v1::LandlockEnforcement`): `fully-enforced`, `partially-enforced`, or `not-enforced` (no
 Landlock).
 
-What a kernel does not enforce is a `core_types::SandboxProtection`, found by building a
-`HardRequirement` ruleset of that protection's rights alone (nothing is created in the kernel and
-nothing is restricted):
+What a kernel does not enforce is a `sesame_types::v1::SandboxProtection`, found for a Landlock
+protection by building a `HardRequirement` ruleset of that protection's rights alone, and for
+`IoUringOperations` by asking the kernel to register a task restriction with no argument
+(`EFAULT`, `EPERM` or `EACCES` from a kernel that takes one; `EINVAL` or `EBADF` from one that does
+not). Nothing is created in the kernel and nothing is restricted:
 
 | Protection | Rights | Linux |
 | --- | --- | --- |
@@ -73,6 +76,7 @@ nothing is restricted):
 | `Tcp` | `BindTcp`, `ConnectTcp` | 6.7 |
 | `DeviceIoctl` | `IoctlDev` | 6.10 |
 | `Scopes` | abstract Unix sockets, signals | 6.12 |
+| `IoUringOperations` | the task's `io_uring` restriction (not Landlock's) | 7.0 |
 | `PathnameSockets` | `ResolveUnix` | 7.1 |
 | `Udp` | `BindUdp`, `ConnectSendUdp` | 7.2 |
 
@@ -86,23 +90,30 @@ table.
 
 ### Reported Posture
 
-Each daemon announces the confinement it applied (`core_types::Confinement`, in the
-`DaemonAnnouncement` of its `DaemonStarted`, sent again after each key rotation): sandboxed with
-its `SandboxPosture` (architecture, declared capabilities, the Landlock enforcement and the
-protections the kernel lacks, the floor, and every system call its filter admits), unit-only
-(daemon-launcher declares no sandbox), or unsupported (no in-process sandbox on the platform).
-daemon-profile keeps each one under the daemon's server-verified name and reports, for every daemon
-connected to the bus now, the confinement it announced (`sesame status`, `--output json`). The
-doctor checks each expected daemon against its declaration (`sandbox.<daemon>.confinement`): a
-daemon that is not connected, or whose confinement differs in kind from the one it declares, fails;
-a sandboxed daemon under a partially enforcing kernel warns, naming each unenforced protection.
+Each daemon's `DaemonAnnouncement` (in `DaemonStarted`, sent again after each key rotation) carries:
+
+| Field | Content |
+| --- | --- |
+| `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, floor, seccomp allowlist. `UnitOnly`: sesame-daemon-launcher. `Unsupported`: no in-process sandbox on the platform |
+| `process` | `ProcessPosture`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unsupported`), `custody_home` |
+
+sesame-daemon-profile keeps each under the name the hub admitted the daemon by and reports a
+`DaemonPosture` per daemon in session (`sesame status`, `--output json`).
+
+| Doctor check | Fail | Warn |
+| --- | --- | --- |
+| `sandbox.<daemon>.confinement` | Not connected; confinement kind differs from the declared kind | Protections unenforced, named by `platform.kernel`; `UnitOnly` (session bus held, `StartTransientUnit` reachable) |
+| `sandbox.<daemon>.process` | — | `Initial` user namespace; no custody home on Unix |
+| `platform.user_namespaces` | — | Kernel without user namespaces; `user.max_user_namespaces=0` |
+
 `tests/protocol_validation.sh` (L-04) requires every daemon's announced confinement to be the one it
 declares, under the enforcement the kernel reports.
 
 ### Floor: `[global.sandbox] require`
 
 A protection named in `require` (the table's names in kebab case: `filesystem`, `reparenting`,
-`truncation`, `tcp`, `device-ioctl`, `scopes`, `pathname-sockets`, `udp`) is a floor:
+`truncation`, `tcp`, `device-ioctl`, `scopes`, `io-uring-operations`, `pathname-sockets`, `udp`) is
+a floor:
 
 ```toml
 [global.sandbox]
@@ -136,10 +147,10 @@ granted by a rule; every socket a daemon uses is a pathname socket (the user ser
 
 ### Rules
 
-wayland-client runs on the libwayland backend: platform-linux declares `wayland-backend`'s
+wayland-client runs on the libwayland backend: sesame-platform-linux declares `wayland-backend`'s
 `client_system` and `dlopen` (smithay-clipboard's default features enable `dlopen` as well), and
-every connection to the compositor goes through `platform_linux::wayland::connect`. The backend
-loads `libwayland-client.so.0` by its soname with dlopen(3); `platform_linux::sandbox::apply_sandbox`
+every connection to the compositor goes through `sesame_platform_linux::v1::wayland::connect`. The backend
+loads `libwayland-client.so.0` by its soname with dlopen(3); `sesame_platform_linux::v1::sandbox::apply_sandbox`
 loads it (wayland-sys keeps the handle for the process) before Landlock and seccomp apply, through
 the dynamic loader's own search (`RUNPATH`, `LD_LIBRARY_PATH`, the loader cache, the default
 directories). No library is resolved inside the sandbox, so the `Wayland` capability grants the
@@ -150,7 +161,7 @@ defects, logged as errors; a session without a compositor or without the protoco
 is logged as a warning, and the daemon runs without it.
 
 No capability grants the session D-Bus bus, and no sandboxed daemon is granted it. The platform
-keyring factor of the overlay's inline unlock is read by daemon-launcher (`KeyringUnlockRequest`),
+keyring factor of the overlay's inline unlock is read by sesame-daemon-launcher (`KeyringUnlockRequest`),
 which holds the session bus.
 
 Configuration grants do not follow startup symlink targets to infer authority. A deployment that
@@ -172,9 +183,9 @@ character or block device when the device is opened and refuses every driver ioc
 queries). A daemon that opens devices inside its sandbox and identifies them by ioctl is granted
 them with `FsAccess::ReadDevice`, `ReadOnly` plus `IoctlDev` (the `Evdev` capability).
 
-### daemon-launcher
+### sesame-daemon-launcher
 
-daemon-launcher applies neither Landlock nor seccomp. Its work is on the session D-Bus bus: it asks
+sesame-daemon-launcher applies neither Landlock nor seccomp. Its work is on the session D-Bus bus: it asks
 the user's service manager to start applications as transient services
 (`StartTransientUnit`), activates D-Bus-activatable ones, and reads the platform keyring. The
 service manager starts any command it is asked to, outside every sandbox, so a filter on the
@@ -185,15 +196,49 @@ It has no child processes: the applications it starts are the service manager's,
 manager's environment, limits and namespaces, and nothing of the launcher's unit reaches them (see
 [Process Management](../launch/process-management.md)).
 
-It is also the broker of the platform keyring factor for daemon-wm, serving `KeyringUnlockRequest`
-only from the bus-verified sender `daemon-wm`: the request unlocks a vault without the user. The
+It is also the broker of the platform keyring factor for sesame-daemon-wm, serving `KeyringUnlockRequest`
+only from the bus-verified sender `sesame-daemon-wm`: the request unlocks a vault without the user. The
 bus clears every client to send any request (an unregistered key, the CLI's, at the highest
 clearance), so a request that acts for the user without them is the responder's to authorize, by
 the bus-verified sender name (`wm_only_refusal`). A window choice (`LaunchChoice`) raises an
-application's ranking and is recorded for `daemon-wm` alone; any other sender is answered
+application's ranking and is recorded for `sesame-daemon-wm` alone; any other sender is answered
 `recorded: false`. Reading usage (`LaunchUsage`, `LaunchQuery` standings) shows the user's own
 records, and forgetting it (`LaunchForget`) only reduces what ranks: any client of the user may
 ask. No launcher log records a query's text, only its word count.
+
+## io_uring Restriction
+
+A seccomp filter sees `io_uring_enter`, never the operations a ring runs, and an operation creates a
+socket of any family through the kernel's own path (`IORING_OP_SOCKET`, `io_uring/net.c`
+`io_socket`), around the filter's `AF_UNIX` rule. Every sandboxed daemon holds a session with the
+bus, whose transport (rekindle-transport-ipc) drives each connection's socket through two
+`io_uring` rings, so the calls are admitted and the rings are restricted instead.
+
+After Landlock and before seccomp, `restrict_io_uring` sets `no_new_privs` and registers a
+restriction for the daemon's task (`io_uring_register(-1, IORING_REGISTER_RESTRICTIONS, ...)`,
+Linux 7.0). The kernel copies it onto every thread the task starts and onto every ring created
+afterwards, and refuses to replace it (`EPERM`). The allowance is the transport's own statement
+(`rekindle_transport_ipc::v4::syscalls::io_uring`, through `sesame_bus::v1::confinement`) for a
+daemon with `BusClient` or `BusServer`, and nothing for any other:
+
+| Kind | Allowed |
+| --- | --- |
+| Operations | `IORING_OP_RECV`, `IORING_OP_SEND`, `IORING_OP_POLL_ADD` |
+| Submission flags | `IOSQE_FIXED_FILE` |
+| Registrations | `REGISTER_FILES`, `REGISTER_IOWQ_MAX_WORKERS`, `REGISTER_RING_FDS`, `REGISTER_RESTRICTIONS`, `REGISTER_ENABLE_RINGS` |
+
+Any other operation completes with `-EACCES`, and any other registration is refused with
+`EACCES`. A ring that inherits a task restriction is held to it before the ring is enabled too
+(`IO_RING_F_RESTRICT_INHERITED`), so the registrations are every one the transport makes while
+setting a ring up: its socket as fixed file 0, its worker bounds, its own descriptor, its own
+restriction (refused `EBUSY` under the task's, which the transport accepts), and the enable. The
+transport also restricts each ring it creates to the same statement, so its rings are restricted on
+any kernel with `IORING_SETUP_R_DISABLED` (5.10). The transport's test suite runs a whole session
+under the task restriction.
+
+On a kernel before 7.0 the protection `IoUringOperations` is unenforced: each daemon logs
+`io_uring: this kernel restricts no task's rings` at warning level and continues, `sesame status
+--doctor` warns naming it, and `require = ["io-uring-operations"]` makes it a floor.
 
 ## seccomp-bpf
 
@@ -207,30 +252,32 @@ kernel records each kill (`type=SECCOMP`) when `kill_process` is listed in
 
 `socket` and `socketpair` are admitted only with `AF_UNIX` as their family (argument 0): every
 socket a daemon opens is Unix-domain, so no daemon creates a network, netlink, packet, or vsock
-socket. `io_uring` is in no allowlist, so it cannot create sockets around the filter.
+socket through `socket(2)`. The `io_uring` system calls are admitted for the bus's transport, whose
+rings the filter cannot see into; the [io_uring restriction](#io_uring-restriction) closes that
+path.
 
 Every allowlist is the runtime's calls (every sandboxed daemon's file and memory primitives,
 threads, the tokio event loop, the configuration watch, Unix sockets, signals, and secure memory)
 and the calls of the daemon's capabilities, from the running architecture's table
 ([Capabilities](#capabilities)). `apply_seccomp` refuses a name that is not a system call of the
-running architecture (`platform_linux::sandbox::native_syscall`): libseccomp resolves such a name to
+running architecture (`sesame_platform_linux::v1::sandbox::native_syscall`): libseccomp resolves such a name to
 a negative pseudo-number, for which a rule matches nothing, so an allowlist written for another
 architecture fails to load instead of silently admitting less. A name listed twice is refused as
 well. Work that needs more than its capabilities only once, before the sandbox, is done before it:
-daemon-input compiles its XKB keymap before the sandbox, so neither the XKB data nor
+sesame-daemon-input compiles its XKB keymap before the sandbox, so neither the XKB data nor
 libxkbcommon's real-versus-effective ID check is granted afterwards.
 
-Each capability with a probe (`core-daemon/tests/sandbox_probes.rs`, and daemon-wm's MRU stack in
-`daemon-wm/tests/sandbox_probes.rs`) runs its real work in a child process of its probe binary,
+Each capability with a probe (`crates/sesame-daemon/tests/v1/sandbox_probes.rs`, and sesame-daemon-wm's MRU stack in
+`crates/sesame-daemon-wm/tests/v1/sandbox_probes.rs`) runs its real work in a child process of its probe binary,
 confined as a daemon confines itself (one thread, Landlock, then seccomp) under the runtime's calls
 and its own. The work runs on the child's main thread, as a daemon's `block_on` future does: the
-probe binaries are `harness = false` targets (`core_daemon::sandbox::probe::main`), since libtest
+probe binaries are `harness = false` targets (`sesame_daemon::v1::sandbox::probe::main`), since libtest
 runs every test on a thread it spawns, whose allocations are a glibc arena of its own, never the
 main arena that grows with `brk`. The runtime probe connects to a bus server as a daemon does, with
 the configuration watch over existing drop-in and profile directories, the signal handlers, the
 systemd notification, a timer, the blocking pool, allocation growth, and a secure allocation; the
 `SQLite` probe commits through the rollback journal; the Wayland probe connects through
-`platform_linux::wayland::connect` and exchanges a request with a stand-in compositor. Every call a
+`sesame_platform_linux::v1::wayland::connect` and exchanges a request with a stand-in compositor. Every call a
 table marks as proven is then removed in turn, and the child must be refused exactly that call
 during its work: a call the work does not need fails the build, on x86_64 and aarch64 alike. A call
 every process makes when it ends (`exit_group`) is listed by its code path: a removal run would be
@@ -239,7 +286,7 @@ refused it at the harness's own exit, which proves nothing of the work.
 A probe child's filter is the daemon's allowlist with one difference: a refused call notifies the
 parent (`Violation::Notify`, `SECCOMP_RET_USER_NOTIF`) instead of killing the child
 (`Violation::KillProcess`, every daemon). The filter's first call is the start gate
-(`platform_linux::sandbox::START_GATE`, `getppid`, in no table on either architecture), so the
+(`sesame_platform_linux::v1::sandbox::START_GATE`, `getppid`, in no table on either architecture), so the
 child waits there while the parent finds the filter's listener among the child's descriptors
 (`/proc/<pid>/fd`, `anon_inode:seccomp notify`) and takes it (`pidfd_getfd(2)`); the parent lets the
 gate continue (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`), and the work starts. For each other refused call
@@ -254,7 +301,7 @@ installed. Each run is bounded by one minute from its start to its reaping: a ru
 and fails its probe, naming the call it left out. The child is killed with the thread that started
 it (`PR_SET_PDEATHSIG`), so none outlives its parent.
 
-`platform-linux/src/sandbox.rs` tests each property in a child process, since both layers last for
+`crates/sesame-platform-linux/src/v1/sandbox.rs` tests each property in a child process, since both layers last for
 the process's life, and expects of each kernel what it enforces: an ungranted pathname socket is
 refused where `PathnameSockets` is enforced and reachable where it is not, a granted one is
 reachable, an abstract socket outside the domain is refused where `Scopes` is enforced, the status
@@ -270,7 +317,7 @@ unit; no release is tagged or published otherwise.
 
 ## systemd Unit Hardening
 
-Each daemon is a systemd user service (`contrib/systemd/`), `Type=notify` (daemon-profile
+Each daemon is a systemd user service (`contrib/systemd/`), `Type=notify` (sesame-daemon-profile
 `Type=notify-reload`) with `WatchdogSec=30`, `NoNewPrivileges=yes`, `LimitCORE=0`, and
 `LimitMEMLOCK=64M`.
 
@@ -286,9 +333,9 @@ For a user service, the mount namespace options imply `PrivateUsers=` and requir
 namespaces.
 
 The six sandboxed daemons set `InaccessiblePaths=-%t/bus`: the session D-Bus socket is absent from
-their mount namespace. daemon-secrets also sets `PrivateNetwork=yes`.
+their mount namespace. sesame-daemon-secrets also sets `PrivateNetwork=yes`.
 
-daemon-launcher keeps the session bus, and also sets `ProtectKernelTunables`,
+sesame-daemon-launcher keeps the session bus, and also sets `ProtectKernelTunables`,
 `ProtectControlGroups`, `LockPersonality`, and `RestrictSUIDSGID`. Its `ReadWritePaths` are the
 runtime directory and the configuration directory, where its frecency databases are. Its
 `TimeoutStopSec` is 10 seconds: stopping lets requests in progress finish, then stops the
@@ -303,10 +350,10 @@ user namespace.
 
 | Daemon | Landlock | seccomp | Session D-Bus | Network sockets | Unit mount namespace |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| daemon-profile | Y | Y | - | - | Y |
-| daemon-secrets | Y | Y | - | - (and `PrivateNetwork`) | Y |
-| daemon-wm | Y | Y | - | - | Y |
-| daemon-clipboard | Y | Y | - | - | Y |
-| daemon-input | Y | Y | - | - | Y |
-| daemon-snippets | Y | Y | - | - | Y |
-| daemon-launcher | - | - | Y (service manager, D-Bus activation, keyring broker) | - | Y |
+| sesame-daemon-profile | Y | Y | - | - | Y |
+| sesame-daemon-secrets | Y | Y | - | - (and `PrivateNetwork`) | Y |
+| sesame-daemon-wm | Y | Y | - | - | Y |
+| sesame-daemon-clipboard | Y | Y | - | - | Y |
+| sesame-daemon-input | Y | Y | - | - | Y |
+| sesame-daemon-snippets | Y | Y | - | - | Y |
+| sesame-daemon-launcher | - | - | Y (service manager, D-Bus activation, keyring broker) | - | Y |

@@ -1,0 +1,28 @@
+[package]
+name = "sesame-storage-protocol"
+description = "Versioned host-local wire protocol for generic storage consumers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-storage-types = { workspace = true }
+# The audit attestations custody's requests carry.
+sesame-types = { workspace = true }
+uuid = { workspace = true }
+serde = { workspace = true }
+# The protocol's one encoding: a request and its response are each one
+# JSON record (`call`).
+serde_json = { workspace = true }
+# Both records of a call are wiped when it is over: one may hold a plan
+# token, an authorization proof or an attach credential.
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# The authorization proof also round-trips through a binary format.
+postcard = { workspace = true }

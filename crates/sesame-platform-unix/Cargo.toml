@@ -1,0 +1,39 @@
+[package]
+name = "sesame-platform-unix"
+description = "Shared POSIX filesystem, process identity, and ownership primitives for Unix platforms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# fs: descriptor-relative opens, renames, locks and stats, the controlling
+# terminal; process: the caller's uid and gid, a signal raised again;
+# termios: a hidden entry's terminal attributes.
+rustix = { workspace = true, features = ["fs", "process", "termios"] }
+# getpwnam_r(3) and getpwuid_r(3): account resolution through the name
+# service (v1::account); sigaction(2): a hidden entry's signals
+# (v1::hidden_entry).
+libc = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# A hidden entry's bytes zeroed once handed on.
+zeroize = { workspace = true }
+# v1::test_seams: the directory custody accepts (feature `test-seams`).
+tempfile = { workspace = true, optional = true }
+
+[features]
+# `v1::test_seams`: a directory custody accepts, for the tests of every
+# crate that keeps its files through custody.
+test-seams = ["dep:tempfile"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# v1::hidden_entry's tests: a pseudo-terminal to type into.
+rustix = { workspace = true, features = ["pty", "termios", "fs"] }

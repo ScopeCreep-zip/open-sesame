@@ -1,0 +1,28 @@
+[package]
+name = "sesame-daemon-input"
+description = "Input daemon: the owner of system-wide input programmability (layers, hotkeys, macros, remapping)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sesame-daemon-input"
+path = "src/main.rs"
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-config = { workspace = true }
+sesame-daemon = { workspace = true }
+sesame-layout = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-platform-linux = { workspace = true }

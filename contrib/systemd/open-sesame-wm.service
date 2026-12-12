@@ -9,7 +9,7 @@ StartLimitIntervalSec=300
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/daemon-wm
+ExecStart=/usr/bin/sesame-daemon-wm
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5

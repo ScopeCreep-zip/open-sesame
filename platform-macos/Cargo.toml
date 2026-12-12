@@ -1,8 +1,0 @@
-[package]
-name = "platform-macos"
-description = "macOS API wrappers: Accessibility, CGEventTap, NSPasteboard, Keychain, LaunchAgent"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-publish.workspace = true

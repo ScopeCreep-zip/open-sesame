@@ -1,0 +1,22 @@
+[package]
+name = "sesame-storage-types"
+description = "Shared host-local storage intent, observations, and lifecycle data contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+# The signing and team identifier rules a principal is validated by.
+sesame-product-identity = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

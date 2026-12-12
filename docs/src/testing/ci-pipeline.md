@@ -61,8 +61,10 @@ The `lint-pkgbuild` job runs `scripts/arch/lint-pkgbuild.sh` (namcap) in an
 
 ### Install Job
 
-The `install` job builds each amd64 package as the release builds it (`ci:build:deb`,
-`ci:build:rpm`, `ci:build:arch`) and runs `scripts/docker/verify-install.sh` on it: the
+The `install` job builds each amd64 package as the release builds it: `ci:build` (the executables
+on the runner's toolchain, then `cargo xtask package-inputs`), then `ci:package:deb` or
+`ci:package:rpm` in the flake devshell or `ci:package:arch` with the runner's `makepkg`, with
+`SOURCE_DATE_EPOCH` set to the commit's time. It runs `scripts/docker/verify-install.sh` on it: the
 distribution's compose service (`ubuntu-local`, `fedora-local`, `arch-local`; systemd as PID 1, a
 lingering user) installs the headless package, and `scripts/docker/post-install.sh` starts
 `open-sesame-headless.target` and `sesame-init.service`. The job fails unless every headless daemon
@@ -74,8 +76,10 @@ this workflow succeeds, so no version is tagged whose packages do not start.
 ### Nix Job
 
 The `nix` job runs `mise run test:nix` (`nix flake check`) in the flake devshell: the flake is
-evaluated, both packages are built, and `checks.x86_64-linux.home-manager-module` checks the Home
-Manager module against the units the packages ship (see [Nix Packaging](../packaging/nix.md)).
+evaluated, both packages are built, `checks.x86_64-linux.home-manager-module` checks the Home
+Manager module against the units the packages ship, and `checks.x86_64-linux.nixos-module` checks
+the NixOS module against the storage helper the headless package ships (see
+[Nix Packaging](../packaging/nix.md)).
 
 ### Lifecycle Job
 
@@ -119,11 +123,11 @@ The workflow declares the following permissions:
 ```text
 semantic-release ──┬──► build / build-rpm / build-arch ──┬──► attest
                    │                                    ├──► verify-packages ──┐
-                   │                                    └──────────────────────┴──► upload-assets
-                   ├──► nix-cache
+                   │                                    └──────────────────────┴──► upload-assets ──► aur-publish
                    ├──► build-docs
                    │
-                   └──► [builds + verify-packages + upload-assets + build-docs] ──► publish ──► cleanup
+                   └──► [builds + verify-packages + upload-assets + build-docs] ──► publish ──┬──► nix-cache
+                                                                                              └──► cleanup
 ```
 
 All jobs after `semantic-release` are gated on `new_release == 'true'`. `verify-packages` installs
@@ -133,35 +137,43 @@ the release's own amd64 `.deb`, `.rpm`, and `.pkg.tar.zst` artifacts with
 
 ### Build Job
 
-The build job uses the same dual-architecture matrix as the test workflow. It installs `rust` and
-`cargo:cargo-deb` via mise, raises the memlock limit, and runs architecture-specific mise tasks:
+The build job uses the same dual-architecture matrix as the test workflow, each entry naming its
+target triple (`TARGET`). It installs only `rust` via mise, sets `SOURCE_DATE_EPOCH` to the tagged
+commit's time, raises the memlock limit, and runs:
 
-| Architecture | Build Task | Rename Task |
+| Step | Task | Toolchain |
 | --- | --- | --- |
-| amd64 | `ci:build:deb` | `ci:release:rename-deb` |
-| arm64 | `ci:build:deb:arm64` | `ci:release:rename-deb:arm64` |
+| Build | `ci:build` | the runner's (rustup): the executables link the distribution's glibc |
+| Package | `ci:package:deb` | the flake devshell (`nix develop`): `cargo-deb` as `flake.lock` pins it |
+| Rename | `ci:release:rename-deb` / `ci:release:rename-deb:arm64` | |
+| Record | `cargo xtask build-info` | |
 
-The rename task adds architecture suffixes to the `.deb` filenames. Artifacts are uploaded with
-1-day retention.
+The rename task adds architecture suffixes to the `.deb` filenames. The record,
+`open-sesame_<version>_<arch>_deb.buildinfo`, states the packages' SHA-256 and size, the epoch
+they carry, the build's wall-clock time, and the versions of `rustc`, `cargo` and the devshell's
+`cargo deb`. `build-rpm` and `build-arch` follow the same steps with `ci:package:rpm` (devshell,
+signed) and `ci:package:arch` (`makepkg` from the runner). Artifacts, records included, are
+uploaded with 1-day retention, attested, and published with the release.
 
 ### Nix Cache Job
 
-Calls the reusable `nix.yml` workflow, passing the release tag and the
+Calls the reusable `nix.yml` workflow after `publish`, passing the release tag and the
 `SCOPE_CREEP_CACHIX_PRIVATE_KEY` secret.
 
 ### Build Docs Job
 
-Checks out the release tag, runs `mise run ci:docs:all` and `mise run ci:docs:combine` to produce
+Checks out the release tag and, in the flake devshell, runs `mise run ci:docs:all` and `mise run ci:docs:combine` to produce
 a combined rustdoc and mdBook site. The result is uploaded as a `documentation` artifact.
 
 ### Publish Job
 
 The publish job:
 
-1. Downloads `.deb` artifacts and documentation.
-2. Imports the GPG signing key via `crazy-max/ghaction-import-gpg@v6`.
-3. Runs `mise run ci:release:apt-repo` to generate the signed APT repository.
-4. Deploys the combined APT repository and documentation to GitHub Pages via
+1. Downloads the `.deb`, `.rpm`, and Arch artifacts and the documentation.
+2. Imports the GPG signing key via `crazy-max/ghaction-import-gpg@v7`.
+3. Runs `mise run ci:release:apt-repo`, `ci:release:rpm-repo`, and `ci:release:arch-repo` to
+   generate the signed APT, DNF, and pacman repositories.
+4. Deploys the combined repositories and documentation to GitHub Pages via
    `actions/deploy-pages@v5`.
 
 This job runs in the `github-pages` environment.
@@ -197,15 +209,18 @@ matrix:
 
 ## Mise Task Runner
 
-All workflows run tasks through mise. Except for the `qa` job, which takes every tool from the Nix
-devshell, they install tools with `jdx/mise-action@v4`. Mise manages:
+All workflows run tasks through mise. Mise installs:
 
-- Rust toolchain version (from `rust-toolchain.toml` or mise config)
-- Node.js (for semantic-release in the release workflow)
-- `cargo-deb` (for `.deb` packaging in the build job)
+- the Rust toolchain (from `rust-toolchain.toml`), with which the release executables are built;
+- Node.js, for semantic-release in the release workflow.
 
-Task names follow the convention `ci:<category>:<action>` (e.g., `ci:test`, `ci:build:deb`,
-`ci:docs:all`, `ci:release:apt-repo`).
+Every other tool comes from the Nix devshell, pinned by `flake.lock` and served from the
+`scopecreep-zip` Cachix cache: the `qa` job's linters, and the packaging tools (`cargo-deb`,
+`cargo-generate-rpm`) that the package steps run under `nix develop`. No packaging tool is
+installed from a registry in CI.
+
+Task names follow the convention `ci:<category>:<action>` (e.g., `ci:test`, `ci:build`,
+`ci:package:deb`, `ci:docs:all`, `ci:release:apt-repo`).
 
 ## Environment Variables
 
@@ -213,4 +228,6 @@ Task names follow the convention `ci:<category>:<action>` (e.g., `ci:test`, `ci:
 | --- | --- | --- |
 | `CARGO_TERM_COLOR` | `always` | Colored cargo output in CI logs |
 | `MISE_AUTO_INSTALL` | `false` | Prevent implicit tool installation |
-| `MISE_TRUSTED_CONFIG_PATHS` | `${{ github.workspace }}` (`qa` job) | Trust the repository's `.mise.toml` |
+| `MISE_TRUSTED_CONFIG_PATHS` | `${{ github.workspace }}` (every job that runs a mise task from the checkout) | Trust the repository's `.mise.toml` |
+| `TARGET` | the matrix entry's triple (package jobs) | The target `ci:build` and `ci:package:*` build and package |
+| `SOURCE_DATE_EPOCH` | `git log -1 --format=%ct` (package jobs) | The time every packaged file carries |

@@ -1,8 +1,0 @@
-# shellcheck shell=bash
-# %postun for open-sesame (headless)
-# $1: 0=remove, >=1=upgrade
-
-# No-op. File triggers in the systemd package handle daemon-reload
-# when unit files are removed from /usr/lib/systemd/user/.
-
-:

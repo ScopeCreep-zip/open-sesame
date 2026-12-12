@@ -10,7 +10,8 @@ set -euo pipefail
 : "${TAG:?TAG must be set}"
 : "${VERSION:?VERSION must be set}"
 
-sha256sum ./*.deb ./*.rpm ./*.tar.gz ./*.pkg.tar.zst >SHA256SUMS.txt
+# Every asset, the build records (*.buildinfo) included.
+sha256sum ./*.deb ./*.rpm ./*.tar.gz ./*.pkg.tar.zst ./*.buildinfo >SHA256SUMS.txt
 cat SHA256SUMS.txt
 
 get_sha() { grep "$1" SHA256SUMS.txt | cut -d' ' -f1; }

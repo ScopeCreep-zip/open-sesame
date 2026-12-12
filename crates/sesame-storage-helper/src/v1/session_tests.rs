@@ -1,0 +1,392 @@
+//! Session dispatch forcing tests (§10).
+
+use std::sync::{Arc, Mutex};
+
+use sesame_storage_protocol::v1::{
+    ApplyRequest, ApplyResponse, AuthorizeRecoveryRequest, CancelRequest, CancelResponse,
+    ClientHello, HelperCapability, HelperErrorCode, HelperOperation, HelperRequest, HelperResponse,
+    HelperResult, InspectRequest, InspectResponse, MAX_MESSAGE_SIZE, PROTOCOL_VERSION,
+    PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse, StatusRequest, StatusResponse,
+    VerifyRequest, VerifyResponse,
+};
+use sesame_storage_types::v1::plan::OperationId;
+use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
+use sesame_storage_types::v1::state::StorageAvailability;
+
+use super::{Session, WorkspaceHelperService, helper_error, refusal_code};
+use crate::v1::authentication::context::AuthenticatedClient;
+use crate::v1::testing::state;
+use crate::v1::transport::frame::AuthenticatedFrame;
+use sesame_storage_backend::v1::BackendError;
+use sesame_storage_engine::v1::authentication::{AuthorizationError, AuthorizationRefusal};
+use sesame_storage_engine::v1::coordinator::{CoordinatorError, Phase};
+
+/// Records the principal of every dispatched call.
+struct RecordingService {
+    principals: Mutex<Vec<AuthenticatedClient>>,
+}
+
+impl RecordingService {
+    fn new() -> Self {
+        Self {
+            principals: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self, client: &AuthenticatedClient) {
+        self.principals.lock().unwrap().push(client.clone());
+    }
+}
+
+impl WorkspaceHelperService for RecordingService {
+    fn inspect(
+        &self,
+        client: &AuthenticatedClient,
+        _: InspectRequest,
+    ) -> Result<InspectResponse, CoordinatorError> {
+        self.seen(client);
+        Ok(InspectResponse {
+            state: state(StorageAvailability::Available),
+        })
+    }
+    fn prepare(
+        &self,
+        client: &AuthenticatedClient,
+        _: PrepareRequest,
+    ) -> Result<PrepareResponse, CoordinatorError> {
+        self.seen(client);
+        Err(CoordinatorError::MutationBusy)
+    }
+    fn apply(
+        &self,
+        client: &AuthenticatedClient,
+        _: ApplyRequest,
+    ) -> Result<ApplyResponse, CoordinatorError> {
+        self.seen(client);
+        Err(CoordinatorError::MutationBusy)
+    }
+    fn status(
+        &self,
+        client: &AuthenticatedClient,
+        _: StatusRequest,
+    ) -> Result<StatusResponse, CoordinatorError> {
+        self.seen(client);
+        Err(CoordinatorError::UnknownOperation)
+    }
+    fn verify(
+        &self,
+        client: &AuthenticatedClient,
+        _: VerifyRequest,
+    ) -> Result<VerifyResponse, CoordinatorError> {
+        self.seen(client);
+        Err(CoordinatorError::UnknownOperation)
+    }
+    fn cancel(
+        &self,
+        client: &AuthenticatedClient,
+        _: CancelRequest,
+    ) -> Result<CancelResponse, CoordinatorError> {
+        self.seen(client);
+        Err(CoordinatorError::UnknownOperation)
+    }
+    fn authorize_recovery(
+        &self,
+        client: &AuthenticatedClient,
+        _: AuthorizeRecoveryRequest,
+    ) -> Result<RecoveryAuthorizedResponse, CoordinatorError> {
+        self.seen(client);
+        Err(CoordinatorError::UnknownOperation)
+    }
+}
+
+fn session() -> (Arc<RecordingService>, Session) {
+    let service = Arc::new(RecordingService::new());
+    let session = Session::new(
+        Arc::clone(&service) as Arc<_>,
+        AuthenticatedClient::test_default(),
+    );
+    (service, session)
+}
+
+fn frame(operation: HelperOperation) -> Vec<u8> {
+    serde_json::to_vec(&HelperRequest {
+        request_id: "req-1".into(),
+        operation,
+    })
+    .unwrap()
+}
+
+fn negotiate_frame() -> Vec<u8> {
+    frame(HelperOperation::Negotiate(ClientHello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: "test".into(),
+    }))
+}
+
+fn inspect_frame() -> Vec<u8> {
+    frame(HelperOperation::Inspect(InspectRequest {
+        spec: WorkspaceStorageSpec::default_for_user(
+            sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+        ),
+    }))
+}
+
+fn authenticated(bytes: &[u8]) -> AuthenticatedFrame {
+    AuthenticatedFrame::for_test(bytes.to_vec())
+}
+
+fn reply(session: &mut Session, bytes: &[u8]) -> HelperResponse {
+    let reply = session.handle(&authenticated(bytes));
+    assert!(
+        reply.hold.is_none(),
+        "no reply of these operations carries a hold"
+    );
+    serde_json::from_slice(&reply.record).unwrap()
+}
+
+fn error_code(response: &HelperResponse) -> Option<HelperErrorCode> {
+    match &response.result {
+        HelperResult::Error(error) => Some(error.code),
+        _ => None,
+    }
+}
+
+#[test]
+fn operations_before_negotiation_are_rejected_without_dispatch() {
+    let (service, mut session) = session();
+    let response = reply(&mut session, &inspect_frame());
+    assert_eq!(error_code(&response), Some(HelperErrorCode::NotNegotiated));
+    assert_eq!(response.request_id, "req-1");
+    assert!(service.principals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn negotiation_then_dispatch_uses_immutable_principal() {
+    let (service, mut session) = session();
+    assert!(matches!(
+        reply(&mut session, &negotiate_frame()).result,
+        HelperResult::Negotiated(_)
+    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            reply(&mut session, &inspect_frame()).result,
+            HelperResult::Inspected(_)
+        ));
+    }
+    let principals = service.principals.lock().unwrap();
+    assert_eq!(principals.len(), 3);
+    assert!(
+        principals
+            .iter()
+            .all(|principal| principal == &AuthenticatedClient::test_default())
+    );
+}
+
+#[test]
+fn linux_principal_is_passed_unchanged_to_every_dispatch() {
+    let service = Arc::new(RecordingService::new());
+    let principal = AuthenticatedClient::unix_peer(1000, 1000, &[27], 41);
+    let mut session = Session::new(Arc::clone(&service) as Arc<_>, principal.clone());
+    reply(&mut session, &negotiate_frame());
+    reply(&mut session, &inspect_frame());
+    assert_eq!(service.principals.lock().unwrap().as_slice(), &[principal]);
+}
+
+#[test]
+fn incompatible_version_does_not_negotiate() {
+    let (_, mut session) = session();
+    let response = reply(
+        &mut session,
+        &frame(HelperOperation::Negotiate(ClientHello {
+            protocol_version: PROTOCOL_VERSION + 1,
+            client_version: "future".into(),
+        })),
+    );
+    assert_eq!(
+        error_code(&response),
+        Some(HelperErrorCode::ProtocolIncompatible)
+    );
+    assert!(!session.is_negotiated());
+}
+
+#[test]
+fn double_negotiation_is_rejected() {
+    let (_, mut session) = session();
+    reply(&mut session, &negotiate_frame());
+    assert_eq!(
+        error_code(&reply(&mut session, &negotiate_frame())),
+        Some(HelperErrorCode::InvalidRequest)
+    );
+}
+
+#[test]
+fn oversized_frame_is_rejected_before_decode() {
+    let (service, mut session) = session();
+    reply(&mut session, &negotiate_frame());
+    let oversized = vec![b' '; MAX_MESSAGE_SIZE + 1];
+    let response = reply(&mut session, &oversized);
+    assert_eq!(error_code(&response), Some(HelperErrorCode::InvalidRequest));
+    assert!(service.principals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn trailing_data_is_rejected() {
+    let (service, mut session) = session();
+    reply(&mut session, &negotiate_frame());
+    let mut bytes = inspect_frame();
+    bytes.extend_from_slice(b"{\"extra\":1}");
+    assert_eq!(
+        error_code(&reply(&mut session, &bytes)),
+        Some(HelperErrorCode::InvalidRequest)
+    );
+    assert!(service.principals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn malformed_frame_gets_exactly_one_error_reply() {
+    let (_, mut session) = session();
+    let reply = session.handle(&authenticated(b"not json"));
+    let response: HelperResponse = serde_json::from_slice(&reply.record).unwrap();
+    assert_eq!(error_code(&response), Some(HelperErrorCode::InvalidRequest));
+}
+
+#[test]
+fn authorize_recovery_is_dispatched() {
+    let (service, mut session) = session();
+    reply(&mut session, &negotiate_frame());
+    let response = reply(
+        &mut session,
+        &frame(HelperOperation::AuthorizeRecovery(
+            AuthorizeRecoveryRequest {
+                operation_id: OperationId::generate(),
+                authorization:
+                    sesame_storage_types::v1::authorization::AuthorizationEvidence::default(),
+            },
+        )),
+    );
+    assert_eq!(
+        error_code(&response),
+        Some(HelperErrorCode::UnknownOperation)
+    );
+    assert_eq!(service.principals.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn coordinator_errors_keep_distinct_codes() {
+    let cases = [
+        (
+            CoordinatorError::MutationBusy,
+            HelperErrorCode::MutationBusy,
+        ),
+        (
+            CoordinatorError::MutationLockPoisoned,
+            HelperErrorCode::RecoveryRequired,
+        ),
+        (CoordinatorError::EvidenceDrift, HelperErrorCode::StalePlan),
+        (
+            CoordinatorError::UnknownOperation,
+            HelperErrorCode::UnknownOperation,
+        ),
+    ];
+    for (error, code) in cases {
+        assert_eq!(helper_error(&error).code, code, "{error:?}");
+    }
+}
+
+/// Every authorization refusal is answered with a code of its own, so a
+/// policy that reached no decision is never told as a denial.
+#[test]
+fn every_authorization_refusal_has_its_own_wire_code() {
+    let codes: Vec<HelperErrorCode> = AuthorizationRefusal::ALL
+        .into_iter()
+        .map(|refusal| {
+            let error = CoordinatorError::Authorization(AuthorizationError {
+                refusal,
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "native refusal",
+                )),
+            });
+            let code = helper_error(&error).code;
+            assert_eq!(code, refusal_code(refusal), "{refusal:?}");
+            code
+        })
+        .collect();
+    for (index, code) in codes.iter().enumerate() {
+        assert!(
+            !codes[index + 1..].contains(code),
+            "{code:?} answers two refusals"
+        );
+    }
+    assert_eq!(
+        refusal_code(AuthorizationRefusal::Failed),
+        HelperErrorCode::AuthorizationFailed
+    );
+}
+
+/// A session given no custodian neither offers audit custody nor serves it.
+#[test]
+fn unavailable_audit_custody_is_not_advertised_or_dispatched() {
+    let (service, mut session) = session();
+    let negotiation = reply(&mut session, &negotiate_frame());
+    let HelperResult::Negotiated(hello) = negotiation.result else {
+        panic!("negotiation failed")
+    };
+    assert!(!hello.capabilities.contains(&HelperCapability::AuditCustody));
+    let response = reply(
+        &mut session,
+        &frame(HelperOperation::AuditCustody(Box::new(
+            sesame_storage_protocol::v1::AuditCustodyRequest {
+                installation_id: uuid::Uuid::new_v4(),
+                operation: sesame_storage_protocol::v1::CustodyOperation::Retained,
+            },
+        ))),
+    );
+    assert_eq!(
+        error_code(&response),
+        Some(HelperErrorCode::CapabilityUnavailable)
+    );
+    assert!(service.principals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn backend_detail_does_not_leave_the_helper() {
+    let error = CoordinatorError::Backend {
+        phase: Phase::Inspect,
+        source: BackendError::CommandFailed {
+            tool: "diskutil",
+            exit_code: Some(1),
+            stderr: "secret native detail".into(),
+        },
+    };
+    assert!(!helper_error(&error).message.contains("secret"));
+}
+
+#[test]
+fn unavailable_attachment_is_not_advertised_or_dispatched() {
+    let (service, mut session) = session();
+    let request: HelperOperation = serde_json::from_value(serde_json::json!({
+        "Attach": {
+            "lease": { "lease_id": "0190a5d8-0000-7000-8000-000000000001", "generation": 0 },
+            "token": ([19; 32].to_vec())
+        }
+    }))
+    .unwrap();
+    let bytes = frame(request);
+    assert_eq!(
+        error_code(&reply(&mut session, &bytes)),
+        Some(HelperErrorCode::NotNegotiated)
+    );
+    let negotiation = reply(&mut session, &negotiate_frame());
+    let HelperResult::Negotiated(hello) = negotiation.result else {
+        panic!("negotiation failed")
+    };
+    assert!(!hello.capabilities.contains(&HelperCapability::Attach));
+    let response = reply(&mut session, &bytes);
+    assert_eq!(response.request_id, "req-1");
+    assert_eq!(
+        error_code(&response),
+        Some(HelperErrorCode::CapabilityUnavailable)
+    );
+    assert!(service.principals.lock().unwrap().is_empty());
+}

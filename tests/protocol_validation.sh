@@ -27,10 +27,10 @@
 #     (doctor `platform.kernel`, whose value names the enforcement), and
 #     L-04 expects every daemon's announced confinement (`sesame status
 #     --output json`) to be the one it declares: sandboxed under that
-#     enforcement, daemon-launcher unit-only.
+#     enforcement, the launcher unit-only.
 #   - For desktop mode, a Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
-#     `wayland-*` socket in `/run/user/$UID`): daemon-wm and daemon-clipboard
-#     connect to the compositor.
+#     `wayland-*` socket in `/run/user/$UID`): the window manager and the
+#     clipboard daemon connect to the compositor.
 #   - `journalctl -k` readable by the user (the `systemd-journal` or `adm`
 #     group): a seccomp kill is read from the kernel's audit record.
 #   - `jq`: the doctor's report is JSON.
@@ -39,7 +39,7 @@
 #     sandboxing.
 #
 # How it isolates:
-#   - Every location the layout derives (`core_layout::Environment`) is set
+#   - Every location the layout derives (`sesame_layout::v1::Environment`) is set
 #     beneath a temporary root; the runtime directory is
 #     `/run/user/$UID/pds-lifecycle-<pid>`, short enough for a socket path
 #     (108 bytes) and apart from the user's `pds/`.
@@ -62,7 +62,7 @@
 #     `READY=1`; a daemon that exits first fails the start. Its output
 #     goes to the journal.
 #   - Passwords are piped: every `sesame` prompt reads piped stdin.
-#   - daemon-clipboard connects to the session's compositor and records
+#   - The clipboard daemon connects to the session's compositor and records
 #     the selection current at its start into the isolated history, which
 #     is removed with the root.
 #
@@ -141,11 +141,18 @@ auto | headless | desktop) ;;
 esac
 
 UNITS=$(realpath -- "$SCRIPT_DIR/../contrib/systemd")
+# Each daemon's name (its executable, and its name in `sesame status`) is
+# `sesame-daemon-<x>`, its unit `open-sesame-<x>.service` (sesame_types
+# Daemon::name, Daemon::unit).
+LAUNCHER=sesame-daemon-launcher
+PROFILE_DAEMON=sesame-daemon-profile
+SECRETS_DAEMON=sesame-daemon-secrets
+INPUT_DAEMON=sesame-daemon-input
 # Target membership comes from the units exercised by this harness.
 # Reject ambiguous membership rather than silently skipping a shipped daemon.
 for unit in "$UNITS"/open-sesame-*.service; do
     daemon=$(basename "$unit" .service)
-    daemon=daemon-${daemon#open-sesame-}
+    daemon=sesame-daemon-${daemon#open-sesame-}
     target=$(sed -n 's/^WantedBy=//p' "$unit")
     case "$target" in
     open-sesame-headless.target) DAEMONS_HEADLESS+=("$daemon") ;;
@@ -189,7 +196,7 @@ fi
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     # The launcher uses the session bus; other selected daemons install
     # an in-process sandbox.
-    [[ $daemon == daemon-launcher ]] || SANDBOXED+=("$daemon")
+    [[ $daemon == "$LAUNCHER" ]] || SANDBOXED+=("$daemon")
 done
 if ((! CHECK_SESSION)); then
     for binary in sesame "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
@@ -257,12 +264,12 @@ chmod 700 "$RUNTIME"
 STARTED=$(date '+%Y-%m-%d %H:%M:%S')
 
 # Stop the daemons in systemd's order: the bus clients (After=
-# open-sesame-profile.service) first, then daemon-profile once they have
+# open-sesame-profile.service) first, then the profile daemon once they have
 # exited, so no client loses the bus while stopping.
 stop_daemons() {
     local pidfile pid clients=()
     for pidfile in "$ROOT"/pids/*; do
-        [[ -e "$pidfile" && "$(basename "$pidfile")" != daemon-profile ]] || continue
+        [[ -e "$pidfile" && "$(basename "$pidfile")" != "$PROFILE_DAEMON" ]] || continue
         pid=$(<"$pidfile")
         kill -TERM "$pid" 2>/dev/null && clients+=("$pid")
     done
@@ -275,7 +282,7 @@ stop_daemons() {
         ((alive)) || break
         sleep 0.5
     done
-    [[ -e "$ROOT/pids/daemon-profile" ]] && kill -TERM "$(<"$ROOT/pids/daemon-profile")" 2>/dev/null || true
+    [[ -e "$ROOT/pids/$PROFILE_DAEMON" ]] && kill -TERM "$(<"$ROOT/pids/$PROFILE_DAEMON")" 2>/dev/null || true
 }
 
 cleanup() {
@@ -351,7 +358,7 @@ active() {
 # without one), and granted writable inside the service's namespace, as
 # systemd grants them.
 properties() {
-  local unit=$LIFECYCLE_UNITS/open-sesame-${1#daemon-}.service line key value mode section=""
+  local unit=$LIFECYCLE_UNITS/open-sesame-${1#sesame-daemon-}.service line key value mode section=""
   [[ -f "$unit" ]] || fail "no unit $unit"
   while IFS= read -r line || [[ -n "$line" ]]; do
     case $line in
@@ -431,12 +438,12 @@ case "$*" in
         [[ -f "$LIFECYCLE_ROOT/units/$daemon" ]] || continue
         unit=$(tail -n 1 "$LIFECYCLE_ROOT/units/$daemon")
         state=$(host "$HOST_SYSTEMCTL" --user show "$unit" -pActiveState --value)
-        jq -cn --arg unit "open-sesame-${daemon#daemon-}.service" --arg active "$state" \
+        jq -cn --arg unit "open-sesame-${daemon#sesame-daemon-}.service" --arg active "$state" \
           '{unit:$unit,active:$active}'
       done
     } | jq -s . ;;
   "--user show open-sesame-"*)
-    daemon=daemon-${3#open-sesame-}
+    daemon=sesame-daemon-${3#open-sesame-}
     daemon=${daemon%.service}
     [[ -f "$LIFECYCLE_ROOT/units/$daemon" ]] || fail "no transient unit for $daemon"
     unit=$(tail -n 1 "$LIFECYCLE_ROOT/units/$daemon")
@@ -448,8 +455,8 @@ case "$*" in
   "--user reset-failed "*) exit 0 ;;
   "--user start open-sesame-headless.target")
     # The other daemons are After=open-sesame-profile.service: they start
-    # once daemon-profile, which issues their keys, is ready.
-    start daemon-profile
+    # once the profile daemon, which issues their keys, is ready.
+    start sesame-daemon-profile
     start "${HEADLESS[@]}" ;;
   "--user start open-sesame-desktop.target")
     ((${#DESKTOP[@]})) || fail "desktop target is not installed in headless mode"
@@ -665,29 +672,30 @@ for daemon in "${SANDBOXED[@]}"; do
             "$(jq -c --arg daemon "$daemon" '.daemons[] | select(.daemon == $daemon)' <<<"$STATUS_JSON" 2>&1) $(log_tail "$daemon")"
     fi
 done
-if [[ " ${DAEMONS_HEADLESS[*]} " == *" daemon-launcher "* ]]; then
-    OUT=$(jq -r '.daemons[] | select(.daemon == "daemon-launcher") | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
-    expect_match "L-04: daemon-launcher announces its unit-only confinement" '^unit-only$'
+if [[ " ${DAEMONS_HEADLESS[*]} " == *" $LAUNCHER "* ]]; then
+    OUT=$(jq -r --arg daemon "$LAUNCHER" '.daemons[] | select(.daemon == $daemon) | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
+    expect_match "L-04: $LAUNCHER announces its unit-only confinement" '^unit-only$'
 fi
 # The posture every daemon announced, as `sesame status` shows it.
 sesame_run status
 echo "INFO: sesame status"
 printf '%s\n' "$OUT" | sed 's/\x1b\[[0-9;]*m//g'
 
-# A keyboard the harness user can read must be one daemon-input captures:
-# without it the window switcher cannot see Alt held, and every activation
-# is a tap. udev names keyboards `*-event-kbd` under /dev/input/by-path.
-if [[ $MODE == desktop ]]; then
-    kbd=""
-    for device in /dev/input/by-path/*-event-kbd; do
-        [[ -r "$device" ]] && kbd=$device && break
-    done
-    if [[ -z "$kbd" ]]; then
-        echo "INFO: L-09 skipped: no keyboard device readable by $(id -un)"
-    elif grep -q "opening keyboard device for event capture" <<<"$(log_of daemon-input)"; then
-        pass "L-09: daemon-input captures the attached keyboard ($kbd)"
+# The input daemon opens no input device while no configuration claims one,
+# and none does (sesame_daemon_input::v1): no descriptor of it names
+# /dev/input. Its descriptors are read through /proc, which the user's
+# own service lets the user read unless its namespace forbids it.
+if [[ $MODE == desktop ]] && alive "$INPUT_DAEMON"; then
+    input_pid=$(<"$ROOT/pids/$INPUT_DAEMON")
+    if descriptors=$(find "/proc/$input_pid/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null); then
+        devices=$(grep '^/dev/input/' <<<"$descriptors" || true)
+        if [[ -z "$devices" ]]; then
+            pass "L-09: $INPUT_DAEMON holds no input device"
+        else
+            fail "L-09: $INPUT_DAEMON holds no input device" "$devices"
+        fi
     else
-        fail "L-09: daemon-input captures the attached keyboard ($kbd)" "$(log_tail daemon-input)"
+        echo "INFO: L-09 skipped: /proc/$input_pid/fd is not readable by $(id -un)"
     fi
 fi
 
@@ -695,21 +703,21 @@ sesame_run status
 expect_match "L-05: the vault is unlocked after init" "$PROFILE +unlocked"
 
 sesame_with "lifecycle-value" secret set -p "$PROFILE" lifecycle-key
-expect_match "L-06: daemon-secrets stores a secret" "stored"
+expect_match "L-06: the secrets daemon stores a secret" "stored"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "L-06: daemon-secrets returns it" "^lifecycle-value$"
+expect_match "L-06: the secrets daemon returns it" "^lifecycle-value$"
 
 if [[ $MODE == desktop ]]; then
     sesame_run wm list
     # A headless compositor can legitimately have no application windows.
-    expect_match "L-07: daemon-wm lists the compositor's windows" 'ID|^No windows tracked\.$'
+    expect_match "L-07: the window manager lists the compositor's windows" 'ID|^No windows tracked\.$'
     # The compiled bindings assign keys that launch (f, g, e, ...): the
     # picker's `?` rows are never empty.
     sesame_run wm hints
-    expect_match "L-07: daemon-wm lists every assigned hint" 'Keys .*App .*Title'
+    expect_match "L-07: the window manager lists every assigned hint" 'Keys .*App .*Title'
 fi
 sesame_run launch search a
-expect_match "L-07: daemon-launcher searches desktop entries" "Name|No "
+expect_match "L-07: the launcher searches desktop entries" "Name|No "
 wait_for "$FIXTURE_ID" 10 launch search "$FIXTURE_ID"
 expect_match "L-10: the isolated launch fixture is catalogued" "$FIXTURE_ID"
 for mode in main action; do
@@ -756,7 +764,7 @@ done
 # application), then forgotten.
 UNKNOWN_APP=sesame-lifecycle-none-$$
 sesame_run launch usage
-expect_match "L-11: daemon-launcher reports the launches as usage" "$FIXTURE_ID .*1\\.00"
+expect_match "L-11: the launcher reports the launches as usage" "$FIXTURE_ID .*1\\.00"
 sesame_run launch search "$FIXTURE_ID" --window "$FIXTURE_ID" --window "$UNKNOWN_APP"
 expect_match "L-11: a window app id stands as the application it resolves to" "$FIXTURE_ID .*0\\.00 .*1\\.00"
 expect_match "L-11: a window app id resolving to no application has no standing" "$UNKNOWN_APP .*no one application"
@@ -770,12 +778,12 @@ sesame_run launch usage
 expect_match "L-11: forgotten usage is gone" "No usage recorded in $PROFILE"
 if [[ $MODE == desktop ]]; then
     sesame_run clipboard history -p "$PROFILE"
-    expect_match "L-07: daemon-clipboard answers history" "."
+    expect_match "L-07: the clipboard daemon answers history" "."
     sesame_run input status
-    expect_match "L-07: daemon-input answers status" "Active layer"
+    expect_match "L-07: the input daemon answers status" "Active layer"
 fi
 sesame_run snippet list -p "$PROFILE"
-expect_match "L-07: daemon-snippets answers list" "."
+expect_match "L-07: the snippets daemon answers list" "."
 
 if ((CLIPBOARD)); then
     # The text selection replaced, restored below; empty when there is none.
@@ -783,7 +791,7 @@ if ((CLIPBOARD)); then
     token="lifecycle-clipboard-$RANDOM$RANDOM"
     host wl-copy -- "$token"
     wait_for "$token" 10 clipboard history -p "$PROFILE"
-    expect_match "L-08: daemon-clipboard captures a copied selection" "$token"
+    expect_match "L-08: the clipboard daemon captures a copied selection" "$token"
     entry=""
     [[ $(grep -F -- "$token" <<<"$OUT" || true) =~ (clip-[0-9a-f-]{36}) ]] && entry=${BASH_REMATCH[1]}
     if [[ -n "$entry" ]]; then
@@ -857,9 +865,9 @@ expect_match "C-07: recovered policy permits activation" "activated"
 sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "C-08: recovery preserves vault contents" "^lifecycle-value$"
 
-alive daemon-secrets && kill -TERM "$(<"$ROOT/pids/daemon-secrets")"
-wait_for "daemon-secrets did not answer" 40 status
-expect_match "V-009: with daemon-secrets gone, status reports unknown inventory" "daemon-secrets did not answer"
+alive "$SECRETS_DAEMON" && kill -TERM "$(<"$ROOT/pids/$SECRETS_DAEMON")"
+wait_for "the secrets daemon did not answer" 40 status
+expect_match "V-009: with the secrets daemon gone, status reports unknown inventory" "the secrets daemon did not answer"
 
 # -- Containment and shutdown -------------------------------------------------
 

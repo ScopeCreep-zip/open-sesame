@@ -27,30 +27,31 @@ windows, most recent first, and Alt+Tab keeps cycling within them. You configure
 command to run if the app isn't open, and optionally which secrets and environment variables to inject at launch time.
 
 Beyond window switching, Open Sesame manages encrypted secret vaults with per-profile trust boundaries, per-profile
-clipboard history, compositor-independent keyboard capture for the overlay, and per-profile text snippets. Secrets
-can be injected into any command as environment variables (`sesame env -p work -- aws s3 ls`) or exported in shell,
-dotenv, or JSON format. Vault unlock supports passwords, SSH agent keys, or both with configurable
-auth policies.
+clipboard history, and per-profile text snippets. Secrets can be injected into any command as environment variables
+(`sesame env -p work -- aws s3 ls`) or exported in shell, dotenv, or JSON format. Vault unlock supports passwords, SSH
+agent keys, or both with configurable auth policies.
 
 Everything is scoped to trust profiles. A "work" profile has its own vault, its own secrets, its own clipboard history,
 its own frecency ranking, and its own launch configurations -- completely separate from "personal" or "default".
 Profiles activate based on context (WiFi network, connected hardware) or manually.
 
-The system runs as seven cooperating daemons under systemd, communicating over a Noise IK encrypted IPC bus. Each daemon
-is sandboxed with Landlock filesystem restrictions and seccomp syscall filtering. All key material lives in
-page-aligned secure memory with guard pages and canary verification -- on Linux 5.14+, secret pages use
-`memfd_secret(2)` and are removed from the kernel direct map entirely. The whole thing is controlled through one CLI:
-`sesame`.
+The system runs as seven cooperating daemons under systemd, each in a Noise-encrypted session with one hub (the profile
+daemon), and a privileged storage helper that holds the audit log's custody and the managed workspace storage, asking
+polkit for every right. Each daemon is sandboxed with Landlock filesystem restrictions and seccomp syscall filtering.
+All key material lives in page-aligned secure memory with guard pages and canary verification -- on Linux 5.14+, secret
+pages use `memfd_secret(2)` and are removed from the kernel direct map entirely. The whole thing is controlled through
+one CLI: `sesame`.
 
 ## Two packages
 
 **`open-sesame`** -- headless core
-> `sesame` CLI, daemon-profile, daemon-secrets, daemon-launcher, daemon-snippets
+> `sesame` CLI, sesame-daemon-profile, sesame-daemon-secrets, sesame-daemon-launcher, sesame-daemon-snippets, and the
+> sesame-storage-helper system service (socket-activated, authorized through polkit)
 >
 > Runs anywhere with systemd: desktops, servers, containers, VMs.
 
 **`open-sesame-desktop`** -- GUI layer (depends on `open-sesame`)
-> daemon-wm, daemon-clipboard, daemon-input
+> sesame-daemon-wm, sesame-daemon-clipboard, sesame-daemon-input
 >
 > Requires a COSMIC or Wayland desktop.
 
@@ -87,8 +88,9 @@ sudo dnf install -y open-sesame open-sesame-desktop
 
 For headless servers, containers, and VMs, install `open-sesame` without `open-sesame-desktop`.
 
-All daemons start automatically after install. Run `sesame init` to create your config directory, generate IPC
-keypairs, and set a master password for your first vault:
+The packages enable and start the storage helper's socket. Run `sesame init` to create your configuration, record the
+installation's identity, enroll the signed audit log in the storage helper's custody (polkit asks for an
+administrator), start the daemons, and set a master password for your first vault:
 
 ```bash
 sesame init
@@ -135,7 +137,7 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Export as shell eval, dotenv, or JSON
 - Page-aligned secure memory with guard pages, canary, and `memfd_secret(2)` -- keys invisible to `/proc/pid/mem` and ptrace
 - Rate-limited unlock attempts to prevent brute-force
-- Hash-chained BLAKE3 audit log for all vault operations
+- Signed, hash-chained audit log (BLAKE3 or SHA-256) whose checkpoints the storage helper holds
 
 </td>
 <td width="50%" valign="top">
@@ -153,11 +155,13 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 ### Also Included
 
 - **Clipboard** -- Per-profile history with sensitivity labels, served over the bus (desktop)
-- **Input** -- Compositor-independent keyboard capture via evdev with XKB keysym translation (desktop)
+- **Input** -- The owner of input layers, hotkeys, macros, and remapping; none is configurable yet, so it opens no
+  input device and reads no keystroke (desktop)
 - **Snippets** -- Text expansion triggers scoped to trust profiles
 - **Workspaces** -- Canonical lowercase paths (`/workspace/<user>/<server>/<org>/<repo>`), git-aware cloning,
   profile linking, shell injection
-- **Audit** -- BLAKE3 tamper-evident hash chain, `sesame audit verify` detects modifications/deletions/reorderings
+- **Audit** -- Signed hash chain whose checkpoints the storage helper keeps under its own key; `sesame audit verify`
+  detects modifications, deletions, reorderings, and truncation
 - **Profiles** -- Trust boundaries that scope everything above -- secrets, clipboard, frecency, snippets, audit, launch
   configs
 
@@ -438,7 +442,7 @@ Enable the home-manager module:
 # home configuration
 { open-sesame, ... }:
 {
-  imports = [ open-sesame.homeManagerModules.default ];
+  imports = [ open-sesame.homeModules.default ];
 
   programs.open-sesame = {
     enable = true;
@@ -779,10 +783,10 @@ Data locations:
 
 ```text
 ~/.config/pds/vaults/             # Encrypted SQLCipher vault databases
-~/.config/pds/keys/               # Noise IK daemon keypairs
 ~/.config/pds/enrollments/        # SSH key enrollment blobs
-~/.config/pds/audit.jsonl         # Hash-chained audit log
-$XDG_RUNTIME_DIR/pds/             # Runtime: IPC socket, bus public key
+~/.config/pds/audit.jsonl         # Signed, hash-chained audit log (checkpoints in the storage helper's custody)
+$XDG_RUNTIME_DIR/pds/             # Runtime: the bus socket and the hub's endpoint (bus.endpoint)
+$XDG_RUNTIME_DIR/pds/keys/        # One directory per principal (each daemon, the user): its bus keypair
 ```
 
 <details>
@@ -967,19 +971,6 @@ home-manager module handles this via `~/.ssh/agent.sock` stable symlink.
 </details>
 
 <details>
-<summary><b>Input daemon requires input group</b></summary>
-
-`daemon-input` needs `/dev/input/*` access for keyboard capture when no window is focused:
-
-```bash
-sudo usermod -aG input $USER
-```
-
-Logout and login required.
-
-</details>
-
-<details>
 <summary><b>Debug logging</b></summary>
 
 ```bash
@@ -1005,7 +996,7 @@ systemctl --user stop open-sesame-wm
 ```
 
 ```bash
-RUST_LOG=debug daemon-wm
+RUST_LOG=debug sesame-daemon-wm
 ```
 
 </details>
@@ -1024,7 +1015,7 @@ ulimit -l
 The systemd units set `LimitMEMLOCK=64M`. If running daemons manually:
 
 ```bash
-ulimit -l 65536 && daemon-secrets
+ulimit -l 65536 && sesame-daemon-secrets
 ```
 
 For system-wide configuration:
@@ -1070,8 +1061,8 @@ dwell_ms = 150  # Alt+Tab and Alt+Space draw the card sooner; a faster release s
 
 ## Architecture
 
-Open Sesame is 21 Rust crates organized as seven daemons, eight core libraries, and six platform/tooling crates,
-communicating over a Noise IK encrypted IPC bus.
+Open Sesame is a workspace of Rust crates under `crates/`: seven daemons, the command line, the privileged storage helper
+and its engine, the bus, and the libraries, platform layers and tooling beneath them.
 
 ```mermaid
 graph TB
@@ -1080,35 +1071,41 @@ graph TB
     end
 
     subgraph "Headless Daemons"
-        P["daemon-profile<br>IPC Bus Host"]
-        SEC["daemon-secrets<br>Encrypted Vaults"]
-        L["daemon-launcher<br>App Launcher"]
-        SN["daemon-snippets<br>Text Expansion"]
+        P["sesame-daemon-profile<br>Bus Hub"]
+        SEC["sesame-daemon-secrets<br>Encrypted Vaults"]
+        L["sesame-daemon-launcher<br>App Launcher"]
+        SN["sesame-daemon-snippets<br>Text Expansion"]
     end
 
     subgraph "Desktop Daemons"
-        WM["daemon-wm<br>Window Overlay"]
-        CB["daemon-clipboard<br>Clipboard"]
-        IN["daemon-input<br>Keyboard"]
+        WM["sesame-daemon-wm<br>Window Overlay"]
+        CB["sesame-daemon-clipboard<br>Clipboard"]
+        IN["sesame-daemon-input<br>Input"]
     end
 
-    subgraph "Core Libraries"
-        IPC["core-ipc<br>Noise IK Transport"]
-        CRYPTO["core-crypto<br>Argon2id, BLAKE3, AES-GCM"]
-        MEM["core-memory<br>memfd_secret, Guard Pages"]
-        AUTH["core-auth<br>Password + SSH Agent"]
-        TYPES["core-types<br>Protocol Schema"]
+    subgraph "System Service"
+        H["sesame-storage-helper<br>Audit Custody, Workspace Storage"]
     end
 
-    S -->|"ephemeral connection"| P
+    subgraph "Libraries"
+        BUS["sesame-bus<br>Sessions on rekindle-transport-ipc"]
+        CRYPTO["sesame-crypto<br>Argon2id, BLAKE3, AES-GCM"]
+        MEM["sesame-memory<br>memfd_secret, Guard Pages"]
+        AUTH["sesame-auth<br>Password, SSH Agent, Keyring"]
+        TYPES["sesame-types<br>Message Schema"]
+    end
+
+    S -->|"session with the hub"| P
     SEC --> P
     L --> P
     SN --> P
     WM --> P
     CB --> P
     IN --> P
+    S -->|"seqpacket, polkit"| H
+    P -->|"audit checkpoints"| H
 
-    P --- IPC
+    P --- BUS
     SEC --- CRYPTO
     CRYPTO --- MEM
     TYPES --- MEM
@@ -1120,14 +1117,26 @@ graph TB
     style WM fill:#50c878
     style S fill:#ffa500
     style MEM fill:#9b59b6
+    style H fill:#e67e22
 ```
 
-### IPC Bus
+### The Bus
 
-All daemons communicate through `daemon-profile` which hosts a Noise IK encrypted bus on
-`$XDG_RUNTIME_DIR/pds/bus.sock`. Every connection is authenticated with X25519 key exchange and ChaChaPoly AEAD. Peer
-identity is bound via kernel UCred (PID, UID) in the Noise prologue. Messages are postcard-encoded with security level
-enforcement -- a daemon can only send messages at or below its registered clearance level.
+Every daemon and the `sesame` CLI has one session, with the hub that `sesame-daemon-profile` holds, on
+`$XDG_RUNTIME_DIR/pds/bus.sock` (`sesame-bus`, over `rekindle-transport-ipc`). Each end has an X25519 static keypair
+the hub issued it, one directory per principal; the hub admits each daemon and the user under its own key and no other.
+Sessions are Noise-encrypted under the configured suite (`[crypto]`). A request is held to who may ask it and carried to
+the one daemon that serves it, with the asker stated as the hub admitted it; an event is held to who may publish it and
+given to every session subscribed to its topic. Each session carries a clearance, and nothing above it: a request sent
+above it is refused unsent, and an event above it is withheld.
+
+### The Storage Helper
+
+`sesame-storage-helper` is a root system service, socket-activated on an `AF_UNIX` `SOCK_SEQPACKET` socket. Each
+connection is authenticated by kernel credentials captured at `connect()` (`SO_PEERCRED`, `SO_PEERPIDFD`), and every
+record must carry the same process's pidfd. Every right it acts under is polkit's decision about that process. It
+holds the audit log's checkpoints under a custody key the writer never sees, and it plans, applies and recovers the
+managed workspace storage (`sesame workspace init`, `sesame workspace storage`).
 
 ### Systemd Targets
 
@@ -1166,31 +1175,40 @@ All-mode (both factors required):
 
 | Crate | Purpose |
 | --- | --- |
-| `core-memory` | Page-aligned secure allocator: `ProtectedAlloc` with guard pages, canary, `memfd_secret(2)` backend, volatile zeroize. All secret-carrying types are backed by this |
-| `core-ipc` | Noise IK transport (X25519 + ChaChaPoly + BLAKE2s), BusServer/BusClient, clearance registry, postcard framing, UCred binding |
-| `core-types` | Canonical type system: `EventKind` protocol schema, `DaemonId`, `SecurityLevel`, `TrustProfileName`, `SensitiveBytes` with ProtectedAlloc backing and custom serde Visitor |
-| `core-crypto` | Argon2id KDF, BLAKE3 HKDF, AES-256-GCM encryption, `SecureBytes`/`SecureVec` with ProtectedAlloc backing and zero-copy transfer |
-| `core-config` | TOML configuration schema with XDG layered inheritance, hot-reload reconciliation (directory watches and a 5 s timer), config validation |
-| `core-auth` | Multi-factor authentication: `PasswordBackend` (Argon2id KEK wrapping), `SshAgentBackend` (deterministic signature KEK), `AuthDispatcher`, `VaultMetadata` persistence |
-| `core-secrets` | SQLCipher database abstraction (`SqlCipherStore`), `SecretsStore` trait, JIT secret delivery |
-| `core-profile` | Profile context evaluation, hash-chained BLAKE3 audit logger |
-| `core-fuzzy` | Tiered search over ranked fields (frizbee fuzzy matching, accent and case folding), ranked with per-profile frecency and query choices in SQLite |
-| `platform-linux` | Wayland/COSMIC compositor backends (`CosmicBackend`, `WlrBackend`), Landlock sandbox, seccomp-bpf, D-Bus (NetworkManager SSID monitor), COSMIC key injection, systemd notify |
-| `sesame-workspace` | Workspace discovery, canonical path convention, git operations, platform-specific root resolution |
-| `extension-host` | WASI extension runtime (Wasmtime + component model) |
-| `extension-sdk` | Extension development SDK (WIT bindings) |
-| `platform-macos` | macOS platform abstractions (scaffolded: accessibility, keychain, launch agents) |
-| `platform-windows` | Windows platform abstractions (scaffolded: credential vault, hotkeys, UI automation) |
+| `sesame-memory` | Page-aligned secure allocator backed by `memfd_secret(2)`: `ProtectedAlloc` with guard pages, canary, volatile zeroize. All secret-carrying types are backed by this |
+| `sesame-bus` | The bus's sessions on `rekindle-transport-ipc`: clearance levels, topics, payloads, the dialler and the hub, key issue and rotation |
+| `sesame-types` | Shared types, error types, and the message schema of the bus |
+| `sesame-crypto` | AES-256-GCM, Argon2id and PBKDF2, BLAKE3 and HKDF key derivation, `SecureBytes` and `SecureVec` |
+| `sesame-config` | Configuration schema, validation, hot-reload, and policy override |
+| `sesame-layout` | The single owner of every location the system reads or writes |
+| `sesame-auth` | Pluggable vault unlock backends: password, SSH agent, platform keyring |
+| `sesame-secrets` | SQLCipher vaults keyed per profile, JIT delivery, and the durable record of profile-transition execution |
+| `sesame-profile` | Profile state, context-driven activation, profile transitions, and the signed, custody-acknowledged audit log |
+| `sesame-fuzzy` | Tiered search (frizbee fuzzy matching) ranked with per-profile SQLite frecency |
+| `sesame-daemon` | Lifecycle every daemon shares: startup, logging, signals, config watch, bus session, sandbox capabilities |
+| `sesame-platform-linux` | Wayland toplevel protocols, D-Bus, Secret Service, Landlock, seccomp, systemd notify, polkit, kernel-attested seqpacket peers |
+| `sesame-platform-unix` | Shared POSIX filesystem custody, atomic publication, process identity, hidden terminal entry |
+| `sesame-platform-macos` | Authorization Services, the helper's XPC transport, Accessibility, Keychain, LaunchAgent |
+| `sesame-platform-windows` | Windows API wrappers (declarations) |
+| `sesame-storage-helper` | The privileged storage helper: audit custody, leases, and workspace storage over the engine |
+| `sesame-storage-engine` | Host-local storage coordination, journaling, execution, and recovery |
+| `sesame-storage-protocol` | The versioned wire protocol between the CLI and the helper |
+| `sesame-storage-types` | Storage intent, observations, plans, operations, and outcomes |
+| `sesame-storage-linux`, `sesame-storage-macos` | Native storage adapters (Linux, APFS) |
+| `sesame-workspace` | Workspace directory convention, git operations, and discovery |
+| `sesame-extension-host`, `sesame-extension-sdk` | WASM extension runtime (wasmtime, capability sandbox) and its SDK |
+| `xtask` | Repository tool: man pages, shell completions, rustdoc, mdBook, sandbox tables, package inputs, build records |
 
 </details>
 
 <details>
 <summary><b>🛡️ Security model</b></summary>
 
-- **Noise IK encrypted IPC** -- All inter-daemon communication authenticated and encrypted with forward secrecy
+- **Noise-encrypted bus** -- Every session with the hub is authenticated under a static key the hub issued its
+  principal, and encrypted with forward secrecy; the hub carries each request to the one daemon that serves it
 - **SQLCipher encrypted vaults** -- AES-256-CBC with HMAC-SHA512 per page, Argon2id key derivation (19 MiB memory, 2 iterations)
 - **SSH agent unlock** -- Master key wrapped under KEK derived from deterministic SSH signatures (Ed25519/RSA PKCS#1 v1.5)
-- **Page-aligned secure memory (`core-memory`)** -- All secret-carrying types (`SecureBytes`, `SecureVec`,
+- **Page-aligned secure memory (`sesame-memory`)** -- All secret-carrying types (`SecureBytes`, `SecureVec`,
   `SensitiveBytes`) backed by `ProtectedAlloc`: guard pages (PROT_NONE) on both sides of every allocation, 16-byte
   random canary with constant-time verification on drop, user data right-aligned so overflows hit the trailing guard
   page (SIGSEGV), volatile zeroize before munmap. On Linux 5.14+ with `CONFIG_SECRETMEM=y`, allocations use
@@ -1253,7 +1271,6 @@ All-mode (both factors required):
 
 - COSMIC Desktop or Wayland compositor with `ext-foreign-toplevel`
 - libwayland-client0, libxkbcommon0, libfontconfig1
-- `input` group membership for daemon-input
 
 </td>
 </tr>

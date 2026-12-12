@@ -1,0 +1,36 @@
+[package]
+name = "sesame-layout"
+description = "Installation layout for PDS: the single owner of every location PDS reads or writes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+dirs = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Atomic publication relative to the parent directory's descriptor; the
+# login user, resolved through the name service (v1::account).
+sesame-platform-unix = { workspace = true }
+# A private directory is opened without following a link and inspected and
+# restricted through that descriptor (fs); the effective user (process).
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# The login user: the account of the process token.
+whoami = { workspace = true }
+
+[target.'cfg(not(unix))'.dependencies]
+# Exclusive, uniquely named temporaries for atomic writes where the
+# descriptor-relative publication does not exist.
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

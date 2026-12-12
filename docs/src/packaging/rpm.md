@@ -2,31 +2,42 @@
 
 Open Sesame ships as two `.rpm` packages built with `cargo-generate-rpm`. The two-package model
 mirrors the Nix and Debian splits: a headless package for servers and containers, and a desktop
-package that adds GUI daemons for COSMIC/Wayland.
+package that adds the GUI daemons for COSMIC/Wayland.
+
+The RPM packages take the same inputs as the [Debian packages](deb.md):
+
+- the executables, built on the runner's toolchain;
+- what `cargo xtask package-inputs --helper <built helper>` renders under `target/` (the storage
+  helper's artifacts, the man pages, the completions and the scriptlets);
+- the units and presets under `contrib/systemd/`.
+
+`cargo-generate-rpm` comes from the devshell (`nix develop -c mise run ci:package:rpm`), at the
+version `flake.lock` pins.
 
 ## Package Overview
 
 ### open-sesame (headless)
 
-Defined in `open-sesame/Cargo.toml` under `[package.metadata.generate-rpm]`.
+Defined in `crates/sesame-cli/Cargo.toml` under `[package.metadata.generate-rpm]`.
 
 | Field | Value |
 | --- | --- |
 | Package name | `open-sesame` |
 | Vendor | `scopecreep.zip` |
-| Requires | `glibc`, `libgcc`, `libseccomp` |
+| Requires | `glibc`, `libgcc`, `libseccomp`, `polkit` |
 | Recommends | `openssh-clients` |
 | Suggests | `open-sesame-desktop` |
 
 **Installed binaries** (to `/usr/bin/`):
 
 - `sesame` (CLI)
-- `daemon-profile`
-- `daemon-secrets`
-- `daemon-launcher`
-- `daemon-snippets`
+- `sesame-daemon-profile`
+- `sesame-daemon-secrets`
+- `sesame-daemon-launcher`
+- `sesame-daemon-snippets`
+- `sesame-storage-helper`
 
-**Installed systemd units** (to `/usr/lib/systemd/user/`):
+**Installed user units** (to `/usr/lib/systemd/user/`):
 
 - `open-sesame-headless.target`
 - `open-sesame-profile.service`
@@ -34,138 +45,157 @@ Defined in `open-sesame/Cargo.toml` under `[package.metadata.generate-rpm]`.
 - `open-sesame-launcher.service`
 - `open-sesame-snippets.service`
 
-**Installed preset** (to `/usr/lib/systemd/user-preset/`):
+These ship with the user preset `/usr/lib/systemd/user-preset/90-open-sesame.preset`.
 
-- `90-open-sesame.preset`
+**Storage helper**: installed to the same paths as in the Debian package:
+
+- the `<domain>.workspace-helper` socket and service go to `/usr/lib/systemd/system/`;
+- the tmpfiles configuration goes to `/usr/lib/tmpfiles.d/`;
+- the polkit actions go to `/usr/share/polkit-1/actions/`;
+- the system preset goes to `/usr/lib/systemd/system-preset/`;
+- `product-identity.json` goes to `/usr/share/open-sesame/`.
 
 **Additional assets**:
 
-- Man page: `/usr/share/man/man1/sesame.1.gz`
-- Shell completions: bash, zsh (`site-functions`), fish
-- Example config: `/usr/share/doc/open-sesame/config.example.toml`
+- Man pages (`/usr/share/man/man1/*.1.gz`), marked as documentation.
+- Shell completions: bash, zsh (`/usr/share/zsh/site-functions/_sesame`), fish, elvish and Nushell.
+- Example config: `/usr/share/doc/open-sesame/config.example.toml`.
 
 ### open-sesame-desktop
 
-Defined in `daemon-wm/Cargo.toml` under `[package.metadata.generate-rpm]`.
+Defined in `crates/sesame-daemon-wm/Cargo.toml` under `[package.metadata.generate-rpm]`.
 
 | Field | Value |
 | --- | --- |
 | Package name | `open-sesame-desktop` |
 | Vendor | `scopecreep.zip` |
-| Requires | `glibc`, `libgcc`, `libseccomp`, `libxkbcommon`, `libwayland-client`, `fontconfig`, `freetype` |
+| Requires | `open-sesame >= <version>`, `glibc`, `libgcc`, `libseccomp`, `libxkbcommon`, `libwayland-client`, `fontconfig`, `freetype` |
 | Recommends | `xdg-utils`, `dejavu-sans-fonts` |
+
+`scripts/rpm/build-rpm.sh` replaces the manifest's `open-sesame = "*"` with
+`open-sesame >= <version>` (`--metadata-overwrite`), so the desktop package requires a headless
+package at least as new as itself.
 
 **Installed binaries** (to `/usr/bin/`):
 
-- `daemon-wm`
-- `daemon-clipboard`
-- `daemon-input`
+- `sesame-daemon-wm`
+- `sesame-daemon-clipboard`
+- `sesame-daemon-input`
 
-**Installed systemd units** (to `/usr/lib/systemd/user/`):
+**Installed user units** (to `/usr/lib/systemd/user/`):
 
 - `open-sesame-desktop.target`
 - `open-sesame-wm.service`
 - `open-sesame-clipboard.service`
 - `open-sesame-input.service`
 
+These ship with the user preset `/usr/lib/systemd/user-preset/90-open-sesame-desktop.preset`.
+
 ## cargo-generate-rpm
 
-Open Sesame uses `cargo-generate-rpm` instead of `rpmbuild` with spec files. This tool reads
-package metadata from `[package.metadata.generate-rpm]` in `Cargo.toml` and produces `.rpm` files
-directly using the `rpm` crate. No spec file, no rpmbuild dependency.
+Open Sesame builds its RPMs with `cargo-generate-rpm` rather than `rpmbuild` and spec files. The
+tool reads `[package.metadata.generate-rpm]` from `Cargo.toml` and writes `.rpm` files directly,
+using the `rpm` crate.
 
 Key configuration:
 
-- `auto-req = "no"` disables automatic shared library dependency detection. CI builds run on
-  Ubuntu runners where `ldd` produces Debian-style soname dependencies rather than Fedora package
-  names. Dependencies are declared explicitly in `[package.metadata.generate-rpm.requires]`.
-- Payload compression defaults to zstd (compatible with Fedora 30+ / rpm 4.14+).
-- Scriptlet fields accept file paths to external scripts under `scripts/rpm/`.
+- `auto-req = "no"` turns off automatic shared-library dependency detection. CI builds on Ubuntu
+  runners, where that detection yields Debian sonames instead of Fedora package names, so the
+  dependencies are declared in `[package.metadata.generate-rpm.requires]`.
+- `scripts/rpm/build-rpm.sh` passes `--payload-compress gzip`.
+- The scriptlet fields (`post_install_script`, `pre_uninstall_script`, `post_trans_script`) name the
+  files `package-inputs` renders under `target/package-scripts/rpm/{headless,desktop}/`.
 
-Build workflow:
+Build workflow (what `mise run ci:build` followed by `ci:package:rpm` runs):
 
 ```bash
-cargo build --release
-cargo generate-rpm -p open-sesame
-cargo generate-rpm -p daemon-wm
+cargo build --release --locked --target x86_64-unknown-linux-gnu
+cargo build --release --locked --package sesame-storage-helper
+cargo xtask package-inputs --helper target/release/sesame-storage-helper
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) TARGET=x86_64-unknown-linux-gnu \
+  nix develop -c scripts/rpm/build-rpm.sh
 ```
 
-Output location: `target/generate-rpm/*.rpm`. With `--target x86_64-unknown-linux-gnu`:
-`target/x86_64-unknown-linux-gnu/generate-rpm/*.rpm`.
+Output: `target/x86_64-unknown-linux-gnu/generate-rpm/*.rpm`.
 
-## RPM Scriptlet Semantics
-
-RPM scriptlets receive a numeric `$1` argument indicating the package count after the operation
-completes. This differs from Debian maintainer scripts which receive string arguments like
-`configure` or `remove`.
+## Scriptlets
 
 ### $1 Values
 
+Each script receives one argument, `$1`: the number of installed instances of the package once the
+operation on that package completes (`rpm-scriptlets(7)`). An upgrade is an install of the new
+version followed by an erase of the old, so:
+
 | Scriptlet | Install | Upgrade | Remove |
 | --- | --- | --- | --- |
-| `%pre` | 1 | 2 | (N/A) |
-| `%post` | 1 | 2 | (N/A) |
-| `%preun` | (N/A) | 1 | 0 |
-| `%postun` | (N/A) | 1 | 0 |
-| `%posttrans` | 0 | 0 | (N/A) |
+| `%post` (new) | 1 | 2 | (N/A) |
+| `%preun` (old) | (N/A) | 1 | 0 |
+| `%posttrans` (new) | 1 | 2 | (N/A) |
+
+systemd's `%systemd_posttrans_with_restart` and `%systemd_user_posttrans_with_restart` macros
+treat `%posttrans` with `$1 -ge 2` as an upgrade, and the scriptlets here do the same.
 
 ### Upgrade Transaction Ordering
 
-During a single-package upgrade, scriptlets execute in this order:
+For a single-package upgrade, `rpm-scriptlets(7)` gives this order:
 
-1. `%pretrans` of new package
-2. `%pre` of new package
-3. (install new files)
-4. `%post` of new package
-5. `%preun` of old package
-6. (remove old files)
-7. `%postun` of old package
-8. `%posttrans` of new package
+1. `%pretrans` of new
+2. `%pre` of new
+3. (unpack new files)
+4. `%post` of new
+5. `%preun` of old
+6. (erase old files)
+7. `%postun` of old
+8. `%posttrans` of new
 
-New `%post` runs BEFORE old `%preun`. This means during upgrade, new services are enabled before
-old services are stopped. The `%posttrans` slot runs after all packages in the transaction
-complete, making it the correct place for service restarts.
+The new package's `%post` runs before the old package's `%preun`. `%posttrans` runs after every
+package in the transaction, which makes it the place to mark services for restart.
 
 ### systemd-update-helper
 
-Open Sesame RPM scriptlets call `/usr/lib/systemd/systemd-update-helper` directly. This is the
-same helper that Fedora's `%systemd_user_post` / `%systemd_user_preun` macros expand to.
-cargo-generate-rpm embeds scriptlets verbatim without rpmbuild's macro parser, so RPM macros
-like `%systemd_user_post` would be inserted as literal non-functional text.
+`cargo-generate-rpm` embeds scriptlets verbatim. It has no rpmbuild macro expansion, so a macro
+like `%systemd_user_post` would land in the package as literal text.
 
-The helper manages preset-based enablement via `install-user-units`, removal via
-`remove-user-units`, and restart marking via `mark-restart-user-units`. The `[ -x ... ]` guard
-ensures graceful no-op on non-Fedora systems where the helper does not exist.
+The rendered scriptlets therefore contain the macros' bodies from systemd's `macros.systemd.in`.
+Those bodies call `/usr/lib/systemd/systemd-update-helper`. Each call is guarded by
+`[ -x … ]`, so it does nothing on a system without the helper, and each ends in `|| :`, so a
+scriptlet never fails.
 
-### Scriptlet Design
+| Scriptlet | Condition | Action | Macro |
+| --- | --- | --- | --- |
+| `%post` | `$1 -eq 1` | `install-user-units <user units>`: apply the user presets globally | `%systemd_user_post` |
+| `%post` (headless) | always | `systemd-tmpfiles --create /usr/lib/tmpfiles.d/<helper>.conf` | `%tmpfiles_create` |
+| `%post` (headless) | `$1 -eq 1` | `install-system-units <helper socket>`: apply the system preset | `%systemd_post` |
+| `%preun` | `$1 -eq 0` | `remove-user-units <user units>`: disable globally and in every user manager | `%systemd_user_preun` |
+| `%preun` (headless) | `$1 -eq 0` | `remove-system-units <helper socket> <helper service>` | `%systemd_preun` |
+| `%posttrans` | `$1 -ge 2` | `mark-restart-user-units <services>` | `%systemd_user_posttrans_with_restart` |
+| `%posttrans` (headless) | `$1 -ge 2` | `mark-restart-system-units <helper service>` | `%systemd_posttrans_with_restart` |
 
-- `%post`: calls `install-user-units` on first install (`$1 -eq 1`), reloads user managers,
-  restarts services for all active users via per-uid `systemctl --user -M "$uid@"` loop
-- `%preun`: stops services for all active users in reverse dependency order, then calls
-  `remove-user-units` on final removal (`$1 -eq 0`)
-- `%postun`: reloads user managers on final removal
-- `%posttrans`: calls `mark-restart-user-units` to restart services after transaction completes
+The systemd package's file triggers act on the marked units once the transaction ends. Its user
+units are restarted in every running user manager.
 
-All scriptlets exit zero unconditionally (trailing `:`). Non-zero exits from RPM scriptlets
-stop processing of that package in the transaction with no rollback capability.
+`cargo xtask package-inputs` takes the unit names from the daemons' definitions (`Daemon::unit`,
+`Daemon::target_of`) and from the files the built helper rendered. No scriptlet names a unit by
+hand.
 
-## Preset File
+## Preset Files
 
-Each package ships its own preset file to avoid RPM file conflicts:
+Each package ships its own preset file, so the two packages never claim the same file:
 
 | Preset | Package | Units |
 | --- | --- | --- |
-| `90-open-sesame.preset` | `open-sesame` | profile, secrets, launcher, snippets, headless target |
-| `90-open-sesame-desktop.preset` | `open-sesame-desktop` | wm, clipboard, input, desktop target |
+| `user-preset/90-open-sesame.preset` | `open-sesame` | profile, secrets, launcher, snippets, headless target |
+| `user-preset/90-open-sesame-desktop.preset` | `open-sesame-desktop` | wm, clipboard, input, desktop target |
+| `system-preset/90-<domain>.preset` | `open-sesame` | the storage helper's socket |
 
-Both install to `/usr/lib/systemd/user-preset/`. `systemd-update-helper install-user-units`
-reads these files to determine default enablement state. Administrators override via
-higher-priority presets in `/etc/systemd/user-preset/`.
+`systemd-update-helper install-user-units` and `install-system-units` read these presets to decide
+what is enabled by default. An administrator overrides them with a higher-priority preset in
+`/etc/systemd/user-preset/` or `/etc/systemd/system-preset/`.
 
 ## DNF Repository
 
-The DNF repository is hosted on GitHub Pages alongside the APT repository and documentation.
-Generated by the `ci:release:rpm-repo` mise task during the publish job.
+The DNF repository is hosted on GitHub Pages beside the APT repository and the documentation. The
+`ci:release:rpm-repo` mise task generates it during the publish job.
 
 ### Repository Structure
 
@@ -211,21 +241,26 @@ Install:
 sudo dnf install -y open-sesame open-sesame-desktop
 ```
 
+On first installation the storage helper's socket is enabled by its system preset. Then each user
+runs `sesame init`.
+
 ### Signing
 
-RPM packages are signed at build time using `cargo-generate-rpm --signing-key`, which produces
-V4 RSA/SHA256 header+payload signatures via the `rpm` crate's `signature-pgp` feature. The same
-GPG key used for APT Release signing is exported to a temporary file and passed to
-`cargo generate-rpm` in the CI build job. The `scripts/rpm/sign-rpms.sh` script provides an
-alternative `rpmsign`-based signing path for environments where native cargo-generate-rpm signing
-is unavailable (e.g., re-signing after the fact).
+RPM packages are signed at build time with `cargo-generate-rpm --signing-key`, which writes V4
+RSA/SHA256 header and payload signatures through the `rpm` crate's `signature-pgp` feature. The CI
+build job exports the GPG key that signs the APT Release file to a temporary file and passes it to
+`cargo generate-rpm`.
+
+`scripts/rpm/sign-rpms.sh` signs with `rpmsign` instead, for environments where
+`cargo-generate-rpm`'s signing is unavailable, such as re-signing an existing package.
 
 ### Metadata Generation
 
-Repository metadata is generated by `createrepo_c` (installed from Ubuntu's `universe`
-repository). Version 0.17.3 defaults to gzip compression for metadata. All RPMs regardless of
-architecture are indexed into a single `repodata/` set — DNF filters by `$basearch` at install
-time from each package's arch tag.
+`createrepo_c`, from Ubuntu's `universe` repository, generates the repository metadata. Version
+0.17.3 compresses the metadata with gzip by default.
+
+All RPMs, whatever their architecture, go into a single `repodata/` set. At install time DNF
+filters by `$basearch` using each package's architecture tag.
 
 ## Verification
 
@@ -247,14 +282,28 @@ gh attestation verify open-sesame-linux-x86_64.rpm --owner ScopeCreep-zip
 sha256sum -c SHA256SUMS.txt
 ```
 
+### Build Record
+
+`open-sesame_<version>_<arch>_rpm.buildinfo` is published and attested beside the packages. It
+records:
+
+- the build's time (`Build-Date`);
+- the `SOURCE_DATE_EPOCH` the packages' files carry (the tagged commit's time);
+- each package's SHA-256 and size;
+- the `--version` of `rustc`, `cargo` and the devshell's `cargo generate-rpm`.
+
+`SHA256SUMS.txt` covers the record as well.
+
 ## Comparison with Debian Scriptlets
 
 | Concern | Debian (dpkg) | RPM |
 | --- | --- | --- |
-| Argument type | String (`configure`, `remove`, `upgrade`) | Numeric (`$1`: package count) |
-| Install detection | `case "$1" in configure)` | `if [ "$1" -eq 1 ]` |
-| Remove detection | `case "$1" in remove)` | `if [ "$1" -eq 0 ]` |
+| Argument type | String (`configure`, `remove`, `upgrade`) | Numeric (`$1`: installed instances) |
+| Install detection | `[ "$1" = configure ] && [ -z "$2" ]` | `[ "$1" -eq 1 ]` |
+| Remove detection | `[ "$1" = remove ]` | `[ "$1" -eq 0 ]` |
 | Upgrade ordering | old prerm → new postinst | new %post → old %preun |
 | End-of-transaction | (none) | `%posttrans` |
-| Failure behavior | Configurable via `set -e` | Non-zero stops package processing, no rollback |
-| Macro expansion | Debhelper `#DEBHELPER#` | rpmbuild `%macros` (not available in cargo-generate-rpm) |
+| User-unit enablement | per unit, kept if the administrator disabled it (`deb-systemd-helper was-enabled`) | the user preset, on first install (`install-user-units`) |
+| Restart on upgrade | in postinst (`deb-systemd-invoke --user restart`) | marked in `%posttrans`, acted on by systemd's file triggers |
+| Failure behavior | `set -e`; each fragment ends `\|\| true` | each command ends `\|\| :`; a non-zero exit stops that package's processing, with no rollback |
+| Fragment source | debhelper autoscripts; `#DEBHELPER#` for system units | systemd's RPM macro bodies, rendered in place |

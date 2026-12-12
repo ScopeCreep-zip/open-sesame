@@ -9,7 +9,7 @@ StartLimitIntervalSec=300
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/daemon-clipboard
+ExecStart=/usr/bin/sesame-daemon-clipboard
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5

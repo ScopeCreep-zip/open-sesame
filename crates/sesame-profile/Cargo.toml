@@ -1,0 +1,47 @@
+[package]
+name = "sesame-profile"
+description = "Profile state, context-driven activation, profile transitions, and the signed, custody-acknowledged audit log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+# The writer's and the custodian's signing keys; the records they sign and
+# verify are sesame-types'.
+ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+hex = { workspace = true }
+
+# v1::audit::provisioned: the audit files in the configuration directory the
+# layout places, read and made under custody; the signing seed from the
+# operating system's entropy.
+[target.'cfg(unix)'.dependencies]
+sesame-layout = { workspace = true }
+sesame-platform-unix = { workspace = true }
+getrandom = { workspace = true }
+
+# v1::audit::remote: custody asked of the storage helper in the helper's
+# protocol, over its platform's connection.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+sesame-storage-protocol = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-platform-linux = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sesame-platform-macos = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
