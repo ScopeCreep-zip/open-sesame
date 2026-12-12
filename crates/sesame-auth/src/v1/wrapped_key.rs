@@ -93,10 +93,13 @@ impl WrappedKey {
     ///
     /// # Errors
     ///
-    /// Returns `AuthError::UnwrapFailed` if the KEK is wrong (GCM auth fails).
+    /// `AuthError::UnwrapFailed` if the KEK is wrong (GCM auth fails).
+    /// `AuthError::Crypto` when the KEK is right and protected memory has
+    /// no room for the master key: that is no wrong key, and is never
+    /// reported or counted as one.
     pub fn unwrap(&self, kek: &EncryptionKey) -> Result<SecureBytes, AuthError> {
         kek.decrypt(&self.nonce, &self.ciphertext)
-            .map_err(|_| AuthError::UnwrapFailed)
+            .map_err(AuthError::of_unwrap)
     }
 
     /// The path of `profile`'s wrapped key in vault file `file`.
@@ -163,7 +166,7 @@ mod tests {
     use super::*;
 
     fn master_key() -> SecureBytes {
-        SecureBytes::from_slice(&[0x42; 32])
+        SecureBytes::try_from_slice(&[0x42; 32]).unwrap()
     }
 
     fn kek(byte: u8) -> EncryptionKey {

@@ -38,7 +38,11 @@ pub(crate) struct MasterKey {
 
 impl MasterKey {
     /// The vault's `SQLCipher` page key for `profile`.
-    fn vault_key(&self, profile: &TrustProfileName) -> SecureBytes {
+    ///
+    /// # Errors
+    ///
+    /// `Error::SecureMemory` when protected memory has no room for it.
+    fn vault_key(&self, profile: &TrustProfileName) -> Result<SecureBytes> {
         sesame_crypto::v1::derive_key(self.hkdf, &KeyContext::Vault(profile), self.key.as_bytes())
     }
 }
@@ -61,7 +65,7 @@ pub(crate) async fn verify(
     master: &MasterKey,
 ) -> Result<Option<SqlCipherStore>> {
     let database = layout.vault_file(profile, VaultFile::Database)?;
-    let vault_key = master.vault_key(profile);
+    let vault_key = master.vault_key(profile)?;
     let hkdf = master.hkdf;
     workers
         .run(move || {
@@ -269,7 +273,7 @@ impl VaultState {
         }
         let database = self.layout.vault_file(profile, VaultFile::Database)?;
         let directory = self.layout.vaults_dir()?;
-        let vault_key = master.vault_key(profile);
+        let vault_key = master.vault_key(profile)?;
         let hkdf = master.hkdf;
         let opened = database.clone();
         let store = self

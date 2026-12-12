@@ -87,14 +87,15 @@ mod tests {
         ] {
             partial
                 .received_factors
-                .insert(factor, SecureBytes::from_slice(&[7; 32]));
+                .insert(factor, SecureBytes::try_from_slice(&[7; 32]).unwrap());
             reconcile(&mut partial, &policy, enrolled);
             assert!(!partial.is_complete());
         }
         assert_eq!(partial.remaining_additional, 1);
-        partial
-            .received_factors
-            .insert(AuthFactorId::Fido2, SecureBytes::from_slice(&[7; 32]));
+        partial.received_factors.insert(
+            AuthFactorId::Fido2,
+            SecureBytes::try_from_slice(&[7; 32]).unwrap(),
+        );
         reconcile(&mut partial, &policy, enrolled);
         assert!(partial.is_complete());
     }
@@ -102,9 +103,10 @@ mod tests {
     #[test]
     fn changed_policy_and_revoked_enrollment_recompute_retained_progress() {
         let (_directory, mut partial) = partial();
-        partial
-            .received_factors
-            .insert(AuthFactorId::Password, SecureBytes::from_slice(&[7; 32]));
+        partial.received_factors.insert(
+            AuthFactorId::Password,
+            SecureBytes::try_from_slice(&[7; 32]).unwrap(),
+        );
         reconcile(
             &mut partial,
             &AuthCombineMode::Any,

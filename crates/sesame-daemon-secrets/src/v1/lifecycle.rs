@@ -5,12 +5,14 @@
 //! before anything is changed and its execution after, so a daemon that
 //! stops between the two answers "interrupted" when asked again, and an
 //! intent already executed is answered from the record and not executed a
-//! second time.
+//! second time. An admission left without its execution is closed, with
+//! the profile's availability as it then is, before the profile's next
+//! transition is admitted: it never stands in the way of a revocation.
 
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError};
 use sesame_types::v1::{
-    Daemon, ProfileAvailability, ProfileId, Reply, TransitionExecution, TransitionFailure,
-    TransitionIntent, TransitionOutcome, TransitionStatus,
+    Daemon, DaemonId, ProfileAvailability, ProfileId, Reply, TransitionExecution,
+    TransitionFailure, TransitionIntent, TransitionOutcome, TransitionStatus, TrustProfileName,
 };
 
 use super::dispatch::{Context, Requester};
@@ -73,16 +75,44 @@ async fn execute(
     if retained != TransitionStatus::Unknown {
         return Ok(retained);
     }
-    let installation = sesame_config::v1::load_installation(&ctx.vault_state.layout)
+    // The installation this daemon applied, never the file as it is now:
+    // a running daemon acts under the identity it accepted (a changed one
+    // requires restart, `ConfigApplicationState::restart_fields`), so a
+    // file since rewritten or made unreadable neither moves a profile's
+    // identity nor vetoes a revocation.
+    let installation = ctx
+        .config
+        .snapshot()
         .map_err(|error| {
-            tracing::error!(%error, operation = %intent.operation_id, "the installation is not read, so the transition's target is not established");
+            tracing::error!(%error, operation = %intent.operation_id, "no configuration is applied, so the transition's target is not established");
             TransitionFailure::PersistenceUnavailable
         })?
+        .installation
         .ok_or_else(|| {
             tracing::error!(operation = %intent.operation_id, "there is no installation, so the transition names no profile of one");
             TransitionFailure::InvalidIntent
         })?;
     validate_target(intent, &installation.namespace)?;
+    let config = ctx.config;
+    // An activation is granted under the applied policy. With none it is
+    // refused before anything is recorded, so the refusal leaves no
+    // admission behind. A deactivation needs no policy.
+    if intent.desired == ProfileAvailability::Active
+        && let Err(error) = config.policy()
+    {
+        tracing::warn!(%error, operation = %intent.operation_id, "no authorization policy is applied, so the activation is refused and not admitted");
+        return Err(TransitionFailure::Unauthorized);
+    }
+    let unfinished = ctx
+        .operations
+        .pending(&intent.profile)
+        .map_err(|error| error.failure())?;
+    let operations = &mut *ctx.operations;
+    close_unfinished(
+        unfinished,
+        availability(ctx.vault_state, &intent.profile),
+        |execution| operations.complete(execution),
+    )?;
     // One reading of this daemon's id for the request: the record accepts
     // a completion only from the executor it admitted, and the id changes
     // with a key rotation.
@@ -96,12 +126,11 @@ async fn execute(
         Admission::Fresh => {}
     }
     let previously_active = ctx.vault_state.active_profiles.contains(&intent.profile);
-    let config = ctx.config;
     let outcome = match authorization::mutate(ctx.vault_state, &|| config.policy(), intent).await {
         Ok(outcome) => outcome,
         Err(error) => {
             // Admitted and not executed: the record says so until the
-            // hub asks again.
+            // profile's next transition closes it (`close_unfinished`).
             tracing::error!(%error, operation = %intent.operation_id, "the transition is admitted and not executed");
             return Ok(TransitionStatus::Interrupted {
                 intent: intent.clone(),
@@ -109,11 +138,7 @@ async fn execute(
             });
         }
     };
-    let actual = if ctx.vault_state.active_profiles.contains(&intent.profile) {
-        ProfileAvailability::Active
-    } else {
-        ProfileAvailability::Inactive
-    };
+    let actual = availability(ctx.vault_state, &intent.profile);
     let execution = TransitionExecution {
         intent: intent.clone(),
         executor,
@@ -124,6 +149,62 @@ async fn execute(
     complete(ctx.vault_state, execution, previously_active, |execution| {
         operations.complete(execution)
     })
+}
+
+/// Whether `state` serves `profile`'s secrets now.
+fn availability(state: &VaultState, profile: &TrustProfileName) -> ProfileAvailability {
+    if state.active_profiles.contains(profile) {
+        ProfileAvailability::Active
+    } else {
+        ProfileAvailability::Inactive
+    }
+}
+
+/// Close `unfinished`, the admission of a profile that no execution will
+/// complete. Transitions are executed one at a time, so an admission
+/// without completion when the next is asked was left by an execution
+/// that failed or by a daemon that stopped. Left open it refuses every
+/// later transition of the profile, its revocation among them.
+///
+/// It is completed through `commit` with what is true now, `actual`:
+/// `Applied` when that is the state it desired, `Rejected` when it is
+/// not, since nothing of it stands. The completion names the executor
+/// the operation was admitted to.
+fn close_unfinished(
+    unfinished: Option<(TransitionIntent, DaemonId)>,
+    actual: ProfileAvailability,
+    commit: impl FnOnce(&TransitionExecution) -> Result<(), LifecycleError>,
+) -> Result<(), TransitionFailure> {
+    let Some((intent, executor)) = unfinished else {
+        return Ok(());
+    };
+    let outcome = if actual == intent.desired {
+        TransitionOutcome::Applied
+    } else {
+        TransitionOutcome::Rejected
+    };
+    let execution = TransitionExecution {
+        intent,
+        executor,
+        actual,
+        outcome,
+    };
+    if let Err(error) = commit(&execution) {
+        tracing::error!(
+            %error,
+            operation = %execution.intent.operation_id,
+            "an unfinished transition is not closed, so the profile admits no other"
+        );
+        return Err(error.failure());
+    }
+    tracing::warn!(
+        operation = %execution.intent.operation_id,
+        profile = %execution.intent.profile,
+        ?actual,
+        ?outcome,
+        "an unfinished transition is closed with the profile's present availability"
+    );
+    Ok(())
 }
 
 /// Record `execution` through `commit`. An execution that is not recorded

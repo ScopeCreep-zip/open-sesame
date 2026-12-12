@@ -23,6 +23,12 @@ pub enum Error {
     #[error("crypto error: {0}")]
     Crypto(String),
 
+    /// A secret was not taken into protected memory: the locked-memory
+    /// limit has no room for it, or its mapping could not be made. The
+    /// operation that needed it fails, and its process goes on.
+    #[error("secure memory: {0}")]
+    SecureMemory(#[from] sesame_memory::v1::ProtectedAllocError),
+
     #[error("platform error: {0}")]
     Platform(String),
 

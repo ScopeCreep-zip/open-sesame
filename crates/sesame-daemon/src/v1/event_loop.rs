@@ -13,8 +13,10 @@ use sesame_types::v1::{Daemon, DaemonRequest, Reply, SecurityLevel};
 
 use crate::v1::{ConfigWatch, Reload, Shutdown, ShutdownSignal};
 
-/// How often the systemd watchdog is pinged: half of `WatchdogSec=30`.
-const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the systemd watchdog is pinged: half of the daemon units'
+/// `WatchdogSec=30`. The one statement of it: the profile daemon, which
+/// runs its own loop, pings at this interval too.
+pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 
 /// What a daemon handles next. `R` is the requests the daemon serves that
 /// no other does (`sesame_bus::v1::serve::Serves`).
@@ -122,11 +124,14 @@ impl EventLoop {
     /// the daemon `ended` of its own accord (a daemon that ended in error
     /// announces none: its supervisor restarts it), then the session is
     /// left, which writes what was sent before it ends
-    /// (`Dialler::leave`). Watchdog pings are sent meanwhile.
+    /// (`Dialler::leave`). Watchdog pings are sent meanwhile. The secure
+    /// memory the daemon held at most is logged first
+    /// (`sesame_types::v1::report_secure_memory`).
     ///
     /// `client` is the daemon's last handle of the session: the tasks it
     /// gave handles to have ended.
     pub async fn leaving<T, E>(&mut self, client: Dialler, ended: &Result<T, E>) {
+        sesame_types::v1::report_secure_memory();
         let announced = ended.is_ok();
         self.finishing(async move {
             if announced {

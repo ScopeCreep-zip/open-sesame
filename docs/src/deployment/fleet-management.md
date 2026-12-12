@@ -1,9 +1,10 @@
 # Fleet Management
 
 > **Design Intent.** This page describes the architecture for managing Open Sesame across many
-> devices. The primitives referenced below (`InstallationId`, `OrganizationNamespace`,
-> `PolicyOverride`, structured logging) exist in the type system and configuration schema today.
-> Fleet-scale orchestration tooling that consumes these primitives is not yet implemented.
+> devices. The primitives referenced below (`InstallationId`, `OrganizationNamespace`, the
+> system policy file, structured logging) exist in the type system and configuration schema
+> today. Fleet-scale orchestration tooling that consumes these primitives is not yet
+> implemented.
 
 ## Overview
 
@@ -27,26 +28,42 @@ are distributed as files via existing configuration management tools:
 
 ```text
 Configuration Management (Ansible/Puppet/Chef/NixOS)
-  +-- /etc/pds/policy.toml            System policy overrides
+  +-- /etc/pds/policy.toml            System policy
   +-- ~/.config/pds/config.toml       User configuration template
   +-- ~/.config/pds/installation.toml  Pre-seeded installation identity (optional)
 ```
 
-The `PolicyOverride` type (`core-config/src/schema.rs`) supports locking any configuration
-key to an enforced value with a source identifier:
+The system policy is the highest configuration layer. It is written in the same form as
+`config.toml`, and a key it sets is one no user file, drop-in or profile override changes:
 
 ```toml
-# Enforced by fleet management
-[[policy]]
-key = "crypto.kdf"
-value = "argon2id"
-source = "fleet-security-baseline-2025"
+# /etc/pds/policy.toml, enforced by fleet management
+[crypto]
+kdf = "argon2id"
+minimum_peer_profile = "governance-compatible"
 
-[[policy]]
-key = "crypto.minimum_peer_profile"
-value = "governance-compatible"
-source = "fleet-security-baseline-2025"
+[global.audit]
+custody = "require"
+
+[global.sandbox]
+require = ["filesystem", "scopes"]
+
+[global.memory]
+require_locked = "64M"
 ```
+
+The file is read only as root's regular `0644` file in root's `0755` directory, with every
+directory above it root's as well. A policy file that is a symbolic link, or that another
+account can write, is an error and the configuration does not load.
+
+`[global.audit] custody`, `[global.sandbox] require` and `[global.memory] require_locked` are
+floors: the configuration holds the strictest value any layer sets, so a user layer can raise
+a floor and cannot lower one. `sesame status --doctor audit` reports the audit custody floor
+and `sesame status --doctor memory` the locked-memory floor, each with the file that set it. A
+daemon whose locked-memory limit is below `require_locked` refuses to start, so the limit of
+each user's manager (`LimitMEMLOCK=` of the system's `user@.service`) is raised to it first.
+A floor in a user's own file is one that user can edit away; the floor an administrator
+relies on is the system policy's.
 
 ### Pre-Seeded Installation Identity
 
@@ -173,4 +190,6 @@ alerts on:
 - Audit chain verification failures.
 - Daemon restart loops (watchdog failures).
 - Security posture degradation (memfd_secret fallback).
-- Policy override conflicts (user config conflicts with fleet policy).
+- An audit custody below the fleet's floor (`sesame status --doctor audit` fails).
+- A secure allocation the locked-memory limit refused (`event_type = "lock-limit-refused"`), and
+  a daemon below the locked-memory floor (`sesame status --doctor memory` fails).

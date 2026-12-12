@@ -3,12 +3,12 @@
 #
 # `sesame init` writes this file as ~/.config/pds/config.toml; edit it in
 # place. Every live setting below is its compiled default (verified by
-# core-config's tests); the commented sections are examples. A setting
+# sesame-config's tests); the commented sections are examples. A setting
 # removed from your file keeps its compiled default. Where this file goes
 # and how its layers stack: README.md, Configuration.
 #
 # Commands:
-#   sesame wm list       # Show the windows daemon-wm tracks
+#   sesame wm list       # Show the windows sesame-daemon-wm tracks
 #   sesame wm hints      # Show every assigned hint key, open or not
 #   sesame launch search # Fuzzy search desktop entries
 #   sesame status        # Show daemon and config status
@@ -23,7 +23,7 @@ config_version = 3
 default_profile = "default"
 # The shortcut that opens the launcher overlay; with Shift added it opens it
 # backward. Alt+Tab and Alt+Shift+Tab are the window switcher. Bound through
-# the desktop's GlobalShortcuts portal (daemon-launcher) or COSMIC's shortcut
+# the desktop's GlobalShortcuts portal (sesame-daemon-launcher) or COSMIC's shortcut
 # configuration (`sesame setup-keybinding`). Modifiers: super, ctrl, alt,
 # shift; the key is an XKB keysym name.
 launcher_key = "alt+space"
@@ -37,6 +37,37 @@ launcher_key = "alt+space"
 # reparenting (5.19), truncation (6.2), tcp (6.7), device-ioctl (6.10),
 # scopes (6.12), pathname-sockets (7.1), udp (7.2).
 # require = ["filesystem", "scopes", "pathname-sockets"]
+
+[global.audit]
+# Who may hold the audit log's checkpoints, a floor (`sesame status --doctor
+# config` reports who does, and which file set the floor):
+#   prefer    - the storage helper where it is installed; without it this
+#               account keeps them itself, and the doctor warns
+#   witnessed - as prefer, and an account that keeps its own must have the
+#               system journal witness each one (persistent journald storage)
+#   require   - the storage helper only
+# Below the floor `sesame init` refuses and the audit log is not opened. The
+# strictest floor any layer sets holds; /etc/pds/policy.toml is the layer no
+# user file overrides.
+custody = "prefer"
+
+[global.memory]
+# The daemons keep key material in memory the kernel holds to each process's
+# locked-memory limit (RLIMIT_MEMLOCK). A key holds one page of it. Sizes are
+# written as systemd writes a limit: bytes, or a number with K, M, G or T.
+#
+# locked: what each daemon asks its limit be. The default is the
+# LimitMEMLOCK= of the daemon units. A daemon holds this or its hard limit,
+# whichever is less: for a user unit the hard limit is the user manager's
+# own, which systemd sets from DefaultLimitMEMLOCK (8M) and only the
+# system's user@.service raises. Beyond its limit a daemon refuses the
+# secure allocation, and the request that needed it fails.
+locked = "64M"
+# require_locked: a floor. A daemon that holds less refuses to start
+# (`sesame status --doctor memory` reports each daemon's limit, and which
+# file set the floor). "0" is no floor. The greatest floor any layer sets
+# holds; /etc/pds/policy.toml is the layer no user file overrides.
+require_locked = "0"
 
 [global.ipc]
 # channel_capacity = 1024

@@ -560,8 +560,8 @@ dismissing the overlay, keeping the `LaunchRequest` for the retry.
 2. **Password**: the controller enters `Password` and shows the prompt. Characters go to the
    runtime's `SecureVec` password buffer; the overlay receives only the length.
 3. **Submission** (`Command::SubmitPasswordUnlock`): `Runtime::submit_password_unlock` shows
-   "Verifying", moves the buffer into `core_auth::PasswordBackend` (the runtime keeps a fresh
-   empty buffer), unwraps the master key, and submits it as a factor. A password that does not
+   "Verifying", moves the buffer into `core_auth::PasswordBackend` (the runtime keeps an
+   unallocated one), unwraps the master key, and submits it as a factor. A password that does not
    unwrap the key shows the prompt again with "Wrong password"; a factor `daemon-secrets`
    rejects shows its reason. An accepted password of a vault whose policy requires more
    factors resolves the remaining factors (step 1) instead of reporting a wrong password.
@@ -571,8 +571,11 @@ dismissing the overlay, keeping the `LaunchRequest` for the retry.
    (`ProfileActivate` per profile, 10-second `ACTIVATE_TIMEOUT`) and `Command::LaunchApp` with
    the original request.
 
-Escape in Unlocking clears the password buffer and dismisses the overlay. The password buffer
-is pre-allocated and `mlock`ed (`SecureVec::for_password`) and never leaves the daemon thread.
+Escape in Unlocking zeroizes and releases the password buffer and dismisses the overlay. The
+password buffer is allocated in secure memory at the first character of an entry
+(`Runtime::password_char`, `SecureVec::try_for_password`), moves into the password backend at
+submission, and never leaves the daemon thread: the daemon holds protected memory for a password
+only while one is entered. Protected memory with no room for it is shown in the prompt.
 
 ## Keyboard Input
 
@@ -631,9 +634,10 @@ closes.
 
 ## Process Hardening
 
-- `platform_linux::security::harden_process()` and resource limits (`nofile = 4096`,
-  `memlock_bytes = 0`).
-- `core_types::init_secure_memory()` probes `memfd_secret` before the sandbox.
+- `platform_linux::security::harden_process()`, then `sesame_daemon::v1::prepare_resources`:
+  4096 open files, the locked memory `[global.memory]` states, which a password being entered
+  counts against, and secure memory initialized under it (the `memfd_secret` probe), before the
+  sandbox.
 - `core_daemon::confine` applies the capabilities daemon-wm declares (`BusClient`, `Wayland`,
   `ConfigRead`, `SshAgent`, `Notify`, `Overlay`, `Cache`, `MruStack`) with Landlock and seccomp on
   the only thread, before the runtime, configuration watcher, Wayland, and overlay threads start,

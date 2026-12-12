@@ -33,12 +33,16 @@ pub enum FactorContribution {
 /// (`KeyContext::CombinedMasterKey`) over every factor's piece,
 /// concatenated in `AuthFactorId` order. Vault creation and unlock both
 /// derive it here, so they cannot disagree.
-#[must_use]
+///
+/// # Errors
+///
+/// `sesame_types::v1::Error::SecureMemory` when protected memory has no
+/// room for the key.
 pub fn combine_factor_pieces(
     profile: &TrustProfileName,
     hkdf: HkdfAlgorithm,
     pieces: &[(AuthFactorId, &[u8])],
-) -> SecureBytes {
+) -> sesame_types::v1::Result<SecureBytes> {
     let mut ordered = pieces.to_vec();
     ordered.sort_by_key(|(id, _)| *id);
     let mut combined = zeroize::Zeroizing::new(Vec::new());
@@ -156,7 +160,7 @@ mod tests {
     #[test]
     fn outcome_becomes_the_factor_submission() {
         let outcome = UnlockOutcome {
-            master_key: SecureBytes::new(vec![5; 32]),
+            master_key: SecureBytes::try_new(vec![5; 32]).unwrap(),
             audit_metadata: BTreeMap::from([("backend".into(), "ssh-agent".into())]),
             factor_id: AuthFactorId::SshAgent,
         };
@@ -190,12 +194,14 @@ mod tests {
                     (AuthFactorId::SshAgent, &ssh),
                     (AuthFactorId::Password, &password),
                 ],
-            );
+            )
+            .unwrap();
             let expected = sesame_crypto::v1::derive_key(
                 hkdf,
                 &KeyContext::CombinedMasterKey(&work),
                 &ordered,
-            );
+            )
+            .unwrap();
             assert_eq!(combined.as_bytes(), expected.as_bytes());
         }
     }
@@ -204,7 +210,7 @@ mod tests {
     fn combined_key_ignores_submission_order_and_is_profile_and_algorithm_scoped() {
         let (a, b) = ([7u8; 32], [9u8; 32]);
         let combine = |name: &str, hkdf, pieces: &[(AuthFactorId, &[u8])]| {
-            combine_factor_pieces(&profile(name), hkdf, pieces)
+            combine_factor_pieces(&profile(name), hkdf, pieces).unwrap()
         };
         let forward = combine(
             "work",

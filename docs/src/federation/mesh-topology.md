@@ -178,13 +178,11 @@ configuration distributed via policy:
 
 ```toml
 # /etc/pds/policy.toml
-[[policy]]
-key = "federation.bootstrap_peers"
-value = [
+[federation]
+bootstrap_peers = [
     { installation = "a1b2c3d4-...", pubkey = "base64(...)" },
     { installation = "e5f6a7b8-...", pubkey = "base64(...)" },
 ]
-source = "enterprise-fleet-management"
 ```
 
 New installations in the org automatically discover existing peers from the bootstrap list.

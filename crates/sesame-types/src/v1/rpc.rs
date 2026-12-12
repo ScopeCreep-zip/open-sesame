@@ -21,6 +21,10 @@ pub enum VaultsObserved {
         /// Per-profile lock state (true = locked); an error when the
         /// secrets daemon could not read its inventory.
         lock_state: Result<std::collections::BTreeMap<TrustProfileName, bool>, String>,
+        /// Why the latest request for the account went unanswered, when it
+        /// did: the account is then the one before, standing with its age.
+        /// `None` when the secrets daemon answered the latest request.
+        unrenewed: Option<String>,
     },
     /// The secrets daemon has not answered within the time its last
     /// account stands for, or has given none since it started: whether a

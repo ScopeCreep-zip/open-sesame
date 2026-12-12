@@ -4,6 +4,7 @@
 //! cannot be completed is a failed check carrying the error as its value,
 //! never a guessed value.
 
+mod audit;
 mod config;
 mod daemon;
 mod memory;
@@ -102,9 +103,10 @@ impl Status {
 
 /// The categories `selection` names, in their canonical order, each once.
 fn expand(selection: &[DoctorCategory]) -> Vec<DoctorCategory> {
-    const ORDER: [DoctorCategory; 6] = [
+    const ORDER: [DoctorCategory; 7] = [
         DoctorCategory::Daemon,
         DoctorCategory::Config,
+        DoctorCategory::Audit,
         DoctorCategory::Memory,
         DoctorCategory::Network,
         DoctorCategory::Sandbox,
@@ -139,10 +141,11 @@ pub async fn cmd_doctor(
         checks.extend(match category {
             DoctorCategory::Daemon => daemon::checks(layout),
             DoctorCategory::Config => config::checks(bus, layout).await,
+            DoctorCategory::Audit => vec![audit::check(layout)],
             DoctorCategory::Memory => memory::checks(layout),
             DoctorCategory::Network => network::checks(),
             DoctorCategory::Sandbox => sandbox::checks(bus, layout).await,
-            DoctorCategory::Platform => platform::checks(layout),
+            DoctorCategory::Platform => platform::checks(layout).await,
             DoctorCategory::All => unreachable!("expand resolves All"),
         });
     }
@@ -276,6 +279,6 @@ mod tests {
             ]),
             [DoctorCategory::Daemon, DoctorCategory::Platform]
         );
-        assert_eq!(expand(&[DoctorCategory::All]).len(), 6);
+        assert_eq!(expand(&[DoctorCategory::All]).len(), 7);
     }
 }

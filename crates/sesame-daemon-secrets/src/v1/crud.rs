@@ -118,22 +118,18 @@ fn bus_value(
     secret: &SecureBytes,
 ) -> Result<SensitiveBytes> {
     let sealed = zeroize::Zeroizing::new(state.encrypt_for_ipc(profile, secret.as_bytes())?);
-    Ok(SensitiveBytes::from_slice(&sealed))
+    Ok(SensitiveBytes::try_from_slice(&sealed)?)
 }
 
 /// A stored secret as it crosses the bus: as stored (the session's
 /// encryption is the boundary).
 #[cfg(not(feature = "ipc-field-encryption"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "one signature with the ipc-field-encryption variant"
-)]
 fn bus_value(
     _state: &VaultState,
     _profile: &TrustProfileName,
     secret: &SecureBytes,
 ) -> Result<SensitiveBytes> {
-    Ok(SensitiveBytes::from_slice(secret.as_bytes()))
+    Ok(SensitiveBytes::try_from_slice(secret.as_bytes())?)
 }
 
 /// A secret value from the bus as it is stored: opened from the profile's
@@ -149,16 +145,12 @@ pub(crate) fn stored_value(
 
 /// A secret value from the bus as it is stored: as sent.
 #[cfg(not(feature = "ipc-field-encryption"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "one signature with the ipc-field-encryption variant"
-)]
 pub(crate) fn stored_value(
     _state: &VaultState,
     _profile: &TrustProfileName,
     value: &SensitiveBytes,
 ) -> Result<SecureBytes> {
-    Ok(SecureBytes::from_slice(value.as_bytes()))
+    Ok(SecureBytes::try_from_slice(value.as_bytes())?)
 }
 
 /// Handle `SecretGet`.
@@ -170,7 +162,7 @@ pub(crate) async fn handle_secret_get(
 ) -> Reply {
     let denied = |reason| Reply::SecretGet {
         key: key.to_owned(),
-        value: SensitiveBytes::from_slice(&[]),
+        value: SensitiveBytes::empty(),
         denial: Some(reason),
     };
     if let Some(reason) = gate(requester, ctx, "get", profile, Request::Key(key)).await {

@@ -97,11 +97,15 @@ impl EncryptionKey {
 
     /// Decrypt ciphertext (with appended tag) using the given 12-byte nonce.
     ///
-    /// Returns the plaintext wrapped in `SecureBytes` (mlock'd, zeroize-on-drop).
+    /// Returns the plaintext wrapped in `SecureBytes` (never swapped,
+    /// zeroize-on-drop).
     ///
     /// # Errors
     ///
-    /// Returns an error if the tag does not verify (tampered or wrong key/nonce).
+    /// `sesame_types::v1::Error::Crypto` if the tag does not verify
+    /// (tampered or wrong key/nonce), and
+    /// `sesame_types::v1::Error::SecureMemory` when protected memory has no
+    /// room for the plaintext, which is then zeroized and held nowhere.
     pub fn decrypt(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -111,7 +115,7 @@ impl EncryptionKey {
         let plaintext = self.cipher.decrypt(nonce, ciphertext).map_err(|_| {
             sesame_types::v1::Error::Crypto("decryption failed: tag verification error".into())
         })?;
-        Ok(SecureBytes::new(plaintext))
+        Ok(SecureBytes::try_new(plaintext)?)
     }
 }
 

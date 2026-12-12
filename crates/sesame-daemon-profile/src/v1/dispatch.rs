@@ -117,6 +117,9 @@ pub(crate) struct Vaults {
     /// Why there is no account, or why the last request for one went
     /// unanswered.
     without: String,
+    /// Why the latest request went unanswered, until one is answered: the
+    /// account that stands is then the one before.
+    unrenewed: Option<String>,
 }
 
 /// The secrets daemon's account of its vaults, given at `at`.
@@ -133,6 +136,7 @@ impl Vaults {
         Self {
             account: None,
             without: reason.into(),
+            unrenewed: None,
         }
     }
 
@@ -150,11 +154,14 @@ impl Vaults {
             active: active_profiles.into_iter().collect(),
             lock_state,
         });
+        self.unrenewed = None;
     }
 
     /// A request for the account went unanswered, for `reason`. The
-    /// account before stands until its time is out.
+    /// account before stands until its time is out, reported with the
+    /// reason it is not renewed.
     fn unanswered(&mut self, reason: String) {
+        self.unrenewed = Some(reason.clone());
         self.without = reason;
     }
 
@@ -228,6 +235,7 @@ impl Vaults {
                 locked: account.locked,
                 active_profiles: account.active.iter().cloned().collect(),
                 lock_state: account.lock_state.clone(),
+                unrenewed: self.unrenewed.clone(),
             },
             None => VaultsObserved::Unknown {
                 reason: self.without.clone(),
@@ -338,7 +346,10 @@ impl Orchestrator {
             },
             // The asker's id is its key's, as the hub admitted it: what a
             // request states of its requester is held to it.
-            Served::Own(request) => self.answer(asker.daemon_id(), request).await?,
+            Served::Own(request) => {
+                self.answer(asker.daemon_id(), request, owed.deadline())
+                    .await?
+            }
         };
         given(owed.reply(&reply).await, name);
         tracing::info!(
@@ -350,10 +361,15 @@ impl Orchestrator {
     }
 
     /// The reply to one of the hub's own requests, asked by the end whose
-    /// id is `sender`.
-    async fn answer(&mut self, sender: DaemonId, request: HubRequest) -> anyhow::Result<Reply> {
+    /// id is `sender` and waits for it until `deadline`.
+    async fn answer(
+        &mut self,
+        sender: DaemonId,
+        request: HubRequest,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<Reply> {
         Ok(match request {
-            HubRequest::Status => self.status().await,
+            HubRequest::Status => self.status(deadline).await,
             HubRequest::ProfileList => self.profile_list(),
             HubRequest::ProfileTransition { intent } => Reply::ProfileTransition {
                 operation_id: intent.operation_id,
@@ -788,8 +804,25 @@ impl Orchestrator {
     /// for now, or the one before with its age while it stands, or that
     /// none is known; and the posture of every daemon in session with the
     /// hub.
-    async fn status(&mut self) -> Reply {
-        self.reconcile_secrets_state().await;
+    ///
+    /// The status is answered inside the time its asker waits, `deadline`.
+    /// A secrets daemon that holds no session is not waited for: that it
+    /// holds none is known now, and the account before is reported with
+    /// that. One in session is asked within half of what is left, which
+    /// leaves the other half for this answer to reach its asker.
+    async fn status(&mut self, deadline: tokio::time::Instant) -> Reply {
+        if self.hub.connected().contains(&Daemon::Secrets) {
+            let now = tokio::time::Instant::now();
+            let left = deadline.saturating_duration_since(now);
+            let asked =
+                activation::ask_by(&self.hub, SecretsRequest::SecretsState, now + left / 2).await;
+            self.account_renewed(asked);
+        } else {
+            self.account_renewed(Err(format!(
+                "{} holds no session with the hub",
+                Daemon::Secrets
+            )));
+        }
         let uptime_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Reply::Status {
             default_profile: self.default_profile_name.clone(),
@@ -805,7 +838,14 @@ impl Orchestrator {
     /// time is out: loss of contact establishes neither that a vault is
     /// locked nor that a profile is still active.
     pub(crate) async fn reconcile_secrets_state(&mut self) {
-        let unanswered = match activation::ask(&self.hub, SecretsRequest::SecretsState).await {
+        let asked = activation::ask(&self.hub, SecretsRequest::SecretsState).await;
+        self.account_renewed(asked);
+    }
+
+    /// Keep the secrets daemon's answer to a state request as its account,
+    /// or record why it is not renewed.
+    fn account_renewed(&mut self, asked: Result<Reply, String>) {
+        let unanswered = match asked {
             Ok(Reply::SecretsState {
                 locked,
                 active_profiles,
@@ -925,6 +965,28 @@ mod tests {
                 reason: "the secrets daemon did not answer: timeout".into()
             }
         );
+    }
+
+    /// An account that stands after an unanswered request is reported with
+    /// why it is not renewed, and one the secrets daemon gave since is
+    /// reported without.
+    #[test]
+    fn a_standing_account_states_why_it_is_not_renewed_until_it_is() {
+        let given = Instant::now();
+        let mut vaults = Vaults::unknown("no account yet");
+        let unrenewed = |vaults: &Vaults| match vaults.report(given) {
+            VaultsObserved::Observed { unrenewed, .. } => unrenewed,
+            other @ VaultsObserved::Unknown { .. } => panic!("no account stands: {other:?}"),
+        };
+        told_at(&mut vaults, given);
+        assert_eq!(unrenewed(&vaults), None);
+        vaults.unanswered("sesame-daemon-secrets holds no session with the hub".into());
+        assert_eq!(
+            unrenewed(&vaults).as_deref(),
+            Some("sesame-daemon-secrets holds no session with the hub")
+        );
+        told_at(&mut vaults, given);
+        assert_eq!(unrenewed(&vaults), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@
 // `keysym` and `secret_env` are public namespaces whose items are named
 // through them (`keysym::TAB`, `secret_env::env_var_name`).
 mod attestation;
+mod audit_custody;
 mod auth;
 mod config;
 mod constants;
@@ -39,6 +40,7 @@ mod uri;
 mod window;
 
 pub use attestation::*;
+pub use audit_custody::*;
 pub use auth::*;
 pub use config::*;
 pub use constants::*;
@@ -77,6 +79,13 @@ pub use window::*;
 /// and the deployment does not meet IL5/IL6/STIG/PCI-DSS requirements.
 pub fn init_secure_memory() {
     sesame_memory::v1::init();
+}
+
+/// Log what this process's secure allocations hold and the most they have
+/// held (`sesame_memory::v1::report_usage`). A daemon reports it as it
+/// ends: the peak is the locked memory the daemon needed.
+pub fn report_secure_memory() {
+    sesame_memory::v1::report_usage();
 }
 
 #[cfg(test)]
@@ -403,9 +412,15 @@ mod tests {
 
     // -- SensitiveBytes --
 
+    /// `bytes` held as a secret, on a host whose limit has room for a
+    /// test's secrets.
+    fn sensitive(bytes: &[u8]) -> SensitiveBytes {
+        SensitiveBytes::try_from_slice(bytes).expect("the limit has room")
+    }
+
     #[test]
     fn sensitive_bytes_debug_redacts() {
-        let sb = SensitiveBytes::from_slice(b"super_secret");
+        let sb = sensitive(b"super_secret");
         let debug = format!("{sb:?}");
         assert!(debug.contains("REDACTED"));
         assert!(!debug.contains("super_secret"));
@@ -414,60 +429,47 @@ mod tests {
 
     #[test]
     fn sensitive_bytes_accessors() {
-        let sb = SensitiveBytes::from_slice(&[1, 2, 3]);
+        let sb = sensitive(&[1, 2, 3]);
         assert_eq!(sb.as_bytes(), &[1, 2, 3]);
         assert_eq!(sb.len(), 3);
         assert!(!sb.is_empty());
 
-        let empty = SensitiveBytes::from_slice(&[]);
+        let empty = sensitive(&[]);
         assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn sensitive_bytes_from_slice_trait() {
-        let data: &[u8] = &[0xAA, 0xBB];
-        let sb: SensitiveBytes = data.into();
-        assert_eq!(sb.as_bytes(), &[0xAA, 0xBB]);
     }
 
     /// Secrets are equal when their bytes are, wherever a difference lies
     /// and whatever their lengths.
     #[test]
     fn sensitive_bytes_are_equal_when_their_bytes_are() {
-        let secret = || SensitiveBytes::from_slice(&[1, 2, 3]);
+        let secret = || sensitive(&[1, 2, 3]);
         assert_eq!(secret(), secret());
         assert!(
-            secret() != SensitiveBytes::from_slice(&[9, 2, 3]),
+            secret() != sensitive(&[9, 2, 3]),
             "differing in the first byte"
         );
         assert!(
-            secret() != SensitiveBytes::from_slice(&[1, 2, 9]),
+            secret() != sensitive(&[1, 2, 9]),
             "differing in the last byte"
         );
-        assert!(secret() != SensitiveBytes::from_slice(&[1, 2]), "a prefix");
-        assert!(
-            secret() != SensitiveBytes::from_slice(&[1, 2, 3, 0]),
-            "an extension"
-        );
-        assert_eq!(
-            SensitiveBytes::from_slice(&[]),
-            SensitiveBytes::from_slice(&[])
-        );
-        assert_ne!(SensitiveBytes::from_slice(&[]), secret());
+        assert!(secret() != sensitive(&[1, 2]), "a prefix");
+        assert!(secret() != sensitive(&[1, 2, 3, 0]), "an extension");
+        assert_eq!(sensitive(&[]), sensitive(&[]));
+        assert_ne!(sensitive(&[]), secret());
     }
 
     /// A secret moved to a new holder reads the same bytes: it has no
     /// `Clone`, so a second holder is given it by move.
     #[test]
     fn a_secret_is_moved_not_copied() {
-        let first = SensitiveBytes::from_slice(&[1, 2, 3]);
+        let first = sensitive(&[1, 2, 3]);
         let second = first;
         assert_eq!(second.as_bytes(), &[1, 2, 3]);
     }
 
     #[test]
     fn sensitive_bytes_postcard_round_trip() {
-        let original = SensitiveBytes::from_slice(b"test secret value");
+        let original = sensitive(b"test secret value");
         let encoded = postcard::to_stdvec(&original).unwrap();
         let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(decoded.as_bytes(), b"test secret value");
@@ -476,7 +478,7 @@ mod tests {
 
     #[test]
     fn sensitive_bytes_postcard_round_trip_empty() {
-        let original = SensitiveBytes::from_slice(&[]);
+        let original = sensitive(&[]);
         let encoded = postcard::to_stdvec(&original).unwrap();
         let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
         assert!(decoded.is_empty());
@@ -487,7 +489,7 @@ mod tests {
     fn sensitive_bytes_postcard_round_trip_binary() {
         // All byte values 0x00..0xFF to verify no encoding issues.
         let data: Vec<u8> = (0..=255).collect();
-        let original = SensitiveBytes::from_slice(&data);
+        let original = sensitive(&data);
         let encoded = postcard::to_stdvec(&original).unwrap();
         let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(decoded.as_bytes(), &data);
@@ -498,7 +500,7 @@ mod tests {
         // Serialize writes a length-prefixed byte string, the encoding
         // the deserializer's `visit_bytes` zero-copy path reads.
         let data = b"wire compat test".to_vec();
-        let sb = SensitiveBytes::from_slice(&data);
+        let sb = sensitive(&data);
         let sb_encoded = postcard::to_stdvec(&sb).unwrap();
         let vec_encoded = postcard::to_stdvec(&data).unwrap();
         assert_eq!(
@@ -509,14 +511,14 @@ mod tests {
 
     #[test]
     fn sensitive_bytes_from_slice() {
-        let sb = SensitiveBytes::from_slice(b"from-slice-test");
+        let sb = sensitive(b"from-slice-test");
         assert_eq!(sb.as_bytes(), b"from-slice-test");
         assert_eq!(sb.len(), 15);
     }
 
     #[test]
     fn sensitive_bytes_from_slice_empty() {
-        let sb = SensitiveBytes::from_slice(b"");
+        let sb = sensitive(b"");
         assert!(sb.is_empty());
         assert_eq!(sb.as_bytes(), b"");
     }
@@ -549,7 +551,7 @@ mod tests {
     fn a_requests_and_a_replys_debug_redact_their_secrets() {
         let factor = Request::from(SecretsRequest::FactorSubmit {
             factor_id: AuthFactorId::Password,
-            key_material: SensitiveBytes::from_slice(b"hunter2"),
+            key_material: sensitive(b"hunter2"),
             profile: TrustProfileName::try_from("myprofile").unwrap(),
             audit_metadata: std::collections::BTreeMap::new(),
         });
@@ -561,7 +563,7 @@ mod tests {
 
         let get_resp = Reply::SecretGet {
             key: "api-key".into(),
-            value: SensitiveBytes::from_slice(b"secret123"),
+            value: sensitive(b"secret123"),
             denial: None,
         };
         let debug = format!("{get_resp:?}");
@@ -572,7 +574,7 @@ mod tests {
         let set = Request::from(SecretsRequest::SecretSet {
             profile: TrustProfileName::try_from("work").unwrap(),
             key: "db-pass".into(),
-            value: SensitiveBytes::from_slice(b"p@ssw0rd"),
+            value: sensitive(b"p@ssw0rd"),
         });
         assert_eq!(set.name(), "SecretSet");
         let debug = format!("{set:?}");
@@ -1519,6 +1521,7 @@ mod tests {
             locked: false,
             active_profiles: vec![TrustProfileName::try_from("work").unwrap()],
             lock_state: Ok(lock_state),
+            unrenewed: Some("the secrets daemon did not answer".into()),
         };
         let reply = Reply::Status {
             default_profile: TrustProfileName::try_from("work").unwrap(),
@@ -1554,6 +1557,7 @@ mod tests {
             locked: true,
             active_profiles: vec![],
             lock_state,
+            unrenewed: None,
         };
         let each = [
             VaultsObserved::Unknown {

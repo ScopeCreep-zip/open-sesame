@@ -284,9 +284,13 @@ systemd every notification is a no-op.
 
 ## Sandbox and Process Hardening: `sandbox`, `security`
 
-`security::harden_process()` sets `PR_SET_DUMPABLE(0)` and `RLIMIT_CORE` 0;
-`security::apply_resource_limits` sets `RLIMIT_NOFILE` and `RLIMIT_MEMLOCK`. Both log a failure
-and continue.
+`security::harden_process()` sets `PR_SET_DUMPABLE(0)` and `RLIMIT_CORE` 0, logging a failure and
+continuing. `security::apply_resource_limits` sets `RLIMIT_NOFILE` and `RLIMIT_MEMLOCK` from a
+`ResourceLimits`: a limit the kernel refuses is capped at the hard limit the process holds and
+logged. A locked-memory limit that is then below `memlock_floor_bytes` is the error
+`LockedMemoryBelowFloor`, naming what is held, the hard limit and the floor. Every daemon calls it
+through `sesame_daemon::v1::prepare_resources`, which takes both values from `[global.memory]` and
+then initializes secure memory under the limit.
 
 `sandbox` holds the one Landlock ruleset definition (every access right and scope of ABI 10,
 best-effort, so the kernel enforces the part it supports; `kernel_gaps()` names each

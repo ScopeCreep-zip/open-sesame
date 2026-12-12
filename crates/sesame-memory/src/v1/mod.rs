@@ -21,12 +21,21 @@
 //! # Memory layout
 //!
 //! ```text
-//! [guard page 0] [metadata page] [guard page 1] [data pages...] [guard page 2]
-//!  PROT_NONE      PROT_READ       PROT_NONE      PROT_READ|WRITE  PROT_NONE
+//! [guard page] [data pages...]  [guard page]
+//!  PROT_NONE    PROT_READ|WRITE  PROT_NONE
 //! ```
 //!
 //! User data is right-aligned within the data pages so that buffer overflows
-//! hit the trailing guard page.
+//! hit the trailing guard page. The guard pages are reserved address space
+//! with no page behind them. The data pages alone are secret memory, and
+//! they alone count against `RLIMIT_MEMLOCK`: one page for a key, as
+//! libsodium's `sodium_malloc` locks its data pages and nothing else. An
+//! allocation's sizes are held by its owner, so no page records them.
+//!
+//! An allocation the limit has no room for is an error
+//! (`ProtectedAllocError::LockLimit`) and never a signal. [`usage`] is
+//! what the process's allocations hold; the kernel reports that nowhere
+//! on Linux 7.2.
 //!
 //! # Platform support
 //!
@@ -41,6 +50,8 @@ mod alloc;
 pub use alloc::ProtectedAlloc;
 #[cfg(unix)]
 pub use alloc::ProtectedAllocError;
+#[cfg(unix)]
+pub use alloc::{LockAccounting, Usage, lock_accounting, locked_cost, usage};
 
 /// Initialize the secure memory subsystem.
 ///
@@ -58,6 +69,9 @@ pub fn init() {
     {
         // The soft limit; `None` is RLIM_INFINITY.
         let memlock_limit = rustix::process::getrlimit(rustix::process::Resource::Memlock).current;
+        // Kept for the report of an allocation the limit refuses: a
+        // sandboxed process may not read its limits then.
+        alloc::keep_lock_limit(memlock_limit);
 
         match ProtectedAlloc::new(1) {
             Ok(probe) => {
@@ -67,6 +81,11 @@ pub fn init() {
                         event_type = "secure-memory-ready",
                         backend = "memfd_secret",
                         rlimit_memlock_bytes = memlock_limit,
+                        lock_accounting = ?alloc::lock_accounting(),
+                        key_locked_bytes = alloc::locked_cost(32),
+                        key_room = memlock_limit
+                            .zip(u64::try_from(alloc::locked_cost(32)).ok())
+                            .and_then(|(limit, each)| limit.checked_div(each)),
                         "secure memory: memfd_secret active — secret pages removed from \
                          kernel direct map, invisible to /proc/pid/mem and ptrace"
                     );
@@ -91,12 +110,36 @@ pub fn init() {
                     event_type = "secure-memory-init-failed",
                     error = %e,
                     rlimit_memlock_bytes = memlock_limit,
-                    "secure memory initialization FAILED — all secret-carrying types \
-                     will panic on allocation. The daemon cannot safely handle secrets. \
-                     Check: RLIMIT_MEMLOCK (ulimit -l), CAP_IPC_LOCK, address space."
+                    "secure memory initialization FAILED: the first secure allocation \
+                     was refused. Each request that needs one fails with the \
+                     allocation's error while that holds. \
+                     Check: RLIMIT_MEMLOCK (ulimit -l), which for a user unit is \
+                     bounded by its user manager's own limit (user@.service), and \
+                     address space."
                 );
             }
         }
+    }
+}
+
+/// Log what this process's secure allocations hold and the most they have
+/// held (`event_type = "secure-memory-usage"`): the measure of the locked
+/// memory a process needs, which on Linux 7.2 no file of the process
+/// states. A daemon reports it as it ends.
+pub fn report_usage() {
+    #[cfg(unix)]
+    {
+        let held = alloc::usage();
+        tracing::info!(
+            audit = "memory-protection",
+            event_type = "secure-memory-usage",
+            allocations = held.allocations,
+            locked_bytes = held.locked_bytes,
+            peak_locked_bytes = held.peak_locked_bytes,
+            key_locked_bytes = alloc::locked_cost(32),
+            lock_accounting = ?alloc::lock_accounting(),
+            "secure memory held, and the most held"
+        );
     }
 }
 
@@ -173,7 +216,16 @@ mod stub {
             f.debug_struct("ProtectedAlloc").finish_non_exhaustive()
         }
     }
+
+    /// No allocation is made on this platform, so none holds anything.
+    #[must_use]
+    pub fn locked_cost(_len: usize) -> usize {
+        0
+    }
 }
+
+#[cfg(not(unix))]
+pub use stub::locked_cost;
 
 #[cfg(not(unix))]
 pub use stub::ProtectedAlloc;

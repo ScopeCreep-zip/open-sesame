@@ -58,7 +58,7 @@ pub(crate) mod test_support {
     /// A master key whose bytes are `key`, deriving under BLAKE3.
     pub(crate) fn master_key(key: Vec<u8>) -> MasterKey {
         MasterKey {
-            key: SecureBytes::new(key),
+            key: SecureBytes::try_new(key).expect("the limit has room for a test's keys"),
             hkdf: HkdfAlgorithm::Blake3,
         }
     }

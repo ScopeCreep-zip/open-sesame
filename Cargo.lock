@@ -4712,7 +4712,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rekindle-aead"
 version = "0.1.0"
-source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=763042747b15acc59b716ac4f995df1ab72ac79f#763042747b15acc59b716ac4f995df1ab72ac79f"
+source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=d75267342c77c851a0d3253e69fc73a3a9fc1425#d75267342c77c851a0d3253e69fc73a3a9fc1425"
 dependencies = [
  "aws-lc-rs",
  "cc",
@@ -4724,7 +4724,7 @@ dependencies = [
 [[package]]
 name = "rekindle-transport-buff"
 version = "0.1.0"
-source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=763042747b15acc59b716ac4f995df1ab72ac79f#763042747b15acc59b716ac4f995df1ab72ac79f"
+source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=d75267342c77c851a0d3253e69fc73a3a9fc1425#d75267342c77c851a0d3253e69fc73a3a9fc1425"
 dependencies = [
  "crossbeam-queue",
  "crossbeam-utils",
@@ -4735,7 +4735,7 @@ dependencies = [
 [[package]]
 name = "rekindle-transport-ipc"
 version = "0.1.0"
-source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=763042747b15acc59b716ac4f995df1ab72ac79f#763042747b15acc59b716ac4f995df1ab72ac79f"
+source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=d75267342c77c851a0d3253e69fc73a3a9fc1425#d75267342c77c851a0d3253e69fc73a3a9fc1425"
 dependencies = [
  "aws-lc-rs",
  "bitflags 2.13.2",
@@ -5250,6 +5250,7 @@ dependencies = [
  "notify 9.0.0",
  "serde",
  "sesame-layout",
+ "sesame-platform-unix",
  "sesame-types",
  "sesame-workspace-types",
  "tempfile",
@@ -5519,6 +5520,7 @@ dependencies = [
  "rustix 1.1.6",
  "sd-notify",
  "sesame-layout",
+ "sesame-platform-unix",
  "sesame-types",
  "tempfile",
  "thiserror 2.0.21",
@@ -5577,6 +5579,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sesame-layout",
@@ -6222,7 +6225,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.59.0",

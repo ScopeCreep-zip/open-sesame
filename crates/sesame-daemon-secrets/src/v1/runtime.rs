@@ -50,16 +50,10 @@ pub(crate) fn main() -> anyhow::Result<()> {
     tracing::info!(daemon = %IDENTITY.daemon, "starting");
 
     #[cfg(target_os = "linux")]
-    {
-        use sesame_platform_linux::v1::security;
-        security::harden_process();
-        security::apply_resource_limits(&security::ResourceLimits {
-            nofile: 1024,
-            memlock_bytes: 64 * 1024 * 1024,
-        });
-    }
+    sesame_platform_linux::v1::security::harden_process();
 
     let (layout, config) = sesame_daemon::v1::startup()?;
+    sesame_daemon::v1::prepare_resources(&config, 1024)?;
 
     // One writer holds the record: a second secrets daemon stops here,
     // before it joins the bus.
@@ -67,9 +61,6 @@ pub(crate) fn main() -> anyhow::Result<()> {
         persistence::open(&layout).context("the record of profile transitions is not opened")?;
     let regulator = Regulator::open(&layout, regulation::now()?)
         .context("the table of failed unlock attempts is not read")?;
-
-    // The secure allocator probes memfd_secret before the sandbox.
-    sesame_types::v1::init_secure_memory();
 
     // The sandbox is applied on the only thread; the runtime's threads
     // and the configuration watcher start inside it.

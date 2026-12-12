@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use sesame_profile::v1::AuditAction;
 use sesame_profile::v1::audit::attestation::{AuditAuthority, CustodyAuthority};
 use sesame_profile::v1::audit::custody::FileCheckpointCustody;
-use sesame_profile::v1::audit::recovery::{RecoveryArchive, recover_file};
+use sesame_profile::v1::audit::recovery::{RecoveryArchive, UncommittedTail, recover_file};
 use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWriter};
 use sesame_types::v1::AuditHash;
 use sesame_types::v1::ProfileId;
@@ -45,6 +45,7 @@ fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_returned() {
         RecoveryArchive {
             file: create(&archive_path),
             directory: &File::open(directory.path()).unwrap(),
+            tail: UncommittedTail::Remove,
         },
         &genesis,
         genesis.log_id,
@@ -57,6 +58,61 @@ fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_returned() {
     assert_eq!(records.metadata().unwrap().len(), 0);
     assert_eq!(std::fs::read(&archive_path).unwrap(), original);
     assert_eq!(std::fs::read(&records_path).unwrap(), b"");
+}
+
+/// Recovery that may remove nothing refuses a log that runs past the
+/// retained checkpoint, naming how far, and leaves the log and the archive
+/// as they were; a log that ends at the checkpoint is recovered under it.
+#[test]
+fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let records_path = directory.path().join("records");
+    let archive_path = directory.path().join("archive");
+    let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let genesis = AuditGenesis::create(
+        AuditHash::Blake3,
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+        &key,
+    )
+    .unwrap();
+    let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
+    let recover = |records: File, archive: File| {
+        recover_file(
+            records,
+            RecoveryArchive {
+                file: archive,
+                directory: &File::open(directory.path()).unwrap(),
+                tail: UncommittedTail::Refuse,
+            },
+            &genesis,
+            genesis.log_id,
+            genesis.installation_id,
+            &key.public_key(),
+            &initial,
+        )
+    };
+
+    let mut records = create(&records_path);
+    let original = b"{\"a record custody did not acknowledge\"}\n";
+    records.write_all(original).unwrap();
+    records.sync_all().unwrap();
+    let Err(refused) = recover(records, create(&archive_path)) else {
+        panic!("recovered a log past its retained checkpoint");
+    };
+    let said = refused.to_string();
+    assert!(
+        said.contains(&format!("{} bytes past", original.len())),
+        "{said}"
+    );
+    assert!(said.contains("sequence 0"), "{said}");
+    assert_eq!(std::fs::read(&records_path).unwrap(), original);
+    assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), 0);
+
+    std::fs::remove_file(&records_path).unwrap();
+    std::fs::remove_file(&archive_path).unwrap();
+    let (_, head) = recover(create(&records_path), create(&archive_path)).unwrap();
+    assert_eq!(head.sequence(), 0);
 }
 
 #[test]
@@ -82,6 +138,7 @@ fn missing_committed_history_is_never_repaired_into_an_empty_history() {
             RecoveryArchive {
                 file: create(&archive_path),
                 directory: &File::open(directory.path()).unwrap(),
+                tail: UncommittedTail::Remove,
             },
             &genesis,
             genesis.log_id,
@@ -124,6 +181,7 @@ fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_records()
         RecoveryArchive {
             file: create(&archive_path),
             directory: &archive_directory,
+            tail: UncommittedTail::Remove,
         },
         custody,
         genesis.clone(),
@@ -203,7 +261,8 @@ fn foreign_installation_is_rejected_before_recovery_modifies_evidence() {
             records,
             RecoveryArchive {
                 file: create(&archive_path),
-                directory: &archive_directory
+                directory: &archive_directory,
+                tail: UncommittedTail::Remove,
             },
             custody,
             genesis.clone(),

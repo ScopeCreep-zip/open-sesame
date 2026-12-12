@@ -63,7 +63,7 @@ fn wait_at_read(boundary: &ReadBoundary, context: AuthContext<'_>) -> Authorizat
 #[tokio::test(flavor = "current_thread")]
 async fn running_native_read_does_not_block_executor_and_cancelled_failure_stays_in_its_vault() {
     let directory = tempfile::tempdir().unwrap();
-    let key = SecureBytes::from_slice(&[0x42; 32]);
+    let key = SecureBytes::try_from_slice(&[0x42; 32]).unwrap();
     let store = open(&directory.path().join("first.db"), &key).unwrap();
     let other = open(&directory.path().join("other.db"), &key).unwrap();
     let (entered, observed) = oneshot::channel();
@@ -124,7 +124,7 @@ async fn native_statement_failure_is_typed_and_does_not_corrupt_existing_value()
     let directory = tempfile::tempdir().unwrap();
     let store = open(
         &directory.path().join("failure.db"),
-        &SecureBytes::from_slice(&[0x43; 32]),
+        &SecureBytes::try_from_slice(&[0x43; 32]).unwrap(),
     )
     .unwrap();
     store.set("existing", b"original").await.unwrap();
@@ -167,7 +167,7 @@ fn retained(error: Error) -> Arc<Error> {
 async fn native_full_closes_only_failed_vault_and_cache_cannot_bypass_failure() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("full.db");
-    let key = SecureBytes::from_slice(&[0x44; 32]);
+    let key = SecureBytes::try_from_slice(&[0x44; 32]).unwrap();
     let store = open(&database, &key).unwrap();
     let other = open(&directory.path().join("healthy.db"), &key).unwrap();
     store.set("existing", b"original").await.unwrap();
@@ -237,7 +237,7 @@ async fn cached_plaintext_is_unavailable_after_native_shutdown() {
     let directory = tempfile::tempdir().unwrap();
     let store = open(
         &directory.path().join("closed.db"),
-        &SecureBytes::from_slice(&[0x45; 32]),
+        &SecureBytes::try_from_slice(&[0x45; 32]).unwrap(),
     )
     .unwrap();
     let vault = JitDelivery::new(store, Duration::from_mins(1));

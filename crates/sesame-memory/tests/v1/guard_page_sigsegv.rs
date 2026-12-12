@@ -106,7 +106,8 @@ mod guard_page_tests {
         assert_signal_death(&output, &[7, 11]);
     }
 
-    /// Child harness: read before the data region (into guard page 1).
+    /// Child harness: read before the data region, in the leading guard
+    /// page.
     #[test]
     fn underflow_harness() {
         if !is_harness("underflow") {
@@ -117,8 +118,8 @@ mod guard_page_tests {
             sesame_memory::v1::ProtectedAlloc::from_slice(b"test").expect("allocation failed");
         let ptr = alloc.as_bytes().as_ptr();
 
-        // Go back one full page — past the canary, past any padding,
-        // into the guard page between metadata and data region.
+        // One full page back is past the canary and the padding of a
+        // one-page data region, in the leading guard page.
         let page_size = rustix::param::page_size();
 
         // SAFETY: Deliberately out-of-bounds. Testing guard page.

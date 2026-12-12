@@ -34,3 +34,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The listener the stage's tests connect to (v1::seqpacket::listening).
+sesame-platform-linux = { workspace = true, features = ["test-seams"] }

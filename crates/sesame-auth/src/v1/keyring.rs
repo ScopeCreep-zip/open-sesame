@@ -203,7 +203,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .get(id)
-                    .map(|v| SensitiveBytes::from_slice(v)))
+                    .map(|v| SensitiveBytes::try_from_slice(v).unwrap()))
             })
         }
 
@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn master_key() -> SecureBytes {
-        SecureBytes::from_slice(&[0x5A; 32])
+        SecureBytes::try_from_slice(&[0x5A; 32]).unwrap()
     }
 
     #[tokio::test]

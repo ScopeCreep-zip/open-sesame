@@ -104,7 +104,9 @@ pub struct Runtime {
     /// the controller sees `wm_config` with its bindings completed from it
     /// and the dynamic keys of `keys` added.
     pub resolved: sesame_types::v1::ResolvedApps,
-    /// The inline-unlock password, mlock'd; never leaves this thread.
+    /// The inline-unlock password, in protected memory while one is
+    /// entered and unallocated otherwise (`Runtime::password_char`); it
+    /// never leaves this thread.
     pub password_buffer: SecureVec,
     /// The launch whose outcome is awaited.
     pub launch_pending: Pending,
@@ -207,6 +209,31 @@ impl Runtime {
         });
     }
 
+    /// Take `ch` into the password buffer and show the prompt. The buffer
+    /// is allocated at the first character of an entry and moves out with
+    /// the password it holds (`submit_password_unlock`), so the daemon
+    /// holds protected memory for a password only while one is entered.
+    ///
+    /// Protected memory that has no room for the buffer, and a character
+    /// past the buffer's end, are each refused: the prompt says so and
+    /// keeps what was typed.
+    fn password_char(&mut self, ch: char) {
+        if self.password_buffer.capacity() == 0 {
+            match SecureVec::try_for_password() {
+                Ok(buffer) => self.password_buffer = buffer,
+                Err(error) => {
+                    tracing::error!(audit = "unlock-flow", event_type = "password-buffer-refused", %error, "no protected memory for the password");
+                    self.show_password_prompt(Some(format!(
+                        "No protected memory for the password: {error}"
+                    )));
+                    return;
+                }
+            }
+        }
+        let refused = self.password_buffer.push_char(ch).err();
+        self.show_password_prompt(refused.map(|full| full.to_string()));
+    }
+
     /// Execute controller commands in order. A command's failure is logged
     /// where it occurs and reaches the controller as an event where the
     /// controller acts on it (a launch's outcome, an unlock's status).
@@ -248,23 +275,19 @@ impl Runtime {
             }
             Command::ResolveUnlock { profile } => self.resolve_unlock(profile),
             Command::ShowPasswordPrompt { profile } => self.show_new_password_prompt(&profile),
-            Command::PasswordChar(ch) => {
-                // A character past the buffer's end is refused, not a
-                // crash; the prompt says so and keeps what was typed.
-                let refused = self.password_buffer.push_char(ch).err();
-                self.show_password_prompt(refused.map(|full| full.to_string()));
-            }
+            Command::PasswordChar(ch) => self.password_char(ch),
             Command::PasswordBackspace => {
                 self.password_buffer.pop_char();
                 self.show_password_prompt(None);
             }
             Command::SubmitPasswordUnlock { profile } => self.submit_password_unlock(profile),
             Command::ClearPasswordBuffer => {
-                self.password_buffer.clear();
+                // Dropped, which zeroizes it and lets go of its memory.
+                self.password_buffer = SecureVec::new();
                 tracing::info!(
                     audit = "unlock-flow",
                     event_type = "password-buffer-cleared",
-                    "password buffer cleared and zeroized"
+                    "password buffer zeroized and released"
                 );
             }
             Command::ActivateProfiles { profiles } => self.activate_profiles(profiles),

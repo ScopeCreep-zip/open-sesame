@@ -18,7 +18,9 @@
 use serde::{Deserialize, Serialize};
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuditHash, AuditSigner, Error, Result};
+use sesame_types::v1::{
+    AuditCheckpoint, AuditGenesis, AuditHash, AuditSigner, CustodyHolder, Error, Result,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -27,16 +29,46 @@ use super::attestation::AuditAuthority;
 /// The largest installation trust or genesis file read.
 pub const MAX_TRUST_BYTES: u64 = 4096;
 
-/// The installation's audit trust, as the helper's retained history states
-/// it and `sesame init` records it: the log it vouches for and the
-/// custodian's public key, which is not the writer's.
+/// The installation's audit trust, as its custody's retained history
+/// states it and `sesame init` records it: the log it vouches for, who
+/// holds its checkpoints, and the custodian's public key, which is not the
+/// writer's. The custodian recorded is the one the log is opened with:
+/// one that is not reached is an error, never a reason to use another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationTrust {
     pub log_id: Uuid,
     pub installation_id: Uuid,
+    pub custodian: CustodyHolder,
     pub custody_authority: [u8; 32],
 }
+
+impl InstallationTrust {
+    /// Hold a custodian that answers under `authority` to the key this
+    /// trust names.
+    ///
+    /// # Errors
+    ///
+    /// `authority` is another key.
+    pub fn answered_under(&self, authority: [u8; 32]) -> Result<()> {
+        if authority == self.custody_authority {
+            Ok(())
+        } else {
+            Err(Error::Other(
+                "the audit custody answers under another key than the one this installation's \
+                 trust names"
+                    .into(),
+            ))
+        }
+    }
+}
+
+/// The files of a custody the account keeps itself, in the audit files'
+/// directory.
+pub const ACCOUNT_CUSTODY: super::custody::CustodyFiles = super::custody::CustodyFiles {
+    seed: AuditFile::CustodySeed.file_name(),
+    journal: AuditFile::Checkpoints.file_name(),
+};
 
 /// What the helper's custody is asked to hold: the history's genesis and
 /// its empty checkpoint, both signed by the writer. Public attestations
@@ -122,6 +154,48 @@ pub fn record_trust(
         )),
         Err(CreateError::Failed(error)) => Err(error),
     }
+}
+
+/// Record that the storage helper now holds the history `held` records:
+/// the same log of the same installation, under the helper's key
+/// `custody_authority`. The recorded trust is replaced; the caller has
+/// the helper's retained history verified against every checkpoint the
+/// account's custody held.
+///
+/// # Errors
+///
+/// `held` is not account custody, the helper's key is the writer's or the
+/// account custodian's, or the file fails custody.
+pub fn record_helper_custody(
+    directory: &TrustedDirectory,
+    held: InstallationTrust,
+    writer_authority: [u8; 32],
+    custody_authority: [u8; 32],
+) -> Result<InstallationTrust> {
+    if held.custodian != CustodyHolder::Account {
+        return Err(Error::Other(
+            "the audit trust does not record custody the account keeps".into(),
+        ));
+    }
+    if custody_authority == writer_authority || custody_authority == held.custody_authority {
+        return Err(Error::Other(
+            "the helper's custody key is the writer's or the account custodian's".into(),
+        ));
+    }
+    let trust = InstallationTrust {
+        custodian: CustodyHolder::Helper,
+        custody_authority,
+        ..held
+    };
+    directory
+        .replace_file(AuditFile::Installation.file_name(), &json(&trust)?)
+        .map_err(|error| {
+            Error::Other(format!(
+                "{} is not replaced: {error}",
+                AuditFile::Installation.file_name()
+            ))
+        })?;
+    Ok(trust)
 }
 
 /// The signing seed, made from the operating system's entropy when

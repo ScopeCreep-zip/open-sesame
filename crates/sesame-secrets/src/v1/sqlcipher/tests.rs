@@ -1,5 +1,5 @@
 use rusqlite::{Connection, params};
-use sesame_crypto::v1::{EncryptionKey, KeyContext, SecureBytes, derive_key};
+use sesame_crypto::v1::{EncryptionKey, KeyContext, SecureBytes};
 use sesame_types::v1::{Error, HkdfAlgorithm, Result, TrustProfileName};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,13 @@ fn test_vault_key() -> SecureBytes {
     let key: Vec<u8> = (0..32u8)
         .map(|i| i.wrapping_mul(7).wrapping_add(3))
         .collect();
-    SecureBytes::new(key)
+    SecureBytes::try_new(key).unwrap()
+}
+
+/// [`sesame_crypto::v1::derive_key`], on a host whose limit has room for a
+/// test's keys.
+fn derive_key(hkdf: HkdfAlgorithm, context: &KeyContext<'_>, ikm: &[u8]) -> SecureBytes {
+    sesame_crypto::v1::derive_key(hkdf, context, ikm).unwrap()
 }
 
 fn open(db: &Path, key: &SecureBytes) -> Result<SqlCipherStore> {
@@ -177,7 +183,7 @@ async fn different_vault_keys_cannot_access() {
     // Open with a different key — should fail to verify.
     let mut key2_bytes = [0u8; 32];
     key2_bytes[0] = 0xFF;
-    let result = open(&db, &SecureBytes::from_slice(&key2_bytes));
+    let result = open(&db, &SecureBytes::try_from_slice(&key2_bytes).unwrap());
     assert!(result.is_err(), "different vault key should be rejected");
 }
 
@@ -204,7 +210,7 @@ async fn cross_profile_keys_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("cross-profile.db");
 
-    let master_key = SecureBytes::new((0..32u8).map(|i| i.wrapping_mul(11)).collect());
+    let master_key = SecureBytes::try_new((0..32u8).map(|i| i.wrapping_mul(11)).collect()).unwrap();
 
     // Open vault with work key and store a secret
     let vault_key_work = vault_key(&master_key, "work");
@@ -230,7 +236,7 @@ async fn cross_profile_secret_access_returns_error() {
 
     let mut master_key = [0u8; 32];
     master_key[0] = 0x42;
-    let master_key = SecureBytes::from_slice(&master_key);
+    let master_key = SecureBytes::try_from_slice(&master_key).unwrap();
 
     // Vault A for "work" profile
     let store_a = open(
@@ -259,7 +265,10 @@ async fn cross_profile_secret_access_returns_error() {
 fn vault_key_derivation_domain_separation() {
     let mut master_key = [0u8; 32];
     master_key[0] = 0xFF;
-    let vault_key = vault_key(&SecureBytes::from_slice(&master_key), "test-profile");
+    let vault_key = vault_key(
+        &SecureBytes::try_from_slice(&master_key).unwrap(),
+        "test-profile",
+    );
     let entry_key = derive_key(HKDF, &KeyContext::SqlCipherEntry, vault_key.as_bytes());
     assert_ne!(
         vault_key.as_bytes(),

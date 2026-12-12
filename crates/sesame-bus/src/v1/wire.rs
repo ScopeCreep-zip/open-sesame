@@ -9,6 +9,10 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+/// The status every reply of open-sesame's carries: a reply is its
+/// payload, and a refusal is not a reply.
+pub(crate) const REPLIED: u32 = 0;
+
 /// A message that did not become bytes, or bytes that are no message.
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {

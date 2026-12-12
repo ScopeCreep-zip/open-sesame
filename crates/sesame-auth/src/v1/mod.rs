@@ -95,6 +95,18 @@ pub enum AuthError {
 }
 
 impl AuthError {
+    /// What a failed decryption of a wrapped master key is: a wrong key
+    /// or a tampered blob ([`AuthError::UnwrapFailed`]), unless the key was
+    /// right and protected memory had no room for the master key
+    /// ([`AuthError::Crypto`]). The second is no wrong key, and is never
+    /// reported or counted as one.
+    pub(crate) fn of_unwrap(error: sesame_types::v1::Error) -> Self {
+        match error {
+            sesame_types::v1::Error::SecureMemory(_) => Self::Crypto(error),
+            _ => Self::UnwrapFailed,
+        }
+    }
+
     /// This error of reading the file at `path`: a blob that does not
     /// parse is named by the file it was read from.
     pub(crate) fn in_file(self, path: &std::path::Path) -> Self {

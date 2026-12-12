@@ -24,7 +24,7 @@ fn open_existing(database: &Path, key: &SecureBytes) -> Result<SqlCipherStore> {
 fn creation_and_existing_verification_return_fully_synchronized_connections() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("vault.db");
-    let key = SecureBytes::from_slice(&[0x41; 32]);
+    let key = SecureBytes::try_from_slice(&[0x41; 32]).unwrap();
     for existing in [false, true] {
         let store = if existing {
             open_existing(&database, &key)
@@ -77,7 +77,7 @@ fn vault_open_rejects_symlink_without_mutating_target_and_retains_native_code() 
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("original.db");
     let alias = directory.path().join("alias.db");
-    let key = SecureBytes::from_slice(&[0x52; 32]);
+    let key = SecureBytes::try_from_slice(&[0x52; 32]).unwrap();
     drop(open(&database, &key).unwrap());
     let original = std::fs::read(&database).unwrap();
     symlink(&database, &alias).unwrap();
@@ -101,9 +101,19 @@ fn vault_open_rejects_symlink_without_mutating_target_and_retains_native_code() 
 fn existing_verification_keeps_original_sqlcipher_failure_in_source_chain() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("wrong-key.db");
-    drop(open(&database, &SecureBytes::from_slice(&[0x53; 32])).unwrap());
+    drop(
+        open(
+            &database,
+            &SecureBytes::try_from_slice(&[0x53; 32]).unwrap(),
+        )
+        .unwrap(),
+    );
     let original = std::fs::read(&database).unwrap();
-    let error = open_existing(&database, &SecureBytes::from_slice(&[0x54; 32])).unwrap_err();
+    let error = open_existing(
+        &database,
+        &SecureBytes::try_from_slice(&[0x54; 32]).unwrap(),
+    )
+    .unwrap_err();
     assert!(native_source(&error).sqlite_error().is_some());
     assert_eq!(std::fs::read(&database).unwrap(), original);
 }

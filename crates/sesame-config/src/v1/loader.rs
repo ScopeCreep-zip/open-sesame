@@ -72,8 +72,8 @@ pub(crate) fn toml_files_in(dir: &Path) -> sesame_types::v1::Result<Vec<PathBuf>
 /// watcher (`crate::v1::watcher`) derive their layer sets from.
 pub(crate) struct LayerSpec {
     layout: Layout,
-    /// The system policy file, the lowest and read-only layer; `None` on
-    /// platforms without one.
+    /// The system policy file, the highest and read-only layer: what it
+    /// sets, no user layer overrides. `None` on platforms without one.
     pub(crate) policy: Option<PathBuf>,
     /// The user configuration file.
     pub(crate) user: PathBuf,
@@ -88,6 +88,112 @@ pub(crate) struct Layer {
     pub(crate) writable: bool,
     /// An override is confined to this profile; it cannot change globals.
     profile: Option<sesame_types::v1::TrustProfileName>,
+}
+
+/// The bytes of the configuration source at `path`, `None` when it does
+/// not exist: the one read of a source, by the loader's capture and by an
+/// edit's transaction. `layout`'s system policy is read only as the system
+/// owner's file ([`read_system`]), every other source as this user's
+/// ([`read_optional`]).
+///
+/// # Errors
+///
+/// The [`read_system`] and [`read_optional`] errors.
+pub(crate) fn read_source(
+    layout: &Layout,
+    path: &Path,
+) -> sesame_types::v1::Result<Option<Vec<u8>>> {
+    if layout.system_policy_file() == Some(path) {
+        read_system(layout, path)
+    } else {
+        read_optional(path)
+    }
+}
+
+/// The system policy is at most this large.
+const MAX_POLICY_BYTES: u64 = 1 << 20;
+
+/// The bytes of `layout`'s system policy at `path`, `None` when it or its
+/// directory does not exist. It is held to the layout's system owner
+/// ([`read_held`]): root for the platform's policy, this user for the
+/// policy of a layout beneath a root this user made, judged from that
+/// user's home directory down as the user's own state is.
+///
+/// # Errors
+///
+/// The [`read_held`] errors.
+#[cfg(unix)]
+fn read_system(layout: &Layout, path: &Path) -> sesame_types::v1::Result<Option<Vec<u8>>> {
+    use sesame_layout::v1::SystemOwner;
+    use sesame_platform_unix::v1::custody::CustodyPolicy;
+    let owner = match layout.system_owner() {
+        SystemOwner::Root => CustodyPolicy::system_configuration(),
+        SystemOwner::ThisUser => {
+            let own = CustodyPolicy::user_private();
+            CustodyPolicy {
+                owner_uid: own.owner_uid,
+                home: own.home,
+                ..CustodyPolicy::ROOT_CONFIGURATION
+            }
+        }
+    };
+    read_held(path, owner)
+}
+
+/// The bytes of the policy at `path`, `None` when it or its directory does
+/// not exist. It is a policy only as a `0644` file of `policy`'s owner in
+/// that owner's `0755` directory, neither writable by another account, no
+/// link, every directory above it the same: a file another account can
+/// write is an error, never a policy.
+///
+/// A directory that does not exist holds no policy, whatever is above it:
+/// nothing is read, so nothing above it is judged. Once it exists, a link
+/// in its place included, custody judges it and every directory above it.
+///
+/// # Errors
+///
+/// `sesame_types::v1::Error::Config` naming `path` and the requirement it
+/// or a directory above it fails.
+#[cfg(unix)]
+fn read_held(
+    path: &Path,
+    policy: sesame_platform_unix::v1::custody::CustodyPolicy,
+) -> sesame_types::v1::Result<Option<Vec<u8>>> {
+    use sesame_platform_unix::v1::custody::{CustodyError, TrustedDirectory};
+
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(path_error(path, "is not a file in a directory"));
+    };
+    let refused = |error: CustodyError| {
+        path_error(
+            path,
+            format!(
+                "not read as the system policy, which is a 0644 file of the system owner's in \
+                 its 0755 directory, no other account able to write either: {error}"
+            ),
+        )
+    };
+    match std::fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(path_error(directory, format!("cannot check: {error}"))),
+    }
+    let directory = match TrustedDirectory::open(directory, policy) {
+        Ok(directory) => directory,
+        Err(CustodyError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(refused(error)),
+    };
+    directory.read_file(name, MAX_POLICY_BYTES).map_err(refused)
+}
+
+/// The bytes of the system policy at `path`. This platform has no account
+/// ownership to hold it to.
+#[cfg(not(unix))]
+fn read_system(_layout: &Layout, path: &Path) -> sesame_types::v1::Result<Option<Vec<u8>>> {
+    read_optional(path)
 }
 
 impl LayerSpec {
@@ -135,21 +241,14 @@ impl LayerSpec {
             .collect()
     }
 
-    /// Candidate base files plus discovered fragments and scoped overrides.
+    /// Candidate base files plus discovered fragments and scoped
+    /// overrides, lowest first: the system policy is last.
     pub(crate) fn layers(&self) -> sesame_types::v1::Result<Vec<Layer>> {
-        let mut layers = Vec::new();
-        if let Some(path) = &self.policy {
-            layers.push(Layer {
-                path: path.clone(),
-                writable: false,
-                profile: None,
-            });
-        }
-        layers.push(Layer {
+        let mut layers = vec![Layer {
             path: self.user.clone(),
             writable: true,
             profile: None,
-        });
+        }];
         layers.extend(
             toml_files_in(&self.drop_in_dir)?
                 .into_iter()
@@ -164,6 +263,13 @@ impl LayerSpec {
                 path: self.layout.profile_config_file(&profile)?,
                 writable: true,
                 profile: Some(profile),
+            });
+        }
+        if let Some(path) = &self.policy {
+            layers.push(Layer {
+                path: path.clone(),
+                writable: false,
+                profile: None,
             });
         }
         Ok(layers)
@@ -191,10 +297,10 @@ impl LayerSpec {
 
 /// Resolve all config paths in loading order (lowest to highest priority).
 ///
-/// 1. System policy (`Layout::system_policy_file`)
-/// 2. User config (`Layout::config_file`)
-/// 3. Drop-in fragments (`Layout::config_drop_in_dir`, `*.toml`, sorted)
-/// 4. Scoped profile overrides (`Layout::profile_config_file`, sorted by profile)
+/// 1. User config (`Layout::config_file`)
+/// 2. Drop-in fragments (`Layout::config_drop_in_dir`, `*.toml`, sorted)
+/// 3. Scoped profile overrides (`Layout::profile_config_file`, sorted by profile)
+/// 4. System policy (`Layout::system_policy_file`)
 ///
 /// Only layers that exist are returned.
 ///
@@ -259,7 +365,7 @@ impl Capture {
         crate::v1::transaction::consistent(layout, || {
             let mut layers = Vec::new();
             for layer in LayerSpec::of(layout)?.layers()? {
-                if let Some(bytes) = read_optional(&layer.path)? {
+                if let Some(bytes) = read_source(layout, &layer.path)? {
                     layers.push((layer, bytes));
                 }
             }
@@ -287,7 +393,8 @@ impl Capture {
     /// The configuration these layers make: each merged into the layers
     /// below it with `merge_layer`, the merged document read as a
     /// [`Config`], so every key a layer leaves unset takes its compiled
-    /// default.
+    /// default. Its floors are the strictest any layer sets (`Floors`),
+    /// whatever the layers' order.
     ///
     /// # Errors
     ///
@@ -296,9 +403,11 @@ impl Capture {
     /// configuration when it does not.
     pub(crate) fn config(&self) -> sesame_types::v1::Result<Config> {
         let mut merged = toml::Table::new();
+        let mut floors = Floors::default();
         for (source, bytes) in &self.layers {
             let path = &source.path;
-            let layer = parse_layer(utf8(path, bytes)?).map_err(|e| path_error(path, e))?;
+            let (layer, stated) =
+                parse_layer(utf8(path, bytes)?).map_err(|e| path_error(path, e))?;
             if let Some(profile) = &source.profile {
                 let confined = layer.len() == 1
                     && layer
@@ -314,11 +423,13 @@ impl Capture {
                     ));
                 }
             }
+            floors.raise(path, &stated);
             merge_layer(&mut merged, layer);
         }
-        let config: Config = merged.try_into().map_err(|e| {
+        let mut config: Config = merged.try_into().map_err(|e| {
             sesame_types::v1::Error::Config(format!("merged configuration is invalid: {e}"))
         })?;
+        floors.apply(&mut config);
         let errors: Vec<String> = crate::v1::validate(&config)
             .into_iter()
             .filter(|d| d.severity == crate::v1::DiagnosticSeverity::Error)
@@ -400,32 +511,77 @@ fn retired_keys(layer: &toml::Table) -> Vec<String> {
         .collect()
 }
 
-/// One configuration file as a TOML table, checked against the schema on
-/// its own so a schema error names the file that holds it. Each retired
-/// key it sets ([`retired_keys`]) is logged as a warning naming its
-/// replacement, and ignored.
-fn parse_layer(contents: &str) -> Result<toml::Table, String> {
+/// One configuration file as a TOML table and as the configuration it
+/// states alone, checked against the schema on its own so a schema error
+/// names the file that holds it. Each retired key it sets
+/// ([`retired_keys`]) is logged as a warning naming its replacement, and
+/// ignored.
+fn parse_layer(contents: &str) -> Result<(toml::Table, Config), String> {
     let layer: toml::Table = toml::from_str(contents).map_err(|e| format!("not TOML: {e}"))?;
     for retired in retired_keys(&layer) {
         tracing::warn!(%retired, "retired configuration key ignored");
     }
-    layer
+    let stated = layer
         .clone()
         .try_into::<Config>()
         .map_err(|e| format!("does not match the configuration schema: {e}"))?;
-    Ok(layer)
+    Ok((layer, stated))
+}
+
+/// The floors of a configuration, taken from every layer: a setting that
+/// only tightens. A layer raises a floor and none lowers it, so the
+/// result is the same in any layer order, and each floor keeps the layers
+/// that set it.
+#[derive(Default)]
+struct Floors {
+    sandbox: Vec<sesame_types::v1::SandboxProtection>,
+    custody: sesame_types::v1::AuditCustodyFloor,
+    locked: crate::v1::schema::ByteSize,
+    origins: crate::v1::schema::FloorOrigins,
+}
+
+impl Floors {
+    /// Raise each floor to what the layer at `path` states.
+    fn raise(&mut self, path: &Path, stated: &Config) {
+        let require = &stated.global.sandbox.require;
+        if !require.is_empty() {
+            self.origins.sandbox_require.push(path.to_path_buf());
+            for protection in require {
+                if !self.sandbox.contains(protection) {
+                    self.sandbox.push(*protection);
+                }
+            }
+        }
+        let custody = stated.global.audit.custody;
+        if custody > sesame_types::v1::AuditCustodyFloor::default() {
+            self.origins.audit_custody.push(path.to_path_buf());
+            self.custody = self.custody.max(custody);
+        }
+        let locked = stated.global.memory.require_locked;
+        if locked > crate::v1::schema::ByteSize::default() {
+            self.origins.memory_require_locked.push(path.to_path_buf());
+            self.locked = self.locked.max(locked);
+        }
+    }
+
+    /// Set `config`'s floors to the raised ones, the sandbox's in the
+    /// order of the releases that introduced them.
+    fn apply(mut self, config: &mut Config) {
+        self.sandbox.sort();
+        config.global.sandbox.require = self.sandbox;
+        config.global.audit.custody = self.custody;
+        config.global.memory.require_locked = self.locked;
+        config.floors = self.origins;
+    }
 }
 
 /// Merge a higher-priority `layer` into `merged`: tables merge key by key
 /// at every depth, and any other value the layer sets replaces the lower
-/// one. Two top-level keys merge differently: `policy` overrides
-/// accumulate across layers, and `config_version` keeps the highest.
+/// one. `config_version` keeps the highest. The floors are not merged
+/// here: `Floors` takes them from every layer.
 fn merge_layer(merged: &mut toml::Table, layer: toml::Table) {
     for (key, value) in layer {
         match (key.as_str(), merged.get_mut(&key), value) {
-            ("policy", Some(toml::Value::Array(lower)), toml::Value::Array(higher)) => {
-                lower.extend(higher);
-            }
             ("config_version", Some(toml::Value::Integer(lower)), toml::Value::Integer(higher)) => {
                 *lower = (*lower).max(higher);
             }
@@ -507,13 +663,205 @@ mod tests {
         );
     }
 
+    /// The capture of `layers`, lowest first, each named `layer-<n>.toml`.
+    fn captured(layers: &[&str]) -> Capture {
+        Capture {
+            layers: layers
+                .iter()
+                .enumerate()
+                .map(|(index, contents)| {
+                    (
+                        Layer {
+                            path: PathBuf::from(format!("layer-{index}.toml")),
+                            writable: true,
+                            profile: None,
+                        },
+                        contents.as_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+            installation: (PathBuf::from("installation.toml"), None),
+        }
+    }
+
     /// The configuration `load_config` produces from `layers`, lowest first.
     fn merged(layers: &[&str]) -> Config {
-        let mut table = toml::Table::new();
-        for layer in layers {
-            merge_layer(&mut table, parse_layer(layer).unwrap());
+        captured(layers).config().unwrap()
+    }
+
+    /// A floor is the strictest any layer sets: a later layer that states
+    /// less, or the default, lowers nothing, in either order.
+    #[test]
+    fn a_floor_is_raised_by_any_layer_and_lowered_by_none() {
+        use sesame_types::v1::AuditCustodyFloor::{Prefer, Require};
+        use sesame_types::v1::SandboxProtection::{Filesystem, PathnameSockets, Scopes};
+        let strict = "[global.sandbox]\nrequire = [\"scopes\", \"filesystem\"]\n\
+                      [global.audit]\ncustody = \"require\"\n";
+        let lax = "[global.sandbox]\nrequire = [\"pathname-sockets\"]\n\
+                   [global.audit]\ncustody = \"prefer\"\n";
+        for layers in [[strict, lax], [lax, strict]] {
+            let config = merged(&layers);
+            assert_eq!(
+                config.global.sandbox.require,
+                [Filesystem, Scopes, PathnameSockets]
+            );
+            assert_eq!(config.global.audit.custody, Require);
         }
-        table.try_into().unwrap()
+        let unset = merged(&[strict, "[global]\ndefault_profile = \"work\"\n"]);
+        assert_eq!(unset.global.sandbox.require, [Filesystem, Scopes]);
+        assert_eq!(unset.global.audit.custody, Require);
+        let none = merged(&[lax]);
+        assert_eq!(none.global.audit.custody, Prefer);
+    }
+
+    /// The locked-memory floor is the greatest any layer sets, in either
+    /// order, names the layers that set it, and what a daemon asks for is
+    /// never below it. `locked` is an ordinary setting: the highest layer's.
+    #[test]
+    fn the_locked_memory_floor_is_the_greatest_any_layer_sets() {
+        let high = "[global.memory]\nrequire_locked = \"128M\"\n";
+        let low = "[global.memory]\nrequire_locked = \"16M\"\nlocked = \"32M\"\n";
+        for layers in [[high, low], [low, high]] {
+            let memory = merged(&layers).global.memory;
+            assert_eq!(memory.require_locked.to_string(), "128M");
+            assert_eq!(memory.asked().to_string(), "128M");
+        }
+        assert_eq!(merged(&[high, low]).global.memory.locked.to_string(), "32M");
+        assert_eq!(merged(&[low, high]).global.memory.locked.to_string(), "32M");
+        let config = merged(&[low, "[global]\ndefault_profile = \"work\"\n", high]);
+        assert_eq!(
+            config.floors.memory_require_locked,
+            [PathBuf::from("layer-0.toml"), PathBuf::from("layer-2.toml")]
+        );
+        let unset = merged(&["[global.memory]\nlocked = \"8M\"\n"])
+            .global
+            .memory;
+        assert_eq!(unset.require_locked.bytes(), 0);
+        assert_eq!(unset.asked().to_string(), "8M");
+    }
+
+    /// Each floor names the layers that set it, and none where it is the
+    /// default.
+    #[test]
+    fn each_floor_keeps_the_layers_that_set_it() {
+        let config = merged(&[
+            "[global.sandbox]\nrequire = [\"scopes\"]\n",
+            "[global.audit]\ncustody = \"prefer\"\n",
+            "[global.audit]\ncustody = \"require\"\n[global.sandbox]\nrequire = [\"udp\"]\n",
+        ]);
+        assert_eq!(
+            config.floors.sandbox_require,
+            [PathBuf::from("layer-0.toml"), PathBuf::from("layer-2.toml")]
+        );
+        assert_eq!(config.floors.audit_custody, [PathBuf::from("layer-2.toml")]);
+        let defaults = merged(&["[global]\ndefault_profile = \"work\"\n"]);
+        assert_eq!(defaults.floors, crate::v1::schema::FloorOrigins::default());
+        assert_eq!(
+            crate::v1::schema::FloorOrigins::describe(&defaults.floors.audit_custody),
+            "the default"
+        );
+    }
+
+    /// What the system policy sets, no user layer overrides: it is the
+    /// highest layer.
+    #[test]
+    fn the_system_policy_overrides_the_user_layers() {
+        let (root, layout) = held_root();
+        let user = layout.config_file().unwrap();
+        let drop_in = layout.config_drop_in_dir().unwrap().join("90-local.toml");
+        write_policy(&root, &layout, "[crypto]\naudit_hash = \"sha256\"\n");
+        for (path, contents) in [
+            (
+                &user,
+                "[crypto]\naudit_hash = \"blake3\"\nkdf = \"pbkdf2-sha256\"\n",
+            ),
+            (&drop_in, "[crypto]\naudit_hash = \"blake3\"\n"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let config = load_config(&layout).unwrap();
+        assert_eq!(config.crypto.audit_hash, "sha256");
+        assert_eq!(config.crypto.kdf, "pbkdf2-sha256");
+    }
+
+    /// A root custody accepts as this user's, and the layout beneath it.
+    #[cfg(unix)]
+    fn held_root() -> (sesame_platform_unix::v1::test_seams::CustodyRoot, Layout) {
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let layout = Layout::under(root.path());
+        (root, layout)
+    }
+
+    /// Publish `contents` as `layout`'s system policy and return its path.
+    #[cfg(unix)]
+    fn write_policy(
+        root: &sesame_platform_unix::v1::test_seams::CustodyRoot,
+        layout: &Layout,
+        contents: &str,
+    ) -> PathBuf {
+        let path = layout.system_policy_file().unwrap().to_path_buf();
+        root.publish_configuration(&path, contents.as_bytes());
+        path
+    }
+
+    /// A policy file or directory another account can write, and a link
+    /// in the file's place, are errors naming the file: none is loaded as
+    /// policy. The layout's system owner is this user.
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_another_account_can_write_is_refused_and_never_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (root, layout) = held_root();
+        let refused = || {
+            let error = load_config(&layout).unwrap_err().to_string();
+            assert!(error.contains("policy.toml"), "{error}");
+            assert!(error.contains("not read as the system policy"), "{error}");
+        };
+        let floor = || load_config(&layout).unwrap().global.audit.custody;
+
+        let stated = "[global.audit]\ncustody = \"require\"\n";
+        let path = write_policy(&root, &layout, stated);
+        assert_eq!(floor(), sesame_types::v1::AuditCustodyFloor::Require);
+        mode(&path, 0o664);
+        refused();
+        mode(&path, 0o644);
+        mode(path.parent().unwrap(), 0o777);
+        refused();
+        mode(path.parent().unwrap(), 0o755);
+
+        let elsewhere = root.path().join("elsewhere.toml");
+        std::fs::write(&elsewhere, stated).unwrap();
+        mode(&elsewhere, 0o644);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        refused();
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(floor(), sesame_types::v1::AuditCustodyFloor::Prefer);
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        assert_eq!(floor(), sesame_types::v1::AuditCustodyFloor::Prefer);
+    }
+
+    /// A layout with no system policy, or none in an existing directory,
+    /// loads without one.
+    #[cfg(unix)]
+    #[test]
+    fn an_absent_system_policy_is_no_layer() {
+        let (root, layout) = held_root();
+        assert!(load_config(&layout).is_ok());
+        let path = write_policy(&root, &layout, "");
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            load_config(&layout)
+                .unwrap()
+                .floors
+                .audit_custody
+                .is_empty()
+        );
     }
 
     #[test]
@@ -539,16 +887,11 @@ mod tests {
 
     #[test]
     fn a_capture_holds_every_present_layer_in_loading_order() {
-        let root = tempfile::tempdir().unwrap();
-        let layout = Layout::under(root.path());
-        let policy = layout.system_policy_file().unwrap().to_path_buf();
+        let (root, layout) = held_root();
+        let policy = write_policy(&root, &layout, "[profiles.a]\n");
         let user = layout.config_file().unwrap();
         let drop_in = layout.config_drop_in_dir().unwrap().join("10-local.toml");
-        for (path, contents) in [
-            (&policy, "[profiles.a]\n"),
-            (&user, "[profiles.b]\n"),
-            (&drop_in, "[profiles.c]\n"),
-        ] {
+        for (path, contents) in [(&user, "[profiles.b]\n"), (&drop_in, "[profiles.c]\n")] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
         }
@@ -558,7 +901,7 @@ mod tests {
             .iter()
             .map(|(layer, _)| &layer.path)
             .collect();
-        assert_eq!(paths, [&policy, &user, &drop_in]);
+        assert_eq!(paths, [&user, &drop_in, &policy]);
         let config = capture.config().unwrap();
         assert_eq!(config.profiles.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
     }
@@ -676,14 +1019,9 @@ mod tests {
     }
 
     #[test]
-    fn policy_accumulates_and_version_keeps_the_highest() {
-        let config = merged(&[
-            "config_version = 4\n[[policy]]\nkey = \"a\"\nvalue = 1\nsource = \"system\"\n",
-            "config_version = 3\n[[policy]]\nkey = \"b\"\nvalue = 2\nsource = \"user\"\n",
-        ]);
+    fn the_configuration_version_keeps_the_highest() {
+        let config = merged(&["config_version = 4\n", "config_version = 3\n"]);
         assert_eq!(config.config_version, 4);
-        let keys: Vec<&str> = config.policy.iter().map(|p| p.key.as_str()).collect();
-        assert_eq!(keys, ["a", "b"]);
     }
 
     #[test]

@@ -37,7 +37,8 @@ impl PasswordBackend {
 
     /// Inject password bytes for the next unlock/enroll operation.
     ///
-    /// The password is stored in a `SecureVec` (mlock'd, zeroize-on-drop).
+    /// The password is stored in a `SecureVec` (never swapped,
+    /// zeroize-on-drop).
     #[must_use]
     pub fn with_password(mut self, password: SecureVec) -> Self {
         self.password = Some(password);
@@ -142,7 +143,7 @@ mod tests {
     use sesame_types::v1::{HkdfAlgorithm, KdfAlgorithm};
 
     fn password(text: &str) -> SecureVec {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         for ch in text.chars() {
             sv.push_char(ch).unwrap();
         }
@@ -190,7 +191,7 @@ mod tests {
     async fn enroll_and_unlock_round_trip_under_each_kdf() {
         let (_root, layout) = layout();
         let profile = test_profile();
-        let master_key = SecureBytes::new(vec![0x42u8; 32]);
+        let master_key = SecureBytes::try_new(vec![0x42u8; 32]).unwrap();
 
         for kdf in [KdfAlgorithm::Argon2id, KdfAlgorithm::Pbkdf2Sha256] {
             backend("test-password")
@@ -213,7 +214,7 @@ mod tests {
         backend("test-password")
             .enroll(
                 &profile,
-                &SecureBytes::new(vec![0x42u8; 32]),
+                &SecureBytes::try_new(vec![0x42u8; 32]).unwrap(),
                 &layout,
                 &keying(KdfAlgorithm::Argon2id),
                 None,
@@ -234,7 +235,7 @@ mod tests {
         backend("test-password")
             .enroll(
                 &profile,
-                &SecureBytes::new(vec![0x42u8; 32]),
+                &SecureBytes::try_new(vec![0x42u8; 32]).unwrap(),
                 &layout,
                 &keying,
                 None,

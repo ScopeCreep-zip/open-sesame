@@ -80,11 +80,11 @@ fn custody_is_declared_by_the_daemons_that_keep_a_directory_in_it() {
     }
 }
 
-/// The helper's socket alone, and only where it exists: the audit log's
-/// files are the configuration directory's, which this capability does not
-/// grant.
+/// The helper's socket and the journal's, each only where it exists: the
+/// audit log's files are the configuration directory's, which this
+/// capability does not grant.
 #[test]
-fn the_audit_log_capability_grants_the_helpers_socket_where_it_exists() {
+fn the_audit_log_capability_grants_the_helpers_and_the_journals_sockets_where_they_exist() {
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     assert!(
@@ -99,8 +99,16 @@ fn the_audit_log_capability_grants_the_helpers_socket_where_it_exists() {
     let rules = Capability::AuditLog
         .rules(&layout, Daemon::Profile)
         .unwrap();
-    assert_eq!(paths(&rules), [socket]);
+    assert_eq!(paths(&rules), [socket.as_path()]);
     assert!(matches!(rules[0].access, FsAccess::ReadWriteFile));
+    let journal = layout.journal_socket().unwrap().to_path_buf();
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, b"").unwrap();
+    let rules = Capability::AuditLog
+        .rules(&layout, Daemon::Profile)
+        .unwrap();
+    assert_eq!(paths(&rules), [socket, journal]);
+    assert!(matches!(rules[1].access, FsAccess::ReadWriteFile));
 }
 
 /// The profile daemon alone keeps the audit log.

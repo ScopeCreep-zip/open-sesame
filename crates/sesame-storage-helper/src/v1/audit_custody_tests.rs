@@ -6,6 +6,7 @@ use sesame_profile::v1::audit::attestation::AuditAuthority;
 use sesame_profile::v1::audit::history::link_digest;
 use sesame_storage_engine::v1::authentication::AuthorizationRefusal;
 use sesame_types::v1::{AuditHash, AuthorizationInteraction};
+use zeroize::Zeroizing;
 
 use super::*;
 use crate::v1::authentication::AuthorizationError;

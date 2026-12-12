@@ -132,10 +132,19 @@ impl AuthenticatedAuditHead {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::Other("audit sequence exhausted".into()))?;
-        if entry.sequence != next || entry.prev_hash != hex::encode(self.head.as_bytes()) {
-            return Err(Error::Other(
-                "audit record sequence or predecessor mismatch".into(),
-            ));
+        if entry.sequence != next {
+            return Err(Error::Other(format!(
+                "the audit record at position {next} states sequence {}",
+                entry.sequence
+            )));
+        }
+        let predecessor = hex::encode(self.head.as_bytes());
+        if entry.prev_hash != predecessor {
+            return Err(Error::Other(format!(
+                "the audit record at position {next} names the predecessor {}; the history \
+                 before it is {predecessor}",
+                entry.prev_hash
+            )));
         }
         let canonical = serde_json::to_vec(entry)
             .map_err(|e| Error::Other(format!("audit record encoding: {e}")))?;

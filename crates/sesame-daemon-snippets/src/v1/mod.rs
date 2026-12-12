@@ -107,17 +107,8 @@ pub(crate) fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     sesame_platform_linux::v1::security::harden_process();
 
-    #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::security::apply_resource_limits(
-        &sesame_platform_linux::v1::security::ResourceLimits {
-            nofile: 4096,
-            memlock_bytes: 0,
-        },
-    );
-
     let (layout, config) = sesame_daemon::v1::startup()?;
-
-    sesame_types::v1::init_secure_memory();
+    sesame_daemon::v1::prepare_resources(&config, 4096)?;
 
     // The sandbox is applied on the only thread; the configuration
     // watcher starts inside it.

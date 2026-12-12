@@ -82,6 +82,31 @@ async fn failed(
     rejected(profile, error.to_owned())
 }
 
+/// Refuse a factor that protected memory has no room to take, verify or
+/// record, for `error`, audited as `factor-not-taken`. Nothing is counted
+/// against `requester`: the refusal says nothing of the key.
+async fn not_taken(
+    ctx: &Context<'_>,
+    requester: &Requester,
+    profile: &TrustProfileName,
+    error: &dyn std::fmt::Display,
+) -> Reply {
+    tracing::error!(%error, %profile, "factor not taken: no protected memory for it");
+    audit(
+        ctx,
+        requester,
+        "factor-submit",
+        profile,
+        None,
+        "factor-not-taken",
+    )
+    .await;
+    rejected(
+        profile,
+        format!("the factor is not taken, and no attempt is counted: {error}"),
+    )
+}
+
 /// Handle `FactorSubmit`: verify and record the factor under the vault's
 /// policy, and install the master key once the policy is satisfied.
 ///
@@ -189,10 +214,17 @@ pub(crate) async fn handle_factor_submit(
         );
     }
 
-    // Copied from the request's protected allocation into this one;
-    // every key of the vault derives under its metadata's algorithm.
+    // Copied from the request's protected allocation into this one, and
+    // once more for the partial unlock that retains it; every key of the
+    // vault derives under its metadata's algorithm.
+    let copies = SecureBytes::try_from_slice(key_material.as_bytes())
+        .and_then(|key| Ok((key.try_clone()?, key)));
+    let (retained, key) = match copies {
+        Ok(copies) => copies,
+        Err(error) => return not_taken(ctx, requester, profile, &error).await,
+    };
     let submitted = MasterKey {
-        key: SecureBytes::from_slice(key_material.as_bytes()),
+        key,
         hkdf: meta.algorithms.hkdf,
     };
     // Any and policy modes: a factor unwraps the master key itself, so it
@@ -203,6 +235,9 @@ pub(crate) async fn handle_factor_submit(
         let state = &mut *ctx.vault_state;
         match verify(&mut state.preparation, &state.layout, profile, &submitted).await {
             Ok(store) => verified = store,
+            Err(error @ sesame_types::v1::Error::SecureMemory(_)) => {
+                return not_taken(ctx, requester, profile, &error).await;
+            }
             Err(error) => {
                 tracing::warn!(%error, %profile, factor = %factor_id, "the factor's key does not open the vault");
                 return failed(
@@ -242,7 +277,7 @@ pub(crate) async fn handle_factor_submit(
     let custody = Arc::clone(&partial.custody);
     let layout = ctx.vault_state.layout.clone();
     let recorded = custody.publish(&layout, profile, || {
-        record(partial, factor_id, submitted.key.clone(), &meta)
+        record(partial, factor_id, retained, &meta)
     });
     let progress = match recorded {
         Ok(progress) => progress,
@@ -303,13 +338,21 @@ pub(crate) async fn handle_factor_submit(
             .iter()
             .map(|(id, piece)| (*id, piece.as_bytes()))
             .collect();
+        let key =
+            match sesame_auth::v1::combine_factor_pieces(profile, meta.algorithms.hkdf, &pieces) {
+                Ok(key) => key,
+                Err(error) => return not_taken(ctx, requester, profile, &error).await,
+            };
         let combined = MasterKey {
-            key: sesame_auth::v1::combine_factor_pieces(profile, meta.algorithms.hkdf, &pieces),
+            key,
             hkdf: meta.algorithms.hkdf,
         };
         let state = &mut *ctx.vault_state;
         match verify(&mut state.preparation, &state.layout, profile, &combined).await {
             Ok(store) => verified = store,
+            Err(error @ sesame_types::v1::Error::SecureMemory(_)) => {
+                return not_taken(ctx, requester, profile, &error).await;
+            }
             Err(error) => {
                 tracing::warn!(%error, %profile, "the combined key does not open the vault");
                 return failed(
@@ -395,7 +438,7 @@ mod tests {
         factors
             .iter()
             .map(|&factor| {
-                let key = SecureBytes::from_slice(&[factor as u8; 32]);
+                let key = SecureBytes::try_from_slice(&[factor as u8; 32]).unwrap();
                 record(&mut partial, factor, key, &meta)
             })
             .collect()

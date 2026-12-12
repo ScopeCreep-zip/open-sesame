@@ -45,7 +45,7 @@ pub enum TransitionError {
     },
     /// The hub refuses the transition, or its answer does not hold to the
     /// intent.
-    #[error("operation {operation_id}: {failure:?}")]
+    #[error("operation {operation_id}: {failure}")]
     Failed {
         operation_id: Uuid,
         failure: TransitionFailure,

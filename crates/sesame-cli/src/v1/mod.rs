@@ -265,6 +265,8 @@ async fn run_secret(bus: &mut Bus, sub: SecretCmd) -> anyhow::Result<()> {
 async fn run_audit(layout: &Layout, sub: AuditCmd) -> anyhow::Result<()> {
     match sub {
         AuditCmd::Verify => audit::cmd_audit_verify(layout),
+        AuditCmd::Recover => audit::cmd_audit_recover(layout),
+        AuditCmd::AdoptHelper { ask } => audit::cmd_audit_adopt_helper(layout, ask.interaction()),
         AuditCmd::Tail { count, follow } => audit::cmd_audit_tail(layout, count, follow).await,
     }
 }

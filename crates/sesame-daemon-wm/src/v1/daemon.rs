@@ -64,19 +64,9 @@ pub fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     sesame_platform_linux::v1::security::harden_process();
 
-    #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::security::apply_resource_limits(
-        &sesame_platform_linux::v1::security::ResourceLimits {
-            nofile: 4096,
-            memlock_bytes: 0,
-        },
-    );
-
     let (layout, config) = sesame_daemon::v1::startup()?;
+    sesame_daemon::v1::prepare_resources(&config, 4096)?;
     let mru_store = MruStore::from_layout(&layout)?;
-
-    // Probe memfd_secret and initialize secure memory before the sandbox.
-    sesame_types::v1::init_secure_memory();
 
     // The sandbox is applied on the only thread; the configuration
     // watcher, Wayland, and overlay threads start inside it.
@@ -187,9 +177,10 @@ async fn run(
         refresh,
         wm_config,
         resolved: sesame_types::v1::ResolvedApps::default(),
-        // Pre-allocated and mlock'd so password bytes are neither swapped
-        // nor in core dumps; the render thread receives only dot counts.
-        password_buffer: SecureVec::for_password(),
+        // Unallocated until a password is entered, then in secure memory,
+        // so password bytes are neither swapped nor in core dumps. The
+        // render thread receives only dot counts.
+        password_buffer: SecureVec::new(),
         launch_pending: Pending::default(),
         search_pending: Pending::default(),
         unlock_pending: Pending::default(),

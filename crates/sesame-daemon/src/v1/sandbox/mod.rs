@@ -127,8 +127,9 @@ pub enum Capability {
     AtomicFiles,
     /// The authenticated audit log beyond custody of its files
     /// ([`Capability::Custody`]): the storage helper's socket, where its
-    /// checkpoints are retained, and the copy of a log to its recovery
-    /// archive.
+    /// checkpoints are retained when the helper holds them, the system
+    /// journal's socket, which witnesses each checkpoint, and the copy of
+    /// a log to its recovery archive.
     AuditLog,
     /// Custody of a directory and its files
     /// (`sesame_platform_unix::v1::custody`): opened without following a
@@ -205,7 +206,7 @@ impl Capability {
                 "no path beyond the writable directory it works in"
             }
             Self::AuditLog => {
-                "the storage helper's socket (connect), when it exists; the audit log's files are in the configuration directory, which the configuration capability grants"
+                "the storage helper's socket (connect), when it exists; the system journal's socket (`/run/systemd/journal/socket`, connect: the witness of each checkpoint), when it exists; the audit log's files are in the configuration directory, which the configuration capability grants"
             }
             Self::Custody => "no path beyond the directory it keeps",
         }
@@ -363,14 +364,22 @@ impl Capability {
             Self::Cache => vec![rule(layout.cache_dir()?, FsAccess::ReadWrite)],
             // The helper is socket-activated: its socket exists from the
             // helper's installation on, before any daemon starts. Where it
-            // does not, the audit log does not open and the daemon stops
-            // with why.
-            Self::AuditLog => match layout.storage_helper_socket() {
-                Some(socket) if present(socket)? => {
-                    vec![rule(socket.to_path_buf(), FsAccess::ReadWriteFile)]
+            // does not, the audit log's checkpoints are the account's own,
+            // in the configuration directory. The system journal's socket
+            // is the witness of each checkpoint, connected to once when
+            // the log opens.
+            Self::AuditLog => {
+                let mut rules = Vec::new();
+                for socket in [layout.storage_helper_socket(), layout.journal_socket()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if present(socket)? {
+                        rules.push(rule(socket.to_path_buf(), FsAccess::ReadWriteFile));
+                    }
                 }
-                Some(_) | None => Vec::new(),
-            },
+                rules
+            }
             Self::SelectionReceive
             | Self::MruStack
             | Self::Sqlite

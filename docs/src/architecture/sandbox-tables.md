@@ -22,7 +22,7 @@
 | `Sqlite` | no path beyond the database's directory |
 | `PrivateDirs` | no path beyond the writable directory it works in |
 | `AtomicFiles` | no path beyond the writable directory it works in |
-| `AuditLog` | the storage helper's socket (connect), when it exists; the audit log's files are in the configuration directory, which the configuration capability grants |
+| `AuditLog` | the storage helper's socket (connect), when it exists; the system journal's socket (`/run/systemd/journal/socket`, connect: the witness of each checkpoint), when it exists; the audit log's files are in the configuration directory, which the configuration capability grants |
 | `Custody` | no path beyond the directory it keeps |
 
 ### Daemons
@@ -68,7 +68,7 @@ is refused that call during the work without it on every CI architecture.
 | runtime | `ftruncate` | sesame-memory sizes the secret memory file before mapping it (alloc.rs) |
 | runtime | `mlock` | sesame-memory locks secure pages without memfd_secret; SQLCipher locks its private heap at the first database use |
 | runtime | `munlock` | sesame-memory unlocks secure pages it locked; SQLCipher unlocks its private heap at exit |
-| runtime | `clock_gettime` | the vDSO makes clock_gettime(2) when the clocksource has no vDSO mode (hpet, acpi_pm) |
+| runtime | `clock_gettime` | the vDSO makes clock_gettime(2) when the clocksource has no vDSO mode (hpet, acpi_pm); a session of the bus's transport reads the process's processor time at the start and the end of each connection's setup, a clock the vDSO does not answer (rekindle_transport_ipc::v4::syscalls::SESSION; clock::process_cpu_now) |
 | runtime | `getcwd` | backtrace capture of an error report (RUST_BACKTRACE) reads the working directory |
 | `BusClient` | `memfd_create` | a session of the bus's transport: counted in its own session, which also runs confined to exactly its statement (rekindle_transport_ipc::v4::syscalls::SESSION; sesame_bus::v1::confinement) |
 | `BusClient` | `sched_setaffinity` | a session of the bus's transport: counted in its own session, which also runs confined to exactly its statement (rekindle_transport_ipc::v4::syscalls::SESSION; sesame_bus::v1::confinement) |
@@ -107,7 +107,7 @@ is refused that call during the work without it on every CI architecture.
 | `Overlay` | `newfstatat` | stat(3) during overlay setup (font discovery, the keymap context) |
 | `Overlay` | `mkdir` | cosmic-config's Config::new runs create_dir_all on each COSMIC theme config it opens (cosmic-config lib.rs), which makes mkdir on the existing directory first (EEXIST); Landlock grants ~/.config/cosmic read-only, so nothing is created |
 | `AuditLog` | `setsockopt` | the connection to the storage helper bounds each send and receive and sizes its send buffer (sesame_platform_linux::v1::seqpacket::connect) |
-| `AuditLog` | `dup` | the recovery archive is made durable through a second descriptor of the directory in custody (sesame-daemon-profile audit::open, rustix::io::dup) |
+| `AuditLog` | `dup` | the recovery archive is made durable through a second descriptor of the directory in custody (sesame_profile::v1::audit::installed::InstalledCustody::writer, rustix::io::dup) |
 | `AuditLog` | `copy_file_range` | recovery copies the log's bytes beyond the retained checkpoint to its archive, file to file (std::io::copy) |
 | `AuditLog` | `sendfile` | std::io::copy falls back to sendfile where copy_file_range is refused for the pair of files |
 | `Custody` | `newfstatat` | custody of a directory the daemon keeps and its files: the audit log's, the vaults', the operations' (sesame_platform_unix::v1::custody::SYSCALLS, counted in its own tests) |
@@ -151,7 +151,7 @@ is refused that call during the work without it on every CI architecture.
 | runtime | `ftruncate` | sesame-memory sizes the secret memory file before mapping it (alloc.rs) |
 | runtime | `mlock` | sesame-memory locks secure pages without memfd_secret; SQLCipher locks its private heap at the first database use |
 | runtime | `munlock` | sesame-memory unlocks secure pages it locked; SQLCipher unlocks its private heap at exit |
-| runtime | `clock_gettime` | the vDSO makes clock_gettime(2) when the clocksource has no vDSO mode |
+| runtime | `clock_gettime` | the vDSO makes clock_gettime(2) when the clocksource has no vDSO mode; a session of the bus's transport reads the process's processor time at the start and the end of each connection's setup, a clock the vDSO does not answer (rekindle_transport_ipc::v4::syscalls::SESSION; clock::process_cpu_now) |
 | runtime | `getcwd` | backtrace capture of an error report (RUST_BACKTRACE) reads the working directory |
 | `BusClient` | `memfd_create` | a session of the bus's transport (rekindle_transport_ipc::v4::syscalls::SESSION, counted on x86_64; sesame_bus::v1::confinement) |
 | `BusClient` | `sched_setaffinity` | a session of the bus's transport (rekindle_transport_ipc::v4::syscalls::SESSION, counted on x86_64; sesame_bus::v1::confinement) |
@@ -190,7 +190,7 @@ is refused that call during the work without it on every CI architecture.
 | `Overlay` | `newfstatat` | stat(3) during overlay setup (font discovery, the keymap context) |
 | `Overlay` | `mkdirat` | cosmic-config's Config::new runs create_dir_all on each COSMIC theme config it opens (cosmic-config lib.rs), which makes mkdir (mkdirat) on the existing directory first (EEXIST); Landlock grants ~/.config/cosmic read-only, so nothing is created |
 | `AuditLog` | `setsockopt` | the connection to the storage helper bounds each send and receive and sizes its send buffer (sesame_platform_linux::v1::seqpacket::connect) |
-| `AuditLog` | `dup` | the recovery archive is made durable through a second descriptor of the directory in custody (sesame-daemon-profile audit::open, rustix::io::dup) |
+| `AuditLog` | `dup` | the recovery archive is made durable through a second descriptor of the directory in custody (sesame_profile::v1::audit::installed::InstalledCustody::writer, rustix::io::dup) |
 | `AuditLog` | `copy_file_range` | recovery copies the log's bytes beyond the retained checkpoint to its archive, file to file (std::io::copy) |
 | `AuditLog` | `sendfile` | std::io::copy falls back to sendfile where copy_file_range is refused for the pair of files |
 | `Custody` | `newfstatat` | custody of a directory the daemon keeps and its files: the audit log's, the vaults', the operations' (sesame_platform_unix::v1::custody::SYSCALLS, counted on x86_64; each is a call of this architecture's) |

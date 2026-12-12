@@ -90,7 +90,7 @@ pub const RUNTIME: &[Call] = &[
     // Kernel and error-report paths.
     path(
         "clock_gettime",
-        "the vDSO makes clock_gettime(2) when the clocksource has no vDSO mode (hpet, acpi_pm)",
+        "the vDSO makes clock_gettime(2) when the clocksource has no vDSO mode (hpet, acpi_pm); a session of the bus's transport reads the process's processor time at the start and the end of each connection's setup, a clock the vDSO does not answer (rekindle_transport_ipc::v4::syscalls::SESSION; clock::process_cpu_now)",
     ),
     path(
         "getcwd",
@@ -252,8 +252,10 @@ const CUSTODY: &[Call] = &[
 ];
 
 /// The authenticated audit log beyond custody: the connection to the
-/// storage helper that retains its checkpoints, and the copy of a log's
-/// uncommitted tail to its recovery archive.
+/// storage helper where it retains the checkpoints, and the copy of a log's
+/// uncommitted tail to its recovery archive. The witness's connection to
+/// the system journal and each entry sent on it are the runtime's `socket`,
+/// `connect` and `write`.
 const AUDIT_LOG: &[Call] = &[
     path(
         "setsockopt",
@@ -261,7 +263,7 @@ const AUDIT_LOG: &[Call] = &[
     ),
     path(
         "dup",
-        "the recovery archive is made durable through a second descriptor of the directory in custody (sesame-daemon-profile audit::open, rustix::io::dup)",
+        "the recovery archive is made durable through a second descriptor of the directory in custody (sesame_profile::v1::audit::installed::InstalledCustody::writer, rustix::io::dup)",
     ),
     path(
         "copy_file_range",

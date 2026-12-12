@@ -16,16 +16,20 @@ use std::sync::Arc;
 use crate::v1::cli::ProfileSpecs;
 use crate::v1::helpers::table;
 
+/// What a session without a reachable credential store lacks, for every
+/// command and check that reports one.
+pub(crate) const NO_STORE: &str = "no platform credential store is reachable: on Linux the \
+     Secret Service (gnome-keyring, KWallet, oo7-daemon, KeePassXC) must run in the session";
+
 /// The connected platform credential store.
 ///
 /// # Errors
 ///
 /// When the platform has none, or it cannot be reached.
 async fn require_store() -> anyhow::Result<Arc<dyn CredentialStore>> {
-    sesame_daemon::v1::credential_store().await.context(
-        "no platform credential store is reachable: on Linux the Secret Service \
-         (gnome-keyring, KWallet, oo7-daemon, KeePassXC) must run in the session",
-    )
+    sesame_daemon::v1::credential_store()
+        .await
+        .context(NO_STORE)
 }
 
 pub(crate) async fn cmd_keyring_enroll(
@@ -155,7 +159,9 @@ struct Report {
     vaults: Vec<VaultStatus>,
 }
 
-fn persistence(p: CredentialPersistence) -> &'static str {
+/// How long a store keeps a credential, as the status and the doctor name
+/// it.
+pub(crate) fn persistence(p: CredentialPersistence) -> &'static str {
     match p {
         CredentialPersistence::UntilLogout => "until-logout",
         CredentialPersistence::UntilReboot => "until-reboot",
@@ -255,10 +261,9 @@ mod tests {
     #[test]
     fn every_store_answer_is_its_own_state() {
         let kek = |len: usize| {
-            Ok(Some(sesame_types::v1::SensitiveBytes::from_slice(&vec![
-                1;
-                len
-            ])))
+            Ok(Some(
+                sesame_types::v1::SensitiveBytes::try_from_slice(&vec![1; len]).unwrap(),
+            ))
         };
         assert_eq!(KekState::of(kek(32)), KekState::Present);
         assert_eq!(KekState::of(kek(5)), KekState::Malformed { len: 5 });

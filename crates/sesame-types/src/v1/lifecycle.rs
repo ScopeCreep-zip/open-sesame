@@ -166,6 +166,25 @@ pub enum TransitionFailure {
     PersistenceUnavailable,
 }
 
+/// Why a transition failed, as its asker, the hub's announcement and the
+/// audit log state it: the one wording of each failure.
+impl std::fmt::Display for TransitionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Conflict => "the answer is of another operation or contradicts the intent",
+            Self::Unauthorized => {
+                "the transition is not authorized: its asker is not the intent's, or no \
+                 accepted policy is applied (sesame status --doctor config)"
+            }
+            Self::InvalidIntent => {
+                "the intent is not valid: its profile is not configured, or its target is not \
+                 that profile in this installation"
+            }
+            Self::PersistenceUnavailable => "the transition's outcome is not known or not recorded",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

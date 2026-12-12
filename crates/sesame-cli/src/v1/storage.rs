@@ -472,7 +472,6 @@ mod linux {
         StorageClient::new(
             SeqpacketConnector {
                 path: PathBuf::from(LINUX_HELPER_SOCKET_PATH),
-                required_peer_uid: 0,
             },
             PolkitProofs { interaction },
         )
@@ -481,7 +480,6 @@ mod linux {
     /// Connector for the systemd-activated helper socket.
     pub(crate) struct SeqpacketConnector {
         path: PathBuf,
-        required_peer_uid: u32,
     }
 
     /// A connected, peer-verified helper socket.
@@ -491,14 +489,9 @@ mod linux {
         type Transport = SeqpacketTransport;
 
         fn connect(&self) -> Result<Self::Transport, WorkspaceStorageError> {
-            seqpacket::connect(
-                &self.path,
-                self.required_peer_uid,
-                HELPER_EXCHANGE_TIMEOUT,
-                MAX_MESSAGE_SIZE,
-            )
-            .map(SeqpacketTransport)
-            .map_err(|error| storage_error(&error))
+            seqpacket::connect_to_root(&self.path, HELPER_EXCHANGE_TIMEOUT, MAX_MESSAGE_SIZE)
+                .map(SeqpacketTransport)
+                .map_err(|error| storage_error(&error))
         }
     }
 

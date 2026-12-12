@@ -47,8 +47,19 @@ async fn transition_to(
     desired: ProfileAvailability,
 ) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    let intent = transition::intent(client, profile, desired).await?;
-    transition::execute(client, &intent).await?;
+    let failed = || {
+        let verb = match desired {
+            ProfileAvailability::Active => "activate",
+            ProfileAvailability::Inactive => "deactivate",
+        };
+        format!("failed to {verb} profile '{profile}'")
+    };
+    let intent = transition::intent(client, profile.clone(), desired)
+        .await
+        .with_context(failed)?;
+    transition::execute(client, &intent)
+        .await
+        .with_context(failed)?;
     Ok(())
 }
 

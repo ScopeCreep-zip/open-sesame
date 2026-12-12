@@ -9,7 +9,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use sesame_profile::v1::audit::attestation::{AuditAuthority, CustodyAuthority};
 use sesame_profile::v1::audit::custody::FileCheckpointCustody;
 use sesame_profile::v1::audit::history::AuthenticatedAuditHead;
-use sesame_profile::v1::audit::recovery::{RecoveryArchive, recover_file};
+use sesame_profile::v1::audit::recovery::{RecoveryArchive, UncommittedTail, recover_file};
 use sesame_profile::v1::audit::writer::{
     AuditInstallation, AuditResumeState, AuthenticatedAuditWriter,
 };
@@ -252,6 +252,40 @@ fn a_record_restated_at_another_sequence_is_rejected() {
     );
 }
 
+/// A history that does not replay says where it breaks: the position of
+/// the record, and either the sequence it states or the predecessor it
+/// names beside the history's own.
+#[test]
+fn a_broken_link_names_its_position_and_what_differs() {
+    let mut history = History::new(AuditHash::Blake3, None);
+    for n in 1..=3 {
+        history.writer.append(action(n)).unwrap();
+    }
+    let original = history.records();
+    let said = |contents: &str| match history.verify(contents) {
+        Ok(verified) => panic!("verified {} records", verified.sequence()),
+        Err(error) => error.to_string(),
+    };
+
+    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
+    let mut second: AuditEntry = serde_json::from_str(&lines[1]).unwrap();
+    let historys = second.prev_hash.clone();
+    let named = "00".repeat(32);
+    second.prev_hash.clone_from(&named);
+    lines[1] = serde_json::to_string(&second).unwrap();
+    let relinked = said(&lines.join("\n"));
+    for part in ["position 2", named.as_str(), historys.as_str()] {
+        assert!(relinked.contains(part), "{relinked} lacks {part}");
+    }
+
+    let mut first: AuditEntry = serde_json::from_str(original.lines().next().unwrap()).unwrap();
+    first.sequence = 7;
+    let restated = said(&serde_json::to_string(&first).unwrap());
+    for part in ["position 1", "sequence 7"] {
+        assert!(restated.contains(part), "{restated} lacks {part}");
+    }
+}
+
 #[test]
 fn a_history_is_recovered_only_under_the_configured_algorithm() {
     for (hash, configured) in [
@@ -279,6 +313,7 @@ fn a_history_is_recovered_only_under_the_configured_algorithm() {
             RecoveryArchive {
                 file: create(&archive_path),
                 directory: &archive_directory,
+                tail: UncommittedTail::Remove,
             },
             custody,
             genesis.clone(),
@@ -313,6 +348,7 @@ fn a_log_file_others_can_read_is_not_recovered() {
         RecoveryArchive {
             file: create(&directory.path().join("archive")),
             directory: &File::open(directory.path()).unwrap(),
+            tail: UncommittedTail::Remove,
         },
         &genesis,
         genesis.log_id,

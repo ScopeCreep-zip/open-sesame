@@ -286,6 +286,51 @@ fn input_group_check(layout: &Layout) -> anyhow::Result<Check> {
     })
 }
 
+/// The verdict on the platform credential store, `store` being its vendor
+/// and how long it keeps a credential, `None` when the session reaches
+/// none. The platform keyring factor needs one; the password and SSH agent
+/// factors do not, so a session without one warns.
+fn credential_store_verdict(
+    store: Option<(&str, sesame_types::v1::CredentialPersistence)>,
+) -> Check {
+    const ID: &str = "platform.credential_store";
+    match store {
+        Some((vendor, kept)) => Check::new(
+            ID,
+            CATEGORY,
+            Status::Pass,
+            format!(
+                "{vendor} (credentials last {})",
+                crate::v1::keyring::persistence(kept)
+            ),
+            "the store `sesame keyring enroll` keeps a vault's key-encryption key in",
+        ),
+        None => Check::new(
+            ID,
+            CATEGORY,
+            Status::Warn,
+            "none reachable",
+            format!(
+                "{}; the platform keyring factor is unavailable, the password and SSH agent \
+                 factors are not affected",
+                crate::v1::keyring::NO_STORE
+            ),
+        ),
+    }
+}
+
+/// `platform.credential_store`: the credential store this session reaches,
+/// connected as `sesame keyring` and the launcher connect to it. Nothing
+/// in it is read.
+async fn credential_store_check() -> Check {
+    let store = sesame_daemon::v1::credential_store().await;
+    credential_store_verdict(
+        store
+            .as_deref()
+            .map(|store| (store.vendor(), store.persistence())),
+    )
+}
+
 /// The architecture: whose system call table the daemons' seccomp filters
 /// are built from (one table per architecture; another does not build).
 fn architecture_check() -> Check {
@@ -298,7 +343,7 @@ fn architecture_check() -> Check {
     )
 }
 
-pub fn checks(layout: &Layout) -> Vec<Check> {
+pub async fn checks(layout: &Layout) -> Vec<Check> {
     vec![
         kernel_check(layout)
             .unwrap_or_else(|e| Check::probe_failed("platform.kernel", CATEGORY, &e)),
@@ -311,6 +356,7 @@ pub fn checks(layout: &Layout) -> Vec<Check> {
         session_check(layout),
         input_group_check(layout)
             .unwrap_or_else(|e| Check::probe_failed("platform.input_group", CATEGORY, &e)),
+        credential_store_check().await,
     ]
 }
 
@@ -420,6 +466,39 @@ mod tests {
         )
         .unwrap();
         assert!(user_namespaces_check(&layout).is_err());
+    }
+
+    /// A reachable store passes naming its vendor and how long it keeps a
+    /// credential; none warns, naming what must run and which factor is
+    /// lost.
+    #[test]
+    fn a_session_without_a_credential_store_warns_and_one_with_it_names_it() {
+        use sesame_types::v1::CredentialPersistence;
+        let held =
+            credential_store_verdict(Some(("Secret Service", CredentialPersistence::UntilDelete)));
+        assert_eq!(
+            (held.id.as_str(), held.status, held.value.as_str()),
+            (
+                "platform.credential_store",
+                Status::Pass,
+                "Secret Service (credentials last until-delete)"
+            )
+        );
+        let none = credential_store_verdict(None);
+        assert_eq!(
+            (none.status, none.value.as_str()),
+            (Status::Warn, "none reachable")
+        );
+        assert!(
+            none.description.contains("Secret Service"),
+            "{}",
+            none.description
+        );
+        assert!(
+            none.description.contains("platform keyring factor"),
+            "{}",
+            none.description
+        );
     }
 
     #[test]

@@ -31,6 +31,9 @@ hex = { workspace = true }
 sesame-layout = { workspace = true }
 sesame-platform-unix = { workspace = true }
 getrandom = { workspace = true }
+# v1::audit::installed: a second descriptor of the directory in custody,
+# through which the recovery archive is made durable.
+rustix = { workspace = true }
 
 # v1::audit::remote: custody asked of the storage helper in the helper's
 # protocol, over its platform's connection.
@@ -45,3 +48,7 @@ sesame-platform-macos = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# A directory custody accepts, for the tests that keep files through it.
+sesame-platform-unix = { workspace = true, features = ["test-seams"] }

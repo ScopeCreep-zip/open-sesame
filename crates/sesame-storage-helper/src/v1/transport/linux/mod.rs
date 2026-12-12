@@ -155,7 +155,7 @@ enum ConnectionError {
     Timeout(#[source] io::Error),
     #[error("sizing reply send buffer: {0}")]
     SendBuffer(#[source] io::Error),
-    #[error("reply send buffer of {granted} bytes cannot carry a maximum reply")]
+    #[error("reply send buffer of {granted} bytes carries no reply (bounded by net.core.wmem_max)")]
     ReplyCapacity { granted: usize },
     #[error("record rejected: {0}")]
     Record(#[from] RecordError),
@@ -352,13 +352,9 @@ fn serve(
             .name("workspace-connection".to_owned())
             .spawn(move || {
                 let _slot = slot;
-                if let Err(error) = serve_connection(
-                    &stream,
-                    service,
-                    ReplyCapacity::ForceMaximum,
-                    Some(audit),
-                    Some((leases, units)),
-                ) {
+                if let Err(error) =
+                    serve_connection(&stream, service, Some(audit), Some((leases, units)))
+                {
                     tracing::warn!(%error, "connection closed");
                 }
             });
@@ -369,44 +365,44 @@ fn serve(
     }
 }
 
-/// How each accepted socket's send buffer is sized for replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplyCapacity {
-    /// Production: the root helper forces (`SO_SNDBUFFORCE`, which
-    /// ignores `net.core.wmem_max`) and requires room for one maximum
-    /// reply record; `unix_dgram_sendmsg` rejects `len > sk_sndbuf - 32`
-    /// (`net/unix/af_unix.c`).
-    ForceMaximum,
-    /// Unprivileged tests: keep the kernel-granted buffer.
-    #[cfg(test)]
-    Granted,
-}
+/// The least reply capacity a connection is served with: room for a
+/// negotiation's reply and for the bounded error that stands in for a
+/// reply over the capacity.
+const MIN_REPLY_CAPACITY: usize = 4096;
 
-/// Bytes a record costs beyond its payload in the sender's budget.
-const RECORD_OVERHEAD: usize = 32;
-
-fn size_reply_buffer(stream: &OwnedFd, capacity: ReplyCapacity) -> Result<(), ConnectionError> {
-    match capacity {
-        ReplyCapacity::ForceMaximum => {
-            rustix::net::sockopt::set_socket_send_buffer_size_force(stream, MAX_MESSAGE_SIZE)
-                .map_err(|errno| ConnectionError::SendBuffer(errno.into()))?;
-            let granted = rustix::net::sockopt::socket_send_buffer_size(stream)
-                .map_err(|errno| ConnectionError::SendBuffer(errno.into()))?;
-            if granted.saturating_sub(RECORD_OVERHEAD) < MAX_MESSAGE_SIZE {
-                return Err(ConnectionError::ReplyCapacity { granted });
-            }
-            Ok(())
-        }
-        #[cfg(test)]
-        ReplyCapacity::Granted => Ok(()),
+/// Size the accepted socket's send buffer for the protocol's largest
+/// record and return the largest reply the kernel then carries on it.
+///
+/// The buffer is asked for with `SO_SNDBUF`, which takes no privilege and
+/// which the kernel clamps to `net.core.wmem_max`: the helper's unit
+/// grants no `CAP_NET_ADMIN`, so nothing is forced. The capacity is the
+/// granted buffer less a record's overhead (`unix_dgram_sendmsg` rejects
+/// `len > sk_sndbuf - 32`, `net/unix/af_unix.c`), and never more than
+/// the protocol's largest record. A request is bounded the same way at
+/// the connecting end (`seqpacket::connect`).
+///
+/// # Errors
+///
+/// The socket option fails, or the granted buffer carries less than
+/// [`MIN_REPLY_CAPACITY`].
+fn reply_capacity(stream: &OwnedFd) -> Result<usize, ConnectionError> {
+    rustix::net::sockopt::set_socket_send_buffer_size(stream, MAX_MESSAGE_SIZE)
+        .map_err(|errno| ConnectionError::SendBuffer(errno.into()))?;
+    let granted = rustix::net::sockopt::socket_send_buffer_size(stream)
+        .map_err(|errno| ConnectionError::SendBuffer(errno.into()))?;
+    let capacity = granted
+        .saturating_sub(sesame_platform_linux::v1::seqpacket::RECORD_OVERHEAD)
+        .min(MAX_MESSAGE_SIZE);
+    if capacity < MIN_REPLY_CAPACITY {
+        return Err(ConnectionError::ReplyCapacity { granted });
     }
+    Ok(capacity)
 }
 
 /// Admit one connection and serve its records until orderly close.
 fn serve_connection(
     stream: &OwnedFd,
     service: Arc<dyn WorkspaceHelperService>,
-    capacity: ReplyCapacity,
     audit: Option<Arc<AuditCustodian>>,
     leases: Option<(Arc<Keeper>, Arc<Units>)>,
 ) -> Result<(), ConnectionError> {
@@ -427,9 +423,9 @@ fn serve_connection(
         Some(SEND_TIMEOUT),
     )
     .map_err(|errno| ConnectionError::Timeout(errno.into()))?;
-    size_reply_buffer(stream, capacity)?;
+    let capacity = reply_capacity(stream)?;
 
-    let mut session = Session::new(service, client);
+    let mut session = Session::new(service, client).with_reply_capacity(capacity);
     if let Some(audit) = audit {
         session = session.with_audit_custody(audit);
     }
@@ -631,9 +627,7 @@ mod tests {
             principals: Mutex::new(Vec::new()),
         });
         let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
-        let handle = std::thread::spawn(move || {
-            serve_connection(&server, dyn_service, ReplyCapacity::Granted, None, None)
-        });
+        let handle = std::thread::spawn(move || serve_connection(&server, dyn_service, None, None));
 
         let negotiated = exchange(
             &client,
@@ -689,24 +683,33 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            serve_connection(&server, dyn_service, ReplyCapacity::Granted, None, None),
+            serve_connection(&server, dyn_service, None, None),
             Err(ConnectionError::Record(RecordError::Control(_)))
         ));
         assert!(service.principals.lock().unwrap().is_empty());
     }
 
+    /// The reply capacity takes no privilege, is what the granted send
+    /// buffer admits, and is the kernel's own bound: a record of that size
+    /// is carried whole, and one byte more is refused by the kernel.
     #[test]
-    fn forced_reply_capacity_requires_privilege_and_then_holds_a_maximum_reply() {
-        let (server, peer_guard) = connected_pair();
-        let result = size_reply_buffer(&server, ReplyCapacity::ForceMaximum);
-        if sesame_platform_unix::v1::process::effective_uid() == 0 {
-            result.unwrap();
-            let granted = rustix::net::sockopt::socket_send_buffer_size(&server).unwrap();
-            assert!(granted - RECORD_OVERHEAD >= MAX_MESSAGE_SIZE);
-        } else {
-            assert!(matches!(result, Err(ConnectionError::SendBuffer(_))));
+    fn a_replys_bound_is_what_the_send_buffer_admits_without_privilege() {
+        use sesame_platform_linux::v1::seqpacket::RECORD_OVERHEAD;
+
+        let (server, client) = connected_pair();
+        let capacity = reply_capacity(&server).unwrap();
+        let granted = rustix::net::sockopt::socket_send_buffer_size(&server).unwrap();
+        assert_eq!(capacity, (granted - RECORD_OVERHEAD).min(MAX_MESSAGE_SIZE));
+        assert!(capacity >= MIN_REPLY_CAPACITY);
+
+        record::send(server.as_fd(), &vec![7_u8; capacity]).unwrap();
+        let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
+        let received =
+            rustix::net::recv(&client, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
+        assert_eq!(received.0, capacity);
+        if capacity < MAX_MESSAGE_SIZE {
+            assert!(record::send(server.as_fd(), &vec![7_u8; capacity + 1]).is_err());
         }
-        drop(peer_guard);
     }
 
     #[test]

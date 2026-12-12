@@ -28,7 +28,8 @@
 //! `switcheroo`, `keyring`, `cosmic_keys`, `seqpacket`, `peer`,
 //! `membership`, `boot` (the running boot's identity), `process` (a
 //! process's tie to the process that started it), `polkit_agent`
-//! (polkit's text authentication agent, run for a command line).
+//! (polkit's text authentication agent, run for a command line),
+//! `journal` (an entry sent to the system journal).
 
 // -- Always available (headless-safe) --
 #[cfg(target_os = "linux")]
@@ -43,6 +44,8 @@ pub mod cosmic_theme;
 pub mod dbus;
 #[cfg(target_os = "linux")]
 pub mod global_shortcuts;
+#[cfg(target_os = "linux")]
+pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod keyring;
 // pidfs inode equality is a process identity only where inode numbers are

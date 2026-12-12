@@ -16,26 +16,22 @@ use sesame_storage_protocol::v1::{
 
 use super::*;
 
-fn listening(directory: &Path) -> (OwnedFd, PathBuf) {
-    let path = directory.join("helper.sock");
-    let socket = rustix::net::socket_with(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::SEQPACKET,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
-    )
-    .expect("seqpacket socket");
-    rustix::net::bind(
-        &socket,
-        &rustix::net::SocketAddrUnix::new(&path).expect("socket address"),
-    )
-    .expect("bound");
-    rustix::net::listen(&socket, 1).expect("listening");
-    (socket, path)
-}
+use sesame_platform_linux::v1::seqpacket::listening;
 
 fn me() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+/// The stage's connection to the helper at `path`, whose listener must be
+/// `listener_uid`'s: the installed connection's own steps, against a
+/// listener a test binds as its user.
+fn connect(path: &Path, listener_uid: u32) -> Result<LinuxConnection, ConnectionError> {
+    LinuxConnection::over(seqpacket::connect(
+        path,
+        listener_uid,
+        STAGE_EXCHANGE_TIMEOUT,
+        MAX_ATTACH_MESSAGE_SIZE,
+    )?)
 }
 
 /// What a helper answers a request with: its reply's bytes.
@@ -120,7 +116,7 @@ impl Helper {
 /// and the kinds of the requests the helper was sent.
 fn against(answers: Vec<Answer>) -> (Result<LinuxConnection, ConnectionError>, Vec<&'static str>) {
     let helper = Helper::giving(answers);
-    let connection = LinuxConnection::connect(&helper.path, me());
+    let connection = connect(&helper.path, me());
     (connection, helper.asked())
 }
 
@@ -152,7 +148,7 @@ fn a_helper_that_does_not_attach_or_speaks_another_protocol_is_not_used() {
 fn a_listener_of_another_user_is_sent_nothing() {
     let directory = tempfile::tempdir().expect("directory");
     let (_listener, path) = listening(directory.path());
-    let refused = LinuxConnection::connect(&path, me().wrapping_add(1));
+    let refused = connect(&path, me().wrapping_add(1));
     assert!(matches!(
         refused,
         Err(ConnectionError::Connection(
@@ -231,7 +227,7 @@ fn an_acknowledgement_is_taken_only_for_this_boot() {
 
     for (boot, taken) in [(this_boot, true), (another_boot, false)] {
         let helper = Helper::giving(vec![negotiated(), answering(attached(&boot))]);
-        let mut connection = LinuxConnection::connect(&helper.path, me()).expect("connected");
+        let mut connection = connect(&helper.path, me()).expect("connected");
         let outcome = connection.attach(attachment());
         assert_eq!(helper.asked(), ["Negotiate", "Attach"]);
         if taken {

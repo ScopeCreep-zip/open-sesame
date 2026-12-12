@@ -143,6 +143,9 @@ pub enum DoctorCategory {
     Daemon,
     /// Accepted source revision, watcher health, and acknowledged consumer application.
     Config,
+    /// Who holds the audit log's checkpoints, whether the system journal
+    /// witnesses them, and the configured floor with the files that set it.
+    Audit,
     /// Secret memory: `memfd_secret`, core dumps, swap.
     Memory,
     /// The environment proxy policy of git and forge transports.
@@ -886,8 +889,24 @@ pub enum SecretCmd {
 
 #[derive(Subcommand)]
 pub enum AuditCmd {
-    /// Verify audit log hash chain integrity.
+    /// Verify the audit log against the checkpoints its custody retains
+    /// and against what the system journal witnessed.
     Verify,
+
+    /// Recover an audit log that runs past the checkpoint this account
+    /// keeps: hold the history to the system journal's witness, then keep
+    /// the log as it was in an archive and remove the bytes past the
+    /// checkpoint. The profile daemon is stopped first. Where the storage
+    /// helper holds the checkpoints the profile daemon recovers the log
+    /// itself.
+    Recover,
+
+    /// Hand the audit checkpoints this account keeps to the storage
+    /// helper. The profile daemon is stopped first.
+    AdoptHelper {
+        #[command(flatten)]
+        ask: AskPassword,
+    },
 
     /// Show recent audit log entries.
     Tail {

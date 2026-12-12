@@ -106,7 +106,15 @@ fn connect_agent(candidates: &[PathBuf]) -> Result<Agent<UnixStream>, AuthError>
 }
 
 /// The challenge the agent signs for `profile`'s vault.
-fn challenge(keying: &VaultKeying, profile: &TrustProfileName) -> SecureBytes {
+///
+/// # Errors
+///
+/// `sesame_types::v1::Error::SecureMemory` when protected memory has no
+/// room for it.
+fn challenge(
+    keying: &VaultKeying,
+    profile: &TrustProfileName,
+) -> sesame_types::v1::Result<SecureBytes> {
     sesame_crypto::v1::derive_key(
         keying.algorithms.hkdf,
         &KeyContext::SshChallenge(profile),
@@ -150,8 +158,8 @@ async fn agent_kek(
             .find(|id| same_fingerprint(&id.fingerprint(), &wanted))
             .ok_or(AuthError::KeyNotInAgent(wanted))?;
         let key_type = SshKeyType::from_algorithm(&identity.algorithm())?;
-        let signature =
-            Zeroizing::new(agent.sign(&identity, challenge(&keying, &profile).as_bytes())?);
+        let challenge = challenge(&keying, &profile)?;
+        let signature = Zeroizing::new(agent.sign(&identity, challenge.as_bytes())?);
         Ok(SignedKek {
             fingerprint: identity.fingerprint(),
             key_type,
@@ -272,7 +280,7 @@ impl VaultAuthBackend for SshAgentBackend {
         let master_key = signed
             .kek
             .decrypt(&blob.nonce, &blob.ciphertext)
-            .map_err(|_| AuthError::UnwrapFailed)?;
+            .map_err(AuthError::of_unwrap)?;
         Ok(UnlockOutcome {
             master_key,
             audit_metadata: BTreeMap::from([
@@ -476,7 +484,7 @@ mod tests {
         let result = SshAgentBackend::new()
             .enroll(
                 &test_profile(),
-                &SecureBytes::new(vec![0; 32]),
+                &SecureBytes::try_new(vec![0; 32]).unwrap(),
                 &layout,
                 &keying(0, HkdfAlgorithm::Blake3),
                 None,
@@ -513,6 +521,9 @@ mod tests {
     #[test]
     fn challenges_are_scoped_to_profile_salt_and_algorithm() {
         let (work, home) = (test_profile(), profile("home"));
+        let challenge = |keying: &VaultKeying, profile: &TrustProfileName| {
+            super::challenge(keying, profile).unwrap()
+        };
         let base = challenge(&keying(0xAA, HkdfAlgorithm::Blake3), &work);
         assert_eq!(
             base.as_bytes(),
@@ -534,7 +545,7 @@ mod tests {
     fn enrollments_unwrap_only_under_the_same_signature_and_algorithm() {
         let (_root, layout) = layout();
         let profile = test_profile();
-        let master_key = SecureBytes::from_slice(&[0x42; 32]);
+        let master_key = SecureBytes::try_from_slice(&[0x42; 32]).unwrap();
         for hkdf in [HkdfAlgorithm::Blake3, HkdfAlgorithm::HkdfSha256] {
             let vault = keying(0xBB, hkdf);
             let (nonce, ciphertext) = kek(&vault, &profile, &[0xAB; 64])

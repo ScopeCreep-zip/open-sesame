@@ -61,9 +61,6 @@ use super::level::{clearance, level};
 use super::serve::{AskedOfADaemon, Principal, Served, askers, publisher};
 use super::wire::{self, WireError};
 
-/// The status every reply of open-sesame's carries.
-const REPLIED: u32 = 0;
-
 /// An event an end told the hub, which the hub has carried on.
 #[derive(Debug)]
 pub struct Told {
@@ -419,7 +416,7 @@ impl HubRouter {
         // answer is waited on for room.
         drop(carried);
         let answered = match served {
-            Ok(reply) => answer.reply_when_room(REPLIED, &reply.payload).await,
+            Ok(reply) => answer.reply_when_room(wire::REPLIED, &reply.payload).await,
             Err(RequestReplyError::Rejected {
                 reason_code,
                 detail,

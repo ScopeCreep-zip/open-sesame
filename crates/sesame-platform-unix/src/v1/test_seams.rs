@@ -100,6 +100,33 @@ impl CustodyRoot {
             .expect("the subdirectory is restricted to its owner");
         path
     }
+
+    /// `contents` as the file `path` beneath this directory, published as
+    /// an owner publishes configuration others read: the file `0644` and
+    /// every directory between this one and it `0755`, whatever the umask.
+    ///
+    /// # Panics
+    ///
+    /// When `path` is not beneath this directory, or a directory or the
+    /// file cannot be made or given its mode.
+    pub fn publish_configuration(&self, path: &Path, contents: &[u8]) {
+        let within = path
+            .strip_prefix(&self.path)
+            .expect("the configuration file is beneath the test's directory");
+        let directory = path
+            .parent()
+            .expect("the configuration file has a directory");
+        std::fs::create_dir_all(directory).expect("the configuration directory is created");
+        let mut made = self.path.clone();
+        for component in within.parent().into_iter().flat_map(Path::components) {
+            made.push(component);
+            std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755))
+                .expect("the configuration directory is readable by others");
+        }
+        std::fs::write(path, contents).expect("the configuration file is written");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+            .expect("the configuration file is readable by others");
+    }
 }
 
 impl Default for CustodyRoot {

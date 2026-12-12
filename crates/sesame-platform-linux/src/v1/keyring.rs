@@ -115,7 +115,13 @@ impl CredentialStore for SecretServiceStore {
                 [item] => {
                     // `oo7::Secret` zeroizes on drop; the copy is protected.
                     let secret = item.secret().await.map_err(classify)?;
-                    Ok(Some(SensitiveBytes::from_slice(secret.as_bytes())))
+                    SensitiveBytes::try_from_slice(secret.as_bytes())
+                        .map(Some)
+                        .map_err(|refused| {
+                            CredentialError::Platform(format!(
+                                "the credential is not taken into protected memory: {refused}"
+                            ))
+                        })
                 }
                 many => Err(CredentialError::Ambiguous {
                     id: id.clone(),

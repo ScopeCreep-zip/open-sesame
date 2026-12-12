@@ -140,7 +140,7 @@ impl Harness {
         self.vault_state.master_keys.insert(
             work.clone(),
             MasterKey {
-                key: SecureBytes::new(vec![byte; 32]),
+                key: SecureBytes::try_new(vec![byte; 32]).unwrap(),
                 hkdf,
             },
         );
@@ -159,7 +159,7 @@ impl Harness {
     }
 
     async fn submit(&mut self, requester: &Requester, factor: AuthFactorId, byte: u8) -> Reply {
-        let key = SensitiveBytes::from_slice(&[byte; 32]);
+        let key = SensitiveBytes::try_from_slice(&[byte; 32]).unwrap();
         let mut ctx = self.ctx();
         unlock::handle_factor_submit(
             requester,
@@ -353,7 +353,8 @@ async fn an_all_vault_unlocks_when_every_piece_is_in_and_the_pieces_open_it() {
         &work,
         metadata.algorithms.hkdf,
         &pieces.each_ref().map(|(id, piece)| (*id, piece.as_slice())),
-    );
+    )
+    .unwrap();
     daemon.vault_state.master_keys.insert(
         work.clone(),
         MasterKey {
@@ -505,8 +506,8 @@ async fn a_secret_is_read_through_every_gate_and_each_gate_denies_in_its_turn() 
     // The value crosses the bus sealed under the profile's IPC key when
     // `ipc-field-encryption` is on, as stored otherwise: opened as the
     // daemon opens a value it is sent.
-    let opened =
-        crud::stored_value(ctx.vault_state, &work, &SensitiveBytes::from_slice(&value)).unwrap();
+    let sent = SensitiveBytes::try_from_slice(&value).unwrap();
+    let opened = crud::stored_value(ctx.vault_state, &work, &sent).unwrap();
     assert_eq!(opened.as_bytes(), b"value");
     // A key the user's list does not hold, and a principal the map does
     // not name.
@@ -609,6 +610,106 @@ async fn an_activation_of_a_locked_or_unconfigured_profile_is_rejected_and_recor
         );
     }
     assert!(daemon.vault_state.held().is_empty());
+    daemon.end().await;
+}
+
+/// With the applied configuration rejected, an activation is refused
+/// before it is admitted, so the record holds nothing of it, and the
+/// profile's deactivation is applied all the same.
+#[tokio::test]
+async fn without_an_applied_policy_an_activation_is_refused_unrecorded_and_a_deactivation_is_applied()
+ {
+    let mut daemon = Harness::new().await;
+    daemon.enroll(AuthCombineMode::Any);
+    let work = profile("work");
+    assert_eq!(
+        accepted(&daemon.submit(&user(), AuthFactorId::Password, 1).await),
+        Some((true, vec![]))
+    );
+    daemon.vault_state.prepare_vault(&work).await.unwrap();
+    daemon.vault_state.activate_profile(&work);
+    daemon
+        .watch
+        .application()
+        .resource_lost("the test rejects the applied configuration".into());
+
+    let activation = daemon.intent("work", ProfileAvailability::Active);
+    assert_eq!(
+        daemon
+            .transition(&hub(), &activation, lifecycle::Asked::Execution)
+            .await,
+        Err(TransitionFailure::Unauthorized)
+    );
+    assert_eq!(
+        daemon
+            .transition(&hub(), &activation, lifecycle::Asked::Lookup)
+            .await,
+        Ok(TransitionStatus::Unknown)
+    );
+    assert_eq!(daemon.operations.pending(&work).unwrap(), None);
+
+    let deactivation = daemon.intent("work", ProfileAvailability::Inactive);
+    let status = daemon
+        .transition(&hub(), &deactivation, lifecycle::Asked::Execution)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&status, TransitionStatus::Executed(execution)
+            if execution.outcome == TransitionOutcome::Applied
+                && execution.actual == ProfileAvailability::Inactive),
+        "{status:?}"
+    );
+    assert!(!daemon.vault_state.active_profiles.contains(&work));
+    daemon.end().await;
+}
+
+/// An admission a stopped daemon left without its execution is closed by
+/// the profile's next transition, with the profile's availability as it
+/// is, and that transition is executed: a revocation is never refused for
+/// it.
+#[tokio::test]
+async fn an_admission_left_unfinished_is_closed_by_the_profiles_next_transition() {
+    let mut daemon = Harness::new().await;
+    let work = profile("work");
+    let unfinished = daemon.intent("work", ProfileAvailability::Active);
+    let admitted_to = DaemonId::new();
+    daemon.operations.admit(&unfinished, admitted_to).unwrap();
+    assert_eq!(
+        daemon
+            .transition(&hub(), &unfinished, lifecycle::Asked::Execution)
+            .await,
+        Ok(TransitionStatus::Interrupted {
+            intent: unfinished.clone(),
+            executor: admitted_to,
+        })
+    );
+
+    let revocation = daemon.intent("work", ProfileAvailability::Inactive);
+    let status = daemon
+        .transition(&hub(), &revocation, lifecycle::Asked::Execution)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&status, TransitionStatus::Executed(execution)
+            if execution.outcome == TransitionOutcome::Applied
+                && execution.actual == ProfileAvailability::Inactive
+                && execution.executor == daemon.client.daemon_id()),
+        "{status:?}"
+    );
+    // The unfinished activation is closed as what it is now: not applied,
+    // under the executor it was admitted to.
+    let closed = daemon
+        .transition(&hub(), &unfinished, lifecycle::Asked::Lookup)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&closed, TransitionStatus::Executed(execution)
+            if execution.outcome == TransitionOutcome::Rejected
+                && execution.actual == ProfileAvailability::Inactive
+                && execution.executor == admitted_to),
+        "{closed:?}"
+    );
+    assert_eq!(daemon.operations.pending(&work).unwrap(), None);
     daemon.end().await;
 }
 

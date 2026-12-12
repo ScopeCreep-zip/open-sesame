@@ -1,7 +1,7 @@
 //! JIT (Just-In-Time) secret delivery with TTL cache.
 //!
 //! Wraps a `SecretsStore` with a time-limited in-memory cache.
-//! Cache entries are `SecureBytes` (mlock'd, zeroize-on-drop).
+//! Cache entries are `SecureBytes` (never swapped, zeroize-on-drop).
 //! Flush zeroes all cached secrets — called on profile deactivation.
 //!
 //! The cache serves nothing the store would not: every resolution first
@@ -60,19 +60,29 @@ impl<S: SecretsStore> JitDelivery<S> {
             if let Some(cached) = cache.get(key)
                 && cached.fetched_at.elapsed() < self.ttl
             {
-                return Ok(cached.value.clone());
+                return Ok(cached.value.try_clone()?);
             }
             // An expired value leaves the cache before the fetch is awaited:
             // a fetch that fails or is cancelled leaves nothing behind.
             cache.remove(key);
             let value = self.store.get(key).await?;
-            cache.insert(
-                key.to_owned(),
-                CachedSecret {
-                    value: value.clone(),
-                    fetched_at: Instant::now(),
-                },
-            );
+            // The value is served whether or not protected memory has room
+            // for the cache's copy: without one, the next resolution asks
+            // the store again.
+            match value.try_clone() {
+                Ok(copy) => {
+                    cache.insert(
+                        key.to_owned(),
+                        CachedSecret {
+                            value: copy,
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                }
+                Err(refused) => {
+                    tracing::warn!(error = %refused, "a fetched secret is not cached");
+                }
+            }
             Ok(value)
         })
     }
@@ -173,7 +183,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = SqlCipherStore::open(
             &directory.path().join("cache.db"),
-            &SecureBytes::from_slice(&[0x65; 32]),
+            &SecureBytes::try_from_slice(&[0x65; 32]).unwrap(),
             HkdfAlgorithm::Blake3,
         )
         .unwrap();

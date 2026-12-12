@@ -40,7 +40,7 @@ fn destroying_store_waits_for_cancelled_native_write_before_releasing_database()
     runtime.block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("destroyed.db");
-        let key = SecureBytes::from_slice(&[0x61; 32]);
+        let key = SecureBytes::try_from_slice(&[0x61; 32]).unwrap();
         let store = open(&database, &key).unwrap();
         let (entered, observed) = oneshot::channel();
         let (release, barrier) = mpsc::channel();
@@ -87,7 +87,7 @@ fn queued_cancelled_write_is_joined_before_shutdown_and_reopen() {
     runtime.block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("queued.db");
-        let key = SecureBytes::from_slice(&[0x41; 32]);
+        let key = SecureBytes::try_from_slice(&[0x41; 32]).unwrap();
         let store = open(&database, &key).unwrap();
         let (entered, observed) = oneshot::channel();
         let (release, barrier) = mpsc::channel();
@@ -137,7 +137,7 @@ fn cancelled_cached_mutation_cannot_return_the_previous_value() {
         let directory = tempfile::tempdir().unwrap();
         let store = open(
             &directory.path().join("cache.db"),
-            &SecureBytes::from_slice(&[0x46; 32]),
+            &SecureBytes::try_from_slice(&[0x46; 32]).unwrap(),
         )
         .unwrap();
         let vault = JitDelivery::new(store, Duration::from_mins(1));

@@ -36,8 +36,9 @@ its own frecency ranking, and its own launch configurations -- completely separa
 Profiles activate based on context (WiFi network, connected hardware) or manually.
 
 The system runs as seven cooperating daemons under systemd, each in a Noise-encrypted session with one hub (the profile
-daemon), and a privileged storage helper that holds the audit log's custody and the managed workspace storage, asking
-polkit for every right. Each daemon is sandboxed with Landlock filesystem restrictions and seccomp syscall filtering.
+daemon), and, where it is installed, a privileged storage helper that holds the audit log's custody and the managed
+workspace storage, asking polkit for every right. Each daemon is sandboxed with Landlock filesystem restrictions and
+seccomp syscall filtering.
 All key material lives in page-aligned secure memory with guard pages and canary verification -- on Linux 5.14+, secret
 pages use `memfd_secret(2)` and are removed from the kernel direct map entirely. The whole thing is controlled through
 one CLI: `sesame`.
@@ -96,6 +97,11 @@ administrator), start the daemons, and set a master password for your first vaul
 sesame init
 ```
 
+An install without the storage helper (Home Manager, `cargo install`, a development build) runs the same way: the
+account keeps its own audit checkpoints, each also sent to the system journal where the journal keeps persistent
+storage, and `sesame status --doctor audit` says so. `[global.audit] custody` states what is accepted (`prefer`,
+`witnessed`, `require`); see [Audit Chain](docs/src/observability/audit-chain.md).
+
 ```bash
 sesame status
 ```
@@ -137,7 +143,7 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Export as shell eval, dotenv, or JSON
 - Page-aligned secure memory with guard pages, canary, and `memfd_secret(2)` -- keys invisible to `/proc/pid/mem` and ptrace
 - Rate-limited unlock attempts to prevent brute-force
-- Signed, hash-chained audit log (BLAKE3 or SHA-256) whose checkpoints the storage helper holds
+- Signed, hash-chained audit log (BLAKE3 or SHA-256) whose checkpoints a custodian apart from its writer holds
 
 </td>
 <td width="50%" valign="top">
@@ -160,8 +166,9 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - **Snippets** -- Text expansion triggers scoped to trust profiles
 - **Workspaces** -- Canonical lowercase paths (`/workspace/<user>/<server>/<org>/<repo>`), git-aware cloning,
   profile linking, shell injection
-- **Audit** -- Signed hash chain whose checkpoints the storage helper keeps under its own key; `sesame audit verify`
-  detects modifications, deletions, reorderings, and truncation
+- **Audit** -- Signed hash chain whose checkpoints the storage helper keeps under its own key, or the account keeps
+  with the system journal as witness where no helper is installed; `sesame audit verify` detects modifications,
+  deletions, reorderings, and truncation, and states what the custody in use does not detect
 - **Profiles** -- Trust boundaries that scope everything above -- secrets, clipboard, frecency, snippets, audit, launch
   configs
 
@@ -733,6 +740,8 @@ sesame snippet expand -p default "@@sig"
 
 sesame audit verify
 sesame audit tail -n 50 -f
+sesame audit recover        # account custody: recover a log past its checkpoint
+sesame audit adopt-helper   # hand the account's checkpoints to the storage helper
 ```
 
 ### COSMIC Keybindings
@@ -756,11 +765,14 @@ Every setting has a compiled default. Configuration layers stack over them, each
 ones key by key at every depth:
 
 ```text
-/etc/pds/policy.toml                       # System policy (enterprise, read-only)
 ~/.config/pds/config.toml                  # User config
 ~/.config/pds/config.d/*.toml              # Drop-in fragments (alphabetical)
 ~/.config/pds/profiles/<name>/config.toml  # One trust profile's overrides
+/etc/pds/policy.toml                       # System policy: root's 0644 file, which no user layer overrides
 ```
+
+The floors (`[global.sandbox] require`, `[global.audit] custody`, `[global.memory] require_locked`) only tighten: each
+holds the strictest value any layer sets.
 
 Alongside them:
 
@@ -784,7 +796,7 @@ Data locations:
 ```text
 ~/.config/pds/vaults/             # Encrypted SQLCipher vault databases
 ~/.config/pds/enrollments/        # SSH key enrollment blobs
-~/.config/pds/audit.jsonl         # Signed, hash-chained audit log (checkpoints in the storage helper's custody)
+~/.config/pds/audit.jsonl         # Signed, hash-chained audit log (checkpoints in the recorded custodian's keeping)
 $XDG_RUNTIME_DIR/pds/             # Runtime: the bus socket and the hub's endpoint (bus.endpoint)
 $XDG_RUNTIME_DIR/pds/keys/        # One directory per principal (each daemon, the user): its bus keypair
 ```
@@ -1002,29 +1014,33 @@ RUST_LOG=debug sesame-daemon-wm
 </details>
 
 <details>
-<summary><b>Memory lock limit exhausted (mlock ENOMEM)</b></summary>
+<summary><b>The locked-memory limit has no room</b></summary>
 
-`memfd_secret` pages are implicitly locked by the kernel and count against `RLIMIT_MEMLOCK`. If daemons fail with
-mlock errors, raise the limit:
+Key material is held in `memfd_secret` pages, which the kernel holds to `RLIMIT_MEMLOCK`: a key holds one page. An
+allocation the limit has no room for is an error the request reports, naming what was needed, what is held and the
+limit:
 
-```bash
-# Check current limit
-ulimit -l
+```text
+the locked-memory limit has no room for a secure allocation of 4096 bytes: secure allocations hold 0 bytes and
+RLIMIT_MEMLOCK is 0 bytes
 ```
 
-The systemd units set `LimitMEMLOCK=64M`. If running daemons manually:
+Each daemon's limit, against what the configuration asks for:
+
+```bash
+sesame status --doctor memory
+```
+
+The daemon units set `LimitMEMLOCK=64M`, which `[global.memory] locked` states and `require_locked` makes a floor. A
+user unit holds no more than its user manager's own hard limit, which systemd sets from `DefaultLimitMEMLOCK` (8M):
+the `LimitMEMLOCK=` of the system's `user@.service` raises it (the NixOS module sets it). A daemon run by hand holds
+its shell's limit:
 
 ```bash
 ulimit -l 65536 && sesame-daemon-secrets
 ```
 
-For system-wide configuration:
-
-```bash
-# /etc/security/limits.d/open-sesame.conf
-*  soft  memlock  65536
-*  hard  memlock  65536
-```
+See [Memory Protection](docs/src/architecture/memory-protection.md).
 
 </details>
 
@@ -1136,7 +1152,8 @@ above it is refused unsent, and an event above it is withheld.
 connection is authenticated by kernel credentials captured at `connect()` (`SO_PEERCRED`, `SO_PEERPIDFD`), and every
 record must carry the same process's pidfd. Every right it acts under is polkit's decision about that process. It
 holds the audit log's checkpoints under a custody key the writer never sees, and it plans, applies and recovers the
-managed workspace storage (`sesame workspace init`, `sesame workspace storage`).
+managed workspace storage (`sesame workspace init`, `sesame workspace storage`). Where it is not installed, the account
+keeps the checkpoints itself and `sesame audit adopt-helper` hands them over once it is.
 
 ### Systemd Targets
 
@@ -1149,7 +1166,8 @@ The two targets compose cleanly:
 
 The desktop target `Requires` the headless target and `BindsTo` the graphical session. Starting desktop starts
 headless first. Stopping desktop leaves headless running. If the compositor exits unexpectedly, `BindsTo` tears down the
-desktop services. All daemons use `Type=notify` with `WatchdogSec=30` for health monitoring.
+desktop services. Every daemon notifies systemd of its readiness (`Type=notify`; the profile daemon
+`Type=notify-reload`, ready once its audit log is opened) and pings its watchdog (`WatchdogSec=30`).
 
 ### Key Hierarchy
 
@@ -1179,7 +1197,7 @@ All-mode (both factors required):
 | `sesame-bus` | The bus's sessions on `rekindle-transport-ipc`: clearance levels, topics, payloads, the dialler and the hub, key issue and rotation |
 | `sesame-types` | Shared types, error types, and the message schema of the bus |
 | `sesame-crypto` | AES-256-GCM, Argon2id and PBKDF2, BLAKE3 and HKDF key derivation, `SecureBytes` and `SecureVec` |
-| `sesame-config` | Configuration schema, validation, hot-reload, and policy override |
+| `sesame-config` | Configuration schema, validation, hot-reload, the system policy layer, and floors |
 | `sesame-layout` | The single owner of every location the system reads or writes |
 | `sesame-auth` | Pluggable vault unlock backends: password, SSH agent, platform keyring |
 | `sesame-secrets` | SQLCipher vaults keyed per profile, JIT delivery, and the durable record of profile-transition execution |
@@ -1220,19 +1238,23 @@ All-mode (both factors required):
   `Visitor` deserializes directly from postcard's borrowed input buffer into ProtectedAlloc. Secret bytes never touch
   the unprotected heap during normal operation
 - **Landlock filesystem sandboxing** -- Per-daemon path-based access control. Daemons can only access their specific
-  runtime directories. Partially enforced Landlock is treated as a fatal error -- no degradation
-- **seccomp-bpf syscall filtering** -- Per-daemon allowlists. Unallowed syscalls terminate the offending thread
-  (`SECCOMP_RET_KILL_THREAD`) with a SIGSYS handler for visibility
-- **Hash-chained audit log** -- BLAKE3 hash chain provides tamper evidence for all vault operations.
-  `sesame audit verify` detects modifications, deletions, and reorderings
+  runtime directories. A daemon runs under every protection its kernel enforces; one the kernel does not enforce is a
+  warning the daemon logs and `sesame status --doctor` reports, and a protection named in `[global.sandbox] require`
+  is a floor: on a kernel that does not enforce it the daemon refuses to start
+- **seccomp-bpf syscall filtering** -- Per-daemon allowlists, loaded on every thread. A call outside the allowlist
+  ends the process (`SECCOMP_RET_KILL_PROCESS`)
+- **Hash-chained audit log** -- A signed BLAKE3 or SHA-256 hash chain held to a checkpoint its custodian retains.
+  `sesame audit verify` detects modifications, deletions, reorderings, and truncation, and holds the history to the
+  system journal's witness where the account keeps its own checkpoints
 - **Rate limiting** -- Vault unlock attempts throttled via governor token bucket
 - **systemd hardening** -- `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateNetwork`
   (secrets daemon), `LimitCORE=0`, memory limits, capability bounding
 - **Environment injection denylist** -- Blocks `LD_PRELOAD`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONSTARTUP`,
   `JAVA_TOOL_OPTIONS`, and 30+ other injection vectors across all major runtimes
-- **Explicit security posture** -- Security controls that fail are fatal. The one exception is `memfd_secret`
-  availability: systems without it fall back to `mmap` with an ERROR-level audit log naming the compliance frameworks
-  not met (IL5/IL6, STIG, PCI-DSS) and the exact remediation command. Silent degradation does not exist
+- **Explicit security posture** -- A control that fails to apply is fatal. What the host does not offer is stated,
+  never silent: a kernel without `memfd_secret` falls back to `mmap` with an ERROR-level audit log naming the
+  compliance frameworks not met (IL5/IL6, STIG, PCI-DSS) and the exact remediation command, and a Landlock protection
+  the kernel lacks is a warning, or a refusal to start where the configuration makes it a floor
 
 </details>
 
@@ -1243,7 +1265,7 @@ All-mode (both factors required):
 - **Profile-scoped everything** -- Secrets, clipboard, frecency, snippets, audit all scoped to trust profiles
 - **Fast activation** -- Sub-200ms window switching with staged commit model
 - **Headless-first** -- Every CLI command works from explicit primitives without interactive prompts
-- **Composable configuration** -- System policy → user config → drop-ins → profile overrides → workspace overrides
+- **Composable configuration** -- User config → drop-ins → profile overrides → system policy, floors only tightening
 - **Deterministic security** -- No race conditions in lock/unlock. No "should never happen" code paths
 
 </details>

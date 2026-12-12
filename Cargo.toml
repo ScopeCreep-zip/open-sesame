@@ -98,7 +98,7 @@ sesame-cli = { path = "crates/sesame-cli", default-features = false }
 # Tip of rekindle's branch feat/transport-ipc-v4-open-sesame. Pinned by rev
 # for nix build reproducibility: without it builtins.fetchGit resolves to
 # HEAD at fetch time.
-rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "763042747b15acc59b716ac4f995df1ab72ac79f" }
+rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "d75267342c77c851a0d3253e69fc73a3a9fc1425" }
 # A delivery's payload as the transport hands it to a router.
 # >= 1.11.1 required: RUSTSEC-2026-0007.
 bytes = "1.11.1"

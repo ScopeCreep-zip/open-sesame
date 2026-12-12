@@ -2,7 +2,7 @@
 //!
 //! Configuration is layered: `workspaces.toml` plus `workspaces.d/*.toml`
 //! fragments, and `config.toml` plus `config.d/*.toml` drop-ins and
-//! `profiles/*/config.toml` overrides above the read-only system policy.
+//! `profiles/*/config.toml` overrides below the read-only system policy.
 //! Loading merges the layers; writing must not. Every edit targets the
 //! single file that defines the key, parsed and rewritten with
 //! `toml_edit` so comments, ordering, and formatting survive. This module
@@ -266,8 +266,8 @@ fn map_launch_value(
 /// Rewrite `cwd` and `devshell` paths in every launch profile.
 ///
 /// Scans `profiles.*.launch_profiles.*.{cwd,devshell}` in every layer
-/// (`LayerSpec::layers`): the system policy, the user config, its
-/// drop-ins, and every profile override, not only an active one's.
+/// (`LayerSpec::layers`): the user config, its drop-ins, every profile
+/// override, not only an active one's, and the system policy.
 /// Values in user-owned files are rewritten with `apply`; values in the
 /// system policy are reported as read-only and never written.
 ///
@@ -489,7 +489,8 @@ mod tests {
 
     #[test]
     fn rewrite_launch_paths_preserves_decor_and_reports_policy() {
-        let (_root, layout) = layout();
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let layout = Layout::under(root.path());
         let user = layout.config_file().unwrap();
         let profile = layout.profile_config_file(&profile("work")).unwrap();
         let policy = layout.system_policy_file().unwrap().to_path_buf();
@@ -501,9 +502,9 @@ mod tests {
             &profile,
             "[profiles.work.launch_profiles.ops]\ncwd = \"/w/u/github.com/Org/ops\"\n",
         );
-        write(
+        root.publish_configuration(
             &policy,
-            "[profiles.work.launch_profiles.corp]\ncwd = \"/w/u/github.com/Org\"\n",
+            b"[profiles.work.launch_profiles.corp]\ncwd = \"/w/u/github.com/Org\"\n",
         );
         let map = |p: &str| p.contains("/Org").then(|| p.replace("/Org", "/org"));
         let result = rewrite_launch_paths(&layout, &map, true).unwrap();
@@ -520,6 +521,44 @@ mod tests {
         );
         assert!(read(&profile).contains("/org/ops"));
         assert!(read(&policy).contains("/Org"));
+    }
+
+    /// A policy file another account can write is no policy to an edit, as
+    /// it is none to the loader: both refuse it by the same read, naming
+    /// the file, and the edit reports nothing from it and writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_refuses_the_policy_the_loader_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let layout = Layout::under(root.path());
+        let user = layout.config_file().unwrap();
+        let policy = layout.system_policy_file().unwrap().to_path_buf();
+        let stated = "[profiles.work.launch_profiles.dev]\ncwd = \"/w/Org\"\n";
+        write(&user, stated);
+        root.publish_configuration(
+            &policy,
+            b"[profiles.work.launch_profiles.corp]\ncwd = \"/w/Org\"\n",
+        );
+        let map = |p: &str| p.contains("/Org").then(|| p.replace("/Org", "/org"));
+        let held = rewrite_launch_paths(&layout, &map, false).unwrap();
+        assert_eq!((held.writable.len(), held.read_only.len()), (1, 1));
+
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o664)).unwrap();
+        for refused in [
+            rewrite_launch_paths(&layout, &map, true)
+                .unwrap_err()
+                .to_string(),
+            crate::v1::load_config(&layout).unwrap_err().to_string(),
+        ] {
+            assert!(refused.contains("policy.toml"), "{refused}");
+            assert!(
+                refused.contains("not read as the system policy"),
+                "{refused}"
+            );
+        }
+        assert_eq!(read(&user), stated);
     }
 
     #[test]

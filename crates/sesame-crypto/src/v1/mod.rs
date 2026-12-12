@@ -8,8 +8,10 @@
 //! and `SecureVec` — all backed by page-aligned guard-page-protected memory
 //! via `sesame_memory::v1::ProtectedAlloc`.
 //!
-//! This crate contains no `unsafe` code. All memory protection (mmap, mlock,
-//! mprotect, guard pages, canary, volatile zeroize) is delegated to `sesame-memory`.
+//! This crate contains no `unsafe` code. All memory protection (the
+//! mapping, its guard pages, its canary, its zeroizing) is delegated to
+//! `sesame-memory`. A value protected memory has no room for is an error
+//! (`sesame_types::v1::Error::SecureMemory`), never a panic.
 
 mod derive;
 mod encryption;

@@ -23,13 +23,17 @@ Request: `HubRequest::Status`, asked of sesame-daemon-profile by the user's sess
 | `locked` | `bool` | The secrets daemon holds no master key |
 | `active_profiles` | `Vec<TrustProfileName>` | Profiles with an open vault |
 | `lock_state` | `Result<BTreeMap<TrustProfileName, bool>, String>` | Per-vault lock state from the secrets daemon's inventory; `Err` is an inventory failure |
+| `unrenewed` | `Option<String>` | Why the latest request for the account went unanswered; `None` when the secrets daemon answered it |
 
 Account lifecycle (`crates/sesame-daemon-profile/src/v1/dispatch.rs`):
 
 - Asked of the secrets daemon (`SecretsRequest::SecretsState`) at each status request and every
   30 s (`RECONCILE_INTERVAL`).
+- A status request is answered inside its asker's wait. A secrets daemon that holds no session
+  with the hub is not waited for; one in session is asked within half of the time left.
 - `VaultUnlocked` and `VaultsLocked` events update the held account.
-- An unanswered request keeps the held account; its reason replaces the stored reason.
+- An unanswered request keeps the held account and sets `unrenewed`; its reason replaces the
+  stored reason. `sesame status` prints it under the vaults: `not renewed: <reason>`.
 - An account older than 90 s (`ACCOUNT_STANDS_FOR`) is reported as `Unknown` with the last
   stored reason.
 - A secrets daemon restart discards the account: `Unknown`, "the secrets daemon started again and
@@ -83,12 +87,66 @@ posture.
 apparmor_restrict_unprivileged_userns=<0|1|absent>`. It warns when the kernel has no user
 namespaces or `user.max_user_namespaces` is 0.
 
+`platform.credential_store` connects to the session's credential store as `sesame keyring` does and
+reads nothing in it. It passes with the store's vendor and how long it keeps a credential
+(`freedesktop Secret Service (oo7) (credentials last until-delete)`), and warns `none reachable`
+where no Secret Service answers on the session bus: the platform keyring factor is then
+unavailable, and the password and SSH agent factors are not affected.
+
 A successful empty inventory displays `none found`. An unavailable inventory displays `unknown` with
 its cause, including before installation initialization. Each sandbox line is the confinement's
 kind, then space-separated `key=value` fields. `sesame status --output json` gives the same as one
 document: every daemon of the registry with `connected`, its `confinement` kind (`sandboxed`,
 `unit-only`, `unsupported`, or `null` when not connected), its full `sandbox` posture, the complete
 seccomp allowlist included, and its `process` posture (`null` when not connected).
+
+### Audit Custody
+
+```sh
+sesame status --doctor audit --output json
+```
+
+One check, `audit.custody`, read from the recorded audit trust, the host and the configuration; it
+needs no daemon. Its value is `holder=<helper|account|none> witness=<journal|none>
+floor=<prefer|witnessed|require> (<the default | set by FILE, ...>)`.
+
+| Condition | Verdict |
+| --- | --- |
+| The storage helper holds the checkpoints | pass |
+| The account keeps its own checkpoints and the floor accepts that; the description states what is not detected | warn |
+| No audit log is provisioned (`holder=none`) | warn |
+| The holder is below the floor; the description names the file that set the floor and what meets it. The profile daemon does not open the audit log | fail |
+
+`witness=journal` means the host's journal has its socket and persistent storage. What the journal
+actually holds of a log is `sesame audit verify`'s to report
+([Audit Chain](audit-chain.md)).
+
+### Locked Memory
+
+```sh
+sesame status --doctor memory --output json
+```
+
+`mem.lock_limit` reads each running daemon's soft locked-memory limit (`Max locked memory` in
+`/proc/<pid>/limits`) and holds it to the configuration's `[global.memory]`
+([Memory Protection](../architecture/memory-protection.md)). It needs no session with a daemon.
+
+| Condition | Verdict | Value |
+| --- | --- | --- |
+| Every daemon holds at least what `locked` and `require_locked` ask for, or has no limit | pass | `at least <bytes> bytes` |
+| A daemon holds less than is asked for, and no less than the floor | warn | `below the <bytes> bytes asked for: <daemon> <bytes> bytes (room for <n> key-sized secure allocations), ...` |
+| A daemon holds less than the floor `require_locked` | fail | `below the floor of <bytes> bytes (<the default \| set by FILE, ...>): <daemon> ...` |
+
+A daemon below the floor refuses to start, so the failure is seen for a daemon started before the
+floor was raised. A daemon below what is asked for runs, and refuses the secure allocation its limit
+has no room for: the request that needed it fails. Both descriptions name the remedy. A process
+raises its soft limit no further than its hard limit, which for a user unit is its user manager's
+own, set by systemd from `DefaultLimitMEMLOCK` (8M): the `LimitMEMLOCK=` of the system's
+`user@.service` raises it.
+
+The other checks of the category: `mem.backend` (this process obtains `memfd_secret` pages),
+`mem.config_secretmem` (the kernel's `CONFIG_SECRETMEM`), `mem.core_limit` (each daemon's core file
+limit is 0), `mem.swap_usage` (no daemon has pages in swap).
 
 ### Configuration Convergence
 
@@ -168,7 +226,7 @@ hub's endpoint or the user's key is unreadable or the hub does not admit the key
 
 | Daemon | Unit type | Notifications |
 | --- | --- | --- |
-| sesame-daemon-profile | `Type=notify-reload` | `READY=1` before waiting for `installation.toml`; on `SIGHUP`: `RELOADING=1`, configuration reconciled, `READY=1` |
+| sesame-daemon-profile | `Type=notify-reload` | With `installation.toml` present at start: `READY=1` once the audit log is opened and the configuration applied, so a daemon that cannot open its audit log fails its start job and the units ordered after it are not started. Without it: `READY=1` with the bus open, then `RELOADING=1` when `sesame init` has written it and `READY=1` once the audit log is opened. On `SIGHUP`: `RELOADING=1`, configuration reconciled, `READY=1` |
 | Other daemons | `Type=notify` | `READY=1` after initialization |
 
 Notifications go through `sesame_platform_linux::v1::systemd`.

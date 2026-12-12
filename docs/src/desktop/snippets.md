@@ -52,8 +52,9 @@ template, or fails naming the trigger when the profile has no such snippet.
 
 ## Process Hardening
 
-On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
-(`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
+On Linux the daemon calls `platform_linux::security::harden_process()`, sets its resource limits
+and initializes secure memory under them (`sesame_daemon::v1::prepare_resources`: 4096 open files,
+the locked memory `[global.memory]` states, the `memfd_secret` probe),
 and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`): `BusClient`,
 `ConfigRead`, and `Notify`. It needs no Wayland socket, no `/dev/input`, and no cache directory, and
 its system calls are the runtime's alone. Each capability's grants and system calls are listed in

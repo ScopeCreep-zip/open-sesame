@@ -84,25 +84,27 @@ This file is read-only at runtime and applies to all users on the machine.
 ```toml
 # /etc/pds/policy.toml
 
-[[policy]]
-key = "crypto.kdf"
-value = "argon2id"
-source = "enterprise-security-policy"
+[crypto]
+kdf = "argon2id"
 
-[[policy]]
-key = "audit.enabled"
-value = true
-source = "enterprise-security-policy"
+[global.audit]
+custody = "require"
 
-[[policy]]
-key = "clipboard.max_history"
-value = 0
-source = "enterprise-data-loss-prevention"
+[profiles.default.audit]
+enabled = true
+
+[profiles.default.clipboard]
+max_history = 0
 ```
 
-Each entry corresponds to a `PolicyOverride` struct (`core-config/src/schema.rs`) with a
-dotted key path, enforced value, and source identifier. Policy overrides take precedence
-over user configuration. Users cannot override a policy-locked key.
+The policy is the highest configuration layer, written in the same form as `config.toml`:
+a key it sets is one no user's file, drop-in or profile override changes. It is read only as
+root's regular `0644` file in root's `0755` directory; a link in its place, or a file another
+account can write, is an error and no configuration loads.
+
+`[global.audit] custody = "require"` is a floor on who holds each user's audit checkpoints:
+with it, a user's `sesame init` refuses unless the storage helper holds them, and
+`sesame status --doctor audit` names `/etc/pds/policy.toml` as the file that set it.
 
 ### Policy Distribution
 

@@ -243,6 +243,9 @@ pub struct Session {
     audit_custody: Option<Arc<AuditCustodian>>,
     #[cfg(target_os = "linux")]
     leases: Option<Arc<Keeper>>,
+    /// The largest reply record the connection carries: the protocol's
+    /// largest record, or less where the transport admits less.
+    reply_capacity: usize,
 }
 
 /// One reply record, and the hold it carries when it issues a lease.
@@ -265,7 +268,17 @@ impl Session {
             audit_custody: None,
             #[cfg(target_os = "linux")]
             leases: None,
+            reply_capacity: MAX_MESSAGE_SIZE,
         }
+    }
+
+    /// Bound each reply record to `bytes`, what the connection's transport
+    /// carries in one record, and never more than the protocol's largest
+    /// record. A reply over the bound is answered as a bounded error.
+    #[must_use]
+    pub fn with_reply_capacity(mut self, bytes: usize) -> Self {
+        self.reply_capacity = bytes.min(MAX_MESSAGE_SIZE);
+        self
     }
 
     /// Install the lease keeper: the session then offers `Lease`.
@@ -326,7 +339,7 @@ impl Session {
     #[must_use]
     pub fn handle(&mut self, frame: &AuthenticatedFrame) -> Reply {
         let (response, hold) = self.respond(frame.as_bytes());
-        match encode_bounded(&response) {
+        match encode_bounded(&response, self.reply_capacity) {
             Encoded::Whole(record) => Reply { record, hold },
             Encoded::Replaced(record) => Reply { record, hold: None },
         }
@@ -555,8 +568,17 @@ impl Session {
         match custody.execute(&self.client, request) {
             Ok(result) => HelperResult::AuditCustody(result),
             Err(error) => {
-                tracing::warn!(identity = %self.client.audit(), %error, "audit custody request refused");
-                HelperResult::Error(custody_error(&error))
+                let answered = custody_error(&error);
+                // `PRECONDITION_UNMET` is custody's answer that it holds no
+                // such history (`custody_error`), which an enrollment asks
+                // for before it enrolls one. Every other code is a request
+                // refused or failed, which an operator reads.
+                if answered.code == HelperErrorCode::PreconditionUnmet {
+                    tracing::info!(identity = %self.client.audit(), %error, "audit custody holds no such history");
+                } else {
+                    tracing::warn!(identity = %self.client.audit(), %error, "audit custody request refused");
+                }
+                HelperResult::Error(answered)
             }
         }
     }
@@ -592,21 +614,50 @@ enum Encoded {
     Replaced(Vec<u8>),
 }
 
-/// Encode within `MAX_MESSAGE_SIZE`; an oversized or unencodable
-/// response is replaced by a bounded error with the same request id.
-fn encode_bounded(response: &HelperResponse) -> Encoded {
+/// Encode within `bound` bytes, the connection's reply capacity; an
+/// oversized or unencodable response is replaced by a bounded error with
+/// the same request id.
+fn encode_bounded(response: &HelperResponse, bound: usize) -> Encoded {
     match serde_json::to_vec(response) {
-        Ok(bytes) if bytes.len() <= MAX_MESSAGE_SIZE => Encoded::Whole(bytes),
+        Ok(bytes) if bytes.len() <= bound => Encoded::Whole(bytes),
         Ok(_) | Err(_) => {
             let fallback = error_response(
                 response.request_id.chars().take(128).collect(),
                 HelperErrorCode::Internal,
-                "response exceeds size limit",
+                "response exceeds the connection's reply capacity",
             );
             // The fallback is a fixed-shape error; if even it cannot be
             // encoded, an empty frame fails the client's decode (closed).
             Encoded::Replaced(serde_json::to_vec(&fallback).unwrap_or_default())
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_capacity_tests {
+    use super::*;
+
+    /// A response within the connection's capacity is sent whole; one over
+    /// it is replaced by an error that fits and keeps the request's id.
+    #[test]
+    fn a_response_over_the_reply_capacity_is_replaced_by_an_error_that_fits() {
+        let response = error_response(
+            "r".repeat(100),
+            HelperErrorCode::InvalidRequest,
+            &"m".repeat(600),
+        );
+        let whole = serde_json::to_vec(&response).unwrap();
+        assert!(
+            matches!(encode_bounded(&response, whole.len()), Encoded::Whole(record) if record == whole)
+        );
+        let bound = whole.len() - 1;
+        let Encoded::Replaced(record) = encode_bounded(&response, bound) else {
+            panic!("a response over the capacity was sent whole");
+        };
+        assert!(record.len() <= bound, "{} > {bound}", record.len());
+        let said = String::from_utf8(record).unwrap();
+        assert!(said.contains("reply capacity"), "{said}");
+        assert!(said.contains(&"r".repeat(100)), "{said}");
     }
 }
 

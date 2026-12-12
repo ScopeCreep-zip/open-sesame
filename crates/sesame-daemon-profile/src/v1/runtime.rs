@@ -11,7 +11,7 @@ use sesame_bus::v1::dialler::Asked;
 use sesame_bus::v1::hub::{Hub, Inboxes};
 use sesame_bus::v1::serve::{Principal, Served};
 use sesame_config::v1::Config;
-use sesame_daemon::v1::{ConfigWatch, LogFormat, Reload, Shutdown};
+use sesame_daemon::v1::{ConfigWatch, LogFormat, Reload, Shutdown, WATCHDOG_INTERVAL};
 use sesame_layout::v1::Layout;
 use sesame_profile::v1::ContextSignal;
 use sesame_types::v1::{
@@ -30,9 +30,6 @@ const KEY_ROTATION_INTERVAL: Duration = Duration::from_hours(1);
 /// Grace period (seconds) for an end to dial again under its new key
 /// after a rotation is announced.
 pub(crate) const KEY_ROTATION_GRACE: u32 = 30;
-
-/// Watchdog notification interval: half of the units' `WatchdogSec=30`.
-const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 
 /// What an asker is told before `sesame init` has run.
 const NOT_INSTALLED: &str = "installation is not initialized: run `sesame init`";
@@ -151,22 +148,13 @@ pub(crate) fn main() -> anyhow::Result<()> {
     tracing::info!("{} starting", Daemon::Profile);
 
     #[cfg(target_os = "linux")]
-    {
-        use sesame_platform_linux::v1::security;
-        security::harden_process();
-        security::apply_resource_limits(&security::ResourceLimits {
-            nofile: 4096,
-            memlock_bytes: 0,
-        });
-    }
+    sesame_platform_linux::v1::security::harden_process();
 
     // An invalid configuration fails startup here, before the bus is
     // bound. The configuration used at runtime is read again once
     // installation.toml exists: `sesame init` writes config.toml with it.
     let (layout, startup_config) = sesame_daemon::v1::startup()?;
-
-    // Secure memory is probed and initialized before the sandbox.
-    sesame_types::v1::init_secure_memory();
+    sesame_daemon::v1::prepare_resources(&startup_config, 4096)?;
 
     // The sandbox is applied on the only thread; the runtime's threads
     // start inside it.
@@ -278,6 +266,12 @@ struct Installed {
 /// The installation identity, waiting for `sesame init` to write it while
 /// the hub serves; `None` on a shutdown signal first.
 ///
+/// The service manager is told the daemon is ready only when there is a
+/// wait: with the installation present at start, nothing is told here and
+/// readiness follows the audit log's opening, so a daemon that cannot open
+/// it fails its start instead of ending after the units ordered after it
+/// were started.
+///
 /// While waiting, a status request is answered with the vaults not known
 /// (none exists yet) and the daemons' postures, so `sesame status` does not wait
 /// out its time, and a configuration status request with the
@@ -304,6 +298,11 @@ async fn await_installation(
         }));
     }
     tracing::info!("waiting for sesame init: installation.toml not found");
+    // Ready without an installation: the hub serves and `sesame init` has
+    // its requests answered. A daemon that starts with an installation is
+    // ready once its audit log is opened, and not before.
+    #[cfg(target_os = "linux")]
+    sesame_platform_linux::v1::systemd::notify_ready();
 
     let own = hub.daemon_id();
     let _ = initial.applied_event(own);
@@ -571,8 +570,15 @@ fn open_audit(
         .crypto()
         .context("invalid [crypto] configuration")?
         .audit_hash;
-    let audit = audit::open(layout, agent, installation.id, audit_hash)
-        .context("the audit log is not opened")?;
+    let floor_origin = sesame_config::v1::FloorOrigins::describe(&config.floors.audit_custody);
+    let audit = audit::open(
+        layout,
+        agent,
+        installation.id,
+        audit_hash,
+        (config.global.audit.custody, &floor_origin),
+    )
+    .context("the audit log is not opened")?;
     tracing::info!(
         path = %layout.audit_file(sesame_layout::v1::AuditFile::Log)?.display(),
         sequence = audit.sequence(),
@@ -602,11 +608,6 @@ async fn orchestrate(
     // Registered before the first READY=1: systemd checks for a SIGHUP
     // handler then under Type=notify-reload.
     let sighup = register_sighup().context("failed to register the SIGHUP handler")?;
-
-    // Alive before waiting on installation.toml, which may not exist yet
-    // on a fresh host.
-    #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::systemd::notify_ready();
 
     let Some(Installed {
         reload: initial,
@@ -661,9 +662,12 @@ async fn orchestrate(
 
     let served = async {
         orchestrator.reload(initial)?;
-        // The second READY=1 ends the pre-install to full mode reload
-        // cycle (Type=notify-reload), which the package's post-install
-        // step observes as the unit's state.
+        // Ready with the audit log opened and the configuration applied:
+        // the first READY=1 of a daemon started with its installation,
+        // and for one that waited for `sesame init`, the end of the
+        // pre-install to full mode reload cycle (Type=notify-reload),
+        // which the package's post-install step observes as the unit's
+        // state.
         #[cfg(target_os = "linux")]
         sesame_platform_linux::v1::systemd::notify_ready();
         tracing::info!("{} ready", Daemon::Profile);
@@ -690,6 +694,7 @@ async fn orchestrate(
     // connections they hold and the rotation's sender are let go of.
     hub.stop();
     let outcome = children::finish(&mut orchestrator.children, served).await;
+    sesame_types::v1::report_secure_memory();
     tracing::info!(
         audit_sequence = orchestrator.audit.sequence(),
         "{} shut down",

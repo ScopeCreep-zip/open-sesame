@@ -211,7 +211,7 @@ async fn a_key_is_verified_against_an_existing_vault_and_changes_nothing_when_it
     assert_eq!(store.get("retained").await.unwrap().as_bytes(), b"original");
     // Under the vault's own derivation only.
     let other_hkdf = MasterKey {
-        key: SecureBytes::new(vec![0x31; 32]),
+        key: SecureBytes::try_new(vec![0x31; 32]).unwrap(),
         hkdf: HkdfAlgorithm::HkdfSha256,
     };
     drop(store);

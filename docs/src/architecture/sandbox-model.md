@@ -14,8 +14,11 @@ a failed system call) is fatal.
 
 Before the sandbox, every daemon calls `sesame_platform_linux::v1::security::harden_process()`
 (`PR_SET_DUMPABLE(0)`: no `ptrace` attach by other processes of the user, no core dump content;
-`RLIMIT_CORE` 0) and `apply_resource_limits()` (`RLIMIT_NOFILE` 4096). These log a failure and
-continue; Landlock and seccomp are the boundary.
+`RLIMIT_CORE` 0), which logs a failure and continues; Landlock and seccomp are the boundary. Once
+its configuration is loaded it calls `sesame_daemon::v1::prepare_resources` (`RLIMIT_NOFILE`, and
+`RLIMIT_MEMLOCK` as `[global.memory]` states it, then secure memory initialized under that limit):
+a daemon whose locked-memory limit is below the floor `require_locked` refuses to start
+([Memory Protection](memory-protection.md#the-locked-memory-limit)).
 
 ## Applying the Sandbox
 
@@ -26,7 +29,7 @@ calls. It runs in `main` while the process has exactly one thread, before the as
 the configuration watcher, or any other thread starts, so every thread of the daemon is inside the
 sandbox: a second thread is an error, not a partial sandbox. Everything a daemon opens afterwards
 (the bus, Wayland, its keys, the vaults) is reached through a capability's rule.
-`sesame_types::v1::init_secure_memory()` probes `memfd_secret` before the sandbox.
+`memfd_secret` is probed before the sandbox, by `prepare_resources`.
 
 ## Capabilities
 
@@ -127,6 +130,10 @@ and what the kernel lacks of it. On a kernel that meets it, the floor's rights a
 minimum with opportunistic additions). An unknown name fails the configuration load, listing the
 accepted ones. The floor is read when a daemon starts; a reload does not re-sandbox a running
 daemon.
+
+The floor is the strictest set any configuration layer names, so a user layer adds to what
+`/etc/pds/policy.toml` requires and removes nothing from it. A floor in a user's own layer binds the
+daemons that user starts and is that user's to remove; one in the system policy is root's.
 
 `PathnameSockets` is the one whose absence opens a path out of the sandbox. Below ABI 9, Landlock
 does not mediate `connect(2)` or addressed `sendmsg(2)` to a pathname Unix socket, so a sandboxed

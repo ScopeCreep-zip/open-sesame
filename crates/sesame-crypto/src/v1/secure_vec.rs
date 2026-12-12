@@ -4,10 +4,11 @@
 //! graphical overlay where the full password is not known in advance.
 //! Provides UTF-8 aware push/pop for correct multi-byte character handling.
 //!
-//! Backed by [`sesame_memory::v1::ProtectedAlloc`] for the same memory protection
-//! guarantees as [`SecureBytes`]: guard pages, mlock, canary, volatile zeroize.
+//! Backed by [`sesame_memory::v1::ProtectedAlloc`] for the same memory
+//! protection as `SecureBytes`: guard pages, pages that are never swapped,
+//! canary, volatile zeroize.
 
-use sesame_memory::v1::ProtectedAlloc;
+use sesame_memory::v1::{ProtectedAlloc, ProtectedAllocError};
 use zeroize::Zeroize;
 
 /// A character refused because it does not fit in the buffer.
@@ -29,22 +30,22 @@ impl std::fmt::Display for BufferFull {
 
 impl std::error::Error for BufferFull {}
 
-/// A password input buffer backed by page-aligned, mlock'd, guard-page-protected memory.
+/// A password input buffer backed by page-aligned, guard-page-protected
+/// memory that is never swapped.
 ///
 /// - Pre-allocates a fixed-size buffer via `ProtectedAlloc` (no reallocation)
 /// - Guard pages before and after (SIGSEGV on overflow)
-/// - `mlock(2)` prevents swap exposure
 /// - Canary verified on drop (detects corruption)
 /// - Volatile zeroize of all pages before `munmap(2)`
 /// - UTF-8 aware push/pop for correct multi-byte handling
 /// - Redacted Debug output
 ///
 /// `SecureVec::new()` creates an empty instance with no allocation.
-/// `SecureVec::for_password()` allocates 512 bytes of protected memory.
+/// `SecureVec::try_for_password()` allocates 512 bytes of protected memory.
 pub struct SecureVec {
     /// Page-aligned protected backing memory. `None` for empty instances
-    /// created via `new()` or `default()`. Allocated on `for_password()`
-    /// or `with_capacity()`.
+    /// created via `new()` or `default()`. Allocated by
+    /// `try_for_password()` or `try_with_capacity()`.
     inner: Option<ProtectedAlloc>,
     /// Current write position (byte offset into the data region).
     cursor: usize,
@@ -57,8 +58,8 @@ impl SecureVec {
 
     /// Create a new empty `SecureVec` with no allocation.
     ///
-    /// No mmap, no mlock, no memory overhead. Call `for_password()` to
-    /// allocate protected memory for password collection.
+    /// No mapping and no locked memory. `try_for_password()` allocates
+    /// protected memory for password collection.
     #[must_use]
     pub fn new() -> Self {
         SecureVec {
@@ -69,43 +70,31 @@ impl SecureVec {
 
     /// Create a pre-allocated `SecureVec` for password collection.
     ///
-    /// Allocates 512 bytes in page-aligned, mlock'd, guard-page-protected
-    /// memory. No reallocation ever occurs: `push_char` refuses a character
-    /// that does not fit.
+    /// Allocates 512 bytes in page-aligned, guard-page-protected memory. No
+    /// reallocation ever occurs: `push_char` refuses a character that does
+    /// not fit.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if mlock or mmap fails.
-    #[must_use]
-    pub fn for_password() -> Self {
-        Self::with_capacity(Self::PASSWORD_CAPACITY)
+    /// The allocation's error
+    /// ([`try_with_capacity`](Self::try_with_capacity)).
+    pub fn try_for_password() -> Result<Self, ProtectedAllocError> {
+        Self::try_with_capacity(Self::PASSWORD_CAPACITY)
     }
 
     /// Create a new `SecureVec` with specified capacity.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if mlock or mmap fails, or if `cap` is 0.
-    #[must_use]
-    pub fn with_capacity(cap: usize) -> Self {
-        assert!(
-            cap > 0,
-            "SecureVec::with_capacity requires non-zero capacity"
-        );
-        let alloc = ProtectedAlloc::new(cap)
-            .unwrap_or_else(|e| panic!("SecureVec::with_capacity allocation failed: {e}"));
-        SecureVec {
+    /// The allocation's error: [`ProtectedAllocError::ZeroSize`] for a
+    /// `cap` of 0, [`ProtectedAllocError::LockLimit`] when the
+    /// locked-memory limit has no room for it, and the others when the
+    /// mapping cannot be made.
+    pub fn try_with_capacity(cap: usize) -> Result<Self, ProtectedAllocError> {
+        ProtectedAlloc::new(cap).map(|alloc| SecureVec {
             inner: Some(alloc),
             cursor: 0,
-        }
-    }
-
-    /// Returns a mutable reference to the backing allocation, panicking if
-    /// no allocation exists (i.e., created via `new()` without `for_password()`).
-    fn alloc_mut(&mut self) -> &mut ProtectedAlloc {
-        self.inner
-            .as_mut()
-            .expect("SecureVec has no allocation — call for_password() or with_capacity() first")
+        })
     }
 
     /// Returns a reference to the backing allocation, or None.
@@ -114,7 +103,8 @@ impl SecureVec {
     }
 
     /// Capacity of the backing allocation in bytes, or 0 if unallocated.
-    fn capacity(&self) -> usize {
+    #[must_use]
+    pub fn capacity(&self) -> usize {
         self.alloc().map_or(0, ProtectedAlloc::len)
     }
 
@@ -137,14 +127,21 @@ impl SecureVec {
         let encoded = ch.encode_utf8(&mut buf).as_bytes();
         let capacity = self.capacity();
         let start = self.cursor;
-        let end = start
+        let room = start
             .checked_add(encoded.len())
             .filter(|end| *end <= capacity)
-            .ok_or(BufferFull { capacity })?;
-        self.alloc_mut().as_bytes_mut()[start..end].copy_from_slice(encoded);
+            .zip(self.inner.as_mut());
+        let pushed = match room {
+            Some((end, alloc)) => {
+                alloc.as_bytes_mut()[start..end].copy_from_slice(encoded);
+                self.cursor = end;
+                Ok(())
+            }
+            None => Err(BufferFull { capacity }),
+        };
+        // The character is a secret's, pushed or refused.
         buf.zeroize();
-        self.cursor = end;
-        Ok(())
+        pushed
     }
 
     /// Remove the last Unicode character, returning it.
@@ -267,7 +264,7 @@ mod tests {
 
     #[test]
     fn with_capacity_is_empty_but_allocated() {
-        let sv = SecureVec::with_capacity(128);
+        let sv = SecureVec::try_with_capacity(128).unwrap();
         assert!(sv.is_empty());
         assert_eq!(sv.len(), 0);
         assert!(sv.inner.is_some());
@@ -275,7 +272,7 @@ mod tests {
 
     #[test]
     fn push_pop_ascii() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('h').unwrap();
         sv.push_char('e').unwrap();
         sv.push_char('l').unwrap();
@@ -293,7 +290,7 @@ mod tests {
 
     #[test]
     fn push_pop_multibyte_utf8() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('\u{00E9}').unwrap();
         assert_eq!(sv.len(), 2);
         assert_eq!(sv.char_count(), 1);
@@ -327,7 +324,7 @@ mod tests {
 
     #[test]
     fn clear_zeroizes_and_resets() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('s').unwrap();
         sv.push_char('e').unwrap();
         sv.push_char('c').unwrap();
@@ -344,7 +341,7 @@ mod tests {
 
     #[test]
     fn debug_does_not_leak_contents() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('p').unwrap();
         sv.push_char('@').unwrap();
         sv.push_char('s').unwrap();
@@ -358,7 +355,7 @@ mod tests {
 
     #[test]
     fn password_special_characters() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         for ch in "P@ssw0rd!#$%^&*()".chars() {
             sv.push_char(ch).unwrap();
         }
@@ -376,7 +373,7 @@ mod tests {
 
     #[test]
     fn mixed_ascii_and_multibyte() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('a').unwrap();
         sv.push_char('🔑').unwrap();
         sv.push_char('b').unwrap();
@@ -400,7 +397,7 @@ mod tests {
 
     #[test]
     fn pop_zeroizes_removed_bytes() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('x').unwrap();
         sv.push_char('y').unwrap();
         sv.push_char('z').unwrap();
@@ -413,7 +410,7 @@ mod tests {
     /// the buffer never panics on a long entry.
     #[test]
     fn a_character_that_does_not_fit_is_refused_and_nothing_changes() {
-        let mut sv = SecureVec::with_capacity(3);
+        let mut sv = SecureVec::try_with_capacity(3).unwrap();
         sv.push_char('a').unwrap();
         sv.push_char('é').unwrap();
         assert_eq!(sv.push_char('b'), Err(BufferFull { capacity: 3 }));
@@ -424,9 +421,18 @@ mod tests {
         );
     }
 
+    /// A buffer of no bytes is refused as an error, not a panic.
+    #[test]
+    fn a_capacity_of_zero_is_an_error() {
+        assert!(matches!(
+            SecureVec::try_with_capacity(0),
+            Err(ProtectedAllocError::ZeroSize)
+        ));
+    }
+
     #[test]
     fn push_after_clear_works() {
-        let mut sv = SecureVec::for_password();
+        let mut sv = SecureVec::try_for_password().unwrap();
         sv.push_char('a').unwrap();
         sv.push_char('b').unwrap();
         sv.clear();

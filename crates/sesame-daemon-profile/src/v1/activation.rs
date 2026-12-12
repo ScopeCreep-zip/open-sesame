@@ -25,8 +25,18 @@ use sesame_types::v1::{
 };
 use tokio::time::Instant;
 
-/// Ask the secrets daemon `request`, as the hub, within [`REPLY_TIMEOUT`],
-/// the wait for it to be in session included.
+/// Ask the secrets daemon `request`, as the hub, within [`REPLY_TIMEOUT`]
+/// ([`ask_by`]).
+///
+/// # Errors
+///
+/// As [`ask_by`].
+pub(crate) async fn ask(hub: &Hub, request: SecretsRequest) -> Result<Reply, String> {
+    ask_by(hub, request, Instant::now() + REPLY_TIMEOUT).await
+}
+
+/// Ask the secrets daemon `request`, as the hub, by `deadline`, the wait
+/// for it to be in session included.
 ///
 /// The reply is the secrets daemon's and no other end's: the hub asks the
 /// session admitted under that daemon's registered key. The request is
@@ -40,14 +50,18 @@ use tokio::time::Instant;
 /// Why no reply was read: the secrets daemon took no session within the
 /// time, in which case nothing was sent, or what the asking says, in which
 /// case whether the request was acted on is not known.
-pub(crate) async fn ask(hub: &Hub, request: SecretsRequest) -> Result<Reply, String> {
-    let deadline = Instant::now() + REPLY_TIMEOUT;
+pub(crate) async fn ask_by(
+    hub: &Hub,
+    request: SecretsRequest,
+    deadline: Instant,
+) -> Result<Reply, String> {
+    let waited = deadline.saturating_duration_since(Instant::now());
     if tokio::time::timeout_at(deadline, hub.in_session(Daemon::Secrets))
         .await
         .is_err()
     {
         return Err(format!(
-            "{} holds no session with the hub within {REPLY_TIMEOUT:?}; the request is not sent",
+            "{} holds no session with the hub within {waited:?}; the request is not sent",
             Daemon::Secrets
         ));
     }
@@ -199,21 +213,17 @@ pub(crate) fn ended(
                 },
             };
         }
-        Ok(TransitionStatus::Executed(_)) => "the secrets daemon rejected the transition",
+        Ok(TransitionStatus::Executed(_)) => {
+            "the secrets daemon rejected the transition".to_owned()
+        }
         Ok(TransitionStatus::Interrupted { .. }) => {
-            "the transition was interrupted in the secrets daemon"
+            "the transition was interrupted in the secrets daemon".to_owned()
         }
-        Ok(TransitionStatus::Unknown) => "the secrets daemon holds no record of the transition",
-        Err(TransitionFailure::Conflict) => {
-            "the secrets daemon's answer is of another operation or contradicts the intent"
+        Ok(TransitionStatus::Unknown) => {
+            "the secrets daemon holds no record of the transition".to_owned()
         }
-        Err(TransitionFailure::Unauthorized) => "the transition is not authorized",
-        Err(TransitionFailure::InvalidIntent) => "the intent is not valid",
-        Err(TransitionFailure::PersistenceUnavailable) => {
-            "the transition's outcome is not known or not recorded"
-        }
-    }
-    .to_owned();
+        Err(failure) => failure.to_string(),
+    };
     match intent.desired {
         ProfileAvailability::Active => Event::ProfileActivationFailed { target, reason },
         ProfileAvailability::Inactive => Event::ProfileDeactivationFailed { target, reason },

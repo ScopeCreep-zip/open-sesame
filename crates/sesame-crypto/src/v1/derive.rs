@@ -70,15 +70,23 @@ fn derive(algorithm: HkdfAlgorithm, context: &KeyContext<'_>, ikm: &[u8]) -> Zer
 }
 
 /// The 32-byte key for `context` derived from `ikm` under `algorithm`,
-/// in protected memory (mlock'd, zeroized on drop).
+/// in protected memory (never swapped, zeroized on drop).
+///
+/// # Errors
+///
+/// `sesame_types::v1::Error::SecureMemory` when protected memory has no
+/// room for the key.
 ///
 /// # Panics
 ///
 /// Never: HKDF-SHA256 expands to at most 8160 bytes, and the key is 32.
-#[must_use]
-pub fn derive_key(algorithm: HkdfAlgorithm, context: &KeyContext<'_>, ikm: &[u8]) -> SecureBytes {
+pub fn derive_key(
+    algorithm: HkdfAlgorithm,
+    context: &KeyContext<'_>,
+    ikm: &[u8],
+) -> sesame_types::v1::Result<SecureBytes> {
     let key = derive(algorithm, context, ikm);
-    SecureBytes::from_slice(&*key)
+    Ok(SecureBytes::try_from_slice(&*key)?)
 }
 
 /// [`derive_key`] as an AES-256-GCM key, for a key that only encrypts.
@@ -102,6 +110,12 @@ mod tests {
 
     const ALGORITHMS: [HkdfAlgorithm; 2] = [HkdfAlgorithm::Blake3, HkdfAlgorithm::HkdfSha256];
     const IKM: [u8; 32] = [7; 32];
+
+    /// [`super::derive_key`], on a host whose limit has room for a test's
+    /// keys.
+    fn derive_key(algorithm: HkdfAlgorithm, context: &KeyContext<'_>, ikm: &[u8]) -> SecureBytes {
+        super::derive_key(algorithm, context, ikm).expect("the limit has room")
+    }
 
     fn profile(name: &str) -> TrustProfileName {
         TrustProfileName::try_from(name).unwrap()

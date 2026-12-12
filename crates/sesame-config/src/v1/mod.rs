@@ -1,7 +1,11 @@
-//! Configuration schema, validation, hot-reload, and policy override for PDS.
+//! Configuration schema, layering, validation, and hot-reload for PDS.
 //!
-//! Handles TOML config loading with XDG inheritance (system -> user -> drop-in),
-//! deep merge, semantic validation, and filesystem-watched hot-reload.
+//! TOML configuration is loaded in layers, lowest first: the user's file,
+//! its drop-ins, the profile overrides, and the system policy, which no
+//! user layer overrides. Tables merge key by key; a floor
+//! (`[global.sandbox] require`, `[global.audit] custody`,
+//! `[global.memory] require_locked`) is the strictest any layer sets. The
+//! merged configuration is validated, and reloaded when a layer changes.
 
 pub mod edit;
 mod loader;

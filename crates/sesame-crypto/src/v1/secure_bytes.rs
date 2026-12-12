@@ -6,15 +6,20 @@
 //!
 //! - Page-aligned `mmap(2)` allocation (not heap)
 //! - Guard pages before and after the data region (`PROT_NONE` → `SIGSEGV` on overflow)
-//! - `mlock(2)` to prevent swap
-//! - `madvise(MADV_DONTDUMP)` to exclude from core dumps (Linux)
+//! - Pages that are never swapped and in no core dump: `memfd_secret(2)`
+//!   pages, or locked pages where the kernel has none
 //! - Canary verification on drop (detects buffer corruption)
 //! - Volatile zeroize of all pages before `munmap(2)`
+//!
+//! Every constructor returns the allocation's error: the locked-memory
+//! limit refuses an allocation it has no room for, and a caller fails its
+//! operation on that.
 
-use sesame_memory::v1::ProtectedAlloc;
+use sesame_memory::v1::{ProtectedAlloc, ProtectedAllocError};
 use zeroize::Zeroize;
 
-/// A secure byte buffer backed by page-aligned, mlock'd, guard-page-protected memory.
+/// A secure byte buffer backed by page-aligned, guard-page-protected memory
+/// that is never swapped.
 ///
 /// Cannot be serialized (secrets must not cross serialization boundaries
 /// without explicit conversion to [`sesame_types::v1::SensitiveBytes`]).
@@ -40,23 +45,21 @@ pub struct SecureBytes {
 impl SecureBytes {
     /// Create a `SecureBytes` from a `Vec<u8>`.
     ///
-    /// **Prefer [`from_slice`](Self::from_slice) whenever possible.** This
-    /// method exists only for callers that receive an owned `Vec<u8>` from
-    /// an external API (e.g., AES-GCM decrypt) where a `&[u8]` is not
-    /// available. The `Vec` is copied into protected
-    /// memory and zeroized, but the secret briefly exists on the unprotected
-    /// heap during the copy — `from_slice` avoids this by copying directly
-    /// from a borrowed reference.
+    /// **Prefer [`try_from_slice`](Self::try_from_slice) whenever
+    /// possible.** This method exists only for callers that receive an
+    /// owned `Vec<u8>` from an external API (e.g., AES-GCM decrypt) where a
+    /// `&[u8]` is not available. The `Vec` is copied into protected memory
+    /// and zeroized, whether or not the copy succeeds, but the secret is on
+    /// the unprotected heap until then.
     ///
     /// Empty data is permitted.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if mlock, mmap, or mprotect fails.
-    #[must_use]
-    pub fn new(mut data: Vec<u8>) -> Self {
-        let bytes = Self::from_slice(&data);
-        // Zeroize the source Vec — it was on the unprotected heap.
+    /// The allocation's error ([`try_from_slice`](Self::try_from_slice)).
+    pub fn try_new(mut data: Vec<u8>) -> Result<Self, ProtectedAllocError> {
+        let bytes = Self::try_from_slice(&data);
+        // The source Vec was on the unprotected heap.
         data.zeroize();
         bytes
     }
@@ -66,20 +69,30 @@ impl SecureBytes {
     /// The caller retains ownership of the source slice and is responsible
     /// for zeroizing it if it contains secret material.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if mlock, mmap, or mprotect fails.
-    #[must_use]
-    pub fn from_slice(data: &[u8]) -> Self {
-        let actual_len = data.len();
+    /// The allocation's error: [`ProtectedAllocError::LockLimit`] when the
+    /// locked-memory limit has no room for it, and the others when the
+    /// mapping cannot be made.
+    pub fn try_from_slice(data: &[u8]) -> Result<Self, ProtectedAllocError> {
         // ProtectedAlloc requires non-zero size. For empty data, use a
         // 1-byte sentinel that is never exposed through the public API.
-        let alloc = ProtectedAlloc::from_slice_or_sentinel(data)
-            .unwrap_or_else(|e| panic!("SecureBytes allocation failed: {e}"));
-        SecureBytes {
-            inner: alloc,
-            actual_len,
-        }
+        ProtectedAlloc::from_slice_or_sentinel(data).map(|inner| SecureBytes {
+            inner,
+            actual_len: data.len(),
+        })
+    }
+
+    /// A second, independent holder of the same bytes: its own allocation,
+    /// guard pages and canary, zeroized on its own drop. There is no
+    /// `Clone`: a copy is an allocation, which the locked-memory limit may
+    /// refuse.
+    ///
+    /// # Errors
+    ///
+    /// The allocation's error ([`try_from_slice`](Self::try_from_slice)).
+    pub fn try_clone(&self) -> Result<Self, ProtectedAllocError> {
+        Self::try_from_slice(self.as_bytes())
     }
 
     /// View the secret bytes.
@@ -111,15 +124,6 @@ impl SecureBytes {
     }
 }
 
-impl Clone for SecureBytes {
-    /// Clone creates a new independent `ProtectedAlloc` with its own
-    /// guard pages, mlock, and canary. Both original and clone independently
-    /// zeroize on drop.
-    fn clone(&self) -> Self {
-        Self::from_slice(self.as_bytes())
-    }
-}
-
 impl std::fmt::Debug for SecureBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SecureBytes([REDACTED; {} bytes])", self.actual_len)
@@ -136,9 +140,14 @@ impl AsRef<[u8]> for SecureBytes {
 mod tests {
     use super::*;
 
+    /// `data` held, on a host whose limit has room for a test's secrets.
+    fn held(data: &[u8]) -> SecureBytes {
+        SecureBytes::try_new(data.to_vec()).expect("the limit has room")
+    }
+
     #[test]
     fn debug_does_not_leak_contents() {
-        let sb = SecureBytes::new(b"super_secret_password".to_vec());
+        let sb = held(b"super_secret_password");
         let debug = format!("{sb:?}");
         assert!(!debug.contains("super_secret"));
         assert!(debug.contains("REDACTED"));
@@ -148,14 +157,13 @@ mod tests {
     #[test]
     fn as_bytes_returns_original_data() {
         let data = vec![1, 2, 3, 4, 5];
-        let sb = SecureBytes::new(data.clone());
-        assert_eq!(sb.as_bytes(), &data);
+        assert_eq!(held(&data).as_bytes(), &data);
     }
 
     #[test]
-    fn clone_is_independent() {
-        let sb1 = SecureBytes::new(vec![1, 2, 3]);
-        let sb2 = sb1.clone();
+    fn a_clone_is_an_independent_holder() {
+        let sb1 = held(&[1, 2, 3]);
+        let sb2 = sb1.try_clone().unwrap();
         assert_eq!(sb1.as_bytes(), sb2.as_bytes());
         // Both can be dropped independently.
         drop(sb1);
@@ -165,20 +173,20 @@ mod tests {
     #[test]
     fn from_slice_works() {
         let data = [42u8; 32];
-        let sb = SecureBytes::from_slice(&data);
+        let sb = SecureBytes::try_from_slice(&data).unwrap();
         assert_eq!(sb.as_bytes(), &data);
     }
 
     #[test]
     fn len_and_is_empty() {
-        let sb = SecureBytes::new(vec![1, 2, 3]);
+        let sb = held(&[1, 2, 3]);
         assert_eq!(sb.len(), 3);
         assert!(!sb.is_empty());
     }
 
     #[test]
     fn empty_is_valid() {
-        let sb = SecureBytes::new(Vec::new());
+        let sb = held(&[]);
         assert!(sb.is_empty());
         assert_eq!(sb.len(), 0);
         assert_eq!(sb.as_bytes(), &[]);
@@ -186,31 +194,28 @@ mod tests {
 
     #[test]
     fn empty_clone() {
-        let sb1 = SecureBytes::new(Vec::new());
-        let sb2 = sb1.clone();
+        let sb2 = held(&[]).try_clone().unwrap();
         assert!(sb2.is_empty());
         assert_eq!(sb2.as_bytes(), &[]);
     }
 
     #[test]
     fn empty_from_slice() {
-        let sb = SecureBytes::from_slice(&[]);
+        let sb = SecureBytes::try_from_slice(&[]).unwrap();
         assert!(sb.is_empty());
         assert_eq!(sb.len(), 0);
     }
 
     #[test]
     fn into_protected_alloc_transfers_data() {
-        let sb = SecureBytes::new(vec![0xAA, 0xBB, 0xCC]);
-        let (alloc, len) = sb.into_protected_alloc();
+        let (alloc, len) = held(&[0xAA, 0xBB, 0xCC]).into_protected_alloc();
         assert_eq!(len, 3);
         assert_eq!(&alloc.as_bytes()[..len], &[0xAA, 0xBB, 0xCC]);
     }
 
     #[test]
     fn into_protected_alloc_empty() {
-        let sb = SecureBytes::new(Vec::new());
-        let (alloc, len) = sb.into_protected_alloc();
+        let (alloc, len) = held(&[]).into_protected_alloc();
         assert_eq!(len, 0);
         // The alloc holds a 1-byte sentinel but len=0 means no user data.
         assert!(!alloc.is_empty()); // sentinel
@@ -218,8 +223,7 @@ mod tests {
 
     #[test]
     fn empty_debug() {
-        let sb = SecureBytes::new(Vec::new());
-        let debug = format!("{sb:?}");
+        let debug = format!("{:?}", held(&[]));
         assert!(debug.contains("0 bytes"));
     }
 }

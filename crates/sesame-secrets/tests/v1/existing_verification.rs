@@ -16,7 +16,7 @@ fn invalid_key_length_is_rejected_before_database_creation() {
     let directory = tempfile::tempdir().unwrap();
     for length in [0, 16, 31, 33, 64] {
         let database = directory.path().join(format!("invalid-{length}.db"));
-        let key = SecureBytes::from_slice(&vec![0x41; length]);
+        let key = SecureBytes::try_from_slice(&vec![0x41; length]).unwrap();
         assert!(matches!(open(&database, &key), Err(Error::Crypto(_))));
         assert!(!database.exists());
         assert!(matches!(
@@ -31,12 +31,12 @@ fn invalid_key_length_is_rejected_before_database_creation() {
 async fn rejected_existing_key_preserves_database_and_retained_secret() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("existing.db");
-    let key = SecureBytes::from_slice(&[0x41; 32]);
+    let key = SecureBytes::try_from_slice(&[0x41; 32]).unwrap();
     let store = open(&database, &key).unwrap();
     store.set("retained", b"original").await.unwrap();
     drop(store);
     let before = std::fs::read(&database).unwrap();
-    let wrong = SecureBytes::from_slice(&[0x42; 32]);
+    let wrong = SecureBytes::try_from_slice(&[0x42; 32]).unwrap();
     let error = open_existing(&database, &wrong).unwrap_err();
     assert!(error.to_string().contains("verification failed"));
     assert_eq!(std::fs::read(&database).unwrap(), before);
@@ -48,7 +48,7 @@ async fn rejected_existing_key_preserves_database_and_retained_secret() {
 fn verification_cannot_create_a_missing_database_or_initialize_an_empty_file() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("existing.db");
-    let key = SecureBytes::from_slice(&[0x41; 32]);
+    let key = SecureBytes::try_from_slice(&[0x41; 32]).unwrap();
     assert!(open_existing(&database, &key).is_err());
     assert!(!database.exists());
     std::fs::write(&database, []).unwrap();
@@ -61,7 +61,7 @@ fn verification_cannot_create_a_missing_database_or_initialize_an_empty_file() {
 async fn verified_existing_store_remains_usable_without_migrating_on_verification() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("existing.db");
-    let key = SecureBytes::from_slice(&[0x41; 32]);
+    let key = SecureBytes::try_from_slice(&[0x41; 32]).unwrap();
     let store = open(&database, &key).unwrap();
     store.set("retained", b"original").await.unwrap();
     drop(store);

@@ -1,16 +1,21 @@
 use serde::{Deserialize, Serialize};
-use sesame_memory::v1::ProtectedAlloc;
+use sesame_memory::v1::{ProtectedAlloc, ProtectedAllocError};
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Sensitive byte buffer backed by page-aligned, guard-page-protected memory.
 ///
 /// Used for secret values and key material in `Request` and `Reply`
 /// variants. Backed by [`sesame_memory::v1::ProtectedAlloc`] which provides:
 /// - Page-aligned mmap with guard pages (SIGSEGV on overflow)
-/// - mlock to prevent swap exposure
+/// - Pages that are never swapped
 /// - Canary verification on drop
 /// - Volatile zeroize before munmap
+///
+/// Its one constructor from bytes is fallible: the locked-memory limit
+/// refuses an allocation it has no room for, and the holder fails its
+/// operation on that. An empty value holds no memory, so the value of a
+/// reply that carries none ([`SensitiveBytes::empty`]) is never refused.
 ///
 /// `Serialize` writes a byte string. Deserialization uses a custom `Visitor` that copies directly
 /// from the deserializer's input buffer into protected memory — no intermediate
@@ -24,59 +29,70 @@ use zeroize::Zeroize;
 ///
 /// Debug output is redacted to prevent log exposure.
 pub struct SensitiveBytes {
-    inner: ProtectedAlloc,
-    /// Actual user data length. 0 for empty (backed by 1-byte sentinel).
+    /// The protected memory that holds the bytes; `None` for a value that
+    /// holds none.
+    inner: Option<ProtectedAlloc>,
+    /// The length of the value, which is no more than `inner` holds.
     actual_len: usize,
 }
 
 impl SensitiveBytes {
-    /// Create a `SensitiveBytes` from a byte slice.
-    ///
-    /// Copies directly into protected memory. No intermediate heap allocation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if mlock or mmap fails.
+    /// The value of no bytes. It holds no memory.
     #[must_use]
-    pub fn from_slice(data: &[u8]) -> Self {
-        Self::try_from_slice(data)
-            .unwrap_or_else(|e| panic!("SensitiveBytes allocation failed: {e}"))
+    pub const fn empty() -> Self {
+        SensitiveBytes {
+            inner: None,
+            actual_len: 0,
+        }
     }
 
-    /// `data` copied into protected memory. The fallible form, for bytes
-    /// whose length a peer chooses: an allocation failure refuses the
-    /// message and does not end the process decoding it.
+    /// `data` copied directly into protected memory, with no intermediate
+    /// heap allocation. Empty `data` is [`SensitiveBytes::empty`].
     ///
     /// # Errors
     ///
-    /// The allocation's error, as text: mmap or mlock failed.
-    pub fn try_from_slice(data: &[u8]) -> Result<Self, String> {
-        ProtectedAlloc::from_slice_or_sentinel(data)
-            .map(|inner| SensitiveBytes {
-                inner,
-                actual_len: data.len(),
-            })
-            .map_err(|error| error.to_string())
+    /// The allocation's error: the locked-memory limit has no room for it
+    /// ([`ProtectedAllocError::LockLimit`]), or the mapping cannot be made.
+    pub fn try_from_slice(data: &[u8]) -> Result<Self, ProtectedAllocError> {
+        if data.is_empty() {
+            return Ok(Self::empty());
+        }
+        ProtectedAlloc::from_slice(data).map(|inner| SensitiveBytes {
+            inner: Some(inner),
+            actual_len: data.len(),
+        })
     }
 
-    /// Create a `SensitiveBytes` by taking ownership of a `ProtectedAlloc`.
+    /// Create a `SensitiveBytes` by taking ownership of a `ProtectedAlloc`,
+    /// whose first `actual_len` bytes are the value.
     ///
     /// Zero-copy transfer from `SecureBytes` — no heap exposure. Use via:
     /// ```ignore
     /// let (alloc, len) = secure_bytes.into_protected_alloc();
     /// let sensitive = SensitiveBytes::from_protected(alloc, len);
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// When `actual_len` is more than `alloc` holds.
     #[must_use]
     pub fn from_protected(alloc: ProtectedAlloc, actual_len: usize) -> Self {
+        assert!(
+            actual_len <= alloc.len(),
+            "a value of {actual_len} bytes in an allocation of {}",
+            alloc.len()
+        );
         SensitiveBytes {
-            inner: alloc,
+            inner: Some(alloc),
             actual_len,
         }
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.inner.as_bytes()[..self.actual_len]
+        self.inner
+            .as_ref()
+            .map_or(&[], |inner| &inner.as_bytes()[..self.actual_len])
     }
 
     #[must_use]
@@ -153,14 +169,14 @@ impl<'de> serde::de::Visitor<'de> for SensitiveBytesVisitor {
 
     /// Handle sequences (serde may encode bytes as a sequence of u8).
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        // Collect into a Vec, copy to protected memory, zeroize.
-        let mut buf: Vec<u8> = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        // Collected, copied into protected memory, and zeroized however
+        // the sequence ends: an element that fails to decode leaves none
+        // of the earlier ones behind.
+        let mut buf = Zeroizing::new(Vec::<u8>::with_capacity(seq.size_hint().unwrap_or(0)));
         while let Some(byte) = seq.next_element()? {
             buf.push(byte);
         }
-        let sb = SensitiveBytes::try_from_slice(&buf);
-        buf.zeroize();
-        sb.map_err(<A::Error as serde::de::Error>::custom)
+        SensitiveBytes::try_from_slice(&buf).map_err(<A::Error as serde::de::Error>::custom)
     }
 }
 
@@ -173,11 +189,5 @@ impl<'de> Deserialize<'de> for SensitiveBytes {
 impl fmt::Debug for SensitiveBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[REDACTED; {} bytes]", self.actual_len)
-    }
-}
-
-impl From<&[u8]> for SensitiveBytes {
-    fn from(data: &[u8]) -> Self {
-        Self::from_slice(data)
     }
 }

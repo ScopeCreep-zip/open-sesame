@@ -112,8 +112,9 @@ selection twice.
 
 ## Process Hardening
 
-On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
-(`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
+On Linux the daemon calls `platform_linux::security::harden_process()`, sets its resource limits
+and initializes secure memory under them (`sesame_daemon::v1::prepare_resources`: 4096 open files,
+the locked memory `[global.memory]` states, the `memfd_secret` probe),
 and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`): `BusClient`,
 `ConfigRead`, `Notify`, and `Evdev` (`/dev/input` with device ioctls, `/sys/class/input` for the
 enumeration symlinks and `/sys/devices` for their targets' metadata; `ioctl` for the evdev

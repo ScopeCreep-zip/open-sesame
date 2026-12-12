@@ -87,7 +87,7 @@ mod tests {
                 custody,
                 received_factors: HashMap::from([(
                     AuthFactorId::SshAgent,
-                    SecureBytes::from_slice(&[7; 32]),
+                    SecureBytes::try_from_slice(&[7; 32]).unwrap(),
                 )]),
                 remaining_required: HashSet::from([AuthFactorId::Password]),
                 remaining_additional: 0,

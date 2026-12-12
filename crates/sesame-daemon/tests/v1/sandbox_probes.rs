@@ -169,7 +169,8 @@ mod linux {
     }
 
     /// The runtime every daemon runs: the multi-threaded runtime and its
-    /// blocking pool, the configuration watch, the signal handlers, the
+    /// blocking pool, the configuration watch and a reconciliation of it,
+    /// the signal handlers, the
     /// bus connection and its announcement, the systemd notification, a
     /// timer, a contended lock, allocation growth, and a secure allocation.
     ///
@@ -214,6 +215,14 @@ mod linux {
                 .expect("bus session");
             sesame_daemon::v1::announce_started(&client, &PROBE_IDENTITY, confinement).await;
             reload.applied(&client).await;
+            // A reconciliation renews every watch with `inotify_rm_watch`
+            // and `inotify_add_watch`. It is asked for here, as a reload
+            // asks, so the work makes both whatever the timer and the
+            // events do.
+            watch
+                .reconcile()
+                .await
+                .expect("the watches renewed and the layers reconciled");
             sesame_platform_linux::v1::systemd::notify_ready();
             let lock = std::sync::Arc::new(parking_lot::Mutex::new(0u32));
             let held = lock.lock();
@@ -238,7 +247,8 @@ mod linux {
             })
             .await
             .expect("blocking task");
-            let secret = sesame_types::v1::SensitiveBytes::from_slice(b"sandbox probe");
+            let secret = sesame_types::v1::SensitiveBytes::try_from_slice(b"sandbox probe")
+                .expect("a secure allocation inside the sandbox");
             std::hint::black_box(&secret);
             sesame_daemon::v1::announce_stopped(&client).await;
             client.leave().await;

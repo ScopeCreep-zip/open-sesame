@@ -147,11 +147,13 @@ graphical-session.target
 | `~/.config/pds/config.toml` | User configuration: profiles, crypto, agents, extensions |
 | `~/.config/pds/installation.toml` | Installation identity: UUID, namespace, org, machine binding |
 | `~/.config/pds/ssh-agent.env` | SSH agent socket path for factor enrollment |
-| `/etc/pds/policy.toml` | System policy overrides (enterprise-managed, read-only at runtime) |
+| `/etc/pds/policy.toml` | System policy (administrator-managed, root's file, read-only at runtime) |
 
-Configuration follows layered inheritance: system policy > user config > built-in defaults.
-Each `PolicyOverride` (`core-config/src/schema.rs`) records a dotted key path, enforced value,
-and source string (e.g., `/etc/pds/policy.toml`).
+Configuration is layered, highest first: system policy, profile overrides, drop-ins, user
+config, built-in defaults. The policy is written in the same form as `config.toml`, and a
+key it sets is one no user layer changes. A floor (`[global.audit] custody`,
+`[global.sandbox] require`, `[global.memory] require_locked`) is the strictest value any layer
+sets.
 
 ### Runtime
 

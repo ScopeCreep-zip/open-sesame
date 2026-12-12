@@ -324,6 +324,40 @@ fn every_authorization_refusal_has_its_own_wire_code() {
     );
 }
 
+/// `PRECONDITION_UNMET` answers a history that is not enrolled and no
+/// other custody outcome: a client reads the code as "enroll it"
+/// (`sesame_profile::v1::audit::remote`), and the session logs it as an
+/// answer and every other code as a refusal.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_a_history_not_enrolled_is_answered_precondition_unmet() {
+    use super::custody_error;
+    use crate::v1::audit_custody::CustodyServiceError;
+
+    let unenrolled = CustodyServiceError::NotEnrolled {
+        installation: uuid::Uuid::new_v4(),
+    };
+    assert_eq!(
+        custody_error(&unenrolled).code,
+        HelperErrorCode::PreconditionUnmet
+    );
+    for refused in [
+        CustodyServiceError::WrongInstallation,
+        CustodyServiceError::ForeignPrincipal,
+        CustodyServiceError::Capacity,
+        CustodyServiceError::Poisoned,
+        CustodyServiceError::Authority("the custody seed is absent"),
+        CustodyServiceError::Enrollment("held under another genesis"),
+        CustodyServiceError::Entropy,
+    ] {
+        assert_ne!(
+            custody_error(&refused).code,
+            HelperErrorCode::PreconditionUnmet,
+            "{refused}"
+        );
+    }
+}
+
 /// A session given no custodian neither offers audit custody nor serves it.
 #[test]
 fn unavailable_audit_custody_is_not_advertised_or_dispatched() {

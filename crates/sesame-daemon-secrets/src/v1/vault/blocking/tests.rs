@@ -111,7 +111,7 @@ async fn returned_result_has_no_unjoined_worker_and_preserves_typed_failure() {
     assert!(owner.tasks.is_empty());
     assert!(destroyed.await.is_err());
     let key = owner
-        .run(|| Ok(SecureBytes::from_slice(&[0x61; 32])))
+        .run(|| Ok(SecureBytes::try_from_slice(&[0x61; 32]).unwrap()))
         .await
         .unwrap();
     assert_eq!(key.as_bytes(), &[0x61; 32]);
@@ -222,7 +222,7 @@ fn unaccepted_delivery_releases_the_only_blocking_thread() {
 async fn deactivation_revokes_before_waiting_and_joins_cancelled_key_bearing_work() {
     let directory = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
     let profile = profile("deactivating");
-    let key = SecureBytes::new(vec![0x51; 32]);
+    let key = SecureBytes::try_new(vec![0x51; 32]).unwrap();
     let mut state = unlocked(directory.path(), &["deactivating"]);
     state.activate_profile(&profile);
     let (release, barrier) = mpsc::channel();

@@ -87,19 +87,18 @@ impl LinuxConnection {
     /// # Errors
     /// Returns socket, peer identity, boot identity, or protocol negotiation failures.
     pub fn installed() -> Result<Self, ConnectionError> {
-        Self::connect(Path::new(LINUX_HELPER_SOCKET_PATH), 0)
-    }
-
-    /// Connect to the helper at `path`, whose listener must be
-    /// `listener_uid`'s, and require that it attaches.
-    fn connect(path: &Path, listener_uid: u32) -> Result<Self, ConnectionError> {
-        let boot_id = current_boot()?;
-        let connection = seqpacket::connect(
-            path,
-            listener_uid,
+        Self::over(seqpacket::connect_to_root(
+            Path::new(LINUX_HELPER_SOCKET_PATH),
             STAGE_EXCHANGE_TIMEOUT,
             MAX_ATTACH_MESSAGE_SIZE,
-        )?;
+        )?)
+    }
+
+    /// The stage's connection over `connection`, a socket to the helper
+    /// whose listener was verified: this boot's identity read, and the
+    /// helper required to attach.
+    fn over(connection: Connection) -> Result<Self, ConnectionError> {
+        let boot_id = current_boot()?;
         let mut connection = Self {
             connection,
             boot_id,

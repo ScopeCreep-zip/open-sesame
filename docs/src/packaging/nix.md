@@ -23,7 +23,7 @@ It exposes these outputs:
 | `packages.<system>.default` | Alias for `open-sesame-desktop` |
 | `overlays.default` | Nixpkgs overlay adding both packages |
 | `homeModules.default` | The user units and configuration (`programs.open-sesame`) |
-| `nixosModules.default` | The storage helper and every user's headless daemons (`services.open-sesame`) |
+| `nixosModules.default` | The storage helper, the system policy and every user's headless daemons (`services.open-sesame`) |
 | `checks.<system>.{user-config,home-manager-module,nixos-module,nixos-module-vm}` | Module and configuration checks (`nix flake check`) |
 | `devShells.<system>.default` | Rust toolchain, native dependencies, packaging tools (`cargo-deb`, `cargo-generate-rpm`, `shellcheck`) |
 
@@ -254,9 +254,10 @@ also load `EnvironmentFile=-%E/pds/ssh-agent.env`; the leading `-` makes the fil
 
 ## NixOS Module
 
-The storage helper is a system service, which a user's Home Manager cannot install. On NixOS,
-`nixosModules.default` installs the helper and, with `userDaemons.enable`, runs the headless daemons
-for every user:
+The storage helper is a system service, and the system policy is a root-owned file; a user's Home
+Manager can install neither. On NixOS, `nixosModules.default` installs the package and its units,
+runs the helper, writes the policy and, with `userDaemons.enable`, runs the headless daemons for
+every user:
 
 ```nix
 {
@@ -264,26 +265,40 @@ for every user:
   services.open-sesame = {
     enable = true;
     userDaemons.enable = true;
+    policy.global.audit.custody = "require";
   };
 }
 ```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `services.open-sesame.enable` | `bool` | `false` | Enable the storage helper |
+| `services.open-sesame.enable` | `bool` | `false` | Install the package, its units and the system policy |
 | `services.open-sesame.package` | `package` | `open-sesame` | The headless package, which ships the helper and the user units |
+| `services.open-sesame.storageHelper.enable` | `bool` | `true` | Run the storage helper. Without it each account keeps its own audit checkpoints |
+| `services.open-sesame.policy` | TOML attrset | `{}` | `/etc/pds/policy.toml`, the configuration layer no user file overrides |
 | `services.open-sesame.userDaemons.enable` | `bool` | `false` | Enable the headless user units for every user; requires `enable` |
 
 When `enable` is set, the module:
 
 - adds the package to `environment.systemPackages`. NixOS links the package's
   `share/polkit-1/actions` into the system profile, where the polkit module reads it.
+- adds the package to `systemd.packages`, which installs its socket, its service and its user
+  units. This follows nixpkgs' tailscale module.
+- writes a non-empty `policy` as `environment.etc."pds/policy.toml"` with `mode = "0644"`. The
+  policy is read only as root's regular file in root's directory, and `environment.etc` copies an
+  entry that states a mode and links one that does not (`nixos/modules/system/etc/setup-etc.pl`).
+
+When `storageHelper.enable` is also set, the module:
+
 - sets `security.polkit.enable = true`. The helper asks polkit for each right.
-- adds the package to `systemd.packages`, which installs its socket and service. This follows
-  nixpkgs' tailscale module.
 - adds the package to `systemd.tmpfiles.packages`, which installs its tmpfiles configuration.
 - sets `systemd.sockets.<helper socket>.wantedBy = [ "sockets.target" ]`, so the socket starts at
   boot. NixOS does not read a package's own `.wants` links (`nixos/lib/systemd-lib.nix`).
+
+With `storageHelper.enable = false` the helper's socket is never bound, `sesame init` records each
+account's own custody of its audit checkpoints, and `sesame status --doctor audit` warns
+([Audit Chain](../observability/audit-chain.md)). A policy of `global.audit.custody = "require"`
+refuses that.
 
 `systemd.packages` also installs the package's user units into `/etc/systemd/user` for every user.
 When `userDaemons.enable` is set, the module enables them there:
@@ -296,6 +311,17 @@ When `userDaemons.enable` is set, the module enables them there:
   for each user. The units bind-mount these directories with `ReadWritePaths`. tmpfiles.d has no
   specifier for the configuration directory, so `%h/.config` stands for the units' `%E`. The two
   are equal while `XDG_CONFIG_HOME` is unset in the user manager.
+- `systemd.services."user@".serviceConfig.LimitMEMLOCK = "64M"` raises the locked-memory limit of
+  each user's manager. A user unit's `LimitMEMLOCK=` is granted by that manager, which is
+  unprivileged and gives a unit no more than its own hard limit. systemd starts it under
+  `DefaultLimitMEMLOCK`, 8M, so without this each daemon runs with 8M whatever its unit states.
+  64M is the `LimitMEMLOCK=` of the package's user units and the default of `[global.memory]
+  locked`. A `policy` whose `global.memory.locked` or `require_locked` is greater needs this
+  option raised to match: a daemon below `require_locked` refuses to start.
+
+Home Manager cannot raise that limit: it is a setting of the system's `user@.service`. Under the
+Home Manager module alone, each daemon holds the limit of the user's manager, and logs at start
+the limit it asked for and the limits it holds.
 
 `switch-to-configuration` restarts changed user units in every running user manager, so an upgrade
 restarts the daemons. A user who runs the Home Manager module as well links the same units in
@@ -307,7 +333,11 @@ container system with the helper and the user daemons enabled. Evaluation assert
 - `sockets.target` wants the package's socket unit;
 - the package is both a systemd package and a tmpfiles package of the system;
 - polkit is enabled;
-- the user tmpfiles rules create the three directories.
+- the user tmpfiles rules create the three directories;
+- a policy that is set is root's `0644` file and states the configured floor, and an empty policy
+  writes no file;
+- with the helper disabled, the package's units are still installed, the helper's socket is not
+  wanted and its tmpfiles are not applied.
 
 A build step then checks the package and the generated `/etc/systemd/user`:
 
@@ -319,15 +349,45 @@ A build step then checks the package and the generated `/etc/systemd/user`:
   exactly the targets its `[Install]` section names;
 - the enabled user units are the units `90-open-sesame.preset` enables.
 
-`checks.<system>.nixos-module-vm` (`nix/nixos-module-test.nix`) boots a NixOS virtual machine with a
-lingering user and checks the running system:
+`checks.<system>.nixos-module-vm` (`nix/nixos-module-test.nix`) boots NixOS virtual machines with a
+lingering user: the kernel's defaults, no user namespaces, no `io_uring`, no storage helper, a
+Secret Service in the session, and no storage helper under a policy that requires one. On each it
+checks the running system:
 
-- the helper's socket listens;
+- the helper's socket listens where the helper is enabled and is not bound where it is not;
 - the user manager starts the target and every service;
 - each service's `Environment=` is the one its unit file states;
-- the three directories belong to the user with mode `0700`.
+- each service's process holds the hard locked-memory limit its unit states;
+- the three directories belong to the user with mode `0700`;
+- every daemon reports the process posture the machine sets, and the doctor's verdicts match it;
+- `audit.custody` reports the holder, the witness and the floor the machine sets;
+- `platform.credential_store` warns where the session has no Secret Service and passes where
+  gnome-keyring runs in it;
+- `mem.lock_limit` passes at the locked memory the configuration asks for by default.
 
-It needs the `kvm` system feature. Each user then runs `sesame init`.
+On each machine the whole `sesame status --doctor --output json` report, each check that does not
+pass, and the user's journal are printed to the test log.
+
+On the machine with gnome-keyring it runs `sesame init` and `sesame keyring enroll`, and checks
+that `sesame keyring status --json` reports the vault's factor ready with its key present. It then
+runs `sesame secret set` under `LimitMEMLOCK=0` and checks that the command reports that the
+locked-memory limit has no room and exits, where a process the limit killed by signal would not,
+and that the same command under the user manager's limit stores the secret.
+
+On the machine without the helper it runs `sesame init` and then checks that:
+
+- the audit trust is recorded from the account's own custody;
+- journald filed the witnessed checkpoints from the user's uid, in a journal file root owns;
+- `sesame audit verify` reads them back and holds the log to them;
+- with the last checkpoint removed from the account's own journal, `sesame audit verify` and
+  `sesame audit recover` both report the history rolled back, and the restarted profile daemon
+  leaves the log unchanged.
+
+On the machine whose policy requires the helper it checks that the policy is root's regular `0644`
+file, that every daemon starts under it, and that `sesame init` refuses at its audit step naming
+the policy file, with no trust or key written.
+
+It needs the `kvm` system feature.
 
 ## Cachix Binary Cache
 

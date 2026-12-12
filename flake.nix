@@ -277,12 +277,22 @@
           );
         };
 
-      # The storage helper on NixOS: a system service, which a user's Home
-      # Manager cannot install. The package's units (systemd.packages, as
-      # nixpkgs' tailscale module), its tmpfiles (systemd.tmpfiles.packages),
-      # its polkit actions (share/polkit-1, linked into the system profile by
-      # the polkit module); its socket wanted by sockets.target, since NixOS
-      # reads no package's own .wants links (nixos/lib/systemd-lib.nix).
+      # Open Sesame on NixOS: the package and its units (systemd.packages, as
+      # nixpkgs' tailscale module), the system policy, the storage helper,
+      # and the user daemons.
+      #
+      # storageHelper is a system service, which a user's Home Manager cannot
+      # install: its tmpfiles (systemd.tmpfiles.packages), its polkit actions
+      # (share/polkit-1, linked into the system profile by the polkit
+      # module), and its socket wanted by sockets.target, since NixOS reads
+      # no package's own .wants links (nixos/lib/systemd-lib.nix). Without
+      # it the socket is never bound, and each account keeps its own audit
+      # checkpoints.
+      #
+      # policy is /etc/pds/policy.toml, the configuration layer no user file
+      # overrides. It is read only as root's regular 0644 file in root's 0755
+      # directory, so the entry states a mode: environment.etc copies a file
+      # with a mode and links one without (nixos/modules/system/etc).
       #
       # userDaemons enables the package's user units for every user.
       # systemd.packages installs the units into /etc/systemd/user. Each
@@ -299,6 +309,7 @@
         }:
         let
           cfg = config.services.open-sesame;
+          tomlFormat = pkgs.formats.toml { };
           shipped = import ./nix/user-units.nix { inherit lib; } cfg.package;
           enabledFor = wantedBy: {
             text = "";
@@ -308,10 +319,38 @@
         {
           options.services.open-sesame = {
             enable = lib.mkEnableOption ''
-              the Open Sesame storage helper: the privileged service that holds
-              the audit history and the managed workspace storage, socket-activated
-              and authorizing each operation through polkit
+              Open Sesame: the package, its units, and the system policy
             '';
+
+            storageHelper.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = ''
+                Run the storage helper: the privileged service that holds each
+                account's audit checkpoints and the managed workspace storage,
+                socket-activated and authorizing each operation through polkit.
+                Without it each account keeps its own audit checkpoints, which
+                `sesame status --doctor audit` reports as a warning.
+              '';
+            };
+
+            policy = lib.mkOption {
+              type = tomlFormat.type;
+              default = { };
+              example = lib.literalExpression ''
+                {
+                  global.audit.custody = "require";
+                  global.sandbox.require = [ "filesystem" "scopes" ];
+                  global.memory.require_locked = "64M";
+                }
+              '';
+              description = ''
+                The system policy, `/etc/pds/policy.toml`: configuration no
+                user file overrides. A floor it sets (`global.audit.custody`,
+                `global.sandbox.require`, `global.memory.require_locked`) is
+                one no user file lowers.
+              '';
+            };
 
             package = lib.mkOption {
               type = lib.types.package;
@@ -339,8 +378,14 @@
             }
             (lib.mkIf cfg.enable {
               environment.systemPackages = [ cfg.package ];
-              security.polkit.enable = true;
               systemd.packages = [ cfg.package ];
+              environment.etc."pds/policy.toml" = lib.mkIf (cfg.policy != { }) {
+                source = tomlFormat.generate "open-sesame-policy.toml" cfg.policy;
+                mode = "0644";
+              };
+            })
+            (lib.mkIf (cfg.enable && cfg.storageHelper.enable) {
+              security.polkit.enable = true;
               systemd.tmpfiles.packages = [ cfg.package ];
               systemd.sockets.${lib.removeSuffix ".socket" cfg.package.passthru.helperSocketUnit}.wantedBy = [
                 "sockets.target"
@@ -361,6 +406,16 @@
                 "d %h/.config/pds 0700 - - -"
                 "d %C/open-sesame 0700 - - -"
               ];
+              # A user unit's LimitMEMLOCK= is granted by the user's manager,
+              # which is unprivileged: it gives a unit no more than its own
+              # hard limit. systemd starts that manager under
+              # DefaultLimitMEMLOCK, 8M. This is the LimitMEMLOCK= of the
+              # package's user units and the default of [global.memory]
+              # locked, so each daemon holds the limit it asks for. A policy
+              # whose global.memory.locked or require_locked is greater
+              # needs this raised to match. The VM test compares every
+              # service's limit with its unit.
+              systemd.services."user@".serviceConfig.LimitMEMLOCK = "64M";
             })
           ];
         };

@@ -186,6 +186,87 @@ impl CustodyPolicy {
             home: user_home(),
         }
     }
+
+    /// Root's `0755` directory with `0644` files as this process reads
+    /// their owner ([`root_as_seen`]): system configuration a process that
+    /// is not root reads and cannot write.
+    #[must_use]
+    pub fn system_configuration() -> Self {
+        Self {
+            owner_uid: root_as_seen(),
+            ..Self::ROOT_CONFIGURATION
+        }
+    }
+}
+
+/// The uid a file of root's reads as to this process, looked up by the
+/// first call and kept for the process's life. A process that confines
+/// itself calls this first.
+///
+/// A user namespace that maps root reports root's files under the uid it
+/// maps root to. One that does not (a per-user service manager's, which
+/// maps the user alone) reports them under the kernel's overflow uid, as
+/// it reports every owner it does not map (`from_kuid_munged`,
+/// `kernel/user_namespace.c`): there a file of root's and a file of
+/// another unmapped user's read alike, and what the owner check proves is
+/// that the owner is not this user. Where the map or the overflow uid is
+/// not read, the answer is 0, which no unmapped owner reads as.
+#[must_use]
+pub fn root_as_seen() -> u32 {
+    static ROOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ROOT.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let seen = std::fs::read_to_string("/proc/self/uid_map")
+                .ok()
+                .and_then(|map| match mapped_root(&map) {
+                    Some(RootMapping::Mapped(uid)) => Some(uid),
+                    Some(RootMapping::Unmapped) => {
+                        std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+                            .ok()
+                            .and_then(|uid| uid.trim().parse().ok())
+                    }
+                    None => None,
+                });
+            seen.unwrap_or_else(|| {
+                tracing::warn!(
+                    "the uid map or the overflow uid is not read: root's files are held to uid 0"
+                );
+                0
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    })
+}
+
+/// Whether a uid map maps root, and to which uid inside.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum RootMapping {
+    Mapped(u32),
+    Unmapped,
+}
+
+/// How `uid_map` (each line `inside outside count`) maps the initial
+/// namespace's uid 0. `None` for a line that is not three numbers.
+#[cfg(any(target_os = "linux", test))]
+fn mapped_root(uid_map: &str) -> Option<RootMapping> {
+    let mut mapping = RootMapping::Unmapped;
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count)), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        if outside == 0 && count > 0 {
+            mapping = RootMapping::Mapped(inside);
+        }
+    }
+    Some(mapping)
 }
 
 /// This process's effective user's home directory as the account database
@@ -1374,6 +1455,38 @@ mod tests {
     use super::*;
     use crate::v1::process::effective_uid;
     use crate::v1::test_seams::CustodyRoot;
+
+    /// Root is mapped where a line maps the outside uid 0, under the uid
+    /// inside it; a map of the user alone does not map root; a line that
+    /// is not three numbers is no answer.
+    #[test]
+    fn a_uid_map_maps_root_only_where_a_line_maps_the_outside_uid_zero() {
+        assert_eq!(
+            mapped_root("         0          0 4294967295\n"),
+            Some(RootMapping::Mapped(0))
+        );
+        assert_eq!(
+            mapped_root("      1000       1000          1\n"),
+            Some(RootMapping::Unmapped)
+        );
+        assert_eq!(
+            mapped_root("         0       1000          1\n     65534          0          1\n"),
+            Some(RootMapping::Mapped(65534))
+        );
+        assert_eq!(mapped_root(""), Some(RootMapping::Unmapped));
+        assert_eq!(mapped_root("0 0\n"), None);
+        assert_eq!(mapped_root("a 0 1\n"), None);
+    }
+
+    /// The system configuration's policy is root's, world-readable, under
+    /// the uid root's files read as here.
+    #[test]
+    fn the_system_configuration_policy_is_roots_as_this_process_reads_it() {
+        let policy = CustodyPolicy::system_configuration();
+        assert_eq!(policy.owner_uid, root_as_seen());
+        assert_eq!((policy.directory_mode, policy.file_mode), (0o755, 0o644));
+        assert_eq!(policy.home, None);
+    }
 
     #[test]
     fn replace_then_read_round_trips() {

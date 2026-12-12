@@ -58,6 +58,40 @@ fn restart_retains_interrupted_admission_and_blocks_duplicate_mutation() {
 }
 
 #[test]
+fn the_pending_admission_of_a_profile_is_the_one_without_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("operations.db");
+    let request = intent();
+    let executor = DaemonId::new();
+    let mut store = open(&path);
+    assert_eq!(store.pending(&request.profile).unwrap(), None);
+    store.admit(&request, executor).unwrap();
+    drop(store);
+
+    let mut restarted = open(&path);
+    assert_eq!(
+        restarted.pending(&request.profile).unwrap(),
+        Some((request.clone(), executor))
+    );
+    assert_eq!(
+        restarted
+            .pending(&TrustProfileName::try_from("other").unwrap())
+            .unwrap(),
+        None,
+        "another profile's admission is not this profile's"
+    );
+    restarted
+        .complete(&TransitionExecution {
+            intent: request.clone(),
+            executor,
+            actual: ProfileAvailability::Inactive,
+            outcome: TransitionOutcome::Rejected,
+        })
+        .unwrap();
+    assert_eq!(restarted.pending(&request.profile).unwrap(), None);
+}
+
+#[test]
 fn lost_response_retrieves_exact_terminal_execution_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("operations.db");

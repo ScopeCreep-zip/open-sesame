@@ -62,6 +62,7 @@ fn print_text(
             observed_ms_ago,
             lock_state,
             active_profiles,
+            unrenewed,
             ..
         } => {
             let age = format!("as of {} s ago", observed_ms_ago / 1000);
@@ -71,6 +72,9 @@ fn print_text(
                     println!("Vaults: {} {}", "none found".dimmed(), age.dimmed());
                 }
                 Ok(lock_state) => print_vaults(lock_state, &age),
+            }
+            if let Some(why) = unrenewed {
+                println!("  {}", format!("not renewed: {why}").yellow());
             }
             active_profiles
         }
@@ -180,12 +184,14 @@ fn status_json(
             observed_ms_ago,
             lock_state,
             active_profiles,
+            unrenewed,
             ..
         } => serde_json::json!({
             "observed_ms_ago": observed_ms_ago,
             "locked": lock_state.as_ref().ok(),
             "error": lock_state.as_ref().err(),
             "active_profiles": active_profiles,
+            "unrenewed": unrenewed,
         }),
         VaultsObserved::Unknown { reason } => serde_json::json!({ "unknown": reason }),
     };
@@ -323,9 +329,14 @@ mod tests {
             locked: true,
             active_profiles: vec![],
             lock_state: Ok(BTreeMap::from([(work.clone(), true)])),
+            unrenewed: Some("sesame-daemon-secrets holds no session with the hub".into()),
         };
         let document = status_json(&observed, &work, &[]);
         assert_eq!(document["vaults"]["observed_ms_ago"], 1500);
         assert_eq!(document["vaults"]["locked"]["work"], true);
+        assert_eq!(
+            document["vaults"]["unrenewed"],
+            "sesame-daemon-secrets holds no session with the hub"
+        );
     }
 }

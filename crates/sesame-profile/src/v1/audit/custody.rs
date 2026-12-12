@@ -16,6 +16,36 @@ use sesame_types::v1::{
 
 const MAX_CHECKPOINT_BYTES: u64 = 4096;
 
+/// The names of a custody's two files in the directory that keeps it: the
+/// custodian's signing seed and its checkpoint journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodyFiles {
+    pub seed: &'static str,
+    pub journal: &'static str,
+}
+
+/// Why a custody kept in a directory was not enrolled or opened, one
+/// class each.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub enum DirectoryCustodyError {
+    /// A file failed the directory's custody or its I/O.
+    #[error("{0}")]
+    Files(#[from] sesame_platform_unix::v1::custody::CustodyError),
+    /// The custodian's seed is not in the directory.
+    #[error("the custody seed is absent")]
+    SeedAbsent,
+    /// The custodian's seed is not a seed.
+    #[error("the custody seed is not 32 bytes")]
+    SeedLength,
+    /// The operating system's entropy is unavailable.
+    #[error("entropy for the custody seed is unavailable")]
+    Entropy,
+    /// The journal does not enroll, replay, or verify.
+    #[error("{0}")]
+    Custody(#[from] Error),
+}
+
 /// Checkpoints are append-only, signature-verified, and exclusively locked.
 pub struct FileCheckpointCustody {
     file: File,
@@ -96,6 +126,117 @@ impl FileCheckpointCustody {
     #[must_use]
     pub fn current(&self) -> &AuditCheckpoint {
         &self.current
+    }
+
+    /// The custodian's public key.
+    #[must_use]
+    pub fn authority(&self) -> [u8; 32] {
+        self.signer.public_key()
+    }
+
+    /// Enroll a custody in `directory`: a seed made from the operating
+    /// system's entropy and created as `files.seed`, refusing an existing
+    /// one, and `initial` enrolled in `files.journal`, both durable in the
+    /// directory before returning. `authority` is the log writer's.
+    ///
+    /// # Errors
+    ///
+    /// [`DirectoryCustodyError`]: a file exists or fails the directory's
+    /// custody, entropy is unavailable, or the [`Self::enroll`] errors.
+    #[cfg(unix)]
+    pub fn enroll_in(
+        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+        files: CustodyFiles,
+        initial: AuditCheckpoint,
+        authority: [u8; 32],
+    ) -> std::result::Result<Self, DirectoryCustodyError> {
+        let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|_| DirectoryCustodyError::Entropy)?;
+        directory.create_file(files.seed, seed.as_ref())?;
+        let custody = Self::enroll(
+            directory.open_append(files.journal)?.into_file(),
+            initial,
+            authority,
+            CustodyAuthority::from_seed(seed),
+        )?;
+        directory.sync()?;
+        Ok(custody)
+    }
+
+    /// Open the custody enrolled in `directory`: its seed read from
+    /// `files.seed` and its journal replayed from `files.journal`, held to
+    /// `origin` and the log writer's `authority`.
+    ///
+    /// # Errors
+    ///
+    /// [`DirectoryCustodyError`]: the seed is absent or not a seed, a file
+    /// fails the directory's custody, or the [`Self::open`] errors.
+    #[cfg(unix)]
+    pub fn open_in(
+        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+        files: CustodyFiles,
+        origin: AuditDigest,
+        authority: [u8; 32],
+    ) -> std::result::Result<Self, DirectoryCustodyError> {
+        Ok(Self::open(
+            directory.open_append(files.journal)?.into_file(),
+            origin,
+            authority,
+            Self::signer_in(directory, files)?,
+        )?)
+    }
+
+    /// The custody of `initial`'s history in `directory`, enrolled there
+    /// when `files.seed` is absent and continued when it is present: an
+    /// enrollment that stopped after its seed was made and before its
+    /// journal held `initial` enrolls `initial` under that seed, and an
+    /// enrolled journal is opened and held to `initial`'s origin. The
+    /// seed is made once.
+    ///
+    /// # Errors
+    ///
+    /// The [`Self::enroll_in`] and [`Self::open_in`] errors.
+    #[cfg(unix)]
+    pub fn enroll_or_continue_in(
+        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+        files: CustodyFiles,
+        initial: AuditCheckpoint,
+        authority: [u8; 32],
+    ) -> std::result::Result<Self, DirectoryCustodyError> {
+        if !directory.exists(files.seed)? {
+            return Self::enroll_in(directory, files, initial, authority);
+        }
+        let journal = directory.open_append(files.journal)?;
+        if journal.is_empty()? {
+            let custody = Self::enroll(
+                journal.into_file(),
+                initial,
+                authority,
+                Self::signer_in(directory, files)?,
+            )?;
+            directory.sync()?;
+            return Ok(custody);
+        }
+        drop(journal);
+        Self::open_in(directory, files, initial.origin, authority)
+    }
+
+    /// The custodian's signing authority, from `files.seed` in `directory`.
+    #[cfg(unix)]
+    fn signer_in(
+        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+        files: CustodyFiles,
+    ) -> std::result::Result<CustodyAuthority, DirectoryCustodyError> {
+        let bytes = zeroize::Zeroizing::new(
+            directory
+                .read_file(files.seed, 32)?
+                .ok_or(DirectoryCustodyError::SeedAbsent)?,
+        );
+        let seed: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| DirectoryCustodyError::SeedLength)?;
+        Ok(CustodyAuthority::from_seed(zeroize::Zeroizing::new(seed)))
     }
 
     /// Reissue the deterministic acknowledgement only for an exact checkpoint
@@ -221,6 +362,95 @@ fn append(file: &mut File, checkpoint: &AuditCheckpoint) -> Result<()> {
     file.sync_all().map_err(Error::Io)
 }
 
+/// What a journal's last record without its newline is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unterminated {
+    /// An error: the custodian reads its own journal, which it alone
+    /// writes, a record at a time.
+    Refused,
+    /// The record the custodian is writing now: a verifier reads the
+    /// journal while the custodian holds it, and the history ends at the
+    /// record before.
+    BeingWritten,
+}
+
+/// A custody's checkpoints as a verifier reads them: every checkpoint of
+/// the journal, verified, and the custodian's public key. Nothing is
+/// locked and nothing is written, so it is read while the custodian
+/// commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointHistory {
+    checkpoints: Vec<AuditCheckpoint>,
+    authority: [u8; 32],
+}
+
+impl CheckpointHistory {
+    /// Read the custody enrolled in `directory`, its journal `journal_bound`
+    /// bytes at most, held to `origin` and the log writer's `authority`.
+    ///
+    /// # Errors
+    ///
+    /// [`DirectoryCustodyError`]: the seed or the journal is absent or
+    /// fails the directory's custody, the journal is not enrolled, or a
+    /// record does not verify or is out of sequence.
+    #[cfg(unix)]
+    pub fn read_in(
+        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+        files: CustodyFiles,
+        journal_bound: u64,
+        origin: AuditDigest,
+        authority: [u8; 32],
+    ) -> std::result::Result<Self, DirectoryCustodyError> {
+        let signer = FileCheckpointCustody::signer_in(directory, files)?;
+        validate_separation(&authority, &signer)?;
+        let journal = directory
+            .read_file(files.journal, journal_bound)?
+            .ok_or_else(|| Error::Other("checkpoint journal is not enrolled".into()))?;
+        let mut checkpoints = Vec::new();
+        scan(
+            &mut journal.as_slice(),
+            origin,
+            &authority,
+            Unterminated::BeingWritten,
+            |checkpoint| checkpoints.push(checkpoint.clone()),
+        )?;
+        Ok(Self {
+            checkpoints,
+            authority: signer.public_key(),
+        })
+    }
+
+    /// The custodian's public key.
+    #[must_use]
+    pub const fn authority(&self) -> [u8; 32] {
+        self.authority
+    }
+
+    /// The latest checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Never for a history [`Self::read_in`] returned, which holds the
+    /// enrolled checkpoint at least.
+    pub fn head(&self) -> Result<&AuditCheckpoint> {
+        self.checkpoints
+            .last()
+            .ok_or_else(|| Error::Other("checkpoint journal is not enrolled".into()))
+    }
+
+    /// The checkpoint at `sequence`.
+    ///
+    /// # Errors
+    ///
+    /// The history holds none there.
+    pub fn at(&self, sequence: u64) -> Result<&AuditCheckpoint> {
+        usize::try_from(sequence)
+            .ok()
+            .and_then(|index| self.checkpoints.get(index))
+            .ok_or_else(|| Error::Other("checkpoint was not retained by custody".into()))
+    }
+}
+
 fn replay(
     file: &mut File,
     origin: AuditDigest,
@@ -231,11 +461,29 @@ fn replay(
     Option<AuditCheckpoint>,
     Option<AuditCheckpoint>,
 )> {
-    let mut reader = BufReader::new(file);
+    let mut found = None;
+    let (current, previous) = scan(file, origin, authority, Unterminated::Refused, |next| {
+        if requested == Some(next.sequence) {
+            found = Some(next.clone());
+        }
+    })?;
+    Ok((current, previous, found))
+}
+
+/// Read a journal from its start: each record a checkpoint signed by
+/// `authority` for `origin`, in sequence from 0, handed to `each` once
+/// verified. The last checkpoint and the one before it are returned.
+fn scan(
+    journal: &mut impl Read,
+    origin: AuditDigest,
+    authority: &[u8; 32],
+    unterminated: Unterminated,
+    mut each: impl FnMut(&AuditCheckpoint),
+) -> Result<(AuditCheckpoint, Option<AuditCheckpoint>)> {
+    let mut reader = BufReader::new(journal);
     let mut line = Vec::with_capacity(1024);
     let mut current: Option<AuditCheckpoint> = None;
     let mut previous = None;
-    let mut found = None;
     loop {
         line.clear();
         let read = Read::by_ref(&mut reader)
@@ -245,7 +493,14 @@ fn replay(
         if read == 0 {
             break;
         }
-        if line.last() != Some(&b'\n') || byte_count(read)? >= MAX_CHECKPOINT_BYTES {
+        let terminated = line.last() == Some(&b'\n');
+        if !terminated
+            && unterminated == Unterminated::BeingWritten
+            && byte_count(read)? < MAX_CHECKPOINT_BYTES
+        {
+            break;
+        }
+        if !terminated || byte_count(read)? >= MAX_CHECKPOINT_BYTES {
             return Err(Error::Other(
                 "checkpoint journal has an incomplete or oversized record".into(),
             ));
@@ -263,12 +518,10 @@ fn replay(
             return Err(Error::Other("checkpoint journal sequence mismatch".into()));
         }
         next.verify(origin, authority, expected, next.head)?;
-        if requested == Some(next.sequence) {
-            found = Some(next.clone());
-        }
+        each(&next);
         previous = current.replace(next);
     }
     current
-        .map(|current| (current, previous, found))
+        .map(|current| (current, previous))
         .ok_or_else(|| Error::Other("checkpoint journal is not enrolled".into()))
 }

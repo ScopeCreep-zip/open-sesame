@@ -100,6 +100,27 @@ impl RemoteCustody {
         }))
     }
 
+    /// Custody of `installation`'s history at the helper, enrolled there by
+    /// `enroll` first where the helper has not enrolled it. `enroll` is not
+    /// called for a history the helper already holds.
+    ///
+    /// # Errors
+    ///
+    /// The [`Self::enrolled`] and [`Self::installed`] errors, and
+    /// `enroll`'s.
+    pub fn enrolled_by(
+        layout: &Layout,
+        installation: Uuid,
+        audit_authority: [u8; 32],
+        enroll: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        if let Some(custody) = Self::enrolled(layout, installation, audit_authority)? {
+            return Ok(custody);
+        }
+        enroll()?;
+        Self::installed(layout, installation, audit_authority)
+    }
+
     /// The history's origin as the helper retains it.
     #[must_use]
     pub const fn genesis(&self) -> &AuditGenesis {
@@ -236,6 +257,19 @@ impl CheckpointCustody for RemoteCustody {
     }
 }
 
+/// Whether the storage helper is installed on this host: its socket
+/// exists (it is socket-activated, so the socket is there from the
+/// helper's installation on), or on macOS its executable does. An
+/// installed helper that does not answer is an error of the request made
+/// of it, never an absent helper.
+///
+/// # Errors
+///
+/// The layout places no helper, or the presence cannot be determined.
+pub fn helper_installed(layout: &Layout) -> Result<bool> {
+    Helper::of(layout)?.installed()
+}
+
 #[cfg(target_os = "linux")]
 type Connection = sesame_platform_linux::v1::seqpacket::Connection;
 #[cfg(target_os = "macos")]
@@ -263,13 +297,21 @@ impl Helper {
             .ok_or_else(|| Error::Other("the layout places no storage helper socket".into()))
     }
 
+    fn installed(&self) -> Result<bool> {
+        self.socket.try_exists().map_err(|error| {
+            Error::Other(format!(
+                "whether the storage helper's socket {} exists is not determined: {error}",
+                self.socket.display()
+            ))
+        })
+    }
+
     /// The helper's listener is root's, each record is the protocol's size
     /// at most, and each exchange is bounded by
     /// `AUDIT_CUSTODY_EXCHANGE_TIMEOUT`.
     fn connect(&self) -> Result<Connection> {
-        sesame_platform_linux::v1::seqpacket::connect(
+        sesame_platform_linux::v1::seqpacket::connect_to_root(
             &self.socket,
-            0,
             sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT,
             MAX_MESSAGE_SIZE,
         )
@@ -286,6 +328,16 @@ impl Helper {
 impl Helper {
     fn of(_layout: &Layout) -> Result<Self> {
         Ok(Self)
+    }
+
+    fn installed(&self) -> Result<bool> {
+        let executable = std::path::Path::new(sesame_types::v1::MACOS_HELPER_INSTALL_PATH);
+        executable.try_exists().map_err(|error| {
+            Error::Other(format!(
+                "whether the storage helper {} exists is not determined: {error}",
+                executable.display()
+            ))
+        })
     }
 
     fn connect(&self) -> Result<Connection> {

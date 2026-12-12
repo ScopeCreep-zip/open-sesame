@@ -1,44 +1,46 @@
 //! The audit log, opened: its directory in custody, its signing authority
 //! and installation trust read from that directory, its checkpoints
-//! retained by the storage helper.
+//! retained by the custody that trust records.
 
 use std::fs::File;
-use std::os::fd::AsFd;
 
 use anyhow::Context;
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_platform_unix::v1::custody::TrustedDirectory;
 use sesame_profile::v1::audit::attestation::AuditAuthority;
+use sesame_profile::v1::audit::installed::InstalledCustody;
 use sesame_profile::v1::audit::provisioned::{self, MAX_TRUST_BYTES};
-use sesame_profile::v1::audit::recovery::RecoveryArchive;
-use sesame_profile::v1::audit::remote::RemoteCustody;
 use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWriter};
-use sesame_types::v1::{AgentId, AuditGenesis, AuditHash, AuditSigner};
+use sesame_types::v1::{AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditSigner};
 use uuid::Uuid;
 
 /// The audit writer the daemon records with.
-pub(crate) type ProductionAudit = AuthenticatedAuditWriter<File, RemoteCustody>;
+pub(crate) type ProductionAudit = AuthenticatedAuditWriter<File, InstalledCustody>;
 
 /// Open the audit log of `installation_id` where `layout` places it,
-/// recording under `agent`, its history hashed under `hash`.
+/// recording under `agent`, its history hashed under `hash`, its custody
+/// held to `floor` (the configured floor and the layers that set it).
 ///
 /// The signing seed and the installation trust are read, never made: a
 /// missing one is an error, so a history is never begun again over one
-/// that is absent or unreadable. The helper's retained genesis and
-/// checkpoint are held to the provisioned trust before either file is
-/// touched.
+/// that is absent or unreadable. The custody the trust records is the one
+/// opened, and its retained genesis and checkpoint are held to the trust
+/// before either file is touched. A custody the account keeps is warned
+/// of at each start, and a log that runs past its checkpoint is refused,
+/// not truncated (`InstalledCustody::unattended_tail`).
 ///
 /// # Errors
 ///
 /// When the directory is not this user's alone, the trust or the seed is
-/// not provisioned or is another installation's, the helper is not
-/// reached or its custody is not the provisioned one, the history is
-/// hashed under another algorithm, or recovery fails.
+/// not provisioned or is another installation's, the recorded custody is
+/// not reached or is not the provisioned one or is below the floor, the
+/// history is hashed under another algorithm, or recovery fails.
 pub(crate) fn open(
     layout: &Layout,
     agent: AgentId,
     installation_id: Uuid,
     hash: AuditHash,
+    floor: (AuditCustodyFloor, &str),
 ) -> anyhow::Result<ProductionAudit> {
     let directory = provisioned::directory(layout)?;
     let provisioned = provisioned::trust(&directory)?
@@ -51,13 +53,38 @@ pub(crate) fn open(
     let seed = provisioned::seed(&directory)?
         .context("the audit signing seed is not provisioned: run `sesame init`")?;
     let authority = AuditAuthority::from_seed(seed);
-    let custody = RemoteCustody::installed(layout, installation_id, authority.public_key())
-        .context("the audit log's custody is not reached")?;
-    let genesis = custody.genesis().clone();
+    let custody = InstalledCustody::open(layout, &directory, &provisioned, authority.public_key())
+        .context("the audit log's custody is not opened")?;
+    let standing = custody.standing();
     anyhow::ensure!(
-        custody.authority() == provisioned.custody_authority,
-        "the helper's custody authority is not the one this installation's audit trust names"
+        standing.meets(floor.0),
+        "{}",
+        standing.below(floor.0, floor.1)
     );
+    let witness = custody
+        .witness()
+        .map(|witness| witness.socket().display().to_string());
+    let witness = witness.as_deref().unwrap_or("none");
+    match standing.undetected() {
+        None => tracing::info!(
+            audit = "custody",
+            event_type = "audit-custody-opened",
+            holder = %standing.holder,
+            witness,
+            floor = %floor.0,
+            "audit custody opened"
+        ),
+        Some(undetected) => tracing::warn!(
+            audit = "custody",
+            event_type = "audit-custody-opened",
+            holder = %standing.holder,
+            witness,
+            floor = %floor.0,
+            undetected,
+            "audit custody opened"
+        ),
+    }
+    let genesis = custody.genesis().clone();
     let installation = AuditInstallation {
         log_id: provisioned.log_id,
         installation_id,
@@ -70,30 +97,12 @@ pub(crate) fn open(
             installation_id,
             &authority.public_key(),
         )
-        .context("the helper's retained genesis is not this installation's")?;
+        .context("the custody's retained genesis is not this installation's")?;
     publish_genesis(&directory, &genesis)?;
-    let records = directory
-        .open_append(AuditFile::Log.file_name())?
-        .into_file();
-    let archive = directory
-        .open_append(&AuditFile::recovery_archive_name(
-            &Uuid::new_v4().to_string(),
-        ))?
-        .into_file();
-    let archive_directory = File::from(rustix::io::dup(directory.as_fd())?);
-    AuthenticatedAuditWriter::recover(
-        records,
-        RecoveryArchive {
-            file: archive,
-            directory: &archive_directory,
-        },
-        custody,
-        genesis,
-        authority,
-        installation,
-        Some(agent),
-    )
-    .context("the audit log is not recovered")
+    let tail = custody.unattended_tail();
+    custody
+        .writer(&directory, authority, installation, Some(agent), tail)
+        .context("the audit log is not recovered")
 }
 
 /// Publish `genesis`, which the caller has held to the provisioned trust,
@@ -110,7 +119,7 @@ fn publish_genesis(directory: &TrustedDirectory, genesis: &AuditGenesis) -> anyh
                     let retained: AuditGenesis = serde_json::from_slice(bytes)?;
                     anyhow::ensure!(
                         serde_json::to_vec(&retained)? == serde_json::to_vec(genesis)?,
-                        "the published audit genesis is not the one the helper retains"
+                        "the published audit genesis is not the one custody retains"
                     );
                     Ok(None)
                 } else {

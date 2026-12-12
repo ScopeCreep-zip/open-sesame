@@ -12,6 +12,9 @@ workspace = true
 
 [features]
 default = []
+# What the tests of this crate's clients share with its own: a listener a
+# test binds as its user (v1::seqpacket::listening).
+test-seams = []
 desktop = [
   "dep:wayland-client",
   "dep:wayland-backend",
@@ -32,6 +35,9 @@ cosmic = [
 # Always available (headless-safe)
 sesame-types = { workspace = true }
 sesame-layout = { workspace = true }
+# Root's uid as this process reads it, which a root service's listener is
+# held to (v1::seqpacket).
+sesame-platform-unix = { workspace = true }
 zbus = { workspace = true }
 ashpd = { workspace = true }
 oo7 = { workspace = true }

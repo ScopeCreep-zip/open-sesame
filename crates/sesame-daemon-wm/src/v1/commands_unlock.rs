@@ -97,9 +97,10 @@ impl Runtime {
         tracing::info!(audit = "unlock-flow", event_type = "password-unlock-submit", %profile, "submitting password unlock for vault");
         // Feedback before the password KDF runs.
         self.show_unlock_progress(verifying(&profile));
-        // The buffer moves into the backend (mlock'd, zeroized on drop);
-        // the runtime keeps a fresh empty buffer.
-        let password = std::mem::replace(&mut self.password_buffer, SecureVec::for_password());
+        // The buffer moves into the backend, which zeroizes it on drop. The
+        // runtime keeps an unallocated one: the next entry allocates its
+        // own (`Runtime::password_char`).
+        let password = std::mem::take(&mut self.password_buffer);
         let (client, layout) = (self.client.clone(), self.layout.clone());
         self.unlock_pending.set(async move {
             let status = match password_factor(&client, &layout, password, &profile).await {

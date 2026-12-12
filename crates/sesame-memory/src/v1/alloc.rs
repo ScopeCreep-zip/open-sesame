@@ -15,6 +15,7 @@ use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zeroize::Zeroize;
 
@@ -29,8 +30,10 @@ const CANARY_SIZE: usize = 16;
 /// Matches libsodium's garbage fill value.
 const PADDING_FILL: u8 = 0xDB;
 
-/// Overhead pages: guard0 + metadata + guard1 + guard2 = 4.
-const OVERHEAD_PAGES: usize = 4;
+/// The guard pages of an allocation: one before its data pages and one
+/// after. They are address space no page backs, so they cost no memory and
+/// count against no limit.
+const GUARD_PAGES: usize = 2;
 
 // ---------------------------------------------------------------------------
 // Process-global state
@@ -44,6 +47,174 @@ static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
 
 /// Whether `memfd_secret` is available. Probed once, cached for process lifetime.
 static MEMFD_SECRET_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+/// The bytes this process's live secure allocations hold against its
+/// locked-memory limit, the most they have held, and how many allocations
+/// there are.
+static LOCKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PEAK_LOCKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// The soft `RLIMIT_MEMLOCK` read when secure memory was initialized, in
+/// bytes. `None` is an unlimited one. It is kept because a sandboxed
+/// process may not read its limits. A process that never initialized
+/// secure memory keeps none and reads its limit as it is asked
+/// ([`lock_limit`]).
+static LOCK_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+
+/// The soft `RLIMIT_MEMLOCK` in bytes, `None` when unlimited: the one kept
+/// at initialization, and in a process that kept none, the one it has now.
+fn lock_limit() -> Option<u64> {
+    LOCK_LIMIT
+        .get()
+        .copied()
+        .unwrap_or_else(|| rustix::process::getrlimit(rustix::process::Resource::Memlock).current)
+}
+
+/// How the running kernel holds a secure allocation to `RLIMIT_MEMLOCK`,
+/// as measured: whether the kernel's count of this process's locked memory
+/// (`VmLck`) grew by the first secret mapping. An allocation holds its data
+/// pages under each; what differs is whose count they are in.
+///
+/// The allocator handles every refusal the kernel has, whichever is
+/// measured: `mmap(2)` refusing the mapping with `EAGAIN`
+/// (`secretmem_mmap_prepare` asks `mlock_future_ok`, `mm/secretmem.c` of
+/// 6.19 and 7.0), and a page the kernel does not give at first touch
+/// (`secretmem_fault` and `__secretmem_account_pages`, 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockAccounting {
+    /// The mapping grew this process's own count by its size. By the
+    /// source of 6.18, 6.19 and 7.0 a `VM_LOCKED` mapping is added to
+    /// `mm->locked_vm` (`mm/vma.c` `__mmap_complete`). A stable kernel of
+    /// one of those series is not thereby known to: 6.18.67 measures
+    /// [`Pages`](Self::Pages).
+    Mapping,
+    /// The mapping did not grow this process's count. Linux 7.2 counts
+    /// each data page as it is first touched, against the user that made
+    /// the file and across every process of that user, and shows it in no
+    /// process's status: a touch the limit has no room for is a `SIGBUS`
+    /// to a write from user mode and `EFAULT` to a write by the kernel.
+    /// Measured on 7.2.15 and on 6.18.67.
+    Pages,
+    /// No `memfd_secret`: the data pages `mlock(2)` takes.
+    Fallback,
+}
+
+/// The accounting measured at this process's first secure allocation.
+static ACCOUNTING: OnceLock<LockAccounting> = OnceLock::new();
+
+/// How the running kernel holds a secure allocation to `RLIMIT_MEMLOCK`,
+/// measured at this process's first one: whether the kernel's count of
+/// this process's locked memory grew by the mapping as it was made. A
+/// process whose first allocation is made while another thread locks
+/// memory, or that cannot read its own status, measures [`Pages`]. The
+/// daemons make theirs in `init`, on their only thread, before their
+/// sandbox.
+///
+/// [`Pages`]: LockAccounting::Pages
+#[must_use]
+pub fn lock_accounting() -> LockAccounting {
+    if let Some(measured) = ACCOUNTING.get() {
+        return *measured;
+    }
+    // The first allocation measures it; one that fails leaves it unmeasured.
+    drop(ProtectedAlloc::new(1));
+    ACCOUNTING.get().copied().unwrap_or(LockAccounting::Pages)
+}
+
+/// The bytes of this process the kernel counts as locked (`VmLck` of
+/// `/proc/self/status`); `None` where that cannot be read.
+fn kernel_locked_bytes() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib: usize = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmLck:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Keep the soft locked-memory limit `limit` for the reports of an
+/// allocation the limit refuses. The first call is kept.
+pub(super) fn keep_lock_limit(limit: Option<u64>) {
+    LOCK_LIMIT.get_or_init(|| limit);
+}
+
+/// What this process's secure allocations hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    /// Live allocations.
+    pub allocations: usize,
+    /// Bytes they hold against `RLIMIT_MEMLOCK`: each allocation's data
+    /// pages, and nothing for a fallback allocation `mlock(2)` refused.
+    pub locked_bytes: usize,
+    /// The most `locked_bytes` has been in this process.
+    pub peak_locked_bytes: usize,
+}
+
+/// What this process's secure allocations hold now. Reads no file and
+/// makes no system call.
+#[must_use]
+pub fn usage() -> Usage {
+    Usage {
+        allocations: ALLOCATIONS.load(Ordering::Relaxed),
+        locked_bytes: LOCKED_BYTES.load(Ordering::Relaxed),
+        peak_locked_bytes: PEAK_LOCKED_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// The bytes one secure allocation of `len` bytes holds against
+/// `RLIMIT_MEMLOCK`: its data pages, which are `len` and the canary
+/// rounded up to whole pages. One page for a key.
+///
+/// # Panics
+///
+/// When the allocation size overflows `usize`.
+#[must_use]
+pub fn locked_cost(len: usize) -> usize {
+    RegionLayout::new(len, page_size()).data_region_len
+}
+
+/// The error of an allocation of `needed` bytes that the locked-memory
+/// limit refused at `step`, logged with what this process holds: the
+/// kernel reports the refusal nowhere else.
+fn lock_limit_refuses(needed: usize, step: &'static str) -> ProtectedAllocError {
+    let held = usage();
+    let limit = lock_limit();
+    tracing::error!(
+        audit = "memory-protection",
+        event_type = "lock-limit-refused",
+        step,
+        needed_bytes = needed,
+        held_bytes = held.locked_bytes,
+        peak_held_bytes = held.peak_locked_bytes,
+        allocations = held.allocations,
+        accounting = ?ACCOUNTING.get(),
+        rlimit_memlock_bytes = ?limit,
+        "a secure allocation was refused: RLIMIT_MEMLOCK has no room for it"
+    );
+    ProtectedAllocError::LockLimit {
+        needed,
+        held: held.locked_bytes,
+        limit,
+    }
+}
+
+/// Count `bytes` held by one more allocation.
+fn hold(bytes: usize) {
+    ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    let held = LOCKED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK_LOCKED_BYTES.fetch_max(held, Ordering::Relaxed);
+}
+
+/// Count `bytes` released by one allocation.
+fn release(bytes: usize) {
+    ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
+    LOCKED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+}
 
 /// Initialize or retrieve the process-wide canary, from the operating
 /// system's entropy source (`getrandom(2)` on Linux, blocking until the
@@ -194,17 +365,50 @@ fn probe_memfd_secret() -> bool {
 pub enum ProtectedAllocError {
     /// Requested size was zero.
     ZeroSize,
-    /// `memfd_secret` or `mmap` failed. Contains errno.
+    /// The reservation, `memfd_secret`, its mapping, its first population
+    /// or `mlock` failed. Contains errno.
     MmapFailed(i32),
     /// `mprotect(2)` failed during setup. Contains errno and which call.
     MprotectFailed(i32, &'static str),
     /// Platform does not support secure allocation.
     Unsupported,
+    /// The process's locked-memory limit has no room for the allocation:
+    /// the kernel gave no page for it, or refused its mapping.
+    LockLimit {
+        /// Bytes the allocation holds against the limit.
+        needed: usize,
+        /// Bytes the process's secure allocations held when it was refused.
+        held: usize,
+        /// The soft `RLIMIT_MEMLOCK`, `None` when unlimited: the one read
+        /// when secure memory was initialized, and in a process that
+        /// never initialized it, the one read at the refusal.
+        limit: Option<u64>,
+    },
 }
 
 impl fmt::Display for ProtectedAllocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LockLimit {
+                needed,
+                held,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "the locked-memory limit has no room for a secure allocation of {needed} \
+                     bytes: secure allocations hold {held} bytes and RLIMIT_MEMLOCK is "
+                )?;
+                match limit {
+                    Some(limit) => write!(f, "{limit} bytes")?,
+                    None => write!(f, "unlimited")?,
+                }
+                write!(
+                    f,
+                    "; a user unit's LimitMEMLOCK= is bounded by its user manager's own \
+                     limit (user@.service)"
+                )
+            }
             Self::ZeroSize => write!(f, "cannot allocate zero bytes"),
             Self::MmapFailed(e) => write!(f, "mmap/memfd_secret failed: errno {e}"),
             Self::MprotectFailed(e, which) => {
@@ -231,17 +435,19 @@ impl std::error::Error for ProtectedAllocError {}
 ///
 /// 1. Canary is verified in constant time (process aborts on corruption).
 /// 2. Entire data region is volatile-zeroed.
-/// 3. `munmap(2)` releases all pages back to the kernel.
+/// 3. `munmap(2)` releases the reservation and the data pages in it.
 pub struct ProtectedAlloc {
-    /// Start of the mmap'd region (guard page 0).
+    /// Start of the reservation: the leading guard page.
     mmap_base: NonNull<u8>,
-    /// Total mmap size in bytes.
+    /// Size of the reservation in bytes: the data pages and both guard
+    /// pages.
     mmap_total: usize,
     /// Start of user data within the data region (right-aligned).
     user_data: NonNull<u8>,
     /// Length of user data in bytes.
     user_data_len: usize,
-    /// Start of the data region (page-aligned, after guard page 1).
+    /// Start of the data region (page-aligned, after the leading guard
+    /// page).
     data_region: NonNull<u8>,
     /// Size of the data region in bytes (`data_pages * page_size`).
     data_region_len: usize,
@@ -250,6 +456,9 @@ pub struct ProtectedAlloc {
     /// Whether this allocation is backed by `memfd_secret` (true) or the
     /// `mmap(MAP_ANONYMOUS)` fallback (false). Affects Drop behavior.
     is_secret_mem: bool,
+    /// The bytes this allocation holds against `RLIMIT_MEMLOCK`, counted
+    /// in [`usage`] while it lives.
+    locked: usize,
 }
 
 /// The sizes of one allocation, derived from the page size and the
@@ -259,11 +468,10 @@ struct RegionLayout {
     page: usize,
     /// Requested user data length.
     user_len: usize,
-    /// Pages in the data region.
-    data_pages: usize,
-    /// `data_pages * page`.
+    /// The data pages: `user_len` and the canary, rounded up to whole
+    /// pages.
     data_region_len: usize,
-    /// The whole mapping: the data region plus `OVERHEAD_PAGES`.
+    /// The whole reservation: the data pages and [`GUARD_PAGES`].
     mmap_total: usize,
 }
 
@@ -281,14 +489,13 @@ impl RegionLayout {
         let data_region_len = data_pages
             .checked_mul(page)
             .expect("data region size overflow");
-        let mmap_total = OVERHEAD_PAGES
+        let mmap_total = GUARD_PAGES
             .checked_add(data_pages)
             .and_then(|pages| pages.checked_mul(page))
             .expect("mmap size overflow");
         Self {
             page,
             user_len,
-            data_pages,
             data_region_len,
             mmap_total,
         }
@@ -313,10 +520,14 @@ impl ProtectedAlloc {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtectedAllocError`] if:
-    /// - `len` is 0
-    /// - Both `memfd_secret` and `mmap` fail
-    /// - `mprotect` fails on guard or metadata pages
+    /// - [`ProtectedAllocError::ZeroSize`] when `len` is 0.
+    /// - [`ProtectedAllocError::LockLimit`] when the locked-memory limit
+    ///   has no room for the data pages.
+    /// - [`ProtectedAllocError::MmapFailed`] when the reservation, the
+    ///   secret file, its mapping, or the fallback's `mlock(2)` fails for
+    ///   any other reason.
+    /// - [`ProtectedAllocError::MprotectFailed`] when the fallback's data
+    ///   pages cannot be made writable.
     ///
     /// # Panics
     ///
@@ -328,151 +539,276 @@ impl ProtectedAlloc {
 
         let layout = RegionLayout::new(len, page_size());
 
-        // Allocate: memfd_secret preferred, mmap(MAP_ANONYMOUS) fallback.
+        // The whole range is reserved with no access: the guard pages stay
+        // as reserved, and the data pages are mapped over its middle.
         let is_secret_mem = probe_memfd_secret();
-        let mmap_base = if is_secret_mem {
-            Self::memfd_secret_mmap(layout.mmap_total)?
-        } else {
-            Self::anonymous_mmap(layout.mmap_total)?
-        };
+        let base = Self::reserve(layout.mmap_total)?.cast::<u8>();
+        // SAFETY: the data pages begin one page into the reservation.
+        let data_start = unsafe { base.add(layout.page) };
 
-        let result = Self::init_region(
-            mmap_base.cast::<u8>(),
-            &layout,
-            global_canary(),
-            is_secret_mem,
-        );
+        let backed = if is_secret_mem {
+            Self::back_with_secret_pages(data_start, layout.data_region_len)
+        } else {
+            ACCOUNTING.get_or_init(|| LockAccounting::Fallback);
+            Self::back_with_locked_pages(data_start, layout.data_region_len)
+        };
+        let result = backed
+            .map(|locked| Self::init_region(base, &layout, global_canary(), is_secret_mem, locked));
 
         if result.is_err() {
-            // SAFETY: mmap_base/mmap_total are from a successful mmap.
+            // SAFETY: base/mmap_total are the reservation's, which holds
+            // whatever was mapped over its middle.
             unsafe {
-                libc::munmap(mmap_base, layout.mmap_total);
+                libc::munmap(base.cast(), layout.mmap_total);
             }
         }
 
         result
     }
 
-    /// Map `size` bytes of a new `memfd_secret(2)` file. The descriptor is
-    /// closed on return; the mapping keeps the pages alive.
-    fn memfd_secret_mmap(size: usize) -> Result<*mut libc::c_void, ProtectedAllocError> {
+    /// Reserve `size` bytes of address space with no access and no page
+    /// behind them.
+    fn reserve(size: usize) -> Result<*mut libc::c_void, ProtectedAllocError> {
+        // SAFETY: an anonymous private mapping at an address the kernel
+        // chooses.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_NONE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(ProtectedAllocError::MmapFailed(errno()));
+        }
+        Ok(ptr)
+    }
+
+    /// Map `len` bytes of a new `memfd_secret(2)` file at `data_start`,
+    /// over the reservation, and take its pages from the kernel; the bytes
+    /// the allocation then holds against `RLIMIT_MEMLOCK`.
+    ///
+    /// The process's first such mapping measures how the kernel counts one
+    /// ([`LockAccounting`]): by whether its count of this process's locked
+    /// memory grew by the mapping.
+    fn back_with_secret_pages(
+        data_start: *mut u8,
+        len: usize,
+    ) -> Result<usize, ProtectedAllocError> {
+        let before = ACCOUNTING
+            .get()
+            .is_none()
+            .then(kernel_locked_bytes)
+            .flatten();
+        Self::memfd_secret_mmap(data_start, len)?;
+        ACCOUNTING.get_or_init(|| {
+            let after = kernel_locked_bytes();
+            let grew = before
+                .zip(after)
+                .map(|(before, after)| after.saturating_sub(before));
+            let measured = if grew == Some(len) {
+                LockAccounting::Mapping
+            } else {
+                LockAccounting::Pages
+            };
+            // The readings the measurement rests on: a count that was not
+            // read, and one that did not grow, both measure `Pages`.
+            tracing::info!(
+                audit = "memory-protection",
+                event_type = "lock-accounting-measured",
+                vm_lck_before_bytes = ?before,
+                vm_lck_after_bytes = ?after,
+                mapped_bytes = len,
+                accounting = ?measured,
+                "the kernel's count of this process's locked memory, before and after the first secret mapping"
+            );
+            measured
+        });
+        Self::populate(data_start, len)?;
+        Ok(len)
+    }
+
+    /// Make the `len` reserved bytes at `data_start` readable and writable
+    /// anonymous memory and lock them; the bytes the allocation then holds
+    /// against `RLIMIT_MEMLOCK`, which are none where `mlock(2)` was
+    /// refused by the limit.
+    fn back_with_locked_pages(
+        data_start: *mut u8,
+        len: usize,
+    ) -> Result<usize, ProtectedAllocError> {
+        // SAFETY: data_start is page-aligned and len a page-multiple of
+        // this allocation's own reservation.
+        if unsafe { libc::mprotect(data_start.cast(), len, libc::PROT_READ | libc::PROT_WRITE) }
+            != 0
+        {
+            return Err(ProtectedAllocError::MprotectFailed(errno(), "data"));
+        }
+        Ok(if Self::lock_fallback(data_start, len)? {
+            len
+        } else {
+            0
+        })
+    }
+
+    /// Map `size` bytes of a new `memfd_secret(2)` file at `at`, in place
+    /// of the reserved pages there. The descriptor is closed on return;
+    /// the mapping keeps the pages alive.
+    fn memfd_secret_mmap(at: *mut u8, size: usize) -> Result<(), ProtectedAllocError> {
         let fd = memfd_secret().map_err(|e| os_failure(&e))?;
         let length = u64::try_from(size).expect("a mapping size fits in u64");
         rustix::fs::ftruncate(&fd, length)
             .map_err(|e| ProtectedAllocError::MmapFailed(e.raw_os_error()))?;
 
         // SAFETY: `fd` is an open memfd_secret file of `size` bytes, size > 0;
-        // memfd_secret requires MAP_SHARED.
+        // memfd_secret requires MAP_SHARED. `at..at + size` is page-aligned
+        // and lies within this allocation's own reservation, which
+        // MAP_FIXED replaces there and nowhere else.
         let ptr = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                at.cast(),
                 size,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
+                libc::MAP_SHARED | libc::MAP_FIXED,
                 fd.as_raw_fd(),
                 0,
             )
         };
         if ptr == libc::MAP_FAILED {
             // errno is read before `fd` is dropped (closed).
-            return Err(ProtectedAllocError::MmapFailed(errno()));
+            let refused = errno();
+            // mmap(2) documents EAGAIN as too much memory locked.
+            if refused == libc::EAGAIN {
+                return Err(lock_limit_refuses(size, "mmap"));
+            }
+            return Err(ProtectedAllocError::MmapFailed(refused));
         }
-        Ok(ptr)
+        Ok(())
     }
 
-    /// Fallback: allocate via `mmap(MAP_ANONYMOUS|MAP_PRIVATE)` with mlock.
-    fn anonymous_mmap(size: usize) -> Result<*mut libc::c_void, ProtectedAllocError> {
-        // SAFETY: Requesting anonymous private memory.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-                -1,
-                0,
-            )
-        };
-
-        if ptr == libc::MAP_FAILED {
-            return Err(ProtectedAllocError::MmapFailed(errno()));
+    /// Take the `len` bytes of secret pages at `start` from the kernel and
+    /// leave them zero as a fresh mapping is.
+    ///
+    /// The kernel writes the range itself (`getrandom(2)`): a page it
+    /// cannot give is then the call's `EFAULT`, where the process's own
+    /// first write to it is a `SIGBUS`. `madvise(MADV_POPULATE_WRITE)`
+    /// does not serve: the kernel answers `EINVAL` for a `memfd_secret`
+    /// mapping.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtectedAllocError::LockLimit`] when the kernel has no page for
+    /// the range (`EFAULT`); `MmapFailed` with any other errno.
+    #[cfg(target_os = "linux")]
+    fn populate(start: *mut u8, len: usize) -> Result<(), ProtectedAllocError> {
+        let mut filled = 0;
+        while filled < len {
+            // The system call itself: libc's getrandom(3) is answered in
+            // the vDSO, which writes from user mode and takes the SIGBUS.
+            // SAFETY: `start + filled .. start + len` is a writable range
+            // of this allocation's own mapping; the kernel writes at most
+            // the length given.
+            let wrote =
+                unsafe { libc::syscall(libc::SYS_getrandom, start.add(filled), len - filled, 0) };
+            match usize::try_from(wrote) {
+                Ok(wrote) => filled += wrote,
+                Err(_) => match errno() {
+                    libc::EINTR => {}
+                    libc::EFAULT => {
+                        return Err(lock_limit_refuses(len, "first touch"));
+                    }
+                    other => return Err(ProtectedAllocError::MmapFailed(other)),
+                },
+            }
         }
-
-        Ok(ptr)
+        // SAFETY: the whole range is this allocation's and is now present.
+        unsafe { std::ptr::write_bytes(start, 0, len) };
+        Ok(())
     }
 
-    /// Write the metadata record at the start of the metadata page: the
-    /// mapping size, data region offset, user data offset, user data
-    /// length, and data page count (native-endian `u64` each), then the
-    /// canary.
-    fn write_metadata(metadata: *mut u8, layout: &RegionLayout, canary: &[u8; CANARY_SIZE]) {
-        const FIELDS: usize = 5;
-        let data_offset = 3 * layout.page;
-        let fields: [usize; FIELDS] = [
-            layout.mmap_total,
-            data_offset,
-            data_offset + layout.data_region_len - layout.user_len,
-            layout.user_len,
-            layout.data_pages,
-        ];
-        let mut record = [0u8; FIELDS * 8 + CANARY_SIZE];
-        let (values, canary_slot) = record.split_at_mut(FIELDS * 8);
-        for (slot, field) in values.chunks_exact_mut(8).zip(fields) {
-            let value = u64::try_from(field).expect("a mapping offset fits in u64");
-            slot.copy_from_slice(&value.to_ne_bytes());
-        }
-        canary_slot.copy_from_slice(canary);
-        // SAFETY: `metadata` is the writable metadata page, at least one
-        // page (> record.len()) long; the record is a separate stack buffer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(record.as_ptr(), metadata, record.len());
-        }
+    /// No platform but Linux has `memfd_secret`, so none populates.
+    #[cfg(not(target_os = "linux"))]
+    fn populate(_start: *mut u8, _len: usize) -> Result<(), ProtectedAllocError> {
+        Err(ProtectedAllocError::Unsupported)
     }
 
-    /// Initialize the mmap'd region.
+    /// Keep the `len` bytes of a fallback allocation's data pages at
+    /// `data_start` out of core dumps and out of swap; whether `mlock(2)`
+    /// took them. One the limit refuses (`ENOMEM`) is left unlocked and
+    /// logged: the allocation is made, and its pages may be swapped.
+    ///
+    /// # Errors
+    ///
+    /// `MmapFailed` with the errno of an `mlock(2)` that failed for any
+    /// reason but the limit.
+    fn lock_fallback(data_start: *mut u8, len: usize) -> Result<bool, ProtectedAllocError> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: data_start page-aligned, len a page-multiple.
+            let ret = unsafe { libc::madvise(data_start.cast(), len, libc::MADV_DONTDUMP) };
+            if ret != 0 {
+                tracing::debug!(
+                    audit = "memory-protection",
+                    event_type = "madvise-dontdump-failed",
+                    errno = errno(),
+                    "madvise(MADV_DONTDUMP) failed on fallback allocation"
+                );
+            }
+        }
+
+        // SAFETY: data_start page-aligned, len a page-multiple.
+        if unsafe { libc::mlock(data_start.cast(), len) } == 0 {
+            return Ok(true);
+        }
+        let e = errno();
+        if e != libc::ENOMEM {
+            tracing::error!(
+                audit = "memory-protection",
+                event_type = "mlock-fatal",
+                errno = e,
+                "mlock failed with non-ENOMEM error on fallback allocation"
+            );
+            return Err(ProtectedAllocError::MmapFailed(e));
+        }
+        tracing::warn!(
+            audit = "memory-protection",
+            event_type = "mlock-enomem",
+            errno = e,
+            data_region_bytes = len,
+            held_bytes = usage().locked_bytes,
+            rlimit_memlock_bytes = ?lock_limit(),
+            "SECURITY DEGRADED: mlock failed on fallback allocation \
+             (RLIMIT_MEMLOCK exceeded). Secret pages may be swapped to disk. \
+             This system is already operating without memfd_secret — swap \
+             exposure compounds the direct-map exposure. Remediation: \
+             (1) Upgrade to kernel >= 5.14 with CONFIG_SECRETMEM=y, \
+             (2) Raise RLIMIT_MEMLOCK: a user unit's LimitMEMLOCK= is bounded \
+             by its user manager's own limit (user@.service), \
+             (3) Disable swap entirely (swapoff -a)."
+        );
+        Ok(false)
+    }
+
+    /// Lay the canary and the padding into the data pages of the
+    /// reservation at `base`, whose pages are present and hold `locked`
+    /// bytes against `RLIMIT_MEMLOCK`, and count the allocation.
     fn init_region(
         base: *mut u8,
         layout: &RegionLayout,
         canary: &[u8; CANARY_SIZE],
         is_secret_mem: bool,
-    ) -> Result<Self, ProtectedAllocError> {
+        locked: usize,
+    ) -> Self {
         let &RegionLayout {
             page,
             user_len,
             data_region_len,
             mmap_total,
-            ..
         } = layout;
-        let guard0 = base;
-        // SAFETY: All pointer arithmetic within the mmap'd region.
-        let metadata = unsafe { base.add(page) };
-        // SAFETY: Within region.
-        let guard1 = unsafe { base.add(2 * page) };
-        // SAFETY: Within region.
-        let data_start = unsafe { base.add(3 * page) };
-        // SAFETY: Last page boundary.
-        let guard2 = unsafe { base.add(3 * page + data_region_len) };
-
-        // --- Guard pages ---
-        // SAFETY: guard0 is page-aligned (mmap base), 1 page, within region.
-        if unsafe { libc::mprotect(guard0.cast(), page, libc::PROT_NONE) } != 0 {
-            return Err(ProtectedAllocError::MprotectFailed(errno(), "guard0"));
-        }
-        // SAFETY: guard1 = base + 2*PAGE, page-aligned, within region.
-        if unsafe { libc::mprotect(guard1.cast(), page, libc::PROT_NONE) } != 0 {
-            return Err(ProtectedAllocError::MprotectFailed(errno(), "guard1"));
-        }
-        // SAFETY: guard2 = base + 3*PAGE + data_region_len, page-aligned, last page.
-        if unsafe { libc::mprotect(guard2.cast(), page, libc::PROT_NONE) } != 0 {
-            return Err(ProtectedAllocError::MprotectFailed(errno(), "guard2"));
-        }
-
-        // --- Metadata page ---
-        Self::write_metadata(metadata, layout, canary);
-        // SAFETY: metadata is page-aligned.
-        if unsafe { libc::mprotect(metadata.cast(), page, libc::PROT_READ) } != 0 {
-            return Err(ProtectedAllocError::MprotectFailed(errno(), "metadata_ro"));
-        }
+        // SAFETY: the data pages begin one page into the reservation.
+        let data_start = unsafe { base.add(page) };
 
         // --- Data region: canary, padding, user data ---
         // SAFETY: Pointer arithmetic within data region.
@@ -496,56 +832,6 @@ impl ProtectedAlloc {
             }
         }
 
-        // --- Memory locking ---
-        // memfd_secret pages are implicitly locked by the kernel.
-        // Fallback mmap(MAP_ANONYMOUS) pages need explicit mlock + madvise.
-        if !is_secret_mem {
-            #[cfg(target_os = "linux")]
-            {
-                // SAFETY: data_start page-aligned, data_region_len page-multiple.
-                let ret = unsafe {
-                    libc::madvise(data_start.cast(), data_region_len, libc::MADV_DONTDUMP)
-                };
-                if ret != 0 {
-                    tracing::debug!(
-                        audit = "memory-protection",
-                        event_type = "madvise-dontdump-failed",
-                        errno = errno(),
-                        "madvise(MADV_DONTDUMP) failed on fallback allocation"
-                    );
-                }
-            }
-
-            // SAFETY: data_start page-aligned, data_region_len page-multiple.
-            let ret = unsafe { libc::mlock(data_start.cast(), data_region_len) };
-            if ret != 0 {
-                let e = errno();
-                if e == libc::ENOMEM {
-                    tracing::warn!(
-                        audit = "memory-protection",
-                        event_type = "mlock-enomem",
-                        errno = e,
-                        data_region_bytes = data_region_len,
-                        "SECURITY DEGRADED: mlock failed on fallback allocation \
-                         (RLIMIT_MEMLOCK exceeded). Secret pages may be swapped to disk. \
-                         This system is already operating without memfd_secret — swap \
-                         exposure compounds the direct-map exposure. Remediation: \
-                         (1) Upgrade to kernel >= 5.14 with CONFIG_SECRETMEM=y, \
-                         (2) Set LimitMEMLOCK=67108864 in the systemd unit, \
-                         (3) Disable swap entirely (swapoff -a)."
-                    );
-                } else {
-                    tracing::error!(
-                        audit = "memory-protection",
-                        event_type = "mlock-fatal",
-                        errno = e,
-                        "mlock failed with non-ENOMEM error on fallback allocation"
-                    );
-                    return Err(ProtectedAllocError::MmapFailed(e));
-                }
-            }
-        }
-
         tracing::trace!(
             audit = "memory-protection",
             event_type = "alloc-created",
@@ -556,7 +842,9 @@ impl ProtectedAlloc {
             "secure allocation created"
         );
 
-        Ok(ProtectedAlloc {
+        hold(locked);
+        ProtectedAlloc {
+            locked,
             mmap_base: NonNull::new(base).expect("mmap returned null"),
             mmap_total,
             user_data: NonNull::new(user_data_ptr).expect("user_data_ptr null"),
@@ -565,7 +853,7 @@ impl ProtectedAlloc {
             data_region_len,
             canary_ptr: NonNull::new(canary_ptr).expect("canary_ptr null"),
             is_secret_mem,
-        })
+        }
     }
 
     /// Create a `ProtectedAlloc` and copy `data` into it.
@@ -678,8 +966,6 @@ impl ProtectedAlloc {
 
 impl Drop for ProtectedAlloc {
     fn drop(&mut self) {
-        let page = page_size();
-
         // 1. Verify canary.
         // SAFETY: canary_ptr points to CANARY_SIZE bytes within the data region.
         let canary_actual =
@@ -704,7 +990,7 @@ impl Drop for ProtectedAlloc {
 
         // 3. Cleanup for fallback (non-memfd_secret) allocations.
         if !self.is_secret_mem {
-            // SAFETY: same pointer/size as the mlock call in init_region.
+            // SAFETY: the pointer and size `lock_fallback` locked.
             unsafe {
                 libc::munlock(self.data_region.as_ptr().cast(), self.data_region_len);
             }
@@ -723,21 +1009,8 @@ impl Drop for ProtectedAlloc {
             }
         }
 
-        // 4. Zero metadata page.
-        // SAFETY: mmap_base + page is the metadata page.
-        let metadata_ptr = unsafe { self.mmap_base.as_ptr().add(page) };
-        // SAFETY: metadata_ptr is page-aligned.
-        unsafe {
-            libc::mprotect(
-                metadata_ptr.cast(),
-                page,
-                libc::PROT_READ | libc::PROT_WRITE,
-            );
-        }
-        Self::volatile_zero(metadata_ptr, page);
-
-        // 5. Release all pages.
-        // SAFETY: mmap_base and mmap_total are the exact values from mmap.
+        // 4. Release the reservation and the data pages mapped over it.
+        // SAFETY: mmap_base and mmap_total are the reservation's.
         unsafe {
             let ret = libc::munmap(self.mmap_base.as_ptr().cast(), self.mmap_total);
             if ret != 0 {
@@ -750,6 +1023,7 @@ impl Drop for ProtectedAlloc {
                 );
             }
         }
+        release(self.locked);
 
         tracing::trace!(
             audit = "memory-protection",
@@ -949,7 +1223,10 @@ mod tests {
 
         let data_pages = round_up(CANARY_SIZE + 1, page) / page;
         assert_eq!(data_pages, 1);
-        assert_eq!((OVERHEAD_PAGES + data_pages) * page, 5 * page);
+        let key = RegionLayout::new(32, page);
+        assert_eq!(key.data_region_len, page, "a key is one page of data");
+        assert_eq!(key.mmap_total, 3 * page, "between two guard pages");
+        assert_eq!(locked_cost(32), page, "and holds that one page");
 
         let data_pages = round_up(CANARY_SIZE + page - 1, page) / page;
         assert_eq!(data_pages, 2);

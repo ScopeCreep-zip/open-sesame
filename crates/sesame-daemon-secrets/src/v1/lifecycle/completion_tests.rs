@@ -7,7 +7,7 @@ use sesame_types::v1::{
 };
 use std::sync::Arc;
 
-use super::{authorization, complete, test_support};
+use super::{authorization, close_unfinished, complete, test_support};
 
 /// The applied policy that configures `intent`'s profile.
 fn configured(intent: &TransitionIntent) -> impl Fn() -> anyhow::Result<Config> {
@@ -118,6 +118,94 @@ async fn an_unrecorded_execution_revokes_no_earlier_grant_and_no_other_profiles(
     assert!(state.active_profiles.contains(&other));
     assert!(state.vault_for(&intent.profile).await.is_ok());
     state.shutdown().await.unwrap();
+}
+
+/// An admission left without its execution refuses the profile's next
+/// transition until it is closed. Closed, it states the profile's
+/// availability as it is, and a revocation is admitted.
+#[test]
+fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
+    for (active, desired, outcome) in [
+        (
+            false,
+            ProfileAvailability::Active,
+            TransitionOutcome::Rejected,
+        ),
+        (
+            false,
+            ProfileAvailability::Inactive,
+            TransitionOutcome::Applied,
+        ),
+        (
+            true,
+            ProfileAvailability::Active,
+            TransitionOutcome::Applied,
+        ),
+        (
+            true,
+            ProfileAvailability::Inactive,
+            TransitionOutcome::Rejected,
+        ),
+    ] {
+        let directory = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let database = directory.path().join("operations.db");
+        let mut unfinished = test_support::intent();
+        unfinished.desired = desired;
+        let admitted_to = DaemonId::new();
+        let mut stopped = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+        stopped.admit(&unfinished, admitted_to).unwrap();
+        drop(stopped);
+
+        let mut operations = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+        let mut revocation = unfinished.clone();
+        revocation.operation_id = uuid::Uuid::new_v4();
+        revocation.desired = ProfileAvailability::Inactive;
+        let executor = DaemonId::new();
+        assert!(matches!(
+            operations.admit(&revocation, executor),
+            Err(LifecycleError::Conflict)
+        ));
+        let actual = if active {
+            ProfileAvailability::Active
+        } else {
+            ProfileAvailability::Inactive
+        };
+        let pending = operations.pending(&unfinished.profile).unwrap();
+        assert_eq!(pending, Some((unfinished.clone(), admitted_to)));
+        close_unfinished(pending, actual, |execution| operations.complete(execution)).unwrap();
+        assert_eq!(
+            operations.lookup(&unfinished).unwrap(),
+            TransitionStatus::Executed(TransitionExecution {
+                intent: unfinished.clone(),
+                executor: admitted_to,
+                actual,
+                outcome,
+            })
+        );
+        assert_eq!(operations.pending(&unfinished.profile).unwrap(), None);
+        assert!(matches!(
+            operations.admit(&revocation, executor).unwrap(),
+            Admission::Fresh
+        ));
+    }
+}
+
+/// With no admission left unfinished nothing is recorded, and a closing
+/// that is not recorded is the failure of the transition asked.
+#[test]
+fn nothing_is_closed_without_an_unfinished_admission_and_a_closing_not_recorded_fails() {
+    close_unfinished(None, ProfileAvailability::Inactive, |_| {
+        panic!("nothing is recorded")
+    })
+    .unwrap();
+    assert_eq!(
+        close_unfinished(
+            Some((test_support::intent(), DaemonId::new())),
+            ProfileAvailability::Inactive,
+            |_| Err(LifecycleError::from(DatabaseError::InvalidQuery)),
+        ),
+        Err(TransitionFailure::PersistenceUnavailable)
+    );
 }
 
 #[tokio::test]

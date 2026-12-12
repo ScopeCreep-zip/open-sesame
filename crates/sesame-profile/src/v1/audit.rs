@@ -18,10 +18,15 @@
 //! - `remote` (Linux, macOS): custody as the writer and every verifier ask
 //!   it of the storage helper, as its own request
 //!   (`sesame_storage_protocol::v1::HelperOperation::AuditCustody`).
+//! - `installed` (Linux, macOS): the custody an installation was
+//!   provisioned with, the helper's or the account's own, and the system
+//!   journal's witness of each checkpoint.
 
 pub mod attestation;
 pub mod custody;
 pub mod history;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod installed;
 #[cfg(unix)]
 pub mod provisioned;
 pub mod receipt;

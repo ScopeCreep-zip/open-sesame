@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
-use sesame_profile::v1::audit::attestation::CustodyAuthority;
-use sesame_profile::v1::audit::custody::FileCheckpointCustody;
+use sesame_profile::v1::audit::custody::{
+    CustodyFiles, DirectoryCustodyError, FileCheckpointCustody,
+};
 use sesame_profile::v1::audit::writer::CheckpointCustody;
 use sesame_storage_engine::v1::authentication::AuthorizationError as ClassifiedAuthorization;
 use sesame_storage_protocol::v1::{AuditCustodyRequest, CustodyOperation, CustodyResult};
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuditSigner};
+use sesame_types::v1::{AuditCheckpoint, AuditGenesis};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use super::authentication::context::AuthenticatedClient;
 use super::authentication::engine::classified;
@@ -27,6 +27,28 @@ use super::authentication::{AuthorizationAsk, OperationAuthorization, OperationA
 
 const MAX_ENROLLMENT_BYTES: u64 = 4096;
 const MAX_OPEN_HISTORIES: usize = 128;
+
+/// The admission record of a history, in the history's directory.
+const ENROLLMENT: &str = "enrollment.json";
+/// The custody's files in the history's directory.
+const FILES: CustodyFiles = CustodyFiles {
+    seed: "custody.seed",
+    journal: "checkpoints.jsonl",
+};
+
+impl From<DirectoryCustodyError> for CustodyServiceError {
+    fn from(error: DirectoryCustodyError) -> Self {
+        match error {
+            DirectoryCustodyError::Files(error) => Self::Files(error),
+            DirectoryCustodyError::SeedAbsent => Self::Authority("the custody seed is absent"),
+            DirectoryCustodyError::SeedLength => {
+                Self::Authority("the custody seed is not 32 bytes")
+            }
+            DirectoryCustodyError::Entropy => Self::Entropy,
+            DirectoryCustodyError::Custody(error) => Self::Evidence(error),
+        }
+    }
+}
 
 /// Why custody refused or failed a request, one class each, so that each
 /// is answered with its own reason.
@@ -264,7 +286,7 @@ impl AuditCustodian {
             Err(error) => return Err(error.into()),
         };
         let bytes = directory
-            .read_file("enrollment.json", MAX_ENROLLMENT_BYTES)?
+            .read_file(ENROLLMENT, MAX_ENROLLMENT_BYTES)?
             .ok_or(CustodyServiceError::NotEnrolled { installation })?;
         let enrollment: Enrollment = serde_json::from_slice(&bytes)?;
         if enrollment.owner_uid != uid || enrollment.genesis.installation_id != installation {
@@ -275,26 +297,17 @@ impl AuditCustodian {
             installation,
             &enrollment.genesis.authority,
         )?;
-        let seed = Zeroizing::new(
-            directory
-                .read_file("custody.seed", 32)?
-                .ok_or(CustodyServiceError::Authority("the custody seed is absent"))?,
-        );
-        let seed = Zeroizing::new(
-            seed.as_slice()
-                .try_into()
-                .map_err(|_| CustodyServiceError::Authority("the custody seed is not 32 bytes"))?,
-        );
-        let signer = CustodyAuthority::from_seed(seed);
-        if signer.public_key() != enrollment.custody_authority {
+        let custody = FileCheckpointCustody::open_in(
+            &directory,
+            FILES,
+            origin,
+            enrollment.genesis.authority,
+        )?;
+        if custody.authority() != enrollment.custody_authority {
             return Err(CustodyServiceError::Authority(
                 "the custody seed is not the enrolled authority's",
             ));
         }
-        // Transfer the already-verified descriptor, without a second pathname open.
-        let file = directory.open_append("checkpoints.jsonl")?.into_file();
-        let custody =
-            FileCheckpointCustody::open(file, origin, enrollment.genesis.authority, signer)?;
         Ok(EnrolledHistory {
             enrollment,
             custody,
@@ -357,31 +370,26 @@ impl AuditCustodian {
         )?;
         let enrollment_lock = directory.open_append("enrollment.lock")?;
         enrollment_lock.try_lock_exclusive_until_close()?;
-        for name in ["enrollment.json", "custody.seed", "checkpoints.jsonl"] {
+        for name in [ENROLLMENT, FILES.seed, FILES.journal] {
             if directory.exists(name)? {
                 return Err(CustodyServiceError::Enrollment(
                     "an interrupted enrollment's files are present; an administrator removes them",
                 ));
             }
         }
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| CustodyServiceError::Entropy)?;
-        let signer = CustodyAuthority::from_seed(Zeroizing::new(*seed));
+        let custody = FileCheckpointCustody::enroll_in(
+            &directory,
+            FILES,
+            initial.clone(),
+            genesis.authority,
+        )?;
         let enrollment = Enrollment {
             owner_uid: uid,
-            custody_authority: signer.public_key(),
+            custody_authority: custody.authority(),
             genesis: genesis.clone(),
         };
-        directory.create_file("custody.seed", seed.as_ref())?;
-        let custody = FileCheckpointCustody::enroll(
-            directory.open_append("checkpoints.jsonl")?.into_file(),
-            initial.clone(),
-            enrollment.genesis.authority,
-            signer,
-        )?;
-        directory.sync()?;
         // Publish admission last, after both authority and initial checkpoint are durable.
-        directory.create_file("enrollment.json", &serde_json::to_vec(&enrollment)?)?;
+        directory.create_file(ENROLLMENT, &serde_json::to_vec(&enrollment)?)?;
         drop(custody);
         Ok(())
     }

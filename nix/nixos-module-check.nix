@@ -8,6 +8,11 @@
 #   - The package is a systemd package and a tmpfiles package of the system.
 #   - The package ships its tmpfiles configuration and its polkit actions.
 #   - Polkit is enabled.
+#   - A policy that is set is root's 0644 file, copied and not linked; an
+#     empty policy writes no file.
+#   - With the storage helper disabled, the package's units are still
+#     installed, and the helper's socket is not wanted and its tmpfiles not
+#     applied.
 #
 # The user-unit checks, against the generated /etc/systemd/user:
 #   - Each user unit is the package's file.
@@ -26,7 +31,8 @@
 }:
 
 let
-  evaluated =
+  evaluate =
+    settings:
     (nixpkgs.lib.nixosSystem {
       inherit system;
       modules = [
@@ -34,14 +40,17 @@ let
         {
           boot.isContainer = true;
           system.stateVersion = "26.11";
-          services.open-sesame = {
+          services.open-sesame = lib.recursiveUpdate {
             enable = true;
             package = headlessPkg;
             userDaemons.enable = true;
-          };
+          } settings;
         }
       ];
     }).config;
+  evaluated = evaluate { policy.global.audit.custody = "require"; };
+  helperless = evaluate { storageHelper.enable = false; };
+  policy = evaluated.environment.etc."pds/policy.toml";
   socket = headlessPkg.passthru.helperSocketUnit;
   socketName = lib.removeSuffix ".socket" socket;
   userUnitsDir = evaluated.environment.etc."systemd/user".source;
@@ -61,6 +70,17 @@ assert lib.assertMsg (builtins.elem headlessPkg evaluated.systemd.packages)
 assert lib.assertMsg (builtins.elem headlessPkg evaluated.systemd.tmpfiles.packages)
   "the package is not a tmpfiles package of the system";
 assert lib.assertMsg evaluated.security.polkit.enable "polkit is not enabled";
+assert lib.assertMsg (policy.mode == "0644" && policy.uid == 0)
+  "the system policy is not root's regular 0644 file: environment.etc links an entry without a mode";
+assert lib.assertMsg (
+  !(helperless.environment.etc ? "pds/policy.toml")
+) "an empty policy writes a policy file";
+assert lib.assertMsg (builtins.elem headlessPkg helperless.systemd.packages)
+  "without the storage helper the package's user units are not installed";
+assert lib.assertMsg (
+  !(builtins.elem "sockets.target" helperless.systemd.sockets.${socketName}.wantedBy or [ ])
+  && !(builtins.elem headlessPkg helperless.systemd.tmpfiles.packages)
+) "with the storage helper disabled its socket is still wanted or its tmpfiles still applied";
 assert lib.assertMsg (lib.all (
   rule: builtins.elem rule evaluated.systemd.user.tmpfiles.rules
 ) grantedDirectories) "the user tmpfiles rules do not create the directories the user units grant";
@@ -103,6 +123,9 @@ runCommand "open-sesame-nixos-module-check" { } ''
   module_enabled=$(sed '/^$/d' <<<"$enabled" | sort)
   [ "$module_enabled" = "$preset_enabled" ] \
     || fail "the module enables [$module_enabled] but ${userPreset} enables [$preset_enabled]"
+
+  grep -q '^custody = "require"$' ${policy.source} \
+    || fail "the policy file does not state the configured floor: $(cat ${policy.source})"
 
   echo "user units: $shipped held to their [Install] sections and to ${userPreset}"
   touch "$out"

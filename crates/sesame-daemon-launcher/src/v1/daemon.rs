@@ -876,23 +876,24 @@ impl Daemon {
     }
 
     /// Bind the portal shortcuts again when the reloaded `launcher` key
-    /// differs from the bound one or the binding was lost. Prepare the
-    /// replacement before releasing an existing session.
+    /// differs from the bound one, or no binding is held. None is held
+    /// when none was made or the one made was lost, and a portal that has
+    /// appeared since is then bound. The replacement is prepared before an
+    /// existing session is released.
     async fn rebind_if_changed(&mut self, launcher: &KeyCombo) -> anyhow::Result<()> {
-        if self
-            .portal
-            .as_ref()
-            .is_none_or(|binding| binding.launcher != *launcher)
-        {
-            tracing::info!(%launcher, "launcher key changed: rebinding the portal shortcuts");
-            let replacement = bind_portal(launcher).await?;
-            anyhow::ensure!(
-                !self.portal_required || replacement.is_some(),
-                "shortcut portal disappeared during reconfiguration"
-            );
-            self.portal_required |= replacement.is_some();
-            self.portal = replacement;
-        }
+        let why = match &self.portal {
+            Some(binding) if binding.launcher == *launcher => return Ok(()),
+            Some(_) => "the launcher key changed",
+            None => "no portal binding is held",
+        };
+        tracing::info!(%launcher, why, "binding the portal shortcuts");
+        let replacement = bind_portal(launcher).await?;
+        anyhow::ensure!(
+            !self.portal_required || replacement.is_some(),
+            "shortcut portal disappeared during reconfiguration"
+        );
+        self.portal_required |= replacement.is_some();
+        self.portal = replacement;
         Ok(())
     }
 }
@@ -921,15 +922,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     tracing::info!(daemon = %IDENTITY.daemon, "starting");
 
     sesame_platform_linux::v1::security::harden_process();
-    sesame_platform_linux::v1::security::apply_resource_limits(
-        &sesame_platform_linux::v1::security::ResourceLimits {
-            nofile: NOFILE,
-            memlock_bytes: 0,
-        },
-    );
 
     let shutdown = Shutdown::register()?;
     let (layout, config) = sesame_daemon::v1::startup()?;
+    sesame_daemon::v1::prepare_resources(&config, NOFILE)?;
     // The launcher declares no in-process sandbox: its unit's hardening.
     let confinement = sesame_daemon::v1::confine(
         &layout,
@@ -998,8 +994,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         helper,
     ));
 
-    // Secure memory before any ProtectedAlloc use (fetched secrets).
-    sesame_types::v1::init_secure_memory();
     let portal = bind_portal(&launcher_key).await?;
     let mut daemon = Daemon {
         engine,

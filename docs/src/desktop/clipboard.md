@@ -119,8 +119,10 @@ The daemon ignores messages it published itself, and other message kinds.
 
 ## Process Hardening
 
-On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
-(`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
+On Linux the daemon calls `platform_linux::security::harden_process()`, sets its resource limits
+and initializes secure memory under them (`sesame_daemon::v1::prepare_resources`: 4096 open files,
+the locked memory `[global.memory]` states, which each held secret counts against, and the
+`memfd_secret` probe),
 and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`) before the
 runtime and the capture thread start: `BusClient`, `ConfigRead`, `Notify`, `Wayland` (the
 compositor socket; libwayland-client is loaded before the sandbox),

@@ -12,6 +12,14 @@
 //! listener (systemd, for the installed service). A listener of another
 //! user means the path was answered by something other than the
 //! installed service; nothing is sent to it.
+//!
+//! The kernel reports that uid as the reading process's user namespace
+//! maps it (`sk_getsockopt` `SO_PEERCRED`, `cred_to_ucred`,
+//! `from_kuid_munged`): a process in a namespace that maps its own user
+//! alone, as a per-user service manager runs a hardened unit, reads a
+//! listener of root's as the overflow uid and never as 0. A client of a
+//! root service connects with [`connect_to_root`], which holds the
+//! listener to root as this process reads it.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -136,6 +144,52 @@ pub fn connect(
         capacity: granted.saturating_sub(RECORD_OVERHEAD).min(largest_record),
         largest_record,
     })
+}
+
+/// [`connect`] to a root service's listener at `path`: the listener must
+/// be root's, as this process reads root
+/// (`sesame_platform_unix::v1::custody::root_as_seen`). The one way every
+/// client of the installed helper connects.
+///
+/// # Errors
+///
+/// As [`connect`].
+pub fn connect_to_root(
+    path: &Path,
+    timeout: Duration,
+    largest_record: usize,
+) -> Result<Connection, ClientError> {
+    connect(
+        path,
+        sesame_platform_unix::v1::custody::root_as_seen(),
+        timeout,
+        largest_record,
+    )
+}
+
+/// A seqpacket socket bound and listening at `helper.sock` in `directory`,
+/// with its path: the listener a test stands in for a root service with,
+/// as its own user. Shared by this module's tests and by the tests of the
+/// clients that connect through it.
+///
+/// # Panics
+///
+/// When the socket cannot be made, bound or listened on.
+#[cfg(any(test, feature = "test-seams"))]
+#[must_use]
+pub fn listening(directory: &Path) -> (OwnedFd, std::path::PathBuf) {
+    let path = directory.join("helper.sock");
+    let socket = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("a seqpacket socket");
+    let address = rustix::net::SocketAddrUnix::new(&path).expect("a socket address");
+    rustix::net::bind(&socket, &address).expect("the socket bound");
+    rustix::net::listen(&socket, 4).expect("the socket listening");
+    (socket, path)
 }
 
 fn io_failure(what: &'static str, errno: rustix::io::Errno) -> ClientError {
@@ -275,27 +329,12 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsFd;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::v1::test_support::read_after_last_close;
 
     const LARGEST: usize = 64 * 1024;
     const TIMEOUT: Duration = Duration::from_secs(10);
-
-    fn listening(directory: &Path) -> (OwnedFd, PathBuf) {
-        let path = directory.join("helper.sock");
-        let socket = rustix::net::socket_with(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::SEQPACKET,
-            rustix::net::SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new(&path).unwrap()).unwrap();
-        rustix::net::listen(&socket, 4).unwrap();
-        (socket, path)
-    }
 
     fn me() -> u32 {
         rustix::process::geteuid().as_raw()

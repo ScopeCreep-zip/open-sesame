@@ -11,7 +11,9 @@
 
 use sesame_layout::v1::Layout;
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError, LifecycleStore};
-use sesame_types::v1::{DaemonId, TransitionExecution, TransitionIntent, TransitionStatus};
+use sesame_types::v1::{
+    DaemonId, TransitionExecution, TransitionIntent, TransitionStatus, TrustProfileName,
+};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -47,6 +49,13 @@ impl OperationCustody {
         intent: &TransitionIntent,
     ) -> Result<TransitionStatus, LifecycleError> {
         self.store.lookup(intent)
+    }
+
+    pub(crate) fn pending(
+        &self,
+        profile: &TrustProfileName,
+    ) -> Result<Option<(TransitionIntent, DaemonId)>, LifecycleError> {
+        self.store.pending(profile)
     }
 
     pub(crate) fn admit(

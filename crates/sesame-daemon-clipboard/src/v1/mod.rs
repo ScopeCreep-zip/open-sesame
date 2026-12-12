@@ -169,6 +169,31 @@ struct Held {
     expires: Instant,
 }
 
+/// Why a selection was not recorded.
+#[derive(Debug)]
+enum RecordError {
+    /// The history database's error.
+    Database(rusqlite::Error),
+    /// The secret was not taken into protected memory: the allocation's
+    /// error, the locked-memory limit's refusal among them.
+    Memory(String),
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "{error}"),
+            Self::Memory(error) => write!(f, "the secret is not held: {error}"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for RecordError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
 /// One selection to record.
 struct Selection<'a> {
     content_type: &'a str,
@@ -196,6 +221,11 @@ impl History {
     /// `timestamp_ms` (`now` for expiry): the new entry, or `None` when
     /// nothing is kept (it repeats the newest entry, `max_history` is 0,
     /// or a secret's `sensitive_ttl_s` is 0).
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError`]: the database's error, or a secret protected memory
+    /// has no room for, which is then held nowhere.
     fn record(
         &mut self,
         profile: ProfileId,
@@ -203,7 +233,7 @@ impl History {
         selection: &Selection<'_>,
         timestamp_ms: u64,
         now: Instant,
-    ) -> rusqlite::Result<Option<ClipboardEntry>> {
+    ) -> Result<Option<ClipboardEntry>, RecordError> {
         let secret = config.detect_sensitive && selection.secret_hint;
         let entry = ClipboardEntry {
             entry_id: ClipboardEntryId::new(),
@@ -227,7 +257,8 @@ impl History {
             }
             self.held.push(Held {
                 entry: entry.clone(),
-                content: SensitiveBytes::from_slice(selection.text.as_bytes()),
+                content: SensitiveBytes::try_from_slice(selection.text.as_bytes())
+                    .map_err(|refused| RecordError::Memory(refused.to_string()))?,
                 expires: now + Duration::from_secs(config.sensitive_ttl_s),
             });
             return Ok(Some(entry));
@@ -491,20 +522,11 @@ pub(crate) fn main() -> anyhow::Result<()> {
     tracing::info!(daemon = %IDENTITY.daemon, "starting");
 
     #[cfg(target_os = "linux")]
-    {
-        sesame_platform_linux::v1::security::harden_process();
-        sesame_platform_linux::v1::security::apply_resource_limits(
-            &sesame_platform_linux::v1::security::ResourceLimits {
-                nofile: 4096,
-                memlock_bytes: 0,
-            },
-        );
-    }
+    sesame_platform_linux::v1::security::harden_process();
 
     let (layout, config) = sesame_daemon::v1::startup()?;
+    sesame_daemon::v1::prepare_resources(&config, 4096)?;
     let db = init_db(&layout.clipboard_db()?)?;
-
-    sesame_types::v1::init_secure_memory();
 
     // The sandbox is applied on the only thread; the configuration
     // watcher and the capture thread start inside it.

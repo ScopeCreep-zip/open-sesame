@@ -309,11 +309,25 @@ pub enum AuditFile {
     /// The signed origin of the history, published for verifiers
     /// (`audit.genesis.json`).
     Genesis,
+    /// The signing seed of a custody the account keeps itself
+    /// (`audit.custody.seed`). Absent where the storage helper keeps it.
+    CustodySeed,
+    /// The checkpoint journal of a custody the account keeps itself
+    /// (`audit.checkpoints.jsonl`). Absent where the storage helper keeps
+    /// it.
+    Checkpoints,
 }
 
 impl AuditFile {
     /// Every audit file kind.
-    pub const ALL: [Self; 4] = [Self::Log, Self::Installation, Self::Seed, Self::Genesis];
+    pub const ALL: [Self; 6] = [
+        Self::Log,
+        Self::Installation,
+        Self::Seed,
+        Self::Genesis,
+        Self::CustodySeed,
+        Self::Checkpoints,
+    ];
 
     /// The file's name within the configuration directory.
     #[must_use]
@@ -323,6 +337,8 @@ impl AuditFile {
             Self::Installation => "audit.installation.json",
             Self::Seed => "audit.seed",
             Self::Genesis => "audit.genesis.json",
+            Self::CustodySeed => "audit.custody.seed",
+            Self::Checkpoints => "audit.checkpoints.jsonl",
         }
     }
 
@@ -348,6 +364,9 @@ pub struct Layout {
     /// The system policy file: the platform location, or beneath the root
     /// of a [`Layout::under`] layout.
     system_policy: Option<PathBuf>,
+    /// Whose the system files are: root's, or this user's beneath the
+    /// root of a [`Layout::under`] layout.
+    system_owner: SystemOwner,
     /// The machine identity file: the platform location, or beneath the
     /// root of a [`Layout::under`] layout.
     machine_id: Option<PathBuf>,
@@ -373,7 +392,22 @@ pub struct Layout {
     input_sysfs_dirs: Vec<PathBuf>,
     /// The storage helper's socket.
     storage_helper_socket: Option<PathBuf>,
+    /// The system journal's native-protocol socket.
+    journal_socket: Option<PathBuf>,
+    /// The directory the system journal keeps persistent journals in.
+    journal_storage_dir: Option<PathBuf>,
     deployment_root: PathBuf,
+}
+
+/// The account a layout's system files belong to: the one that may write
+/// the system policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemOwner {
+    /// Root: the platform's locations.
+    Root,
+    /// This process's user: a [`Layout::under`] layout, whose every
+    /// location is beneath a root that user made.
+    ThisUser,
 }
 
 /// The platform's system files, or `None` (an empty list) where the
@@ -392,6 +426,8 @@ struct PlatformFiles {
     input_device_dir: Option<&'static str>,
     input_sysfs_dirs: &'static [&'static str],
     storage_helper_socket: Option<&'static str>,
+    journal_socket: Option<&'static str>,
+    journal_storage_dir: Option<&'static str>,
 }
 
 /// The sysfs directories evdev enumeration reads on Linux: the input class
@@ -414,6 +450,10 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     input_device_dir: Some("/dev/input"),
     input_sysfs_dirs: &LINUX_INPUT_SYSFS_DIRS,
     storage_helper_socket: Some(sesame_types::v1::LINUX_HELPER_SOCKET_PATH),
+    // systemd-journald.service(8): the native protocol's socket, and the
+    // directory whose presence makes `Storage=auto` persistent.
+    journal_socket: Some("/run/systemd/journal/socket"),
+    journal_storage_dir: Some("/var/log/journal"),
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -431,6 +471,8 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     input_device_dir: None,
     input_sysfs_dirs: &[],
     storage_helper_socket: None,
+    journal_socket: None,
+    journal_storage_dir: None,
 };
 
 /// The location name of the system D-Bus socket.
@@ -519,6 +561,7 @@ impl Layout {
         Self {
             env,
             system_policy: PLATFORM_FILES.system_policy.map(PathBuf::from),
+            system_owner: SystemOwner::Root,
             machine_id: PLATFORM_FILES.machine_id.map(PathBuf::from),
             proc_root: PLATFORM_FILES.proc_root.map(PathBuf::from),
             group_database: PLATFORM_FILES.group_database.map(PathBuf::from),
@@ -535,6 +578,8 @@ impl Layout {
                 .map(PathBuf::from)
                 .collect(),
             storage_helper_socket: PLATFORM_FILES.storage_helper_socket.map(PathBuf::from),
+            journal_socket: PLATFORM_FILES.journal_socket.map(PathBuf::from),
+            journal_storage_dir: PLATFORM_FILES.journal_storage_dir.map(PathBuf::from),
             deployment_root: PathBuf::from("/nix/store"),
         }
     }
@@ -584,6 +629,7 @@ impl Layout {
                 lang: None,
             },
             system_policy: Some(root.join("etc").join(PDS).join("policy.toml")),
+            system_owner: SystemOwner::ThisUser,
             machine_id: Some(root.join("etc").join("machine-id")),
             proc_root: Some(root.join("proc")),
             group_database: Some(root.join("etc").join("group")),
@@ -599,6 +645,8 @@ impl Layout {
                 .map(|dir| root.join(dir.trim_start_matches('/')))
                 .collect(),
             storage_helper_socket: Some(root.join("run/open-sesame/storage-helper.sock")),
+            journal_socket: Some(root.join("run/systemd/journal/socket")),
+            journal_storage_dir: Some(root.join("var/log/journal")),
             deployment_root: root.join("nix/store"),
         }
     }
@@ -763,12 +811,20 @@ impl Layout {
         Ok(self.config_dir()?.join("workspaces.d"))
     }
 
-    /// The system policy file, the lowest and read-only configuration layer
-    /// (`/etc/pds/policy.toml` on Linux). `None` on platforms without one.
-    /// Whether it exists is the reader's concern.
+    /// The system policy file, the highest and read-only configuration
+    /// layer (`/etc/pds/policy.toml` on Linux). `None` on platforms without
+    /// one. Whether it exists is the reader's concern.
     #[must_use]
     pub fn system_policy_file(&self) -> Option<&Path> {
         self.system_policy.as_deref()
+    }
+
+    /// The account the system policy file and its directory belong to: a
+    /// policy file of any other owner, or one another account can write,
+    /// is not the system's policy.
+    #[must_use]
+    pub const fn system_owner(&self) -> SystemOwner {
+        self.system_owner
     }
 
     /// The machine identity file (`/etc/machine-id` on Linux,
@@ -877,6 +933,22 @@ impl Layout {
     #[must_use]
     pub fn storage_helper_socket(&self) -> Option<&Path> {
         self.storage_helper_socket.as_deref()
+    }
+
+    /// The system journal's native-protocol socket, which a witness of the
+    /// audit log's checkpoints is sent to. `None` on platforms without a
+    /// system journal.
+    #[must_use]
+    pub fn journal_socket(&self) -> Option<&Path> {
+        self.journal_socket.as_deref()
+    }
+
+    /// The directory the system journal keeps persistent journals in: its
+    /// presence is what makes the journal outlive a boot. `None` on
+    /// platforms without a system journal.
+    #[must_use]
+    pub fn journal_storage_dir(&self) -> Option<&Path> {
+        self.journal_storage_dir.as_deref()
     }
 
     /// The vault directory (`<config dir>/vaults`).
@@ -1497,7 +1569,9 @@ mod tests {
                 "audit.jsonl",
                 "audit.installation.json",
                 "audit.seed",
-                "audit.genesis.json"
+                "audit.genesis.json",
+                "audit.custody.seed",
+                "audit.checkpoints.jsonl"
             ]
             .map(|name| root.join("config/pds").join(name))
         );

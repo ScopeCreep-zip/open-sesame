@@ -5,7 +5,9 @@
 //! authorization grant. The caller owns filesystem custody and the connection.
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use sesame_types::v1::{DaemonId, TransitionExecution, TransitionIntent, TransitionStatus};
+use sesame_types::v1::{
+    DaemonId, TransitionExecution, TransitionIntent, TransitionStatus, TrustProfileName,
+};
 
 mod error;
 mod transaction;
@@ -80,6 +82,44 @@ impl LifecycleStore {
         self.check_health()?;
         validate_intent(intent)?;
         lookup(&self.connection, intent)
+    }
+
+    /// The admission of `profile` that has no completion, with the executor
+    /// it was admitted to. There is at most one: it refuses every other
+    /// admission of the profile until it is completed.
+    ///
+    /// # Errors
+    ///
+    /// The store's retained failure, a retained record that is malformed
+    /// or over its bound, or a database failure.
+    pub fn pending(
+        &self,
+        profile: &TrustProfileName,
+    ) -> Result<Option<(TransitionIntent, DaemonId)>, LifecycleError> {
+        self.check_health()?;
+        let stored: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT intent FROM lifecycle_operations WHERE profile=?1 AND execution IS NULL",
+                [profile.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        if stored.len() > MAX_RECORD_BYTES {
+            return Err(LifecycleError::Invalid(
+                "stored lifecycle record exceeds bound".into(),
+            ));
+        }
+        let intent: TransitionIntent = serde_json::from_slice(&stored)?;
+        match lookup(&self.connection, &intent)? {
+            TransitionStatus::Interrupted { intent, executor } => Ok(Some((intent, executor))),
+            _ => Err(LifecycleError::Invalid(
+                "pending operation index changes its record".into(),
+            )),
+        }
     }
 
     /// Admit `intent` for `executor`, once: a fresh admission is committed,

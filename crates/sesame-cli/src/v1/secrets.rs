@@ -24,7 +24,8 @@ pub(crate) async fn cmd_secret_set(
     let request = SecretsRequest::SecretSet {
         profile: profile.clone(),
         key: key.to_owned(),
-        value: SensitiveBytes::from_slice(value.as_bytes()),
+        value: SensitiveBytes::try_from_slice(value.as_bytes())
+            .context("the value is not taken into protected memory")?,
     };
     drop(value);
 

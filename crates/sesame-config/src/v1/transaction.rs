@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::v1::loader::{path_error, read_optional, utf8};
+use crate::v1::loader::{path_error, read_optional, read_source, utf8};
 use serde::{Deserialize, Serialize};
 use sesame_layout::v1::{Layout, file};
 use sesame_types::v1::Error;
@@ -279,14 +279,17 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Read a repeatable value, including earlier staged edits.
+    /// Read a repeatable value, including earlier staged edits. The system
+    /// policy is read as the loader reads it (`loader::read_source`), so a
+    /// file the loader refuses as policy is refused here.
     ///
     /// # Errors
     ///
-    /// I/O or UTF-8 errors naming the path.
+    /// I/O, custody or UTF-8 errors naming the path.
     pub fn read(&mut self, path: &Path) -> sesame_types::v1::Result<Option<String>> {
         if !self.read.contains_key(path) {
-            self.read.insert(path.to_path_buf(), read_optional(path)?);
+            self.read
+                .insert(path.to_path_buf(), read_source(self.layout, path)?);
         }
         let bytes = self.writes.get(path).or_else(|| self.read[path].as_ref());
         bytes.map(|b| utf8(path, b).map(str::to_owned)).transpose()
@@ -320,7 +323,7 @@ impl<'a> Transaction<'a> {
             .read
             .get(path)
             .ok_or_else(|| path_error(path, "not read in this transaction"))?;
-        if &read_optional(path)? != expected {
+        if &read_source(self.layout, path)? != expected {
             return Err(path_error(
                 path,
                 "changed since it was read; not overwritten",
@@ -342,7 +345,7 @@ impl<'a> Transaction<'a> {
     fn check(&self) -> sesame_types::v1::Result<()> {
         self.check_base("revision changed; replan")?;
         for (path, expected) in &self.read {
-            if &read_optional(path)? != expected {
+            if &read_source(self.layout, path)? != expected {
                 return Err(path_error(path, "changed since it was read; replan"));
             }
         }

@@ -113,7 +113,7 @@ crate or configuration. Controls that depend on design-intent features are marke
 | CC6.8 | Prevent or Detect Unauthorized Software | WASM extensions identified by `manifest_hash`. `OciReference` with provenance. GPG-signed packages. |
 | CC7.1 | Monitor Infrastructure | systemd watchdog (`WatchdogSec=30`), structured logging, `sesame status` |
 | CC7.2 | Monitor for Anomalies | Rate-limited vault unlock attempts. Audit chain verification. |
-| CC8.1 | Changes to Infrastructure | Configuration layered inheritance with `PolicyOverride` audit trail |
+| CC8.1 | Changes to Infrastructure | Layered configuration under a root-owned system policy no user file overrides; floors that only tighten, each reported with the file that set it (`sesame status --doctor audit`) |
 
 ## FedRAMP
 

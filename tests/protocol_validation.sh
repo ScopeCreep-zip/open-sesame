@@ -40,7 +40,10 @@
 #
 # How it isolates:
 #   - Every location the layout derives (`sesame_layout::v1::Environment`) is set
-#     beneath a temporary root; the runtime directory is
+#     beneath a temporary root inside the account's home directory (the
+#     passwd entry's, not `$HOME`): custody judges owners from that home
+#     down, and in a unit's user namespace a root-owned directory above it,
+#     such as `/tmp`, is unmapped and refused. The runtime directory is
 #     `/run/user/$UID/pds-lifecycle-<pid>`, short enough for a socket path
 #     (108 bytes) and apart from the user's `pds/`.
 #   - `sesame init` starts the daemons with `systemctl --user`: a stand-in
@@ -257,10 +260,15 @@ MANAGER_PID=$(host "$HOST_SYSTEMCTL" show "user@$(id -u).service" --property=Mai
 
 # -- Isolated root ------------------------------------------------------------
 
-ROOT=$(mktemp -d "${TMPDIR:-/tmp}/sesame-lifecycle.XXXXXX")
+# Everything the harness creates is the user's alone, whatever umask it
+# was started under: custody refuses a directory group or others can write
+# in. A path created with an explicit mode keeps that mode.
+umask 077
+ACCOUNT_HOME=$(host getent passwd "$(id -u)" | cut -d: -f6)
+[[ -d "$ACCOUNT_HOME" ]] || require "the account's home directory '$ACCOUNT_HOME' does not exist"
+ROOT=$(mktemp -d "$ACCOUNT_HOME/.sesame-lifecycle.XXXXXX")
 RUNTIME=$HOST_RUNTIME/pds-lifecycle-$$
 mkdir -p "$ROOT"/{home,config,cache,data,log,pids,units,caps,bin} "$RUNTIME"
-chmod 700 "$RUNTIME"
 STARTED=$(date '+%Y-%m-%d %H:%M:%S')
 
 # Stop the daemons in systemd's order: the bus clients (After=
@@ -449,13 +457,16 @@ case "$*" in
     unit=$(tail -n 1 "$LIFECYCLE_ROOT/units/$daemon")
     host "$HOST_SYSTEMCTL" --user show "$unit" "${@:4}" ;;
   "--user is-active --quiet open-sesame-headless.target") active "${HEADLESS[@]}" ;;
+  "--user is-active --quiet open-sesame-profile.service") running sesame-daemon-profile ;;
   "--user daemon-reload") exit 0 ;;
   "--user list-unit-files open-sesame-desktop.target --no-pager --no-legend")
     if ((${#DESKTOP[@]})); then echo "open-sesame-desktop.target static"; fi ;;
   "--user reset-failed "*) exit 0 ;;
-  "--user start open-sesame-headless.target")
-    # The other daemons are After=open-sesame-profile.service: they start
-    # once the profile daemon, which issues their keys, is ready.
+  "--user start open-sesame-headless.target open-sesame-profile.service")
+    # The start `sesame init` asks for: the target, and the profile
+    # daemon's unit by name, whose start job is the wait for the bus. The
+    # other daemons are After=open-sesame-profile.service: they start once
+    # the profile daemon, which issues their keys, is ready.
     start sesame-daemon-profile
     start "${HEADLESS[@]}" ;;
   "--user start open-sesame-desktop.target")
@@ -466,6 +477,18 @@ case "$*" in
 esac
 STANDIN
 chmod 755 "$ROOT/bin/systemctl"
+
+# `sesame audit verify` and `sesame audit recover` read the journal's
+# witness with the host's journalctl, which loads the host's libraries:
+# first on PATH, it runs without a development shell's library path, as
+# every host tool of this harness does.
+HOST_JOURNALCTL=$(command -v journalctl) || require "journalctl is not on PATH"
+export HOST_JOURNALCTL
+cat >"$ROOT/bin/journalctl" <<'STANDIN'
+#!/usr/bin/env bash
+exec env -u LD_LIBRARY_PATH "$HOST_JOURNALCTL" "$@"
+STANDIN
+chmod 755 "$ROOT/bin/journalctl"
 
 # Short-lived fixtures write only below this run's root. Absolute executable
 # paths keep the user manager's PATH independent of the harness's stand-in.
@@ -630,7 +653,7 @@ OUT=$kernel
 expect_match "L-01: the doctor reports the kernel's Landlock coverage (platform.kernel)" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
 ENFORCEMENT=${kernel##*, Landlock }
 
-systemctl --user start open-sesame-headless.target
+systemctl --user start open-sesame-headless.target open-sesame-profile.service
 if [[ $MODE == desktop ]]; then
     systemctl --user start open-sesame-desktop.target
 fi
@@ -662,7 +685,7 @@ for daemon in "${SANDBOXED[@]}"; do
     if jq -e --arg daemon "$daemon" --arg enforcement "$ENFORCEMENT" \
         '.daemons[] | select(.daemon == $daemon)
          | .confinement == "sandboxed"
-           and .sandbox.landlock.enforcement == $enforcement
+           and .sandbox.kernel.landlock == $enforcement
            and .sandbox.architecture != null
            and (.sandbox.allowed_calls | length) > 0' \
         <<<"$STATUS_JSON" >/dev/null; then
@@ -706,6 +729,44 @@ sesame_with "lifecycle-value" secret set -p "$PROFILE" lifecycle-key
 expect_match "L-06: the secrets daemon stores a secret" "stored"
 sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "L-06: the secrets daemon returns it" "^lifecycle-value$"
+
+# The audit log's custody on this host. With the storage helper installed
+# the helper holds the checkpoints; without it the account keeps them, and
+# the system journal witnesses each one where it keeps persistent storage.
+# The doctor reports which, the log is verified against the retained
+# checkpoint, and a witnessed log is read back from the journal itself.
+sesame_run status --doctor audit --output json
+CUSTODY=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
+OUT=$CUSTODY
+expect_match "A-01: the doctor reports who holds the audit checkpoints, the witness, and the floor" \
+    '^(pass holder=helper|warn holder=account) witness=(journal|none) floor=prefer \(the default\)$'
+sesame_run audit verify
+expect_match "A-02: the audit log verifies against the checkpoint its custody retains" \
+    'OK: [1-9][0-9]* entries verified against the retained checkpoint'
+if [[ $CUSTODY == *witness=journal* ]]; then
+    # The journal files an entry after the commit it witnesses returns.
+    wait_for 'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+' 10 audit verify
+    expect_match "A-03: the system journal holds the checkpoints the profile daemon witnessed" \
+        'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+'
+fi
+if [[ $CUSTODY == *holder=account* ]]; then
+    # A floor above what holds the checkpoints fails the doctor, naming the
+    # file that set it and what meets it. Any layer raises a floor.
+    FLOOR=$XDG_CONFIG_HOME/pds/config.d/lifecycle-floor.toml
+    mkdir -p "$(dirname "$FLOOR")"
+    printf '[global.audit]\ncustody = "require"\n' >"$FLOOR"
+    sesame_run status --doctor audit --output json
+    OUT=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value) \(.description)"' <<<"$OUT" 2>&1 || true)
+    expect_match "A-04: a floor the custody does not meet fails, naming its file and the remedy" \
+        "^fail holder=account .*floor=require \\(set by $FLOOR\\).*sesame audit adopt-helper"
+    rm "$FLOOR"
+    expect_convergence "A-04: removing the floor restores consumer convergence"
+    # The profile daemon holds the account's custody while it runs: the
+    # recovery command changes nothing beside it.
+    sesame_run audit recover
+    expect_match "A-05: the recovery command does not run beside the profile daemon" \
+        'checkpoint custody lock' 1
+fi
 
 if [[ $MODE == desktop ]]; then
     sesame_run wm list
@@ -866,8 +927,13 @@ sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "C-08: recovery preserves vault contents" "^lifecycle-value$"
 
 alive "$SECRETS_DAEMON" && kill -TERM "$(<"$ROOT/pids/$SECRETS_DAEMON")"
-wait_for "the secrets daemon did not answer" 40 status
-expect_match "V-009: with the secrets daemon gone, status reports unknown inventory" "the secrets daemon did not answer"
+# The hub keeps the secrets daemon's last account while it stands (90 s)
+# and says that it is not renewed: neither locked nor as it last was is
+# guessed, and the status is answered at once, not after a wait for a
+# daemon that holds no session.
+wait_for "not renewed: " 10 status
+expect_match "V-009: with the secrets daemon gone, status reports the account it holds and that it is not renewed" \
+    "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub"
 
 # -- Containment and shutdown -------------------------------------------------
 
@@ -885,6 +951,34 @@ if ((running)); then
     fail "S-01: every daemon stops on SIGTERM within 10 s" "$(for p in "$ROOT"/pids/*; do kill -0 "$(cat "$p")" 2>/dev/null && basename "$p"; done)"
 else
     pass "S-01: every daemon stops on SIGTERM within 10 s"
+fi
+
+# Each daemon logs, as it ends, the secure memory it holds and the most it
+# held over the run: the locked memory this lifecycle needed of it, printed
+# as measured.
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    usage=$(grep -E 'secure-memory-usage.* peak_locked_bytes=[0-9]+' <<<"$(log_of "$daemon")" || true)
+    if [[ -n "$usage" ]]; then
+        pass "M-01: $daemon reports the secure memory it held at most"
+        echo "INFO: $daemon $(grep -Eo '(allocations|locked_bytes|peak_locked_bytes|key_locked_bytes|lock_accounting)=[^ ]+' <<<"$usage" | paste -sd' ' -)"
+    else
+        fail "M-01: $daemon reports the secure memory it held at most" "$(log_tail "$daemon")"
+    fi
+done
+
+# With the profile daemon stopped, the recovery command holds the history
+# to its witness, opens the account's custody, and leaves a log that ends
+# at its checkpoint as it is.
+if [[ $CUSTODY == *holder=account* ]]; then
+    before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+    sesame_run audit recover
+    expect_match "A-06: the recovery command recovers the account's log once the daemon has stopped" \
+        'the audit log ends at its retained checkpoint, sequence [1-9][0-9]*'
+    if [[ $(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl") == "$before" ]]; then
+        pass "A-06: a log that ends at its checkpoint is unchanged by recovery"
+    else
+        fail "A-06: a log that ends at its checkpoint is unchanged by recovery"
+    fi
 fi
 
 # The audit record names the executable the kernel ran: the binaries'

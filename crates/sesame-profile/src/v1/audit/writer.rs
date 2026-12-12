@@ -99,7 +99,8 @@ impl<C: CheckpointCustody> AuthenticatedAuditWriter<File, C> {
     /// # Errors
     /// Rejects foreign origins, a history hashed under another algorithm than
     /// the configured one, shared authorities, changed custody commitments,
-    /// missing committed history, and archive or file durability failures.
+    /// missing committed history, a log past the retained checkpoint where
+    /// `archive.tail` refuses one, and archive or file durability failures.
     pub fn recover(
         records: File,
         archive: RecoveryArchive<'_>,

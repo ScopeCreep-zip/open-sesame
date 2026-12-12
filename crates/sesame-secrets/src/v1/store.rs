@@ -41,7 +41,7 @@ pub(crate) fn not_found(key: &str) -> sesame_types::v1::Error {
 }
 
 /// In-memory store: the compliance suite's reference implementation.
-/// Values are `SecureBytes` (mlock'd, zeroize-on-drop).
+/// Values are `SecureBytes` (never swapped, zeroize-on-drop).
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct InMemoryStore {
@@ -62,20 +62,17 @@ impl SecretsStore for InMemoryStore {
     fn get(&self, key: &str) -> BoxFuture<'_, sesame_types::v1::Result<SecureBytes>> {
         let key = key.to_owned();
         Box::pin(async move {
-            self.data
-                .read()
-                .await
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| not_found(&key))
+            let data = self.data.read().await;
+            let held = data.get(&key).ok_or_else(|| not_found(&key))?;
+            Ok(held.try_clone()?)
         })
     }
 
     fn set(&self, key: &str, value: &[u8]) -> BoxFuture<'_, sesame_types::v1::Result<()>> {
         let key = key.to_owned();
-        let value = SecureBytes::from_slice(value);
+        let value = SecureBytes::try_from_slice(value);
         Box::pin(async move {
-            self.data.write().await.insert(key, value);
+            self.data.write().await.insert(key, value?);
             Ok(())
         })
     }

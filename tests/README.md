@@ -36,6 +36,10 @@ fixture's usage (L-11): `sesame launch usage` reports it, `sesame launch search 
 standing of the fixture's window app ID and none for an app ID no application answers to, and
 `sesame launch forget` deletes exactly the two launches, after which no usage is reported.
 
+After shutdown every daemon's journal holds the secure memory it held at most over the run (M-01,
+`event_type = "secure-memory-usage"`). The harness prints each daemon's allocations, locked bytes
+and peak: the measure `[global.memory]` is sized against.
+
 For retained diagnostics, build the binaries and run `bash tests/protocol_validation.sh --keep`. The
 harness prints the isolated root containing application records and daemon journals. Clipboard
 mutation is opt-in with `--clipboard`.

@@ -66,6 +66,16 @@ impl Hidden {
     }
 }
 
+/// A buffer of `capacity` bytes in protected memory, for a hidden entry.
+///
+/// # Errors
+///
+/// When protected memory has no room for it: the locked-memory limit's
+/// refusal, which names the limit.
+fn buffer(capacity: usize) -> anyhow::Result<SecureVec> {
+    SecureVec::try_with_capacity(capacity).context("no protected memory for the entry")
+}
+
 /// One hidden entry on the controlling terminal into `into`, emptied
 /// first: whether a line was entered (not the end of input). A character
 /// past `into`'s capacity is not taken, and the terminal's bell says so.
@@ -91,7 +101,7 @@ fn entry(prompt: &str, into: &mut SecureVec) -> anyhow::Result<bool> {
 /// password is asked for again; the end of input is no entry.
 fn hidden(prompt: &str, kind: Hidden) -> anyhow::Result<SecureVec> {
     loop {
-        let mut entered = SecureVec::with_capacity(kind.capacity());
+        let mut entered = buffer(kind.capacity())?;
         anyhow::ensure!(
             entry(prompt, &mut entered)?,
             "nothing was entered ({prompt})"
@@ -101,7 +111,7 @@ fn hidden(prompt: &str, kind: Hidden) -> anyhow::Result<SecureVec> {
             continue;
         }
         if kind == Hidden::NewPassword {
-            let mut again = SecureVec::with_capacity(kind.capacity());
+            let mut again = buffer(kind.capacity())?;
             anyhow::ensure!(
                 entry("        Confirm", &mut again)?,
                 "nothing was entered (Confirm)"
@@ -135,7 +145,7 @@ fn piped_password(prompt: &str) -> anyhow::Result<SecureVec> {
         }
     }
     let text = std::str::from_utf8(&line).context("the piped password is not UTF-8")?;
-    let mut secure = SecureVec::for_password();
+    let mut secure = buffer(SecureVec::PASSWORD_CAPACITY)?;
     for ch in text.chars() {
         secure
             .push_char(ch)

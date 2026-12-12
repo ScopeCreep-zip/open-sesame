@@ -2,6 +2,9 @@
 //!
 //! - [`startup`]: the process layout, its directories, and the loaded
 //!   configuration.
+//! - [`prepare_resources`]: the open-file limit and the locked-memory
+//!   limit the configuration states, with its floor, and secure memory
+//!   initialized under them.
 //! - [`init_logging`]: the tracing subscriber for a [`LogFormat`];
 //!   [`init_cli_logging`] for the `sesame` CLI.
 //! - [`Shutdown`]: SIGINT and SIGTERM.
@@ -36,7 +39,7 @@ pub use bus::{
     DaemonIdentity, announce_started, announce_stopped, answer, connect_bus, refuse, tell,
 };
 pub use config_watch::{ConfigWatch, watch_config};
-pub use event_loop::{EventLoop, Wake};
+pub use event_loop::{EventLoop, WATCHDOG_INTERVAL, Wake};
 pub use logging::{LogFormat, init_cli_logging, init_logging};
 pub use posture::process_posture;
 pub use reload::{ConfigApplicationState, Reload};
@@ -114,6 +117,47 @@ pub fn confine(
         tracing::warn!(%daemon, "this platform has no in-process sandbox");
         Ok(sesame_types::v1::Confinement::Unsupported)
     }
+}
+
+/// Hold this process to `nofile` open files and to the locked memory
+/// `config` states (`[global.memory]`), then initialize secure memory
+/// under that limit (`sesame_types::v1::init_secure_memory`). The one
+/// statement of both for every daemon: the limit's default is the
+/// `LimitMEMLOCK=` of the daemon units, and secure memory reads the limit
+/// it is initialized under, so the two are one call in this order.
+///
+/// Called once the configuration is loaded and before anything else the
+/// daemon does: the process's first secure allocation is made here, on
+/// its only thread, before its sandbox and before it holds a secret.
+///
+/// # Errors
+///
+/// When the locked-memory limit the process then holds is below the
+/// configuration's floor (`require_locked`), naming the layers that set
+/// it: the daemon does not run below its floor.
+pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use sesame_platform_linux::v1::security::{ResourceLimits, apply_resource_limits};
+        let memory = config.global.memory;
+        apply_resource_limits(&ResourceLimits {
+            nofile,
+            memlock_bytes: memory.asked().bytes(),
+            memlock_floor_bytes: memory.require_locked.bytes(),
+        })
+        .with_context(|| {
+            format!(
+                "the floor is {}",
+                sesame_config::v1::FloorOrigins::describe(&config.floors.memory_require_locked)
+            )
+        })?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, nofile);
+    }
+    sesame_types::v1::init_secure_memory();
+    Ok(())
 }
 
 /// The process layout with its configuration, cache, and runtime

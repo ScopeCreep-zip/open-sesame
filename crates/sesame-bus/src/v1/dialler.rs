@@ -40,10 +40,6 @@ use super::level::{NotALevel, clearance, level};
 use super::serve::{Principal, Served, Serves};
 use super::wire::{self, WireError};
 
-/// The status every reply of open-sesame's carries: a reply is its
-/// payload, and a refusal is not a reply.
-const REPLIED: u32 = 0;
-
 /// How often joining is tried and how far apart: a daemon started beside
 /// the hub may find it not yet listening, or its key rotated since it was
 /// last read.
@@ -286,7 +282,7 @@ impl Owed {
     /// than a message). The asker is told the request went unanswered.
     pub async fn reply(self, reply: &Reply) -> Result<(), AnswerError> {
         let payload = wire::encode("reply", reply)?;
-        Ok(self.answer.reply_when_room(REPLIED, &payload).await?)
+        Ok(self.answer.reply_when_room(wire::REPLIED, &payload).await?)
     }
 
     /// Refuse the request, for `refusal`, with `detail` for whoever reads
