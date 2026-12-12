@@ -858,7 +858,7 @@ impl Hub {
     /// held in memory and written nowhere, and one for each of `admitted`
     /// (`Principal::ADMITTED` for the profile daemon), write those,
     /// register each at its level (`Principal::clearance`), bind
-    /// ([`Self::bind`]) and publish the endpoint. A key the hub did not
+    /// (`Self::bind`) and publish the endpoint. A key the hub did not
     /// issue is admitted nowhere: an end dials as a principal or not at
     /// all.
     ///

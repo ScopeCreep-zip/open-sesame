@@ -256,7 +256,7 @@ impl Runtime {
     /// # Errors
     ///
     /// When the overlay is gone or does not acknowledge within
-    /// [`RECONFIGURE_TIMEOUT`]: the controller and renderer may disagree,
+    /// `RECONFIGURE_TIMEOUT`: the controller and renderer may disagree,
     /// so the daemon stops for a restart.
     pub async fn reconfigure(&mut self, reload: sesame_daemon::v1::Reload) -> anyhow::Result<()> {
         let candidate = wm_config_of(&reload.snapshot.config);

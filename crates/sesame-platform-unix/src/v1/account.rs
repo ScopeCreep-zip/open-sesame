@@ -6,12 +6,13 @@
 //! `/etc/passwd` directly would silently miss non-file accounts.
 //!
 //! This module is the crate's one ABI boundary: the name service has no
-//! safe reentrant interface. Both lookups share one core, [`lookup`],
+//! safe reentrant interface. Every lookup shares one core, `lookup`,
 //! parameterized by the native call so every contract branch is forced
 //! with a fake: `ERANGE` growth (bounded), success with a null result (no
 //! account), nonzero return (I/O error), a result pointer that is not the
 //! supplied `passwd` (contract violation), a null or out-of-buffer
-//! `pw_name`, an unterminated name, and non-UTF-8 names.
+//! `pw_name` or `pw_dir`, an unterminated name or home, and non-UTF-8
+//! names.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io;

@@ -81,10 +81,9 @@ in
       "smithay-clipboard-0.8.0" = "sha256-GojAFRbhJcP0Rpr+v9WOivgW9x38PZdeBWTbMhkDB3A=";
       "window_clipboard-0.4.1" = "sha256-WO3JFbE+6ESRAfkxrnEFeZyGuhUHLOKOVHcGQyHwoK0=";
       # The bus transport (one revision of the Rekindle repository serves
-      # rekindle-aead, rekindle-transport-buff and rekindle-transport-ipc),
-      # its Noise implementation, and its io_uring binding.
-      "rekindle-transport-ipc-0.1.0" = "sha256-Z9jnNqaqac0tk+WmS0B2MlEdFXXfvdNBdpl2L4oPLG0=";
-      "snow-0.10.0" = "sha256-ePbZaa07wy+hemsoKDKKJDMwUJq2YnTecr97N9dqwSQ=";
+      # rekindle-aead, rekindle-transport-buff and rekindle-transport-ipc)
+      # and its io_uring binding.
+      "rekindle-transport-ipc-0.1.0" = "sha256-nN2LVk5RQ4MkBkFd8cJwFOr3h244WCmAxViZC5cMQFE=";
       "io-uring-0.7.12" = "sha256-lr+dmCwXny+NU413w0fh5Fn7AFcZbFe+NZB7YWBBRv4=";
     };
   };

@@ -2,7 +2,7 @@
 //!
 //! Recovery never replans: it executes exact persisted intent through
 //! the shared executor under the same exclusion as apply
-//! ([`Coordinator::drive`] in `DriveMode::Recovery`).
+//! (`Coordinator::drive` in `DriveMode::Recovery`).
 //!
 //! Startup ([`Coordinator::recover_on_startup`]):
 //! - `Recovering(a)` becomes `PendingAuthorization(a)` before anything

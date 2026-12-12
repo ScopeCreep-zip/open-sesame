@@ -229,7 +229,7 @@ pub fn generate() -> Result<(StaticKeypair, [u8; KEY_LEN]), KeyError> {
 ///
 /// # Errors
 ///
-/// As [`generate`] and [`write`].
+/// As [`generate`] and [`write()`].
 pub fn issue(layout: &Layout, principal: &str) -> Result<[u8; KEY_LEN], KeyError> {
     let (keypair, _) = generate()?;
     write(layout, principal, &keypair)

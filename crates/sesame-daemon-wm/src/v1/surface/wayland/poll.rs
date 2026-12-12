@@ -4,7 +4,7 @@
 //! keyboard interactivity, which the seat gives keyboard focus; focus is
 //! its `wl_keyboard.enter`. No event states that focus will not come, so
 //! the wait for it is bounded: an activation still without focus at
-//! [`FOCUS_CEILING`] is the compositor withholding it, which is logged as
+//! `FOCUS_CEILING` is the compositor withholding it, which is logged as
 //! such, and is dismissed.
 
 use std::time::{Duration, Instant};

@@ -57,7 +57,7 @@ use sesame_storage_types::v1::authorization::effects::{
 use sesame_storage_types::v1::authorization::principal::RecoveryPrincipalMismatch;
 use sesame_storage_types::v1::identity::StorageIdentity;
 
-/// How [`Coordinator::drive`] treats recovery policies.
+/// How `Coordinator::drive` treats recovery policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveMode {
     /// A freshly authorized apply: execute every action.

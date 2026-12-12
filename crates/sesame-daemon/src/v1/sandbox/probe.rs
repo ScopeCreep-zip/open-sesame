@@ -285,8 +285,8 @@ impl Probe {
     /// The child: end with its parent (`SIGKILL`: once the parent's
     /// [`Supervisor`] is gone a refused call is answered `ENOSYS`,
     /// kernel/seccomp.c `seccomp_do_user_notification`, and a child refused
-    /// `exit` would outlive its parent, parked), confine this process as a
-    /// daemon does, with the runtime's and [`Probe::capabilities`]' calls
+    /// `exit` would outlive its parent, parked), fix its process posture
+    /// and confine this process as a daemon does, with the runtime's and [`Probe::capabilities`]' calls
     /// less the one a removal run leaves out (the filter's start gate
     /// returns once the parent holds its listener), run [`Probe::work`],
     /// and exit [`COMPLETED`].
@@ -301,6 +301,7 @@ impl Probe {
             .expect("the probe child ends with its parent");
         let layout = layout(Path::new(&dir));
         sesame_types::v1::init_secure_memory();
+        crate::v1::posture::fix(&layout).expect("the probe child reads its process posture");
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
             allowed.remove(without.to_string_lossy().as_ref());

@@ -16,9 +16,9 @@
 //! internalizes and rechecks the proof, so acquisition returns an
 //! owning guard rather than bare bytes.
 //!
-//! The acquisition core is generic over [`ClientAuthorizationServices`]
+//! The acquisition core is generic over `ClientAuthorizationServices`
 //! and has no FFI, so its recording-fake tests run on every target.
-//! [`preauthorize`] and the Security.framework seam exist on macOS only.
+//! `preauthorize` and the Security.framework seam exist on macOS only.
 
 #![cfg_attr(
     all(not(target_os = "macos"), not(test)),

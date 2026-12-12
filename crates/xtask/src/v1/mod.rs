@@ -103,7 +103,7 @@ enum Task {
     /// target/package-scripts.
     PackageInputs {
         /// The built storage helper, relative to the workspace root
-        /// (target/<triple>/release/sesame-storage-helper).
+        /// (`target/<triple>/release/sesame-storage-helper`).
         #[arg(long)]
         helper: PathBuf,
     },

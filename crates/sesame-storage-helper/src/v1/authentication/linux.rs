@@ -7,7 +7,7 @@
 //!
 //! - the subject is the process by its pidfd and effective uid, never a
 //!   pid, so the decision is about the process admitted and no other;
-//! - the action is the right's name ([`AuthorizationRight::name`],
+//! - the action is the right's name (`AuthorizationRight::name`,
 //!   the same name Authorization Services knows on macOS), and the
 //!   shipped action file states that the destructive right implies the
 //!   administrative one;

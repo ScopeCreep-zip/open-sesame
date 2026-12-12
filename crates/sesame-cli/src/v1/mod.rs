@@ -2,7 +2,7 @@
 //! the man page and completions from) and every command.
 //!
 //! A run has one session with the hub at most, joined by the first command
-//! that needs it and left once, however the command ends ([`ipc::Bus`]).
+//! that needs it and left once, however the command ends (`ipc::Bus`).
 //!
 //! Exit status:
 //!   0 — success; `sesame env` and `sesame workspace shell` end with their

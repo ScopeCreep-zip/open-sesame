@@ -83,6 +83,11 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+  # The bus transport (rekindle-transport-ipc, rekindle-aead,
+  # rekindle-transport-buff), pinned by revision in Cargo.toml.
+  "https://github.com/ScopeCreep-zip/Rekindle.git",
+  # The transport's io_uring binding, pinned by revision in its manifest.
+  "https://github.com/usrbinkat/io-uring",
   "https://github.com/jackpot51/rust-atomicwrites",
   "https://github.com/pop-os/cosmic-protocols",
   "https://github.com/pop-os/cosmic-text",
