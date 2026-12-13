@@ -957,10 +957,13 @@ mod tests {
     fn proof_debug_is_redacted() {
         let debug = format!("{:?}", proof());
         assert_eq!(debug, "AuthorizationExternalFormBytes([REDACTED])");
+        // The token's bytes are 200 each. The plan's identifier is fixed: a
+        // generated one is printed in full and holds the digits `200` at
+        // some times.
         let request = format!(
             "{:?}",
             ApplyRequest {
-                plan_id: PlanId::generate(),
+                plan_id: PlanId::from_uuid(Uuid::nil()),
                 token: PlanToken::from_entropy([0xC8; 32]),
                 authorization: AuthorizationEvidence {
                     proof: Some(proof()),
