@@ -98,7 +98,7 @@ Each daemon's `DaemonAnnouncement` (in `DaemonStarted`, sent again after each ke
 | Field | Content |
 | --- | --- |
 | `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, floor, seccomp allowlist. `UnitOnly`: sesame-daemon-launcher. `Unsupported`: no in-process sandbox on the platform |
-| `process` | `ProcessPosture`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unsupported`), `custody_home` |
+| `process` | `ProcessPosture`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unread`, `Unsupported`), `custody_home` |
 
 sesame-daemon-profile keeps each under the name the hub admitted the daemon by and reports a
 `DaemonPosture` per daemon in session (`sesame status`, `--output json`).
@@ -106,7 +106,7 @@ sesame-daemon-profile keeps each under the name the hub admitted the daemon by a
 | Doctor check | Fail | Warn |
 | --- | --- | --- |
 | `sandbox.<daemon>.confinement` | Not connected; confinement kind differs from the declared kind | Protections unenforced, named by `platform.kernel`; `UnitOnly` (session bus held, `StartTransientUnit` reachable) |
-| `sandbox.<daemon>.process` | — | `Initial` user namespace; no custody home on Unix |
+| `sandbox.<daemon>.process` | — | `Initial` or `Unread` user namespace; no custody home on Unix |
 | `platform.user_namespaces` | — | Kernel without user namespaces; `user.max_user_namespaces=0` |
 
 `tests/protocol_validation.sh` (L-04) requires every daemon's announced confinement to be the one it

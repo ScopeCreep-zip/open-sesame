@@ -46,7 +46,7 @@ daemon in session that announced nothing is absent.
 | --- | --- |
 | `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, configured floor, seccomp allowlist. `UnitOnly`: no in-process sandbox declared (sesame-daemon-launcher). `Unsupported`: no in-process sandbox on the platform |
 | `process.transport_io` | `Ring`, or `Blocking { cause }` with the kernel's refusal of `io_uring` |
-| `process.user_namespace` | `Initial` (inode of `/proc/self/ns/user` is the initial namespace's), `Private { mapped }` (uids in `/proc/self/uid_map`), `Unsupported` |
+| `process.user_namespace` | `Initial` (inode of `/proc/self/ns/user` is the initial namespace's), `Private { mapped }` (uids in `/proc/self/uid_map`), `Unread` (the daemon is refused `/proc/self/ns/user` and its uid map is the initial namespace's or is refused too; its journal names the refusal; a refused link with any other uid map is `Private`), `Unsupported` |
 | `process.custody_home` | Home directory from the account database that bounds custody's user policy; `None` |
 
 The process posture is read once, before the sandbox applies.
@@ -80,6 +80,7 @@ posture.
 | Confinement kind differs from the declared kind | fail | `sandbox.<daemon>.confinement` |
 | Not in session: `not-connected` | fail | `sandbox.<daemon>.confinement` |
 | `namespace=initial`: `ProtectSystem=`, `ProtectHome=`, `PrivateNetwork=`, `InaccessiblePaths=` without effect in a per-user unit; host controls in `platform.user_namespaces` | warn | `sandbox.<daemon>.process` |
+| `namespace=unread`: the daemon is refused its own namespace link and its uid map decides nothing, so whether the unit's filesystem namespacing took effect is not known | warn | `sandbox.<daemon>.process` |
 | `custody-home=none` on Unix: custody judges every directory from `/` | warn | `sandbox.<daemon>.process` |
 | `io=blocking`: cause in the description | pass | `sandbox.<daemon>.process` |
 

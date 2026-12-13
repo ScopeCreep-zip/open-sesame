@@ -4712,7 +4712,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rekindle-aead"
 version = "0.1.0"
-source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=d75267342c77c851a0d3253e69fc73a3a9fc1425#d75267342c77c851a0d3253e69fc73a3a9fc1425"
+source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=c2ae18ea1036b857d7ec23fe6697f11c74627285#c2ae18ea1036b857d7ec23fe6697f11c74627285"
 dependencies = [
  "aws-lc-rs",
  "cc",
@@ -4724,7 +4724,7 @@ dependencies = [
 [[package]]
 name = "rekindle-transport-buff"
 version = "0.1.0"
-source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=d75267342c77c851a0d3253e69fc73a3a9fc1425#d75267342c77c851a0d3253e69fc73a3a9fc1425"
+source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=c2ae18ea1036b857d7ec23fe6697f11c74627285#c2ae18ea1036b857d7ec23fe6697f11c74627285"
 dependencies = [
  "crossbeam-queue",
  "crossbeam-utils",
@@ -4735,7 +4735,7 @@ dependencies = [
 [[package]]
 name = "rekindle-transport-ipc"
 version = "0.1.0"
-source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=d75267342c77c851a0d3253e69fc73a3a9fc1425#d75267342c77c851a0d3253e69fc73a3a9fc1425"
+source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=c2ae18ea1036b857d7ec23fe6697f11c74627285#c2ae18ea1036b857d7ec23fe6697f11c74627285"
 dependencies = [
  "aws-lc-rs",
  "bitflags 2.13.2",

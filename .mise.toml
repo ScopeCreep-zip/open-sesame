@@ -853,7 +853,7 @@ run = """
 #!/usr/bin/env bash
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
-: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time the packages' files carry}"
+: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time every packaged file carries}"
 cargo deb -p sesame-cli --no-build --target "${TARGET}"
 cargo deb -p sesame-daemon-wm --no-build --target "${TARGET}"
 """
@@ -867,7 +867,7 @@ description = "CI package both .rpm packages for TARGET (run in the devshell)"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
-: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time the packages' files carry}"
+: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time every packaged file carries}"
 ./scripts/rpm/build-rpm.sh
 """
 
@@ -929,7 +929,7 @@ run = """
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
 : "${ARCH:?ARCH names the Arch architecture}"
-: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time the packages' files carry}"
+: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time every packaged file carries}"
 VERSION=$(./scripts/common/cargo-version.sh)
 export VERSION
 ./scripts/arch/build-tarball.sh

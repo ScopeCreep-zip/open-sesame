@@ -469,10 +469,11 @@ impl Drop for Agent {
 mod tests {
     use super::*;
 
-    /// A stand-in agent: `sh -c <script> agent --notify-fd <n> --fallback`,
-    /// so the script reads the notify descriptor as `$2`.
+    /// A stand-in agent: `bash -c <script> agent --notify-fd <n> --fallback`,
+    /// so the script reads the notify descriptor as `$2`. bash redirects
+    /// a descriptor above 9; POSIX `sh` redirects 0 to 9 alone.
     fn agent(script: &str) -> Command {
-        let mut command = Command::new("sh");
+        let mut command = Command::new("bash");
         command.args(["-c", script, "agent"]);
         command
     }

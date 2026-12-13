@@ -242,6 +242,10 @@ pub enum UserNamespace {
     /// the one a per-user service manager makes for a hardened unit maps
     /// one.
     Private { mapped: u64 },
+    /// The namespace is not read: the kernel or a security module refused
+    /// the process `/proc/self/ns/user`, and its uid map is the initial
+    /// namespace's or is refused too. The daemon logs the refusal and runs.
+    Unread,
     /// The platform has no user namespaces.
     Unsupported,
 }
@@ -269,6 +273,7 @@ impl std::fmt::Display for ProcessPosture {
         match self.user_namespace {
             UserNamespace::Initial => f.write_str(" namespace=initial")?,
             UserNamespace::Private { mapped } => write!(f, " namespace=private:{mapped}")?,
+            UserNamespace::Unread => f.write_str(" namespace=unread")?,
             UserNamespace::Unsupported => f.write_str(" namespace=unsupported")?,
         }
         match &self.custody_home {

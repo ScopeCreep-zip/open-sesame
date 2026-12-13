@@ -115,6 +115,16 @@ pub(crate) fn process_verdict(process: &ProcessPosture) -> (Status, String, Stri
                     .to_owned(),
             );
         }
+        UserNamespace::Unread => {
+            status = Status::Warn;
+            notes.push(
+                "the user namespace is not read: the kernel or a security module refused the \
+                 daemon /proc/self/ns/user and its uid map decides nothing, so whether the \
+                 unit's filesystem namespacing took effect is not known; the daemon's journal \
+                 names the refusal"
+                    .to_owned(),
+            );
+        }
         UserNamespace::Private { .. } | UserNamespace::Unsupported => {}
     }
     if cfg!(unix) && process.custody_home.is_none() {
