@@ -3,6 +3,11 @@
 //! history; enrolling one is authorized under the audit enrollment right.
 //! No request selects files, replaces an authority, or obtains private
 //! custody material.
+//!
+//! Each history is stored at `<state>/audit/<uid>/<installation>`, where
+//! `<uid>` is the uid the connection is admitted as. A request reads and
+//! writes only under the directory of its own uid. An account holds at
+//! most [`MAX_HISTORIES_PER_OWNER`] histories.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -27,6 +32,9 @@ use super::authentication::{AuthorizationAsk, OperationAuthorization, OperationA
 
 const MAX_ENROLLMENT_BYTES: u64 = 4096;
 const MAX_OPEN_HISTORIES: usize = 128;
+/// Maximum number of histories enrolled per account. The protocol has no
+/// request that removes a history.
+pub const MAX_HISTORIES_PER_OWNER: usize = 256;
 
 /// The admission record of a history, in the history's directory.
 const ENROLLMENT: &str = "enrollment.json";
@@ -76,12 +84,19 @@ pub enum CustodyServiceError {
          enrolls it"
     )]
     NotEnrolled { installation: Uuid },
-    /// The history is another account's, or another installation's.
+    /// The enrollment record names a different owner uid or installation
+    /// than the directory it is stored in.
     #[error("audit custody: the history is not this account's")]
     ForeignPrincipal,
     /// The helper holds as many open histories as it admits.
     #[error("audit custody holds {MAX_OPEN_HISTORIES} open histories, the most it admits")]
     Capacity,
+    /// The account has `MAX_HISTORIES_PER_OWNER` histories enrolled.
+    #[error(
+        "audit custody keeps {MAX_HISTORIES_PER_OWNER} histories of this account, the most it \
+         keeps for one; an administrator removes those no installation uses"
+    )]
+    OwnerCapacity,
     /// A thread that held custody's state panicked.
     #[error("audit custody state is poisoned; the helper must be restarted")]
     Poisoned,
@@ -131,7 +146,7 @@ impl EnrolledHistory {
 pub struct AuditCustodian {
     directory: TrustedDirectory,
     authorizer: Arc<dyn OperationAuthorizer>,
-    histories: Mutex<HashMap<Uuid, EnrolledHistory>>,
+    histories: Mutex<HashMap<(u32, Uuid), EnrolledHistory>>,
 }
 
 impl AuditCustodian {
@@ -244,28 +259,51 @@ impl AuditCustodian {
         operation(self.opened(&mut histories, installation, uid)?)
     }
 
-    /// The open history of `installation`, opened now when it is not, held
-    /// to `uid` as its owner.
+    /// Returns the open history of `installation` owned by `uid`, opening
+    /// it when it is not open.
     fn opened<'a>(
         &self,
-        histories: &'a mut HashMap<Uuid, EnrolledHistory>,
+        histories: &'a mut HashMap<(u32, Uuid), EnrolledHistory>,
         installation: Uuid,
         uid: u32,
     ) -> Result<&'a mut EnrolledHistory, CustodyServiceError> {
         let at_capacity = histories.len() >= MAX_OPEN_HISTORIES;
-        let history = match histories.entry(installation) {
-            Entry::Occupied(entry) => entry.into_mut(),
+        match histories.entry((uid, installation)) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 if at_capacity {
                     return Err(CustodyServiceError::Capacity);
                 }
-                entry.insert(self.open_history(installation, uid)?)
+                Ok(entry.insert(self.open_history(installation, uid)?))
             }
-        };
-        if history.enrollment.owner_uid != uid {
-            return Err(CustodyServiceError::ForeignPrincipal);
         }
-        Ok(history)
+    }
+
+    /// Opens the subdirectory `name` of `parent`. Returns `None` when it
+    /// does not exist.
+    fn existing(
+        parent: &TrustedDirectory,
+        name: &str,
+    ) -> Result<Option<TrustedDirectory>, CustodyServiceError> {
+        match parent.open_directory(name, parent.policy()) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(CustodyError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Counts the entries of the account directory `owner` whose names
+    /// parse as a UUID.
+    fn enrolled_in(owner: &TrustedDirectory) -> Result<usize, CustodyServiceError> {
+        Ok(owner
+            .file_names("", "")?
+            .iter()
+            .filter(|name| Uuid::parse_str(name).is_ok())
+            .count())
     }
 
     fn open_history(
@@ -273,17 +311,12 @@ impl AuditCustodian {
         installation: Uuid,
         uid: u32,
     ) -> Result<EnrolledHistory, CustodyServiceError> {
-        let directory = match self
-            .directory
-            .open_directory(&installation.to_string(), self.directory.policy())
-        {
-            Ok(directory) => directory,
-            Err(CustodyError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Err(CustodyServiceError::NotEnrolled { installation });
-            }
-            Err(error) => return Err(error.into()),
+        let not_enrolled = CustodyServiceError::NotEnrolled { installation };
+        let Some(owner) = Self::existing(&self.directory, &uid.to_string())? else {
+            return Err(not_enrolled);
+        };
+        let Some(directory) = Self::existing(&owner, &installation.to_string())? else {
+            return Err(not_enrolled);
         };
         let bytes = directory
             .read_file(ENROLLMENT, MAX_ENROLLMENT_BYTES)?
@@ -350,24 +383,36 @@ impl AuditCustodian {
         }
         self.create_enrollment(uid, genesis, initial)?;
         let history = histories
-            .entry(installation)
+            .entry((uid, installation))
             .or_insert(self.open_history(installation, uid)?);
         history.retained()
     }
 
-    /// Write a new enrollment: the custody authority's seed and the
-    /// initial checkpoint durable first, the admission record published
-    /// last.
+    /// Writes a new enrollment under the directory of `uid`. The custody
+    /// seed and the initial checkpoint are durable before the admission
+    /// record is published. Returns `OwnerCapacity` and writes nothing
+    /// when `uid` has `MAX_HISTORIES_PER_OWNER` histories and this
+    /// installation is not among them.
     fn create_enrollment(
         &self,
         uid: u32,
         genesis: &AuditGenesis,
         initial: &AuditCheckpoint,
     ) -> Result<(), CustodyServiceError> {
-        let directory = self.directory.create_directory(
-            &genesis.installation_id.to_string(),
-            self.directory.policy(),
-        )?;
+        let installation = genesis.installation_id.to_string();
+        let policy = self.directory.policy();
+        let owner = match Self::existing(&self.directory, &uid.to_string())? {
+            Some(owner) => {
+                if !owner.exists(&installation)?
+                    && Self::enrolled_in(&owner)? >= MAX_HISTORIES_PER_OWNER
+                {
+                    return Err(CustodyServiceError::OwnerCapacity);
+                }
+                owner
+            }
+            None => self.directory.create_directory(&uid.to_string(), policy)?,
+        };
+        let directory = owner.create_directory(&installation, policy)?;
         let enrollment_lock = directory.open_append("enrollment.lock")?;
         enrollment_lock.try_lock_exclusive_until_close()?;
         for name in [ENROLLMENT, FILES.seed, FILES.journal] {

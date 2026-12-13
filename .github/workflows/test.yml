@@ -141,8 +141,10 @@ jobs:
       - name: Install the package and run its units
         run: ./scripts/docker/verify-install.sh ${{ matrix.distro }} local ${{ matrix.packages }}
 
-  # The flake evaluated and checked: both packages built, and the Home
-  # Manager module checked against the units they ship.
+  # The flake evaluated and checked: both packages built, the NixOS and
+  # Home Manager modules checked against the units they ship, and the NixOS
+  # module run in virtual machines. On x86_64 alone: the machines run on
+  # KVM.
   nix:
     name: Nix flake check
     runs-on: ubuntu-24.04
@@ -155,10 +157,21 @@ jobs:
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          # A udev rule that opens /dev/kvm to the Nix build users.
+          enable_kvm: true
 
       - uses: cachix/cachix-action@v17
         with:
           name: scopecreep-zip
+
+      # The install action reports a runner without KVM and goes on. The VM
+      # test would then run emulated, so the job stops here.
+      - name: Require KVM for the Nix build users
+        run: |
+          if ! sudo -u nixbld1 sh -c 'test -r /dev/kvm && test -w /dev/kvm'; then
+            echo "::error::a Nix build user cannot open /dev/kvm: the NixOS VM test would run emulated"
+            exit 1
+          fi
 
       - name: Run the flake's checks (with raised mlock limit for ProtectedAlloc)
         run: |

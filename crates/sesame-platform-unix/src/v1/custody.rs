@@ -187,6 +187,20 @@ impl CustodyPolicy {
         }
     }
 
+    /// A `0755` directory with `0644` files owned by this process's
+    /// effective user, bounded at that user's home directory as
+    /// [`Self::user_private`] is: configuration this user publishes for
+    /// other accounts to read.
+    #[must_use]
+    pub fn user_configuration() -> Self {
+        let own = Self::user_private();
+        Self {
+            owner_uid: own.owner_uid,
+            home: own.home,
+            ..Self::ROOT_CONFIGURATION
+        }
+    }
+
     /// Root's `0755` directory with `0644` files as this process reads
     /// their owner ([`root_as_seen`]): system configuration a process that
     /// is not root reads and cannot write.
@@ -1488,6 +1502,17 @@ mod tests {
         assert_eq!(policy.home, None);
     }
 
+    /// The configuration this user publishes is held to this user and the
+    /// home bound of the user's own state, with the modes of root's
+    /// configuration.
+    #[test]
+    fn the_users_configuration_policy_is_the_users_own_bounded_at_its_home() {
+        let policy = CustodyPolicy::user_configuration();
+        let own = CustodyPolicy::user_private();
+        assert_eq!((policy.owner_uid, policy.home), (own.owner_uid, own.home));
+        assert_eq!((policy.directory_mode, policy.file_mode), (0o755, 0o644));
+    }
+
     #[test]
     fn replace_then_read_round_trips() {
         let root = CustodyRoot::new();
@@ -2117,8 +2142,10 @@ mod tests {
     }
 
     /// Above the home bound a directory writable by others is accepted
-    /// only with the sticky bit, whoever owns it; below it, only when root
-    /// owns it.
+    /// only with the sticky bit, whoever owns it; at the bound and below
+    /// it, only when root owns it. The second policy is bounded at the
+    /// directory itself, so the directory is judged and none above it is
+    /// judged by its owner, whatever uid `/` reads as here.
     #[test]
     fn a_shared_writable_ancestor_above_the_home_bound_is_accepted_only_sticky() {
         let root = CustodyRoot::new();
@@ -2129,19 +2156,14 @@ mod tests {
         };
         mode(0o1777);
         let sticky_bounded = TrustedDirectory::open_parent(root.path(), bounded_at(&home, own));
-        let sticky_unbounded = TrustedDirectory::open_parent(
-            root.path(),
-            CustodyPolicy {
-                home: None,
-                ..CustodyPolicy::user_private()
-            },
-        );
+        let sticky_at_the_bound =
+            TrustedDirectory::open_parent(root.path(), bounded_at(root.path(), own));
         mode(0o777);
         let shared_bounded = TrustedDirectory::open_parent(root.path(), bounded_at(&home, own));
         mode(0o700);
         sticky_bounded.expect("sticky above the bound");
         assert!(matches!(
-            sticky_unbounded,
+            sticky_at_the_bound,
             Err(CustodyError::UnsafeMode { mode: 0o1777, .. })
         ));
         assert!(matches!(

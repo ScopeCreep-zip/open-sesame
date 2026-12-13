@@ -248,10 +248,10 @@ fn init_installation(
 /// configured floor and the layers that set it).
 ///
 /// Where the storage helper is installed the history is enrolled in its
-/// custody when it is not, under the audit enrollment right the
-/// platform's authority grants an administrator (asking the user only as
-/// `interaction` allows), the history's owner being the account the
-/// helper admits this process as; the trust is recorded as the helper's
+/// custody when it is not, under the audit enrollment right, which the
+/// platform's authority decides and asks the user about only as
+/// `interaction` allows. The history's owner is the account the helper
+/// admits this process as. The trust is recorded as the helper's
 /// own retained history states it, verified against this writer's key.
 /// An installed helper that does not answer is an error.
 ///

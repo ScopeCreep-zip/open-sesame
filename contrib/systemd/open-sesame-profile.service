@@ -12,7 +12,7 @@ ExecStart=/usr/bin/sesame-daemon-profile
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5
-WatchdogSec=30
+WatchdogSec=3min
 NoNewPrivileges=yes
 
 # Security hardening

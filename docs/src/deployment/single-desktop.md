@@ -118,7 +118,7 @@ Starting the desktop target starts all headless daemons first. Stopping the desk
 leaves headless daemons running, so secret management continues when the graphical session
 is inactive.
 
-All daemon services use `Type=notify` with `WatchdogSec=30`. Services that fail restart
+All daemon services use `Type=notify` with `WatchdogSec=3min`. Services that fail restart
 after `RestartSec=5`.
 
 ### Service Dependency Graph

@@ -53,7 +53,7 @@ All daemons run as systemd user services (`systemctl --user`). A package install
 to `/usr/lib/systemd/user/`. The services use:
 
 - `Type=notify` with `sd_notify` readiness. The profile daemon uses `Type=notify-reload`.
-- `WatchdogSec=30`.
+- `WatchdogSec=3min`.
 - `Restart=on-failure` with `RestartSec=5`.
 - `Requires=` and `After=` on `open-sesame-profile.service`, which hosts the IPC bus and starts
   first.

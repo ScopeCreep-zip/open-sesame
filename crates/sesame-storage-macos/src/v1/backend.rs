@@ -74,16 +74,14 @@ impl MacOsRoots {
         }
     }
 
-    /// Directories a test owns, under that test's own custody.
+    /// Directories a test owns, under the custody of configuration this
+    /// user publishes ([`CustodyPolicy::user_configuration`]).
     #[cfg(test)]
-    fn held_by(uid: u32, system_configuration: PathBuf, launch_daemons: PathBuf) -> Self {
+    fn held_by_this_user(system_configuration: PathBuf, launch_daemons: PathBuf) -> Self {
         Self {
             system_configuration,
             launch_daemons,
-            policy: CustodyPolicy {
-                owner_uid: uid,
-                ..CustodyPolicy::ROOT_CONFIGURATION
-            },
+            policy: CustodyPolicy::user_configuration(),
         }
     }
 

@@ -1167,7 +1167,7 @@ The two targets compose cleanly:
 The desktop target `Requires` the headless target and `BindsTo` the graphical session. Starting desktop starts
 headless first. Stopping desktop leaves headless running. If the compositor exits unexpectedly, `BindsTo` tears down the
 desktop services. Every daemon notifies systemd of its readiness (`Type=notify`; the profile daemon
-`Type=notify-reload`, ready once its audit log is opened) and pings its watchdog (`WatchdogSec=30`).
+`Type=notify-reload`, ready once its audit log is opened) and pings its watchdog (`WatchdogSec=3min`).
 
 ### Key Hierarchy
 

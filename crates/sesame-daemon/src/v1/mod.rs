@@ -39,7 +39,7 @@ pub use bus::{
     DaemonIdentity, announce_started, announce_stopped, answer, connect_bus, refuse, tell,
 };
 pub use config_watch::{ConfigWatch, watch_config};
-pub use event_loop::{EventLoop, WATCHDOG_INTERVAL, Wake};
+pub use event_loop::{EventLoop, Wake, Watchdog};
 pub use logging::{LogFormat, init_cli_logging, init_logging};
 pub use posture::process_posture;
 pub use reload::{ConfigApplicationState, Reload};

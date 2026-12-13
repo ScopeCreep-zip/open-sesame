@@ -19,6 +19,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::{Errno, read, write};
@@ -102,6 +103,7 @@ fn read_hidden_on(
     keystroke: &mut dyn FnMut(Keystroke) -> bool,
 ) -> Result<Ended, EntryError> {
     loop {
+        let exclusive = one_entry();
         let found = retried(|| tcgetattr(terminal)).map_err(EntryError::Terminal)?;
         retried(|| tcsetattr(terminal, OptionalActions::Flush, &cbreak(&found)))
             .map_err(EntryError::Terminal)?;
@@ -119,7 +121,9 @@ fn read_hidden_on(
         if let Err(errno) = write(terminal, b"\n") {
             tracing::debug!(%errno, "the newline after a hidden entry is not written");
         }
-        match Caught::take() {
+        let caught = Caught::take();
+        drop(exclusive);
+        match caught {
             Caught::None => return entry,
             Caught::Stop(signal) => {
                 raise(signal);
@@ -284,6 +288,19 @@ const CAUGHT_SIGNALS: [libc::c_int; 7] = [
 
 /// One bit per signal number caught by [`record`].
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Held by the one hidden entry a process reads at a time. The signal
+/// dispositions and [`CAUGHT`] are the process's: an entry begun inside
+/// another finds the other's handlers as the dispositions to put back, and
+/// clears what the other caught.
+static ENTRY: Mutex<()> = Mutex::new(());
+
+/// [`ENTRY`] held, from before the handlers are set until what was caught
+/// is taken. The mutex guards no data, so one a panicking holder poisoned
+/// is taken as it is.
+fn one_entry() -> MutexGuard<'static, ()> {
+    ENTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The handler: the signal recorded, nothing else (an atomic store is
 /// async-signal-safe).
@@ -520,9 +537,12 @@ mod tests {
         assert!(echo(&observer));
     }
 
-    /// The handlers are those found once the entry is over.
+    /// The handlers are those found once the entry is over. The
+    /// dispositions are read under the entry's own exclusion: the other
+    /// tests of this module read entries on other threads of this process.
     #[test]
     fn the_signal_dispositions_found_are_put_back() {
+        let _exclusive = one_entry();
         let disposition = |signal| {
             // SAFETY: a zeroed sigaction for the call to fill in.
             #[expect(unsafe_code, reason = "reading a disposition with sigaction(2)")]

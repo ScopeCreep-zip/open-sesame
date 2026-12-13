@@ -15,7 +15,7 @@ RestartSec=5
 # Stopping lets requests in progress finish (3 s), then stops the
 # application units whose start no launch confirmed (5 s).
 TimeoutStopSec=10
-WatchdogSec=30
+WatchdogSec=3min
 NoNewPrivileges=yes
 
 # The launcher starts desktop applications as transient services of the

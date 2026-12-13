@@ -52,6 +52,14 @@ pub fn notify_watchdog() {
     }
 }
 
+/// The time within which the service manager expects each keepalive of
+/// this process: its unit's `WatchdogSec=`, handed over as `WATCHDOG_USEC`
+/// (`sd_watchdog_enabled(3)`). `None` when the manager expects none.
+#[must_use]
+pub fn watchdog_limit() -> Option<std::time::Duration> {
+    sd_notify::watchdog_enabled()
+}
+
 /// Update the daemon's status string visible in `systemctl status`.
 pub fn notify_status(status: &str) {
     if let Err(e) = sd_notify::notify(&[NotifyState::Status(status)]) {

@@ -238,16 +238,18 @@ manager's notification socket is a pathname socket (`$XDG_RUNTIME_DIR/systemd/no
 one (`@`-prefixed) would be unreachable under the abstract-socket scope every daemon runs with
 ([Sandbox Model](../architecture/sandbox-model.md)).
 
-### WatchdogSec=30
+### WatchdogSec=3min
 
-`WATCHDOG=1` every 15 s (`WATCHDOG_INTERVAL`), half of `WatchdogSec=30`:
+Every unit states `WatchdogSec=3min`, the limit systemd gives its own services. A daemon reads the
+limit the service manager hands it (`WATCHDOG_USEC`) and sends `WATCHDOG=1` at every half of it
+(`sesame_daemon::v1::Watchdog`), so a unit that states another limit is kept at half of that one:
 
 | Daemon | Sent from |
 | --- | --- |
 | sesame-daemon-profile | Its own loop, before and after installation |
 | Other daemons | `sesame_daemon::v1::EventLoop`: `next`, `serving`, `finishing` |
 
-A daemon silent for 30 s is restarted under its unit's `Restart=` policy.
+A daemon silent for three minutes is ended and restarted under its unit's `Restart=` policy.
 
 ## Restart Detection
 

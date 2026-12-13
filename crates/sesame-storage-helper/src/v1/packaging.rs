@@ -145,9 +145,12 @@ pub fn tmpfiles() -> String {
 
 /// The polkit action file: one action per right, named as the right is
 /// named on macOS. The administrative right needs an administrator, kept
-/// for the active session; the destructive right needs one every time
-/// and implies the administrative; the audit enrollment right needs one
-/// every time and implies nothing.
+/// for the active session. The destructive right needs one every time
+/// and implies the administrative. The audit enrollment right is granted
+/// by default and implies nothing: an enrollment acts on the history of
+/// the uid that asks, which custody stores under that uid and bounds per
+/// account. The helper asks polkit for it on every enrollment, so a
+/// host's rule restricts or refuses it.
 #[must_use]
 pub fn polkit_actions() -> String {
     let administrative = AuthorizationRight::Administrative.name();
@@ -186,9 +189,9 @@ pub fn polkit_actions() -> String {
          \x20   <description>Enroll an audit history in the storage helper's custody</description>\n\
          \x20   <message>Authentication is required to hold the audit history of installation $({INSTALLATION_DETAIL}) in the storage helper's custody.</message>\n\
          \x20   <defaults>\n\
-         \x20     <allow_any>auth_admin</allow_any>\n\
-         \x20     <allow_inactive>auth_admin</allow_inactive>\n\
-         \x20     <allow_active>auth_admin</allow_active>\n\
+         \x20     <allow_any>yes</allow_any>\n\
+         \x20     <allow_inactive>yes</allow_inactive>\n\
+         \x20     <allow_active>yes</allow_active>\n\
          \x20   </defaults>\n\
          \x20 </action>\n\
          </policyconfig>\n"
@@ -323,8 +326,16 @@ mod tests {
             assert!(message.contains(&format!("$({WORKSPACE_DETAIL})")));
         }
         let enroll = action(AuthorizationRight::AuditEnrollment.name());
-        assert!(enroll.contains("<allow_active>auth_admin</allow_active>"));
-        assert!(!enroll.contains("auth_admin_keep"));
+        for class in ["allow_any", "allow_inactive", "allow_active"] {
+            assert!(
+                enroll.contains(&format!("<{class}>yes</{class}>")),
+                "{class}"
+            );
+            for workspace in [&admin, &destroy] {
+                assert!(!workspace.contains(&format!("<{class}>yes</{class}>")));
+            }
+        }
+        assert!(!enroll.contains("auth_admin"));
         assert!(!enroll.contains("imply"));
         assert!(enroll.contains(&format!("$({INSTALLATION_DETAIL})")));
         assert!(!enroll.contains(&format!("$({WORKSPACE_DETAIL})")));
@@ -333,7 +344,11 @@ mod tests {
             AuthorizationRight::ALL.len(),
             "one action per right"
         );
-        assert!(!actions.contains("<allow_any>yes</allow_any>"));
+        assert_eq!(
+            actions.matches("<allow_any>yes</allow_any>").count(),
+            1,
+            "the audit enrollment alone is granted by default"
+        );
     }
 
     #[test]

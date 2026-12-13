@@ -128,14 +128,7 @@ fn read_system(layout: &Layout, path: &Path) -> sesame_types::v1::Result<Option<
     use sesame_platform_unix::v1::custody::CustodyPolicy;
     let owner = match layout.system_owner() {
         SystemOwner::Root => CustodyPolicy::system_configuration(),
-        SystemOwner::ThisUser => {
-            let own = CustodyPolicy::user_private();
-            CustodyPolicy {
-                owner_uid: own.owner_uid,
-                home: own.home,
-                ..CustodyPolicy::ROOT_CONFIGURATION
-            }
-        }
+        SystemOwner::ThisUser => CustodyPolicy::user_configuration(),
     };
     read_held(path, owner)
 }

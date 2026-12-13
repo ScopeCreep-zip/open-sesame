@@ -345,6 +345,7 @@ fn only_a_history_not_enrolled_is_answered_precondition_unmet() {
         CustodyServiceError::WrongInstallation,
         CustodyServiceError::ForeignPrincipal,
         CustodyServiceError::Capacity,
+        CustodyServiceError::OwnerCapacity,
         CustodyServiceError::Poisoned,
         CustodyServiceError::Authority("the custody seed is absent"),
         CustodyServiceError::Enrollment("held under another genesis"),

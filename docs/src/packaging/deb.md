@@ -154,7 +154,7 @@ by `graphical-session.target`, so it starts only when a graphical session does.
 
 The units in `contrib/systemd/` share these settings:
 
-- `Type=notify` (the profile daemon uses `Type=notify-reload`), with `WatchdogSec=30`.
+- `Type=notify` (the profile daemon uses `Type=notify-reload`), with `WatchdogSec=3min`.
 - `Restart=on-failure` and `RestartSec=5`.
 - `NoNewPrivileges=yes`.
 - `LimitMEMLOCK=64M`, for `mlock`-backed protected allocations.

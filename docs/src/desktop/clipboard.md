@@ -147,7 +147,7 @@ its history without capturing.
 2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
    `["clipboard", "history"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
-4. **Event loop** (`core_daemon::EventLoop`): the 15-second watchdog, bus messages, captured
+4. **Event loop** (`core_daemon::EventLoop`): the watchdog keepalive, bus messages, captured
    selections, the next secret's expiry, configuration reloads (`ConfigReloaded { changed_keys:
    ["clipboard"] }` is published), and SIGINT/SIGTERM. A closed bus ends the process (exit status
    1) for systemd to restart.

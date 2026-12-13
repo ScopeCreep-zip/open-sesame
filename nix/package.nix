@@ -28,6 +28,14 @@ let
   # built helper rendered exactly this file.
   helperSocketUnit = "${domain}.workspace-helper.socket";
 
+  # The polkit action the helper asks for an audit enrollment, as
+  # sesame-product-identity derives it from RIGHT_AUDIT_ENROLL_SUFFIX. The
+  # package ships the action, granted by default, and no rule. A host
+  # that restricts enrollment names this action in a polkit rule of its
+  # own. The install phase fails unless the helper rendered exactly this
+  # action.
+  auditEnrollmentAction = "${domain}.audit.enroll";
+
   # The headless package: the command line, the headless daemons and the
   # storage helper, built without the desktop feature.
   binaryCrates = [
@@ -141,6 +149,10 @@ common.rustPlatform.buildRustPackage {
       echo "the helper rendered no ${helperSocketUnit}: $(ls "$helperDir")" >&2
       exit 1
     fi
+    if ! grep -qF '<action id="${auditEnrollmentAction}">' $out/share/polkit-1/actions/*.policy; then
+      echo "the helper rendered no polkit action ${auditEnrollmentAction}" >&2
+      exit 1
+    fi
 
     # Every unit's ExecStart names the FHS /usr/bin/; the store's is $out/bin.
     for unit in $out/lib/systemd/user/*.service $out/lib/systemd/system/*.service; do
@@ -163,7 +175,12 @@ common.rustPlatform.buildRustPackage {
   '';
 
   passthru = {
-    inherit helperSocketUnit userUnits userPreset;
+    inherit
+      helperSocketUnit
+      auditEnrollmentAction
+      userUnits
+      userPreset
+      ;
   };
 
   meta = lib.recursiveUpdate common.meta {

@@ -295,6 +295,33 @@ When `storageHelper.enable` is also set, the module:
 - sets `systemd.sockets.<helper socket>.wantedBy = [ "sockets.target" ]`, so the socket starts at
   boot. NixOS does not read a package's own `.wants` links (`nixos/lib/systemd-lib.nix`).
 
+With the helper installed, `sesame init` enrolls the account's audit history in it and takes no
+other custodian. The helper asks polkit for the audit enrollment action,
+`<domain>.audit.enroll`, about the process that asked, on every enrollment. The package ships that
+action granted (`yes`) for every session class, so an account enrolls its own history from an SSH
+login or a lingering user manager with no administrator and no password. An enrollment acts on the
+asking uid's own record: the helper takes the owner from the connection's kernel credentials,
+stores the history under that uid, and keeps at most 256 for one account. The package's two rights
+over the workspace storage require an administrator.
+
+The package ships no polkit rule and the module writes none: polkit reserves rules to the host's
+administrator. A host that restricts enrollment states it in a rule of its own, which polkit
+consults before the action's default:
+
+```nix
+{
+  security.polkit.extraConfig = ''
+    polkit.addRule(function(action, subject) {
+      if (action.id == "zip.scopecreep.open-sesame.audit.enroll" && !subject.isInGroup("operators")) {
+        return polkit.Result.AUTH_ADMIN;
+      }
+    });
+  '';
+}
+```
+
+The action's id is the package's `passthru.auditEnrollmentAction`.
+
 With `storageHelper.enable = false` the helper's socket is never bound, `sesame init` records each
 account's own custody of its audit checkpoints, and `sesame status --doctor audit` warns
 ([Audit Chain](../observability/audit-chain.md)). A policy of `global.audit.custody = "require"`
@@ -337,14 +364,16 @@ container system with the helper and the user daemons enabled. Evaluation assert
 - a policy that is set is root's `0644` file and states the configured floor, and an empty policy
   writes no file;
 - with the helper disabled, the package's units are still installed, the helper's socket is not
-  wanted and its tmpfiles are not applied.
+  wanted and its tmpfiles are not applied;
+- the module writes no polkit rule for the package.
 
 A build step then checks the package and the generated `/etc/systemd/user`:
 
 - the socket unit is a file of the package;
 - the package ships exactly one system service, and its `ExecStart` is the package's
   `bin/sesame-storage-helper` in the store, not `/usr`;
-- the tmpfiles configuration and polkit actions exist;
+- the tmpfiles configuration and polkit actions exist, the audit enrollment action is granted for
+  every session class, and no other action of the package is granted without an administrator;
 - each user unit is the package's file, its drop-in from the module is empty, and it is wanted by
   exactly the targets its `[Install]` section names;
 - the enabled user units are the units `90-open-sesame.preset` enables.

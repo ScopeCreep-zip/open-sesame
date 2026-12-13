@@ -11,7 +11,7 @@ use sesame_bus::v1::dialler::Asked;
 use sesame_bus::v1::hub::{Hub, Inboxes};
 use sesame_bus::v1::serve::{Principal, Served};
 use sesame_config::v1::Config;
-use sesame_daemon::v1::{ConfigWatch, LogFormat, Reload, Shutdown, WATCHDOG_INTERVAL};
+use sesame_daemon::v1::{ConfigWatch, LogFormat, Reload, Shutdown, Watchdog};
 use sesame_layout::v1::Layout;
 use sesame_profile::v1::ContextSignal;
 use sesame_types::v1::{
@@ -306,7 +306,7 @@ async fn await_installation(
 
     let own = hub.daemon_id();
     let _ = initial.applied_event(own);
-    let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
+    let mut watchdog = Watchdog::expected();
     loop {
         tokio::select! {
             candidate = config_watch.reload() => {
@@ -325,10 +325,7 @@ async fn await_installation(
                 }
                 let _ = reload.applied_event(own);
             }
-            _ = watchdog.tick() => {
-                #[cfg(target_os = "linux")]
-                sesame_platform_linux::v1::systemd::notify_watchdog();
-            }
+            () = watchdog.kept() => {}
             error = bus.ended() => return Err(error),
             Some(asked) = hub.asked() => {
                 if let Some(installed) =
@@ -466,7 +463,7 @@ impl Orchestrator {
     /// fails, the hub stops serving, or the shutdown signal handler fails.
     async fn run(&mut self, mut sources: Sources, bus: &mut BusService) -> anyhow::Result<()> {
         let hub = Arc::clone(&self.hub);
-        let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
+        let mut watchdog = Watchdog::expected();
         let mut reconcile = tokio::time::interval(RECONCILE_INTERVAL);
         let mut rotation_timer = tokio::time::interval_at(
             tokio::time::Instant::now() + KEY_ROTATION_INTERVAL,
@@ -474,10 +471,7 @@ impl Orchestrator {
         );
         loop {
             tokio::select! {
-                _ = watchdog.tick() => {
-                    #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_watchdog();
-                }
+                () = watchdog.kept() => {}
                 _ = reconcile.tick() => self.reconcile_secrets_state().await,
                 _ = rotation_timer.tick() => {
                     // Phase 1 returns at once; phase 2 is scheduled after

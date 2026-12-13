@@ -162,7 +162,7 @@ automation agent cannot exceed the operator's authority. The `initial_ttl` and
 
 ### Daemon Health
 
-All daemons use `Type=notify` with `WatchdogSec=30`. systemd restarts unhealthy daemons
+All daemons use `Type=notify` with `WatchdogSec=3min`. systemd restarts unhealthy daemons
 automatically. Fleet monitoring collects systemd service states via standard node monitoring
 (node_exporter, osquery, or equivalent).
 

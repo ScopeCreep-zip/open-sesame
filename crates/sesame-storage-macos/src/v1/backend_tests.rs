@@ -443,11 +443,7 @@ fn fixture() -> Fixture {
     let enrollment = Recorded::default();
     let backend = MacOsBackend::at(
         Path::new("/workspace"),
-        MacOsRoots::held_by(
-            sesame_platform_unix::v1::process::effective_uid(),
-            configuration.clone(),
-            launch_daemons.clone(),
-        ),
+        MacOsRoots::held_by_this_user(configuration.clone(), launch_daemons.clone()),
         enrollment.clone(),
         Fixed,
         mac.clone(),
@@ -684,19 +680,13 @@ fn a_service_registered_from_another_plist_is_removed_before_the_plist_is_replac
     f.converge().unwrap();
     // An earlier version in the plist's place, put there through the
     // custody the backend keeps the directory in.
-    TrustedDirectory::open(
-        &f.launch_daemons,
-        CustodyPolicy {
-            owner_uid: sesame_platform_unix::v1::process::effective_uid(),
-            ..CustodyPolicy::ROOT_CONFIGURATION
-        },
-    )
-    .unwrap()
-    .replace_file(
-        evidence::mounter_plist_name().unwrap(),
-        b"<plist>an earlier version</plist>",
-    )
-    .unwrap();
+    TrustedDirectory::open(&f.launch_daemons, CustodyPolicy::user_configuration())
+        .unwrap()
+        .replace_file(
+            evidence::mounter_plist_name().unwrap(),
+            b"<plist>an earlier version</plist>",
+        )
+        .unwrap();
 
     assert_eq!(f.applied(), ["boot-service"]);
     assert_eq!(f.mac.with(|host| host.bootouts), 1);

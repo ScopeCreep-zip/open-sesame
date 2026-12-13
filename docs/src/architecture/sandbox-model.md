@@ -325,7 +325,7 @@ unit; no release is tagged or published otherwise.
 ## systemd Unit Hardening
 
 Each daemon is a systemd user service (`contrib/systemd/`), `Type=notify` (sesame-daemon-profile
-`Type=notify-reload`) with `WatchdogSec=30`, `NoNewPrivileges=yes`, `LimitCORE=0`, and
+`Type=notify-reload`) with `WatchdogSec=3min`, `NoNewPrivileges=yes`, `LimitCORE=0`, and
 `LimitMEMLOCK=64M`.
 
 Every daemon's unit also sets:

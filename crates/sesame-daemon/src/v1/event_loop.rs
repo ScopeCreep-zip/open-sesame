@@ -13,10 +13,55 @@ use sesame_types::v1::{Daemon, DaemonRequest, Reply, SecurityLevel};
 
 use crate::v1::{ConfigWatch, Reload, Shutdown, ShutdownSignal};
 
-/// How often the systemd watchdog is pinged: half of the daemon units'
-/// `WatchdogSec=30`. The one statement of it: the profile daemon, which
-/// runs its own loop, pings at this interval too.
-pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+/// The keepalives the service manager's watchdog expects of this process.
+/// One is sent at every half of the limit the manager states
+/// (`sd_watchdog_enabled(3)`), which is the unit's `WatchdogSec=`. Where
+/// the manager states none, none is sent. The profile daemon, which runs
+/// its own loop, keeps the same.
+#[derive(Debug)]
+pub struct Watchdog {
+    interval: Option<tokio::time::Interval>,
+}
+
+impl Watchdog {
+    /// The keepalives the manager expects of this process.
+    #[must_use]
+    pub fn expected() -> Self {
+        #[cfg(target_os = "linux")]
+        let limit = sesame_platform_linux::v1::systemd::watchdog_limit();
+        #[cfg(not(target_os = "linux"))]
+        let limit: Option<Duration> = None;
+        Self::within(limit)
+    }
+
+    /// The keepalives of a watchdog whose limit is `limit`.
+    fn within(limit: Option<Duration>) -> Self {
+        let interval = limit
+            .map(|limit| limit / 2)
+            .filter(|half| !half.is_zero())
+            .map(|half| {
+                let mut interval = tokio::time::interval(half);
+                // A loop that was held up sends one keepalive, then waits
+                // a whole interval again.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval
+            });
+        Self { interval }
+    }
+
+    /// Completes once the next keepalive is due and sent. Never completes
+    /// where the manager expects none.
+    pub async fn kept(&mut self) {
+        match &mut self.interval {
+            Some(interval) => {
+                interval.tick().await;
+                #[cfg(target_os = "linux")]
+                sesame_platform_linux::v1::systemd::notify_watchdog();
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
 
 /// What a daemon handles next. `R` is the requests the daemon serves that
 /// no other does (`sesame_bus::v1::serve::Serves`).
@@ -47,7 +92,7 @@ pub struct EventLoop {
     daemon: Daemon,
     shutdown: Shutdown,
     config: ConfigWatch,
-    watchdog: tokio::time::Interval,
+    watchdog: Watchdog,
 }
 
 impl EventLoop {
@@ -58,7 +103,7 @@ impl EventLoop {
             daemon,
             shutdown,
             config,
-            watchdog: tokio::time::interval(WATCHDOG_INTERVAL),
+            watchdog: Watchdog::expected(),
         }
     }
 
@@ -95,10 +140,7 @@ impl EventLoop {
                     return Ok(Err(signal));
                 }
                 value = &mut work => return Ok(Ok(value)),
-                _ = self.watchdog.tick() => {
-                    #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_watchdog();
-                }
+                () = self.watchdog.kept() => {}
             }
         }
     }
@@ -112,10 +154,7 @@ impl EventLoop {
             tokio::select! {
                 biased;
                 value = &mut cleanup => return value,
-                _ = self.watchdog.tick() => {
-                    #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_watchdog();
-                }
+                () = self.watchdog.kept() => {}
             }
         }
     }
@@ -176,10 +215,7 @@ impl EventLoop {
         let mut own = std::pin::pin!(own);
         loop {
             tokio::select! {
-                _ = self.watchdog.tick() => {
-                    #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_watchdog();
-                }
+                () = self.watchdog.kept() => {}
                 question = client.asked::<R>() => {
                     let received = question.context("the session with the bus ended")?;
                     let (asker, request, level, owed) = received.into_parts();
@@ -209,6 +245,29 @@ impl EventLoop {
                 }
                 value = &mut own => return Ok(Wake::Own(value)),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keepalive is due at every half of the limit, and at no time where
+    /// there is no limit or half of it is no time at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_keepalive_is_due_at_every_half_of_the_limit_and_never_without_one() {
+        let mut watchdog = Watchdog::within(Some(Duration::from_mins(3)));
+        // The first is due at once.
+        watchdog.kept().await;
+        let before = tokio::time::Instant::now();
+        watchdog.kept().await;
+        assert_eq!(before.elapsed(), Duration::from_secs(90));
+
+        for limit in [None, Some(Duration::from_nanos(1))] {
+            let mut watchdog = Watchdog::within(limit);
+            let kept = tokio::time::timeout(Duration::from_hours(1), watchdog.kept()).await;
+            assert!(kept.is_err(), "a keepalive was due under {limit:?}");
         }
     }
 }

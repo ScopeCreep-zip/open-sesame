@@ -42,8 +42,9 @@ tempfile = { workspace = true }
 rusqlite = { workspace = true }
 zbus = { workspace = true }
 # The runtime probe runs the multi-threaded runtime the daemons run, and
-# contends the lock that runtime is built on.
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+# contends the lock that runtime is built on. test-util: the watchdog's
+# keepalive test runs on a paused clock.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 parking_lot = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

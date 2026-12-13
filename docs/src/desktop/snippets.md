@@ -70,7 +70,7 @@ applied, startup fails ("daemon-snippets refuses to start"); the daemon never ru
 2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
    `["snippets", "expansion"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
-4. **Event loop**: `tokio::select!` over the 15-second watchdog, bus messages, configuration
+4. **Event loop**: `tokio::select!` over the watchdog keepalive, bus messages, configuration
    reloads (the map is rebuilt, and `ConfigReloaded { changed_keys: ["snippets"] }` published),
    and SIGINT/SIGTERM. A closed bus ends the process (exit status 1) for systemd to restart.
 5. **Shutdown**: `DaemonStopped { reason: "shutdown" }`.

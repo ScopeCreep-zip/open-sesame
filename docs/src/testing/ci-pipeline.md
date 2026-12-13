@@ -75,11 +75,17 @@ this workflow succeeds, so no version is tagged whose packages do not start.
 
 ### Nix Job
 
-The `nix` job runs `mise run test:nix` (`nix flake check`) in the flake devshell: the flake is
-evaluated, both packages are built, `checks.x86_64-linux.home-manager-module` checks the Home
-Manager module against the units the packages ship, and `checks.x86_64-linux.nixos-module` checks
-the NixOS module against the storage helper the headless package ships (see
-[Nix Packaging](../packaging/nix.md)).
+The `nix` job runs `mise run test:nix` (`nix flake check`, one derivation at a time) in the flake
+devshell, on `ubuntu-24.04` (x86_64) alone: the flake is evaluated, both packages are built,
+`checks.x86_64-linux.home-manager-module` checks the Home Manager module against the units the
+packages ship, `checks.x86_64-linux.nixos-module` checks the NixOS module against the storage helper
+the headless package ships, and `checks.x86_64-linux.nixos-module-vm` boots NixOS machines under
+that module (see [Nix Packaging](../packaging/nix.md)).
+
+The machines run on KVM. `cachix/install-nix-action` is given `enable_kvm: true`, which installs a
+udev rule opening `/dev/kvm` to the Nix build users. The action only reports a runner without KVM,
+so the next step fails the job unless the build user `nixbld1` can open `/dev/kvm` for reading and
+writing: an emulated run is a failure, never a slow pass.
 
 ### Lifecycle Job
 

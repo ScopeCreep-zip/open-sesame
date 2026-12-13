@@ -9,8 +9,11 @@
 #     checkpoints and the system journal witnesses them.
 #   - keyring: gnome-keyring in the user's session, its login keyring
 #     unlocked. `sesame init` enrolls the audit history in the storage
-#     helper's custody, `platform.credential_store` passes, and the platform
+#     helper's custody under the package's polkit actions and no rule of
+#     the host's, `platform.credential_store` passes, and the platform
 #     keyring factor is enrolled and reported ready.
+#   - restricted: the storage helper, and a polkit rule of the host's that
+#     requires an administrator for the audit enrollment action.
 #   - helperlessRequire: no storage helper, and a system policy whose audit
 #     custody floor is `require`.
 #
@@ -49,6 +52,11 @@
 # reports that the limit has no room and exits; under the user manager's
 # limit it stores the secret.
 #
+# On restricted, `sesame init` is refused at the audit step: the host's rule
+# requires an administrator, the user is none, the helper enrolls nothing,
+# no audit trust is recorded, and the account's own custody is not taken in
+# the helper's place.
+#
 # On helperlessRequire, the policy is root's regular file, every daemon reads
 # it from inside its user namespace, `sesame init` refuses at the audit step
 # naming the policy file, and no audit trust is recorded.
@@ -66,9 +74,6 @@ let
   pyList = values: "[${lib.concatMapStringsSep ", " (value: "\"${value}\"") values}]";
   sesame = lib.getExe headlessPkg;
   policyFile = "/etc/pds/policy.toml";
-  # The product's domain, which names the helper's units and its polkit
-  # actions: the socket unit is `<domain>.workspace-helper.socket`.
-  helperDomain = lib.removeSuffix ".workspace-helper.socket" headlessPkg.passthru.helperSocketUnit;
 
   common = {
     imports = [ module ];
@@ -109,16 +114,6 @@ testers.runNixOSTest {
       { pkgs, ... }:
       {
         imports = [ common ];
-        # The helper asks polkit for each right, and the test's session has
-        # no authentication agent to answer as an administrator: the rights
-        # of the product's domain are granted to the user by rule.
-        security.polkit.extraConfig = ''
-          polkit.addRule(function(action, subject) {
-            if (subject.user == "${user}" && action.id.indexOf("${helperDomain}.") == 0) {
-              return polkit.Result.YES;
-            }
-          });
-        '';
         systemd.user.services.keyring-unlocked = {
           description = "gnome-keyring with an unlocked login keyring";
           wantedBy = [ "default.target" ];
@@ -137,6 +132,18 @@ testers.runNixOSTest {
     helperlessRequire = {
       imports = [ helperless ];
       services.open-sesame.policy.global.audit.custody = "require";
+    };
+    # The helper asks polkit for every enrollment, so a rule of the host's
+    # decides it before the package's default does.
+    restricted = {
+      imports = [ common ];
+      security.polkit.extraConfig = ''
+        polkit.addRule(function(action, subject) {
+          if (action.id == "${headlessPkg.passthru.auditEnrollmentAction}") {
+            return polkit.Result.AUTH_ADMIN;
+          }
+        });
+      '';
     };
   };
 
@@ -182,6 +189,7 @@ testers.runNixOSTest {
             "helper": False,
             "floor": f"require (set by {policy_file})",
         },
+        restricted: defaults,
     }
 
     def as_user(command):
@@ -222,8 +230,13 @@ testers.runNixOSTest {
         assert len(checks) == 1, doctor
         return checks[0]
 
-    start_all()
+    # The machines the subtests after the common ones run on.
+    kept = {helperless, restricted, keyring, helperlessRequire}
 
+    # Each machine starts at its first command and boots alone. The driver
+    # allows a machine 300 seconds from that command to its root shell,
+    # which seven machines booting at once on an emulated processor do not
+    # each meet.
     for machine, posture in expected.items():
         machine.wait_for_unit("multi-user.target")
         if posture["helper"]:
@@ -304,6 +317,9 @@ testers.runNixOSTest {
             assert check["status"] == "warn", check
             assert check["value"] == f"holder=none witness=journal floor={posture['floor']}", check
 
+        if machine not in kept:
+            machine.shutdown()
+
     machine = helperless
     password_file(machine)
 
@@ -372,14 +388,36 @@ testers.runNixOSTest {
         machine.fail("journalctl --no-pager --quiet _UID=${toString uid} | grep -F 'status=226/NAMESPACE'")
         assert machine.succeed(f"sha256sum {audit_log}") == before, "the log was changed"
 
+    helper_service = helper_socket.removesuffix(".socket") + ".service"
+
+    machine = restricted
+    password_file(machine)
+
+    # The host's rule requires an administrator for the audit enrollment.
+    # The user is none, and the command has no terminal to ask one on. The
+    # helper enrolls nothing and `sesame init` takes no other custodian in
+    # its place.
+    with subtest("restricted: under the host's rule the storage helper enrolls no audit history"):
+        said = said_by(machine, "init --no-keybinding", "/tmp/init.out", stdin="/tmp/password", succeeds=False)
+        print("restricted: the helper's journal\n" + machine.succeed(
+            f"journalctl --no-pager --quiet --unit={helper_service}"
+        ))
+        assert "the storage helper did not enroll this installation's audit history" in said, said
+        assert "Audit trust recorded" not in said, said
+        machine.fail(f"test -e /home/{user}/.config/pds/audit.installation.json")
+        machine.fail(f"test -e /home/{user}/.config/pds/audit.custody.seed")
+        check = custody(machine)
+        assert check["status"] == "warn", check
+
     machine = keyring
     password_file(machine)
 
-    # `sesame init` on a machine with the storage helper: the audit history
-    # is enrolled in the helper's custody over its socket, under the unit
-    # the package ships. The helper's journal is in the test log.
+    # `sesame init` on a machine with the storage helper and no rule of the
+    # host's: the audit history is enrolled in the helper's custody over
+    # its socket, under the unit and the polkit actions the package ships.
+    # The user is no administrator and holds no password. The helper's
+    # journal is in the test log.
     with subtest("keyring: sesame init enrolls the audit history in the storage helper's custody"):
-        helper_service = helper_socket.removesuffix(".socket") + ".service"
         status, _ = machine.execute(run("init --no-keybinding", "/tmp/init.out", stdin="/tmp/password"))
         said = machine.succeed("cat /tmp/init.out")
         print(f"keyring: sesame init exited {status}\n{said}")

@@ -13,6 +13,11 @@
 #   - With the storage helper disabled, the package's units are still
 #     installed, and the helper's socket is not wanted and its tmpfiles not
 #     applied.
+#   - The module writes no polkit rule for the package: a rule is the
+#     host's.
+#   - The package's polkit actions grant the audit enrollment action for
+#     every session class, and grant no other action of the package without
+#     an administrator.
 #
 # The user-unit checks, against the generated /etc/systemd/user:
 #   - Each user unit is the package's file.
@@ -50,6 +55,9 @@ let
     }).config;
   evaluated = evaluate { policy.global.audit.custody = "require"; };
   helperless = evaluate { storageHelper.enable = false; };
+  enrollmentAction = headlessPkg.passthru.auditEnrollmentAction;
+  # The helper's domain: its socket unit is `<domain>.workspace-helper.socket`.
+  domain = lib.removeSuffix ".workspace-helper.socket" socket;
   policy = evaluated.environment.etc."pds/policy.toml";
   socket = headlessPkg.passthru.helperSocketUnit;
   socketName = lib.removeSuffix ".socket" socket;
@@ -84,6 +92,9 @@ assert lib.assertMsg (
 assert lib.assertMsg (lib.all (
   rule: builtins.elem rule evaluated.systemd.user.tmpfiles.rules
 ) grantedDirectories) "the user tmpfiles rules do not create the directories the user units grant";
+assert lib.assertMsg (
+  !(lib.hasInfix domain evaluated.security.polkit.extraConfig)
+) "the module writes a polkit rule for the package";
 runCommand "open-sesame-nixos-module-check" { } ''
   set -euo pipefail
   fail() { echo "nixos module: $*" >&2; exit 1; }
@@ -95,6 +106,14 @@ runCommand "open-sesame-nixos-module-check" { } ''
     || fail "$service does not start the package's helper"
   ls ${headlessPkg}/lib/tmpfiles.d/*.conf >/dev/null || fail "no tmpfiles configuration"
   ls ${headlessPkg}/share/polkit-1/actions/*.policy >/dev/null || fail "no polkit actions"
+  enrollment=$(sed -n '/<action id="${enrollmentAction}">/,/<\/action>/p' ${headlessPkg}/share/polkit-1/actions/*.policy)
+  [ -n "$enrollment" ] || fail "the polkit actions hold no ${enrollmentAction}"
+  for class in allow_any allow_inactive allow_active; do
+    grep -q "<$class>yes</$class>" <<<"$enrollment" \
+      || fail "${enrollmentAction} is not granted for $class"
+    [ "$(grep -c "<$class>yes</$class>" ${headlessPkg}/share/polkit-1/actions/*.policy)" -eq 1 ] \
+      || fail "an action other than ${enrollmentAction} is granted for $class without an administrator"
+  done
 
   generated=${userUnitsDir}
   shipped=0

@@ -378,8 +378,12 @@ depends = ["build:deb"]
 run = "./scripts/docker/verify-install.sh ubuntu local target/debian"
 
 [tasks."test:nix"]
-description = "Nix: evaluate the flake, build both packages, run its checks (the Home Manager module against the packages' units)"
-run = "nix flake check --accept-flake-config -L"
+description = "Nix: evaluate the flake, build both packages, run its checks (the NixOS and Home Manager modules against the packages' units, the NixOS module in virtual machines)"
+# One derivation at a time. Each package build takes every core, and the
+# virtual machines are emulated where the builders cannot open /dev/kvm: a
+# machine that shares the host with a package build does not reach its root
+# shell within the test driver's 300 seconds.
+run = "nix flake check --accept-flake-config -L --option max-jobs 1"
 
 [tasks."test:lifecycle"]
 description = "Lifecycle under shipped units: headless, plus desktop when Wayland is available; requires a user manager"

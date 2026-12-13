@@ -111,7 +111,7 @@ Trust is not established once and cached. Multiple mechanisms provide ongoing ve
 
 #### Watchdog
 
-All daemons report health to systemd via `WatchdogSec=30`. If a daemon fails to report
+All daemons report health to systemd via `WatchdogSec=3min`. If a daemon fails to report
 within 30 seconds, systemd restarts it. This detects hung processes and ensures daemon
 liveness.
 

@@ -751,7 +751,9 @@ pub fn custody_error(error: &CustodyServiceError) -> HelperError {
     use HelperErrorCode as Code;
     let code = match error {
         CustodyServiceError::Files(_) => Code::IoError,
-        CustodyServiceError::Evidence(_) | CustodyServiceError::Enrollment(_) => Code::Conflict,
+        CustodyServiceError::Evidence(_)
+        | CustodyServiceError::Enrollment(_)
+        | CustodyServiceError::OwnerCapacity => Code::Conflict,
         CustodyServiceError::Encoding(_)
         | CustodyServiceError::Authority(_)
         | CustodyServiceError::Entropy => Code::Internal,

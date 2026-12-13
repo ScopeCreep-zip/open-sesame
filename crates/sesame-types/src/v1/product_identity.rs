@@ -55,7 +55,8 @@ pub const ENROLLMENT_FILENAME: &str = "workspace-enrollment.toml";
 // ============================================================================
 
 /// The rights the storage helper's platform authority decides, one per
-/// operation class, each shown to the administrator with its own message.
+/// operation class. Each has its own name, its own message, and the
+/// default the platform's policy ships for it.
 ///
 /// Authority flows one way: typed class → compiled right name. There
 /// is no parsing, `Display`, or arbitrary-string constructor.

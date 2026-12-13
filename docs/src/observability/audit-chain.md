@@ -68,6 +68,14 @@ used in its place.
 | `helper` | The storage helper's state, root's, under a key the account never holds | The storage helper is installed |
 | `account` | `audit.checkpoints.jsonl` and `audit.custody.seed` in `~/.config/pds`, the account's own | No storage helper is installed |
 
+The helper keeps each history under the uid its connection is admitted as,
+`<state>/audit/<uid>/<installation>`. A request reaches only the histories of its own uid: another
+account that names the same installation is answered that none is enrolled. One account holds at
+most 256 histories; a further installation is refused and nothing is written for it. The helper
+asks the platform's authority for the audit enrollment right on every enrollment. On Linux the
+package ships that polkit action granted, and a host's own rule restricts it
+([Nix packaging](../packaging/nix.md)).
+
 On a host whose system journal keeps persistent storage (`/var/log/journal`), every acknowledged
 checkpoint is also sent to journald as an entry (`MESSAGE_ID=6f1c2c0a8d7e4b5fa3b1e9d2c4a6f8b0`,
 `SYSLOG_IDENTIFIER=sesame-audit`, fields `SESAME_AUDIT_LOG`, `SESAME_AUDIT_INSTALLATION`,
