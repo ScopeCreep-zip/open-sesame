@@ -139,11 +139,10 @@ jobs:
           install_args: "rust"
           cache: true
 
-      # The time every package's files carry: the tagged commit's, so a
-      # rebuild of the tag makes the same packages. The time this build runs
-      # is the build record's.
+      # The tagged commit's time, for the build record. The package task sets
+      # the same time from the same script.
       - name: Source date
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
 
       # The executables, on the runner's toolchain (the distribution's glibc).
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
@@ -222,7 +221,7 @@ jobs:
 
       # The time every package's files carry: the tagged commit's.
       - name: Source date
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
 
       # The executables, on the runner's toolchain (the distribution's glibc).
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
@@ -317,7 +316,7 @@ jobs:
 
       # The time every package's files carry: the tagged commit's.
       - name: Source date
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
 
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |

@@ -81,9 +81,11 @@ Each package job runs in two stages.
    time. The Arch job uses `makepkg` from the runner distribution's signed packages
    (`ci:setup:arch-repo`).
 
-Each job also exports `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`, the tagged commit's time.
-Every file in every package and tarball carries that time, so rebuilding the same tag produces the
-same bytes.
+Each package task sets `SOURCE_DATE_EPOCH` to the tagged commit's time, which
+`scripts/common/source-date-epoch.sh` prints. The job exports the same value for the build record.
+`nix develop -c` replaces the caller's `SOURCE_DATE_EPOCH` with the devshell's, so the task sets it
+inside the devshell. Every file in every package and tarball carries that time: rebuilding the same
+tag produces the same bytes.
 
 After packaging, `cargo xtask build-info` writes the job's build record,
 `open-sesame_<version>_<arch>_<format>.buildinfo`. Its fields follow `deb-buildinfo(5)`:

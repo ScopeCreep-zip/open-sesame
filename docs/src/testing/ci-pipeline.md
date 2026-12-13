@@ -63,8 +63,9 @@ The `lint-pkgbuild` job runs `scripts/arch/lint-pkgbuild.sh` (namcap) in an
 
 The `install` job builds each amd64 package as the release builds it: `ci:build` (the executables
 on the runner's toolchain, then `cargo xtask package-inputs`), then `ci:package:deb` or
-`ci:package:rpm` in the flake devshell or `ci:package:arch` with the runner's `makepkg`, with
-`SOURCE_DATE_EPOCH` set to the commit's time. It runs `scripts/docker/verify-install.sh` on it: the
+`ci:package:rpm` in the flake devshell or `ci:package:arch` with the runner's `makepkg`. Each
+package task sets `SOURCE_DATE_EPOCH` to the commit's time
+(`scripts/common/source-date-epoch.sh`). It runs `scripts/docker/verify-install.sh` on it: the
 distribution's compose service (`ubuntu-local`, `fedora-local`, `arch-local`; systemd as PID 1, a
 lingering user) installs the headless package, and `scripts/docker/post-install.sh` starts
 `open-sesame-headless.target` and `sesame-init.service`. The job fails unless every headless daemon
@@ -145,7 +146,7 @@ the release's own amd64 `.deb`, `.rpm`, and `.pkg.tar.zst` artifacts with
 
 The build job uses the same dual-architecture matrix as the test workflow, each entry naming its
 target triple (`TARGET`). It installs only `rust` via mise, sets `SOURCE_DATE_EPOCH` to the tagged
-commit's time, raises the memlock limit, and runs:
+commit's time for the build record, raises the memlock limit, and runs:
 
 | Step | Task | Toolchain |
 | --- | --- | --- |
@@ -236,4 +237,4 @@ Task names follow the convention `ci:<category>:<action>` (e.g., `ci:test`, `ci:
 | `MISE_AUTO_INSTALL` | `false` | Prevent implicit tool installation |
 | `MISE_TRUSTED_CONFIG_PATHS` | `${{ github.workspace }}` (every job that runs a mise task from the checkout) | Trust the repository's `.mise.toml` |
 | `TARGET` | the matrix entry's triple (package jobs) | The target `ci:build` and `ci:package:*` build and package |
-| `SOURCE_DATE_EPOCH` | `git log -1 --format=%ct` (package jobs) | The time every packaged file carries |
+| `SOURCE_DATE_EPOCH` | The commit's time, from `scripts/common/source-date-epoch.sh`: each `ci:package:*` task sets it; the release's package jobs export it for the build record | The time every packaged file carries |

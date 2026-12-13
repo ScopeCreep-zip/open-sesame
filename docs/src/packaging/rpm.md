@@ -112,9 +112,12 @@ Build workflow (what `mise run ci:build` followed by `ci:package:rpm` runs):
 cargo build --release --locked --target x86_64-unknown-linux-gnu
 cargo build --release --locked --package sesame-storage-helper
 cargo xtask package-inputs --helper target/release/sesame-storage-helper
-SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) TARGET=x86_64-unknown-linux-gnu \
-  nix develop -c scripts/rpm/build-rpm.sh
+TARGET=x86_64-unknown-linux-gnu nix develop -c mise run ci:package:rpm
 ```
+
+`ci:package:rpm` sets `SOURCE_DATE_EPOCH` to the commit's time and runs `scripts/rpm/build-rpm.sh`.
+The script runs `cargo generate-rpm -p crates/<crate>` from the workspace root for each package;
+`-p` takes the crate's directory.
 
 Output: `target/x86_64-unknown-linux-gnu/generate-rpm/*.rpm`.
 

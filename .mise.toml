@@ -164,24 +164,6 @@ cargo build --release --locked --package sesame-storage-helper
 cargo xtask package-inputs --helper target/release/sesame-storage-helper
 """
 
-[tasks."cargo:rpm"]
-hide = true
-run = "cargo generate-rpm -p sesame-cli --payload-compress gzip"
-
-[tasks."cargo:rpm:desktop"]
-hide = true
-run = "cargo generate-rpm -p sesame-daemon-wm --payload-compress gzip"
-
-[tasks."cargo:rpm:arm64"]
-hide = true
-env.TARGET = "{{vars.arch_arm64}}"
-run = "cargo generate-rpm -p sesame-cli --payload-compress gzip --target ${TARGET}"
-
-[tasks."cargo:rpm:desktop:arm64"]
-hide = true
-env.TARGET = "{{vars.arch_arm64}}"
-run = "cargo generate-rpm -p sesame-daemon-wm --payload-compress gzip --target ${TARGET}"
-
 [tasks."cargo:clean"]
 hide = true
 run = "cargo clean"
@@ -286,8 +268,7 @@ set -euo pipefail
 mise run cargo:build
 mise run cargo:package-inputs
 mise run cargo:patchelf
-mise run cargo:rpm
-mise run cargo:rpm:desktop
+./scripts/rpm/build-rpm.sh
 """
 
 [tasks."build:arch"]
@@ -303,8 +284,7 @@ cargo build --release --target ${TARGET}
 mise run cargo:package-inputs
 mise run cargo:patchelf
 VERSION=$(./scripts/common/cargo-version.sh)
-# The time the files carry: the checked-out commit's.
-SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)
 export VERSION SOURCE_DATE_EPOCH
 ./scripts/arch/build-tarball.sh
 """
@@ -833,9 +813,9 @@ bash tests/protocol_validation.sh --bin "target/${TARGET}/release" --mode deskto
 # runner's toolchain (rustup, rust-toolchain.toml), so they link the
 # distribution's glibc and carry its symbol versions; the packaging tools
 # (cargo-deb, cargo-generate-rpm) run from the devshell, their versions pinned
-# by flake.lock, and read only the built files. TARGET names the triple;
-# SOURCE_DATE_EPOCH, set by the caller, is the time every package's files
-# carry.
+# by flake.lock, and read only the built files. TARGET names the triple.
+# Each package task takes SOURCE_DATE_EPOCH, the time every package's files
+# carry, from scripts/common/source-date-epoch.sh.
 [tasks."ci:build"]
 description = "CI build the executables and the package inputs for TARGET (the runner's toolchain)"
 run = """
@@ -853,7 +833,8 @@ run = """
 #!/usr/bin/env bash
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
-: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time every packaged file carries}"
+SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)
+export SOURCE_DATE_EPOCH
 cargo deb -p sesame-cli --no-build --target "${TARGET}"
 cargo deb -p sesame-daemon-wm --no-build --target "${TARGET}"
 """
@@ -867,7 +848,9 @@ description = "CI package both .rpm packages for TARGET (run in the devshell)"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
-: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time every packaged file carries}"
+: "${TARGET:?TARGET names the triple}"
+SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)
+export SOURCE_DATE_EPOCH
 ./scripts/rpm/build-rpm.sh
 """
 
@@ -929,9 +912,9 @@ run = """
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
 : "${ARCH:?ARCH names the Arch architecture}"
-: "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is the time every packaged file carries}"
 VERSION=$(./scripts/common/cargo-version.sh)
-export VERSION
+SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)
+export VERSION SOURCE_DATE_EPOCH
 ./scripts/arch/build-tarball.sh
 ./scripts/arch/build-pkg.sh
 """
@@ -1261,9 +1244,9 @@ CI (GitHub Actions entry points):
   ci:qa                   CI QA job (TOML, Markdown, links, shell, workflows, dependencies)
   ci:docs                 CI documentation job
   ci:build                Build the executables and package inputs for TARGET (runner toolchain)
-  ci:package:deb          Package both .deb for TARGET (devshell; SOURCE_DATE_EPOCH)
-  ci:package:rpm          Package both .rpm for TARGET (devshell; SOURCE_DATE_EPOCH)
-  ci:package:arch         Package the Arch tarballs + .pkg.tar.zst for TARGET, ARCH (SOURCE_DATE_EPOCH)
+  ci:package:deb          Package both .deb for TARGET (devshell)
+  ci:package:rpm          Package both .rpm for TARGET (devshell)
+  ci:package:arch         Package the Arch tarballs + .pkg.tar.zst for TARGET, ARCH
   ci:docs:all             CI generate all documentation
   ci:docs:combine         Combine rustdoc + mdBook
   ci:release:rename-deb   Rename .deb with version (amd64)

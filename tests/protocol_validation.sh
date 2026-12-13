@@ -28,6 +28,12 @@
 #     L-04 expects every daemon's announced confinement (`sesame status
 #     --output json`) to be the one it declares: sandboxed under that
 #     enforcement, the launcher unit-only.
+#   - A user service manager that builds the namespaces a unit asks for:
+#     L-12 expects each daemon in a mount namespace of its own where its
+#     unit states `ProtectSystem`, `ProtectHome`, `ReadWritePaths` or
+#     `InaccessiblePaths`, and in a network namespace of its own where it
+#     states `PrivateNetwork=yes`. systemd starts a service without a
+#     namespace it could not build.
 #   - For desktop mode, a Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
 #     `wayland-*` socket in `/run/user/$UID`): the window manager and the
 #     clipboard daemon connect to the compositor.
@@ -232,14 +238,19 @@ fi
 
 # -- Recorded environment -----------------------------------------------------
 
-# The user namespace and capabilities process $1 runs with: a unit's
+# Namespace $2 (user, mnt, net) of process $1, as the kernel names it; `?`
+# where the link is not readable.
+namespace_of() { readlink "/proc/$1/ns/$2" 2>/dev/null || echo '?'; }
+export -f namespace_of
+
+# The namespaces and capabilities process $1 runs with: a unit's
 # sandboxing in a user manager sets up a user namespace (implied
 # PrivateUsers=), and what the unit may apply (a CapabilityBoundingSet=, a
 # mount namespace) depends on the capabilities it holds in it.
 caps_of() {
     local pid=$1
-    printf 'userns=%s uid_map=[%s] CapBnd=%s CapEff=%s NoNewPrivs=%s' \
-        "$(readlink "/proc/$pid/ns/user" 2>/dev/null || echo '?')" \
+    printf 'userns=%s mntns=%s netns=%s uid_map=[%s] CapBnd=%s CapEff=%s NoNewPrivs=%s' \
+        "$(namespace_of "$pid" user)" "$(namespace_of "$pid" mnt)" "$(namespace_of "$pid" net)" \
         "$(tr -s ' ' <"/proc/$pid/uid_map" 2>/dev/null | sed 's/^ //' | paste -sd';' -)" \
         "$(awk '/^CapBnd:/ {print $2}' "/proc/$pid/status" 2>/dev/null)" \
         "$(awk '/^CapEff:/ {print $2}' "/proc/$pid/status" 2>/dev/null)" \
@@ -645,6 +656,7 @@ echo " kernel:   $(uname -r)"
 echo " systemd:  $(host "$HOST_SYSTEMCTL" --version | head -n 1)"
 echo " userns:   $(userns_policy)"
 echo " manager:  pid $MANAGER_PID $(caps_of "$MANAGER_PID")"
+echo " session:  pid $$ $(caps_of "$$")"
 echo "========================================"
 
 sesame_run status --doctor platform --output json
@@ -676,6 +688,32 @@ done
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     if [[ -e "$ROOT/caps/$daemon" ]]; then
         echo "INFO: $daemon $(<"$ROOT/caps/$daemon")"
+    fi
+done
+
+# L-12: each daemon holds the namespaces its shipped unit asks for. The
+# reference is this session's namespaces: the manager's links are readable
+# only with its capabilities, and a service started without a namespace
+# keeps the manager's.
+unit_asks() { grep -Eq "^($2)" "$UNITS/open-sesame-${1#sesame-daemon-}.service"; }
+held_apart() {
+    local daemon=$1 kind=$2 theirs ours
+    theirs=$(namespace_of "$(<"$ROOT/pids/$daemon")" "$kind")
+    ours=$(namespace_of "$$" "$kind")
+    if [[ $theirs != '?' && $ours != '?' && $theirs != "$ours" ]]; then
+        pass "L-12: $daemon runs in a $kind namespace of its own"
+    else
+        fail "L-12: $daemon runs in a $kind namespace of its own" \
+            "its unit asks for one; the daemon's is $theirs, this session's is $ours"
+    fi
+}
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    alive "$daemon" || continue
+    if unit_asks "$daemon" '(ProtectSystem|ProtectHome|ReadWritePaths|InaccessiblePaths)='; then
+        held_apart "$daemon" mnt
+    fi
+    if unit_asks "$daemon" 'PrivateNetwork=(yes|true|1|on)$'; then
+        held_apart "$daemon" net
     fi
 done
 

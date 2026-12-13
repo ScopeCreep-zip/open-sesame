@@ -36,6 +36,11 @@ fixture's usage (L-11): `sesame launch usage` reports it, `sesame launch search 
 standing of the fixture's window app ID and none for an app ID no application answers to, and
 `sesame launch forget` deletes exactly the two launches, after which no usage is reported.
 
+Each daemon runs in the namespaces its shipped unit asks for (L-12): a mount namespace of its own
+where the unit states `ProtectSystem`, `ProtectHome`, `ReadWritePaths` or `InaccessiblePaths`, and a
+network namespace of its own where it states `PrivateNetwork=yes`, each compared with the harness's
+own. A user service manager starts a service without a namespace it cannot build.
+
 After shutdown every daemon's journal holds the secure memory it held at most over the run (M-01,
 `event_type = "secure-memory-usage"`). The harness prints each daemon's allocations, locked bytes
 and peak: the measure `[global.memory]` is sized against.

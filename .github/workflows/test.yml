@@ -111,10 +111,6 @@ jobs:
         if: matrix.setup_task != ''
         run: mise run ${{ matrix.setup_task }}
 
-      # The time every package's files carry: the commit's.
-      - name: Source date
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
