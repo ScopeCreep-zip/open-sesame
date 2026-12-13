@@ -19,12 +19,16 @@ pkgdesc="Programmable desktop system: encrypted vaults, trust profiles, window s
 arch=('x86_64' 'aarch64')
 url="https://github.com/ScopeCreep-zip/open-sesame"
 license=('GPL-3.0-only')
+# polkit is a runtime dependency of the open-sesame package alone. makepkg
+# resolves the dependencies of every split package before it builds, so
+# each is named here, as open-sesame-bin names its own.
 makedepends=(
     'cargo'
     'gcc-libs'
     'pkgconf'
     'libseccomp'
     'openssl'
+    'polkit'
     'wayland'
     'libxkbcommon'
     'fontconfig'
