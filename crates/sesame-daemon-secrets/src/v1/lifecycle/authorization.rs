@@ -1,17 +1,42 @@
 //! Applying a transition to the vault state, under the applied policy.
 
 use sesame_config::v1::Config;
-use sesame_types::v1::{Error, ProfileAvailability, Result, TransitionIntent, TransitionOutcome};
+use sesame_types::v1::{Error, ProfileAvailability, TransitionIntent, TransitionOutcome};
 
 use crate::v1::vault::VaultState;
 
+/// Why an admitted transition came to no outcome.
+#[derive(Debug)]
+pub(super) enum Interruption {
+    /// No authorization policy is applied: the configuration this daemon
+    /// was given is rejected, which its operator corrects. Nothing of the
+    /// transition is granted.
+    NoPolicy(anyhow::Error),
+    /// Preparing or closing the vault failed.
+    Vault(Error),
+}
+
+impl std::fmt::Display for Interruption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPolicy(error) => write!(
+                f,
+                "no authorization policy is applied, so no profile is activated: {error}"
+            ),
+            Self::Vault(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<Error> for Interruption {
+    fn from(error: Error) -> Self {
+        Self::Vault(error)
+    }
+}
+
 /// The applied authorization policy, from `policy`.
-fn applied(policy: &impl Fn() -> anyhow::Result<Config>) -> Result<Config> {
-    policy().map_err(|error| {
-        Error::Config(format!(
-            "no authorization policy is applied, so no profile is activated: {error}"
-        ))
-    })
+fn applied(policy: &impl Fn() -> anyhow::Result<Config>) -> Result<Config, Interruption> {
+    policy().map_err(Interruption::NoPolicy)
 }
 
 /// Apply `intent` to `state`. `policy` is the applied authorization
@@ -27,14 +52,15 @@ fn applied(policy: &impl Fn() -> anyhow::Result<Config>) -> Result<Config> {
 ///
 /// # Errors
 ///
-/// No applied policy (for an activation), and the failures of preparing
-/// or closing the vault. These are not policy decisions: the transition
-/// is interrupted, not rejected.
+/// [`Interruption::NoPolicy`] for an activation with no applied policy,
+/// and [`Interruption::Vault`] for the failures of preparing or closing
+/// the vault. These are not policy decisions: the transition is
+/// interrupted, not rejected.
 pub(super) async fn mutate(
     state: &mut VaultState,
     policy: &impl Fn() -> anyhow::Result<Config>,
     intent: &TransitionIntent,
-) -> Result<TransitionOutcome> {
+) -> Result<TransitionOutcome, Interruption> {
     if intent.desired == ProfileAvailability::Inactive {
         state.deactivate_profile(&intent.profile).await?;
         return Ok(TransitionOutcome::Applied);
@@ -62,7 +88,7 @@ mod tests {
     use sesame_config::v1::Config;
     use sesame_types::v1::{ProfileAvailability, TransitionOutcome};
 
-    use super::mutate;
+    use super::{Interruption, mutate};
     use crate::v1::lifecycle::test_support;
 
     /// A policy source a test changes: `None` is no applied policy.
@@ -119,7 +145,7 @@ mod tests {
                 .await
                 .unwrap();
             if lose_policy {
-                assert!(outcome.is_err());
+                assert!(matches!(outcome, Err(Interruption::NoPolicy(_))));
             } else {
                 assert_eq!(outcome.unwrap(), TransitionOutcome::Rejected);
             }
@@ -164,6 +190,7 @@ mod tests {
         let error = mutate(&mut state, &source(&current), &intent)
             .await
             .unwrap_err();
+        assert!(matches!(error, Interruption::NoPolicy(_)), "{error}");
         assert!(
             error
                 .to_string()

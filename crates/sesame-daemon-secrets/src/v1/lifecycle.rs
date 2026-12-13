@@ -19,6 +19,7 @@ use super::dispatch::{Context, Requester};
 use super::vault::VaultState;
 
 mod authorization;
+use authorization::Interruption;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
@@ -131,7 +132,17 @@ async fn execute(
         Err(error) => {
             // Admitted and not executed: the record says so until the
             // profile's next transition closes it (`close_unfinished`).
-            tracing::error!(%error, operation = %intent.operation_id, "the transition is admitted and not executed");
+            // A configuration rejected since the admission is the
+            // operator's to correct and is a warning, as it is when it
+            // refuses the admission. A vault that fails is an error.
+            match &error {
+                Interruption::NoPolicy(_) => {
+                    tracing::warn!(%error, operation = %intent.operation_id, "the transition is admitted and not executed");
+                }
+                Interruption::Vault(_) => {
+                    tracing::error!(%error, operation = %intent.operation_id, "the transition is admitted and not executed");
+                }
+            }
             return Ok(TransitionStatus::Interrupted {
                 intent: intent.clone(),
                 executor,
