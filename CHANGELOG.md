@@ -100,6 +100,135 @@ gh attestation verify "open-sesame-desktop-v${TAG#v}-$(uname -m).tar.gz" --owner
 
 ---
 
+## [1.28.0](https://github.com/ScopeCreep-zip/open-sesame/compare/v1.27.1...v1.28.0) (2026-12-14)
+
+### ⚠ BREAKING CHANGES
+
+* the bus protocol, executable names (sesame-daemon-*),
+crate names and paths, key layout, Reply::Status fields and package
+contents change; no compatibility with core-ipc.
+
+### ✨ Features
+
+* replace core-ipc with rekindle-transport-ipc v4 and integrate multi-platform storage ([296f89d](https://github.com/ScopeCreep-zip/open-sesame/commit/296f89d886eea527f18f2a34362d9ea5ef303ca8))
+* **sandbox:** run daemons as services of the system manager and report unit and process posture ([1e5517f](https://github.com/ScopeCreep-zip/open-sesame/commit/1e5517f48024d546a011002d4c95227337ceff37))
+* **storage-helper:** keep audit histories per owner and grant enrollment by default ([6430d09](https://github.com/ScopeCreep-zip/open-sesame/commit/6430d0972b8cf17a642f7c081652d5fe0a257bc2))
+* update to rekindle d752673 with account audit custody and locked-memory accounting ([62f65fe](https://github.com/ScopeCreep-zip/open-sesame/commit/62f65fe5f78976f962ce6fb10f073ab8d10fe384))
+
+### 🐛 Bug Fixes
+
+* **aur:** name polkit in the source package's makedepends ([a1d507c](https://github.com/ScopeCreep-zip/open-sesame/commit/a1d507c3482a51e69236e6deb7a913d1324e97a9))
+* **ci:** read the package version and source date in the package tasks ([6025ffd](https://github.com/ScopeCreep-zip/open-sesame/commit/6025ffdfe43bb0cb6879fc874ec3bbe62172a842))
+* **daemon-secrets:** log a policy lost after admission as a warning ([80d8778](https://github.com/ScopeCreep-zip/open-sesame/commit/80d8778d5d757ecaf3c3fbeaee02b07be7ff9dc3))
+* **daemon:** report a refused user namespace link, not fail on it ([bea7b05](https://github.com/ScopeCreep-zip/open-sesame/commit/bea7b05c22274c6e258e060d98dd93addfb4ae1a))
+* fix probe posture panic, private doc links, and vulnerable transport dependencies ([02eb973](https://github.com/ScopeCreep-zip/open-sesame/commit/02eb9730d041c5bfb2e82ba6f52a22fde003daea))
+
+### 📚 Documentation
+
+* **platform-linux:** drop the private intra-doc link from apply_resource_limits ([672a2df](https://github.com/ScopeCreep-zip/open-sesame/commit/672a2dfe941a615c49a5cfe4f8af41ade7e40b54))
+
+## Quick Install
+
+### APT Repository (Pop!_OS / Ubuntu / Debian)
+
+```bash
+curl -fsSL https://scopecreep-zip.github.io/open-sesame/gpg.key \
+  | sudo gpg --dearmor -o /usr/share/keyrings/open-sesame.gpg
+echo "deb [signed-by=/usr/share/keyrings/open-sesame.gpg] https://scopecreep-zip.github.io/open-sesame noble main" \
+  | sudo tee /etc/apt/sources.list.d/open-sesame.list
+sudo apt update
+```
+
+**Desktop** (window switcher + clipboard + input + headless):
+```bash
+sudo apt install -y open-sesame open-sesame-desktop
+```
+
+**Headless** (secrets, profiles, launcher, snippets — no GUI):
+```bash
+sudo apt install -y open-sesame
+```
+
+### DNF Repository (Fedora / RHEL)
+
+```bash
+sudo curl -fsSL https://scopecreep-zip.github.io/open-sesame/RPM-GPG-KEY \
+  -o /etc/pki/rpm-gpg/RPM-GPG-KEY-open-sesame
+sudo tee /etc/yum.repos.d/open-sesame.repo << 'EOF'
+[open-sesame]
+name=Open Sesame RPMs (GitHub Pages)
+baseurl=https://scopecreep-zip.github.io/open-sesame/repo/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-open-sesame
+EOF
+```
+
+**Desktop** (window switcher + clipboard + input + headless):
+```bash
+sudo dnf install -y open-sesame open-sesame-desktop
+```
+
+**Headless** (secrets, profiles, launcher, snippets — no GUI):
+```bash
+sudo dnf install -y open-sesame
+```
+
+### AUR (Arch Linux)
+
+```bash
+yay -S open-sesame-bin open-sesame-desktop-bin
+```
+
+Or from the self-hosted pacman repo:
+```bash
+curl -fsSL https://scopecreep-zip.github.io/open-sesame/gpg.key | sudo pacman-key --add -
+sudo pacman-key --lsign-key 2B8C6081C58479B3FB7DA66F8581D8C7DCEF93E3
+# Add to /etc/pacman.conf:
+# [open-sesame]
+# SigLevel = Required DatabaseRequired
+# Server = https://scopecreep-zip.github.io/open-sesame/arch/$arch
+sudo pacman -Syu open-sesame-bin open-sesame-desktop-bin
+```
+
+### Direct Download
+
+See release assets below for `.deb` and `.rpm` packages (amd64/arm64) with SHA256 checksums.
+
+## What You Get
+
+### open-sesame (headless)
+- **Encrypted secret vaults** with multi-factor auth (password + SSH agent)
+- **Trust profiles** with context-driven activation
+- **Application launcher** with fuzzy search and secret injection
+- **Snippet expansion** with variable substitution
+
+### open-sesame-desktop (requires open-sesame)
+- **Alt+Space** — Window switcher overlay with Vimium-style letter hints
+- **Alt+Tab** — Quick-switch to previous window
+- **Clipboard manager** with security classification
+- **Keyboard input capture** for compositor-independent shortcuts
+
+## Documentation
+
+- **[User Guide](https://scopecreep-zip.github.io/open-sesame/book/)** — Configuration, keybindings, theming
+- **[API Docs](https://scopecreep-zip.github.io/open-sesame/doc/open_sesame/)** — Library reference
+
+## Supply Chain Security
+
+All release artifacts include [SLSA Build Provenance](https://slsa.dev/) attestations. Verify with:
+```bash
+gh attestation verify "open-sesame-linux-$(uname -m).deb" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-desktop-linux-$(uname -m).deb" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-linux-$(uname -m).rpm" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-desktop-linux-$(uname -m).rpm" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-v${TAG#v}-$(uname -m).tar.gz" --owner ScopeCreep-zip
+gh attestation verify "open-sesame-desktop-v${TAG#v}-$(uname -m).tar.gz" --owner ScopeCreep-zip
+```
+
+---
+
 ## [1.27.1](https://github.com/ScopeCreep-zip/open-sesame/compare/v1.27.0...v1.27.1) (2026-12-03)
 
 ### 🐛 Bug Fixes
