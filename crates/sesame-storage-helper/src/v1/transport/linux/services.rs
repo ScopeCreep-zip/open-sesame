@@ -43,7 +43,7 @@ use sesame_storage_protocol::v1::service::{
     ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse, ServiceEnd,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
-use sesame_types::v1::{Daemon, WritableDirectory};
+use sesame_types::v1::{Daemon, HelperProtection, WritableDirectory};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::attachment::Units;
@@ -58,6 +58,10 @@ pub struct LinuxServices {
     identity: PeerIdentity,
     units: Arc<Units>,
     authorizer: Arc<dyn OperationAuthorizer>,
+    /// The helper protections that are not in effect, as the helper reads
+    /// them of itself: stated to each service it starts, which holds them
+    /// to its floor.
+    unenforced: Vec<HelperProtection>,
 }
 
 impl LinuxServices {
@@ -66,11 +70,13 @@ impl LinuxServices {
         identity: PeerIdentity,
         units: Arc<Units>,
         authorizer: Arc<dyn OperationAuthorizer>,
+        unenforced: Vec<HelperProtection>,
     ) -> Self {
         Self {
             identity,
             units,
             authorizer,
+            unenforced,
         }
     }
 
@@ -96,7 +102,7 @@ impl LinuxServices {
 
     fn started(&self, daemon: Daemon) -> Result<(RunServiceResponse, OwnedFd), ServiceError> {
         let uid = self.identity.effective_uid();
-        let plan = Plan::of(daemon, uid, &installation_directory()?)?;
+        let plan = Plan::of(daemon, uid, &installation_directory()?, &self.unenforced)?;
         let name = daemon.account_unit(uid);
         let manager = &self.units.manager;
         self.units.runtime.block_on(async {
@@ -214,8 +220,13 @@ struct Plan {
 
 impl Plan {
     /// The unit of `daemon` for the account of `uid`, its executable in
-    /// `installation`.
-    fn of(daemon: Daemon, uid: u32, installation: &Path) -> Result<Self, ServiceError> {
+    /// `installation`, told the helper protections `unenforced`.
+    fn of(
+        daemon: Daemon,
+        uid: u32,
+        installation: &Path,
+        unenforced: &[HelperProtection],
+    ) -> Result<Self, ServiceError> {
         if uid == 0 {
             return Err(ServiceError::Root);
         }
@@ -227,16 +238,27 @@ impl Plan {
                 directory: installation.display().to_string(),
             });
         }
-        Self::at(daemon, uid, &executable, &Layout::of_account(&home, uid))
+        Self::at(
+            daemon,
+            uid,
+            &executable,
+            &Layout::of_account(&home, uid),
+            unenforced,
+        )
     }
 
     /// The unit of `daemon` for `uid`, running `executable`, with the
-    /// account's locations those of `layout`.
+    /// account's locations those of `layout`. Its environment states the
+    /// helper protections that are not in effect, `unenforced`, by name
+    /// (`Daemon::HELPER_UNENFORCED_VARIABLE`, `none` for none): the service
+    /// holds them to its floor, and only the helper writes a unit's
+    /// environment.
     fn at(
         daemon: Daemon,
         uid: u32,
         executable: &Path,
         layout: &Layout,
+        unenforced: &[HelperProtection],
     ) -> Result<Self, ServiceError> {
         let located = |what: &'static str, path: sesame_layout::v1::Result<PathBuf>| {
             let path = path.map_err(|error| ServiceError::Location {
@@ -278,6 +300,11 @@ impl Plan {
                     "{}={}",
                     Daemon::ACCOUNT_UNIT_VARIABLE,
                     daemon.account_unit(uid)
+                ),
+                format!(
+                    "{}={}",
+                    Daemon::HELPER_UNENFORCED_VARIABLE,
+                    sesame_types::v1::names(unenforced)
                 ),
             ],
             session_bus,
@@ -385,13 +412,18 @@ mod tests {
         Layout::of_account(Path::new("/home/alice"), 1000)
     }
 
-    fn plan(daemon: Daemon) -> Plan {
+    fn told(daemon: Daemon, unenforced: &[HelperProtection]) -> Plan {
         let executable = PathBuf::from("/usr/bin").join(daemon.name());
-        Plan::at(daemon, 1000, &executable, &layout()).unwrap()
+        Plan::at(daemon, 1000, &executable, &layout(), unenforced).unwrap()
+    }
+
+    fn plan(daemon: Daemon) -> Plan {
+        told(daemon, &[])
     }
 
     /// A unit names the account's default locations, the daemon's own
-    /// executable and no variable of the asker's.
+    /// executable, the helper protections that are not in effect, and no
+    /// variable of the asker's.
     #[test]
     fn a_unit_is_built_from_the_account_and_the_daemon_alone() {
         let secrets = plan(Daemon::Secrets);
@@ -404,7 +436,27 @@ mod tests {
                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus".to_owned(),
                 "RUST_LOG=info".to_owned(),
                 format!("SESAME_ACCOUNT_UNIT={name}"),
+                "SESAME_HELPER_UNENFORCED=none".to_owned(),
             ]
+        );
+        let lacking = told(
+            Daemon::Secrets,
+            &[
+                HelperProtection::ListenerOptions,
+                HelperProtection::DescriptorRefusal,
+            ],
+        );
+        assert_eq!(
+            lacking.environment.last().map(String::as_str),
+            Some("SESAME_HELPER_UNENFORCED=listener-options,descriptor-refusal")
+        );
+        // What the unit states is what its service reads back.
+        assert_eq!(
+            sesame_types::v1::named::<HelperProtection>("listener-options,descriptor-refusal"),
+            Ok(vec![
+                HelperProtection::ListenerOptions,
+                HelperProtection::DescriptorRefusal
+            ])
         );
         assert_eq!(secrets.session_bus, "/run/user/1000/bus");
         assert_eq!(
@@ -436,20 +488,20 @@ mod tests {
     fn root_an_unknown_account_and_another_installations_daemon_are_not_served() {
         let installation = tempfile::tempdir().unwrap();
         assert!(matches!(
-            Plan::of(Daemon::Secrets, 0, installation.path()),
+            Plan::of(Daemon::Secrets, 0, installation.path(), &[]),
             Err(ServiceError::Root)
         ));
         let uid = sesame_platform_unix::v1::process::effective_uid();
         if uid != 0 && account::home_for_uid(uid).unwrap().is_some() {
             assert!(matches!(
-                Plan::of(Daemon::Secrets, uid, installation.path()),
+                Plan::of(Daemon::Secrets, uid, installation.path(), &[]),
                 Err(ServiceError::NotInstalled {
                     daemon: Daemon::Secrets,
                     ..
                 })
             ));
             std::fs::write(installation.path().join(Daemon::Secrets.name()), b"").unwrap();
-            let served = Plan::of(Daemon::Secrets, uid, installation.path()).unwrap();
+            let served = Plan::of(Daemon::Secrets, uid, installation.path(), &[]).unwrap();
             assert_eq!(
                 Path::new(&served.executable),
                 installation.path().join(Daemon::Secrets.name())

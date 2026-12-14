@@ -7,8 +7,9 @@
 //! ```text
 //! adopt activation fd 3, consume LISTEN_* (LISTEN_PID, LISTEN_PIDFDID)
 //! → validate listener: AF_UNIX, SEQPACKET, listening, CLOEXEC, exact
-//!   path, root custody, SO_PASSPIDFD=1 SO_PASSRIGHTS=0 SO_PASSCRED=0
-//!   SO_PASSSEC=0
+//!   path, root custody; hold it to SO_PASSPIDFD=1 SO_PASSRIGHTS=0
+//!   SO_PASSCRED=0 SO_PASSSEC=0, set here where the service manager
+//!   predates the unit settings that state them
 //! → the authorization runtime: a multi-threaded runtime, one system bus
 //!   connection on it, polkit's authority on that connection
 //! → open the journal under root custody (lifetime writer lock)
@@ -20,9 +21,13 @@
 //!
 //! ```text
 //! accept4(SOCK_CLOEXEC)
+//! → the connection held to the listener's options
 //! → SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD, PIDFD_GET_INFO cross-check,
 //!   pidfs identity (platform_linux::peer::credentials)
 //! → immutable AuthenticatedClient
+//! → the admission record sent (platform_linux::seqpacket::ADMITTED): the
+//!   connecting end sends nothing before it reads it, so every request is
+//!   sent to a socket that is already held
 //! → per record: exactly one SCM_PIDFD naming the admitted process
 //!   (platform_linux::peer::record) → AuthenticatedFrame → Session
 //! ```
@@ -48,8 +53,8 @@ use sesame_storage_backend::v1::BackendError;
 use super::SystemAccounts;
 use sesame_storage_protocol::v1::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
 use sesame_types::v1::{
-    JOURNAL_FILENAME, LINUX_HELPER_FD_NAME, LINUX_HELPER_RUNTIME_DIR, LINUX_HELPER_SOCKET_PATH,
-    LINUX_HELPER_STATE_DIR, PRODUCT_DOMAIN,
+    HelperProtection, JOURNAL_FILENAME, LINUX_HELPER_FD_NAME, LINUX_HELPER_RUNTIME_DIR,
+    LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, PRODUCT_DOMAIN,
 };
 
 use super::frame::AuthenticatedFrame;
@@ -149,6 +154,8 @@ const LEASE_DIRECTORY: &str = "leases";
 /// Why a connection was closed before or during service.
 #[derive(Debug, thiserror::Error)]
 enum ConnectionError {
+    #[error("connection not held to the listener's options: {0}")]
+    Options(#[from] ListenerError),
     #[error("admission rejected: {0}")]
     Admission(#[from] PeerError),
     #[error("admission evidence rejected: {0}")]
@@ -198,7 +205,15 @@ pub unsafe fn activate() -> Result<Activation, ServiceError> {
 /// Custody, journal, recovery, or accept failures.
 pub fn run(activation: Activation) -> Result<(), ServiceError> {
     let Activation { listener } = activation;
-    listener::validate(listener.as_fd(), Path::new(LINUX_HELPER_SOCKET_PATH))?;
+    let held = listener::validate(listener.as_fd(), Path::new(LINUX_HELPER_SOCKET_PATH))?;
+    let unenforced = unenforced_of(&held);
+    if !unenforced.is_empty() {
+        tracing::warn!(
+            unenforced = %sesame_types::v1::names(&unenforced),
+            detail = %sesame_types::v1::describe(&unenforced),
+            "Helper protections off"
+        );
+    }
 
     // Owned for the service's life: its workers drive the bus connection
     // while a connection's thread waits on polkit.
@@ -249,18 +264,36 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
             boot,
         }),
         authorizer,
+        unenforced,
     };
     serve(&listener, &service, &audit, &native)
 }
 
+/// The helper protections that how the listener was held shows are not in
+/// effect, in the kind's own order: `listener-options` where the service
+/// manager left an option for the helper to set, and `descriptor-refusal`
+/// where the kernel has no option that refuses a descriptor at its
+/// sender. Stated in every hello and to every service the helper starts.
+fn unenforced_of(held: &listener::HeldOptions) -> Vec<HelperProtection> {
+    let mut unenforced = Vec::new();
+    if !held.set.is_empty() {
+        unenforced.push(HelperProtection::ListenerOptions);
+    }
+    if held.unsupported.contains(&listener::SO_PASSRIGHTS) {
+        unenforced.push(HelperProtection::DescriptorRefusal);
+    }
+    unenforced
+}
+
 /// What a connection's native services are built on: the lease keeper,
-/// the system's service manager with the runtime its calls run on, and
-/// the helper's one authority.
+/// the system's service manager with the runtime its calls run on, the
+/// helper's one authority, and the helper protections not in effect.
 #[derive(Clone)]
 struct Native {
     keeper: Arc<Keeper>,
     units: Arc<Units>,
     authorizer: Arc<dyn OperationAuthorizer>,
+    unenforced: Vec<HelperProtection>,
 }
 
 /// Lease custody: records under the helper's state, holds under its
@@ -418,7 +451,13 @@ fn serve_connection(
     audit: Option<Arc<AuditCustodian>>,
     native: Option<Native>,
 ) -> Result<(), ConnectionError> {
-    // Identity is captured before any byte is read.
+    // Before any byte is read: the connection held to the listener's
+    // options, which one queued before the listener was held lacks, and
+    // the identity captured.
+    let options = listener::hold_options(stream.as_fd())?;
+    if !options.set.is_empty() {
+        tracing::debug!(options = ?options.set, "connection queued before the listener was held");
+    }
     let identity = credentials::capture(stream.as_fd())?;
     let client = admitted_client(&identity)?;
     tracing::info!(identity = %client.audit(), "connection admitted");
@@ -445,16 +484,26 @@ fn serve_connection(
         keeper,
         units,
         authorizer,
+        unenforced,
     }) = native
     {
+        session = session.with_unenforced(unenforced.clone());
         let attachment =
             LinuxAttachment::new(identity.clone(), Arc::clone(&keeper), Arc::clone(&units));
-        let services = LinuxServices::new(identity.clone(), units, authorizer);
+        let services = LinuxServices::new(identity.clone(), units, authorizer, unenforced);
         session = session
             .with_leases(keeper)
             .with_attachment(Arc::new(attachment))
             .with_services(Arc::new(services));
     }
+    // The connection is held and its peer known: admit it. A record its
+    // peer sent before this one was sent to a socket that was not held,
+    // carries no pidfd where the peer sent it after the accept, and is
+    // refused below.
+    record::send(
+        stream.as_fd(),
+        sesame_platform_linux::v1::seqpacket::ADMITTED,
+    )?;
     let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
     loop {
         let frame = match record::receive(stream.as_fd(), &mut buffer, &identity)? {
@@ -595,32 +644,23 @@ mod tests {
         }
     }
 
-    /// A connected pair whose server end has `SO_PASSPIDFD` set, as the
-    /// activated listener's accepted sockets inherit it.
-    fn connected_pair() -> (OwnedFd, OwnedFd) {
-        let (server, client) = rustix::net::socketpair(
+    /// A connected pair with the kernel's default options, as a
+    /// connection queued before the listener was held has them.
+    fn default_pair() -> (OwnedFd, OwnedFd) {
+        rustix::net::socketpair(
             rustix::net::AddressFamily::UNIX,
             rustix::net::SocketType::SEQPACKET,
             rustix::net::SocketFlags::CLOEXEC,
             None,
         )
-        .unwrap();
-        let one: libc::c_int = 1;
-        // SAFETY: `one` is a live local int of the passed length.
-        #[expect(
-            unsafe_code,
-            reason = "the fixture sets SO_PASSPIDFD as systemd does on the activated listener"
-        )]
-        let rc = unsafe {
-            libc::setsockopt(
-                std::os::fd::AsRawFd::as_raw_fd(&server),
-                libc::SOL_SOCKET,
-                sesame_platform_linux::v1::peer::abi::SO_PASSPIDFD,
-                (&raw const one).cast::<libc::c_void>(),
-                libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap(),
-            )
-        };
-        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        .unwrap()
+    }
+
+    /// A connected pair whose server end is held to the listener's
+    /// options, as a connection accepted from a held listener has them.
+    fn connected_pair() -> (OwnedFd, OwnedFd) {
+        let (server, client) = default_pair();
+        listener::hold_options(server.as_fd()).unwrap();
         (server, client)
     }
 
@@ -632,12 +672,27 @@ mod tests {
         .unwrap()
     }
 
-    fn exchange(client: &OwnedFd, operation: HelperOperation) -> HelperResponse {
-        record::send(client.as_fd(), &request(operation)).unwrap();
+    /// The next record the helper sent `client`; empty when it closed.
+    fn received(client: &OwnedFd) -> Vec<u8> {
         let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
         let received =
             rustix::net::recv(client, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
-        serde_json::from_slice(&buffer[..received.0]).unwrap()
+        buffer.truncate(received.0);
+        buffer
+    }
+
+    /// Read the helper's admission, as the connecting end does before it
+    /// sends anything.
+    fn admitted(client: &OwnedFd) {
+        assert_eq!(
+            received(client),
+            sesame_platform_linux::v1::seqpacket::ADMITTED
+        );
+    }
+
+    fn exchange(client: &OwnedFd, operation: HelperOperation) -> HelperResponse {
+        record::send(client.as_fd(), &request(operation)).unwrap();
+        serde_json::from_slice(&received(client)).unwrap()
     }
 
     #[test]
@@ -649,6 +704,7 @@ mod tests {
         let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
         let handle = std::thread::spawn(move || serve_connection(&server, dyn_service, None, None));
 
+        admitted(&client);
         let negotiated = exchange(
             &client,
             HelperOperation::Negotiate(ClientHello {
@@ -681,31 +737,62 @@ mod tests {
         );
     }
 
+    /// A connection the service manager handed over with the kernel's
+    /// default options, as every one is under a manager that states none,
+    /// is held by the helper and admitted. A peer that waits for the
+    /// admission is served: its request is sent to a held socket.
     #[test]
-    fn connection_without_passpidfd_is_closed_without_dispatch() {
-        let (server, client) = rustix::net::socketpair(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::SEQPACKET,
-            rustix::net::SocketFlags::CLOEXEC,
-            None,
+    fn a_connection_with_the_kernels_options_is_held_admitted_and_served() {
+        let (server, client) = default_pair();
+        let service = Arc::new(RecordingService {
+            principals: Mutex::new(Vec::new()),
+        });
+        let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
+        let handle = std::thread::spawn(move || serve_connection(&server, dyn_service, None, None));
+        admitted(&client);
+        let negotiated = exchange(
+            &client,
+            HelperOperation::Negotiate(ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "test".into(),
+            }),
+        );
+        assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
+        drop(client);
+        handle.join().unwrap().unwrap();
+    }
+
+    /// A peer that sends before it is admitted sent to a socket that was
+    /// not held: its record carries no pidfd. The helper admits the
+    /// connection, refuses that record, dispatches nothing from it and
+    /// closes.
+    #[test]
+    fn a_record_sent_before_the_admission_is_refused_and_nothing_is_dispatched() {
+        let (server, client) = default_pair();
+        record::send(
+            client.as_fd(),
+            &request(HelperOperation::Inspect(InspectRequest {
+                spec: WorkspaceStorageSpec::default_for_user(
+                    sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+                ),
+            })),
         )
         .unwrap();
         let service = Arc::new(RecordingService {
             principals: Mutex::new(Vec::new()),
         });
         let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
-        record::send(
-            client.as_fd(),
-            &request(HelperOperation::Negotiate(ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: "test".into(),
-            })),
-        )
-        .unwrap();
-        assert!(matches!(
-            serve_connection(&server, dyn_service, None, None),
-            Err(ConnectionError::Record(RecordError::Control(_)))
-        ));
+        let outcome = serve_connection(&server, dyn_service, None, None);
+        assert!(
+            matches!(
+                outcome,
+                Err(ConnectionError::Record(RecordError::Control(_)))
+            ),
+            "{outcome:?}"
+        );
+        drop(server);
+        admitted(&client);
+        assert!(received(&client).is_empty(), "the helper closed");
         assert!(service.principals.lock().unwrap().is_empty());
     }
 
@@ -730,6 +817,31 @@ mod tests {
         if capacity < MAX_MESSAGE_SIZE {
             assert!(record::send(server.as_fd(), &vec![7_u8; capacity + 1]).is_err());
         }
+    }
+
+    /// The helper states `listener-options` where it set an option its
+    /// service manager left, `descriptor-refusal` where the kernel has no
+    /// option to refuse one, and nothing where the listener came held.
+    #[test]
+    fn the_helper_states_what_its_listener_shows_is_not_in_effect() {
+        use HelperProtection::{DescriptorRefusal, ListenerOptions};
+        let held = |set: &[&'static str], unsupported: &[&'static str]| listener::HeldOptions {
+            set: set.to_vec(),
+            unsupported: unsupported.to_vec(),
+        };
+        assert!(unenforced_of(&held(&[], &[])).is_empty());
+        assert_eq!(
+            unenforced_of(&held(&["SO_PASSPIDFD"], &[])),
+            [ListenerOptions]
+        );
+        assert_eq!(
+            unenforced_of(&held(&[], &[listener::SO_PASSRIGHTS])),
+            [DescriptorRefusal]
+        );
+        assert_eq!(
+            unenforced_of(&held(&["SO_PASSPIDFD"], &[listener::SO_PASSRIGHTS])),
+            [ListenerOptions, DescriptorRefusal]
+        );
     }
 
     #[test]

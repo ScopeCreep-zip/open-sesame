@@ -51,6 +51,141 @@
             konductor.overlays.default
           ];
         };
+
+      # The tools the tasks of .mise.toml call, beside the Rust toolchain and
+      # mise itself. Stated once: `packages.ci` and the devshell both hold
+      # them, so a CI job and a developer run a task with the same tools.
+      ciTools =
+        pkgs: with pkgs; [
+          # The C compiler and linker cargo's build scripts and rustc call,
+          # and objdump for the packaged executables' glibc floor.
+          stdenv.cc
+          binutils
+
+          # Build tools
+          pkg-config
+          patchelf
+          cargo-deb
+          (callPackage ./nix/cargo-generate-rpm.nix { })
+
+          # The Arch packages: makepkg and repo-add, with what they call.
+          pacman
+          fakeroot
+          libarchive
+          zstd
+
+          # The package repositories: dpkg-deb and apt-ftparchive for APT,
+          # createrepo_c for DNF.
+          dpkg
+          apt
+          createrepo_c
+
+          # Documentation
+          mdbook
+          lychee
+
+          # Node (semantic-release, commitlint)
+          nodejs
+
+          # Linting & formatting
+          taplo
+          shellcheck
+          shfmt
+          actionlint
+          markdownlint-cli2
+
+          # Supply chain: advisories, licenses, sources, bans (deny.toml).
+          # cargo-deny fetches the advisory database with git; a host git
+          # run under the build environment's LD_LIBRARY_PATH loads its
+          # libraries and aborts.
+          cargo-deny
+          git
+
+          # tests/protocol_validation.sh and cargo:check:each: JSON
+          jq
+        ];
+
+      # The libraries the workspace links, loads with dlopen(3), or reads
+      # the .pc files of.
+      buildLibraries =
+        pkgs: with pkgs; [
+          # SQLCipher (rusqlite bundled-sqlcipher)
+          openssl
+
+          # Wayland (the platform crate, the window manager's overlay)
+          wayland
+          wayland-protocols
+          libxkbcommon
+
+          # System libs
+          fontconfig
+          pcsclite
+          libseccomp
+        ];
+
+      # What a build and its test binaries read beside PATH, as environment
+      # variables. Stated once: the devshell exports them, and the `ci`
+      # package's mise carries them to every task it runs. `searchPaths`
+      # are colon-separated lists a caller's own value follows. `settings`
+      # hold one value, which a caller's own value replaces.
+      buildEnvironment =
+        pkgs:
+        let
+          inherit (pkgs) lib;
+          libraries = buildLibraries pkgs;
+        in
+        {
+          searchPaths = {
+            # pkg-config finds the libraries' .pc files here.
+            PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" libraries;
+            # A build script's C compiler finds their headers here.
+            C_INCLUDE_PATH = lib.makeSearchPathOutput "dev" "include" libraries;
+            # rust-lld does not consume NIX_LDFLAGS: the linker finds the
+            # libraries' .so and .a files here.
+            LIBRARY_PATH = lib.makeLibraryPath libraries;
+            # A test binary's RUNPATH names cargo's build directory, not the
+            # store: the dynamic loader finds the libraries here.
+            LD_LIBRARY_PATH = lib.makeLibraryPath libraries;
+          };
+          settings = {
+            # makepkg reads /etc/makepkg.conf unless this names another
+            # file, and only Arch has that file: the package's own.
+            MAKEPKG_CONF = "${pkgs.pacman}/etc/makepkg.conf";
+          };
+        };
+
+      # The CI toolchain: the Rust toolchain rust-toolchain.toml pins, the
+      # tools, and mise wrapped with the tools on its PATH and the build
+      # environment exported. mise runs the tasks of .mise.toml and
+      # installs nothing, so a task run by this mise has the whole
+      # toolchain whatever the caller's shell holds. A CI job installs this
+      # package into a profile and runs `mise run <task>`.
+      ciToolchain =
+        pkgs:
+        let
+          inherit (pkgs) lib;
+          common = pkgs.callPackage ./nix/common.nix { };
+          tools = [ common.toolchain ] ++ ciTools pkgs;
+          inherit (buildEnvironment pkgs) searchPaths settings;
+          environment = lib.concatStringsSep " " (
+            lib.mapAttrsToList (name: value: "--prefix ${name} : ${lib.escapeShellArg value}") searchPaths
+            ++ lib.mapAttrsToList (name: value: "--set-default ${name} ${lib.escapeShellArg value}") settings
+          );
+          mise = pkgs.symlinkJoin {
+            name = "mise-with-build-environment";
+            paths = [ pkgs.mise ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              wrapProgram $out/bin/mise \
+                --prefix PATH : ${lib.makeBinPath tools} \
+                ${environment}
+            '';
+          };
+        in
+        pkgs.symlinkJoin {
+          name = "open-sesame-ci";
+          paths = [ mise ] ++ tools;
+        };
     in
     {
       packages = forAllSystems (system: {
@@ -59,6 +194,7 @@
           open-sesame = self.packages.${system}.open-sesame;
         };
         default = self.packages.${system}.open-sesame-desktop;
+        ci = ciToolchain (pkgsFor system);
       });
 
       # nix flake check (mise run test:nix; the Test workflow's nix job).
@@ -343,15 +479,23 @@
               '';
               description = ''
                 The system policy, `/etc/pds/policy.toml`: configuration no
-                user file overrides. A floor it sets (`global.audit.custody`,
-                `global.sandbox.require`, `global.sandbox.require_unit`,
-                `global.sandbox.require_process`,
-                `global.memory.require_locked`) is one no user file lowers. A
-                daemon that runs below a floor refuses to start. The user
-                units ask for no namespace, so a `require_unit` floor is met
-                only where the storage helper has the system's service
-                manager run the daemons (`storageHelper.enable`), and only
-                for the protections each daemon's service states.
+                user file overrides. A floor set here is one no user file
+                lowers. The floors are `global.audit.custody`,
+                `global.memory.require_locked`, and in `global.sandbox`:
+                `require`, `require_process`, `require_unit` and
+                `require_helper`.
+
+                A daemon with a floor unmet fails its start. Its journal and
+                `sesame status --doctor` state the policy key, this file as
+                its source, the fact measured on the host, and the change
+                that meets the floor.
+
+                `require_unit` and `require_helper` name protections the
+                storage helper gives. Both require `storageHelper.enable`.
+                `require_unit` is met for the protections each daemon's
+                service states: `system` and `home` for every daemon,
+                `session-bus` for every daemon but the launcher, `network`
+                for the secrets daemon.
               '';
             };
 
@@ -428,113 +572,42 @@
         let
           pkgs = pkgsFor system;
           common = pkgs.callPackage ./nix/common.nix { };
+          inherit (buildEnvironment pkgs) searchPaths settings;
         in
         {
-          default = pkgs.mkShell {
-            nativeBuildInputs = with pkgs; [
-              # Rust toolchain: rust-toolchain.toml (nix/common.nix) plus
-              # rust-src and rust-analyzer
-              common.devToolchain
-
-              # Build tools
-              pkg-config
-              patchelf
-              cargo-deb
-              (pkgs.callPackage ./nix/cargo-generate-rpm.nix { })
-
-              # tests/protocol_validation.sh: the doctor's JSON report
-              jq
-
-              # Documentation
-              mdbook
-              lychee
-              tokei
-
-              # Node (semantic-release, commitlint)
-              nodejs
-
-              # Linting & formatting
-              taplo
-              shellcheck
-              shfmt
-              actionlint
-              markdownlint-cli2
-              lefthook
-
-              # Supply chain: advisories, licenses, sources, bans (deny.toml).
-              # cargo-deny fetches the advisory database with git; a host git
-              # run under this shell's LD_LIBRARY_PATH loads the shell's glibc
-              # and aborts.
-              cargo-deny
-              git
-
-              # Task runner (.mise.toml: qa:*, ci:*, cargo:*)
-              mise
-            ];
-
-            buildInputs = with pkgs; [
-              # SQLCipher (rusqlite bundled-sqlcipher)
-              openssl
-
-              # Wayland (the platform crate, the window manager's overlay)
-              wayland
-              wayland-protocols
-              libxkbcommon
-
-              # System libs
-              fontconfig
-              pcsclite
-              libseccomp
-            ];
-
-            # pkg-config needs to find .pc files from buildInputs
-            PKG_CONFIG_PATH = pkgs.lib.makeSearchPath "lib/pkgconfig" (
-              with pkgs;
-              [
-                openssl.dev
-                wayland.dev
-                wayland-protocols
-                libxkbcommon.dev
-                fontconfig.dev
-                pcsclite.dev
-                libseccomp.dev
+          # The CI toolchain (`packages.ci`) as a shell: the same tools, the
+          # same libraries, the same build environment. It differs in the
+          # Rust toolchain's editor components and the tools only a
+          # developer runs.
+          default = pkgs.mkShell (
+            pkgs.lib.recursiveUpdate (pkgs.lib.recursiveUpdate searchPaths settings) {
+              nativeBuildInputs = [
+                # The Rust toolchain rust-toolchain.toml pins, with rust-src
+                # and rust-analyzer.
+                common.devToolchain
               ]
-            );
+              ++ ciTools pkgs
+              ++ (with pkgs; [
+                # Task runner (.mise.toml). It runs tasks and installs
+                # nothing: every tool a task calls is in this list.
+                mise
 
-            # rust-lld does not consume NIX_LDFLAGS; LIBRARY_PATH ensures
-            # the linker can find native .so/.a files from buildInputs.
-            LIBRARY_PATH = pkgs.lib.makeLibraryPath (
-              with pkgs;
-              [
-                libseccomp
-                openssl
-                pcsclite
-                fontconfig
-                wayland
-                libxkbcommon
-              ]
-            );
+                # The arm64 build of a local `mise run build:arm64`.
+                cargo-cross
 
-            # Runtime library path for test binaries. Nix-built test executables
-            # have RUNPATH pointing to cargo's build dir, not the nix store where
-            # shared libs actually live. LD_LIBRARY_PATH fills the gap at runtime.
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
-              with pkgs;
-              [
-                libseccomp
-                openssl
-                pcsclite
-                fontconfig
-                wayland
-                libxkbcommon
-              ]
-            );
+                # Line counts, and the git hooks of `mise run hooks:install`.
+                tokei
+                lefthook
+              ]);
 
-            shellHook = ''
-              echo "open-sesame v2 devShell ready"
-              echo "  cargo check --workspace"
-            '';
-          };
+              buildInputs = buildLibraries pkgs;
+
+              shellHook = ''
+                echo "open-sesame v2 devShell ready"
+                echo "  cargo check --workspace"
+              '';
+            }
+          );
         }
       );
     };

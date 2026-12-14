@@ -2,8 +2,8 @@
 //! socket: one record per request and one per reply.
 //!
 //! Every client of the privileged helper connects through here: the CLI's
-//! storage client, the profile daemon's audit custody and the session
-//! stage's attachment.
+//! storage client, the profile daemon's audit custody, the session
+//! stage's attachment, and each daemon's request to be run as a service.
 //!
 //! Reciprocal authentication: the listener's credentials are recorded at
 //! `listen()` and copied to the connecting socket at `connect()`
@@ -20,6 +20,18 @@
 //! listener of root's as the overflow uid and never as 0. A client of a
 //! root service connects with [`connect_to_root`], which holds the
 //! listener to root as this process reads it.
+//!
+//! Admission: the service speaks first. It accepts the connection, holds
+//! it to its record-passing options, captures the connector's identity,
+//! and sends [`ADMITTED`]. [`connect`] returns a [`Connection`] only after
+//! it reads that record, so no request is ever sent to a socket its
+//! service has not held. The kernel decides what a record carries from the
+//! receiver's options when the record is sent (`net/unix/af_unix.c`,
+//! `unix_maybe_add_creds`), and a socket-activated listener is bound, and
+//! connected to, before its service runs. The wait for admission has its
+//! own bound, [`Bounds::admission`]: a listener that is bound and admits
+//! nothing is [`ClientError::NotAdmitted`], told apart from an exchange
+//! that timed out.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -31,11 +43,39 @@ use std::time::Duration;
 /// (`net/unix/af_unix.c`).
 pub const RECORD_OVERHEAD: usize = 32;
 
+/// The record a service sends first on every connection it admits, and
+/// the only one it sends unasked.
+pub const ADMITTED: &[u8] = b"admitted";
+
+/// How long a connection waits. Neither is zero: the kernel reads a zero
+/// socket timeout as none, and [`connect`] refuses one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// For the service's admission, from `connect()`: the start of a
+    /// socket-activated service included.
+    pub admission: Duration,
+    /// For each send and each receive of an exchange.
+    pub exchange: Duration,
+}
+
 /// Why a connection was not made or an exchange not completed. Each says
 /// its cause in its own text and names no `source`: printed by itself or
 /// down a chain of causes, the cause is read once.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    /// The listener is bound and its service admitted no connection within
+    /// the bound: the service is not running, or does not start. Nothing
+    /// was sent.
+    #[error("admission timed out after {waited:?}")]
+    NotAdmitted { waited: Duration },
+    /// A bound of zero, which the kernel reads as no bound. Nothing was
+    /// connected.
+    #[error("{which} timeout is zero")]
+    Unbounded { which: &'static str },
+    /// The service's first record is not its admission: it is not a
+    /// service of this transport. Nothing was sent.
+    #[error("protocol error: first record is not an admission")]
+    NotAnAdmission,
     /// The endpoint could not be reached or prepared.
     #[error("{what}: {cause}")]
     Unavailable {
@@ -72,12 +112,16 @@ pub enum ClientError {
     Descriptors { actual: usize, expected: usize },
 }
 
+/// The step an exchange's receive is, in a failure of it.
+const REPLY: &str = "receiving reply";
+
 /// Descriptors a reply's control buffer has room for: one more than any
 /// exchange takes, so a reply carrying more is seen and refused instead of
 /// cut by the kernel (`MSG_CTRUNC`).
 const REPLY_DESCRIPTOR_ROOM: usize = 2;
 
-/// A connected socket whose listener was verified.
+/// A connected socket whose listener was verified and whose service
+/// admitted it.
 #[derive(Debug)]
 pub struct Connection {
     socket: OwnedFd,
@@ -87,19 +131,30 @@ pub struct Connection {
     largest_record: usize,
 }
 
-/// Connect to the listener at `path`, which must be `required_peer_uid`'s.
-/// Each send and receive is bounded by `timeout`; the send buffer is sized
-/// for `largest_record`, as far as the host grants.
+/// Connect to the listener at `path`, which must be `required_peer_uid`'s,
+/// and wait for its service's admission. The send buffer is sized for
+/// `largest_record`, as far as the host grants.
 ///
 /// # Errors
 ///
-/// [`ClientError::Unavailable`] or [`ClientError::ForeignListener`].
+/// [`ClientError::Unbounded`], [`ClientError::Unavailable`] or
+/// [`ClientError::ForeignListener`] before the wait;
+/// [`ClientError::NotAdmitted`], [`ClientError::NotAnAdmission`] or
+/// [`ClientError::Closed`] for a service that does not admit.
 pub fn connect(
     path: &Path,
     required_peer_uid: u32,
-    timeout: Duration,
+    bounds: Bounds,
     largest_record: usize,
 ) -> Result<Connection, ClientError> {
+    for (which, bound) in [
+        ("admission", bounds.admission),
+        ("exchange", bounds.exchange),
+    ] {
+        if bound.is_zero() {
+            return Err(ClientError::Unbounded { which });
+        }
+    }
     let unavailable = |what: &'static str| {
         move |errno: rustix::io::Errno| ClientError::Unavailable {
             what,
@@ -125,13 +180,12 @@ pub fn connect(
         });
     }
 
-    for id in [
-        rustix::net::sockopt::Timeout::Send,
-        rustix::net::sockopt::Timeout::Recv,
-    ] {
+    let bound = |id, timeout| {
         rustix::net::sockopt::set_socket_timeout(&socket, id, Some(timeout))
-            .map_err(unavailable("setting socket timeout"))?;
-    }
+            .map_err(unavailable("setting socket timeout"))
+    };
+    bound(rustix::net::sockopt::Timeout::Send, bounds.exchange)?;
+    bound(rustix::net::sockopt::Timeout::Recv, bounds.admission)?;
 
     // The kernel doubles the requested value and clamps it to
     // `net.core.wmem_max`; read back what was actually granted.
@@ -139,32 +193,63 @@ pub fn connect(
         .map_err(unavailable("sizing send buffer"))?;
     let granted = rustix::net::sockopt::socket_send_buffer_size(&socket)
         .map_err(unavailable("reading send buffer"))?;
-    Ok(Connection {
+    let connection = Connection {
         socket,
         capacity: granted.saturating_sub(RECORD_OVERHEAD).min(largest_record),
         largest_record,
-    })
+    };
+    connection.admitted(bounds.admission)?;
+    rustix::net::sockopt::set_socket_timeout(
+        &connection.socket,
+        rustix::net::sockopt::Timeout::Recv,
+        Some(bounds.exchange),
+    )
+    .map_err(unavailable("setting socket timeout"))?;
+    Ok(connection)
 }
 
-/// [`connect`] to a root service's listener at `path`: the listener must
-/// be root's, as this process reads root
-/// (`sesame_platform_unix::v1::custody::root_as_seen`). The one way every
-/// client of the installed helper connects.
+/// [`connect`] to the storage helper's listener at `path`: the listener
+/// must be root's, as this process reads root
+/// (`sesame_platform_unix::v1::custody::root_as_seen`), and the helper
+/// admits within `sesame_types::v1::HELPER_ADMISSION_TIMEOUT`. Each send
+/// and receive after it is bounded by `exchange`. The one way every client
+/// of the installed helper connects.
 ///
 /// # Errors
 ///
 /// As [`connect`].
 pub fn connect_to_root(
     path: &Path,
-    timeout: Duration,
+    exchange: Duration,
     largest_record: usize,
 ) -> Result<Connection, ClientError> {
     connect(
         path,
         sesame_platform_unix::v1::custody::root_as_seen(),
-        timeout,
+        Bounds {
+            admission: sesame_types::v1::HELPER_ADMISSION_TIMEOUT,
+            exchange,
+        },
         largest_record,
     )
+}
+
+/// Accept one connection from `listener` and admit it, as a service of
+/// this transport does once it holds the connection: the stand-in for one
+/// in this module's tests and in the tests of the clients that connect
+/// through it.
+///
+/// # Panics
+///
+/// When no connection is accepted or the admission is not sent.
+#[cfg(any(test, feature = "test-seams"))]
+#[must_use]
+pub fn admitting(listener: &OwnedFd) -> OwnedFd {
+    let accepted = rustix::net::accept_with(listener, rustix::net::SocketFlags::CLOEXEC)
+        .expect("a connection accepted");
+    rustix::net::send(&accepted, ADMITTED, rustix::net::SendFlags::NOSIGNAL)
+        .expect("the admission sent");
+    accepted
 }
 
 /// A seqpacket socket bound and listening at `helper.sock` in `directory`,
@@ -212,6 +297,22 @@ impl Connection {
         self.capacity
     }
 
+    /// Read the service's admission, the first record of the connection,
+    /// within the receive bound `waited`, which its caller set.
+    fn admitted(&self, waited: Duration) -> Result<(), ClientError> {
+        let (record, descriptors) =
+            self.receive("receiving admission")
+                .map_err(|error| match error {
+                    ClientError::Timeout { .. } => ClientError::NotAdmitted { waited },
+                    other => other,
+                })?;
+        if descriptors.is_empty() && record == ADMITTED {
+            Ok(())
+        } else {
+            Err(ClientError::NotAnAdmission)
+        }
+    }
+
     /// Send `request` as one record and receive one record in reply, which
     /// carries no descriptor.
     ///
@@ -222,7 +323,7 @@ impl Connection {
     /// connection, or a reply carrying a descriptor.
     pub fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, ClientError> {
         self.send(request)?;
-        let (reply, descriptors) = self.receive()?;
+        let (reply, descriptors) = self.receive(REPLY)?;
         if !descriptors.is_empty() {
             return Err(ClientError::Descriptors {
                 actual: descriptors.len(),
@@ -244,7 +345,7 @@ impl Connection {
         request: &[u8],
     ) -> Result<(Vec<u8>, Option<OwnedFd>), ClientError> {
         self.send(request)?;
-        let (reply, mut descriptors) = self.receive()?;
+        let (reply, mut descriptors) = self.receive(REPLY)?;
         if descriptors.len() > 1 {
             return Err(ClientError::Descriptors {
                 actual: descriptors.len(),
@@ -276,15 +377,17 @@ impl Connection {
         Ok(())
     }
 
-    /// One reply record and every descriptor it carries, each close-on-exec.
+    /// One record of the service's and every descriptor it carries, each
+    /// close-on-exec. `what` names the step in a failure: [`REPLY`], or
+    /// the admission.
     ///
     /// `MSG_TRUNC` makes the kernel report the full record length even when
-    /// it exceeds the buffer, so an oversized reply is refused rather than
+    /// it exceeds the buffer, so an oversized record is refused rather than
     /// cut (`recvmsg(2)`; rustix `RecvMsg::bytes`). A control buffer the
     /// kernel cut (`MSG_CTRUNC`) is refused: a descriptor it held is not
-    /// accounted for. Descriptors received with a refused reply are closed
+    /// accounted for. Descriptors received with a refused record are closed
     /// when the error is returned.
-    fn receive(&self) -> Result<(Vec<u8>, Vec<OwnedFd>), ClientError> {
+    fn receive(&self, what: &'static str) -> Result<(Vec<u8>, Vec<OwnedFd>), ClientError> {
         let mut reply = vec![0_u8; self.largest_record];
         let mut space = [std::mem::MaybeUninit::uninit();
             rustix::cmsg_space!(ScmRights(REPLY_DESCRIPTOR_ROOM))];
@@ -299,7 +402,7 @@ impl Connection {
             ) {
                 Ok(received) => break received,
                 Err(rustix::io::Errno::INTR) => {}
-                Err(errno) => return Err(io_failure("receiving reply", errno)),
+                Err(errno) => return Err(io_failure(what, errno)),
             }
         };
         let mut descriptors = Vec::new();
@@ -308,15 +411,11 @@ impl Connection {
                 descriptors.extend(received);
             }
         }
-        if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
-            return Err(ClientError::Framing {
-                what: "receiving reply's descriptors",
-            });
-        }
-        if received.bytes > reply.len() {
-            return Err(ClientError::Framing {
-                what: "receiving reply",
-            });
+        // A cut control buffer and a cut record are each the record not
+        // carried whole.
+        if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) || received.bytes > reply.len()
+        {
+            return Err(ClientError::Framing { what });
         }
         if received.bytes == 0 {
             return Err(ClientError::Closed);
@@ -334,17 +433,115 @@ mod tests {
     use crate::v1::test_support::read_after_last_close;
 
     const LARGEST: usize = 64 * 1024;
-    const TIMEOUT: Duration = Duration::from_secs(10);
+    const BOUNDS: Bounds = Bounds {
+        admission: Duration::from_secs(10),
+        exchange: Duration::from_secs(10),
+    };
 
     fn me() -> u32 {
         rustix::process::geteuid().as_raw()
+    }
+
+    /// A service that admits one connection and keeps it open until it is
+    /// joined.
+    fn admitting_service(listener: OwnedFd) -> std::thread::JoinHandle<OwnedFd> {
+        std::thread::spawn(move || admitting(&listener))
+    }
+
+    /// A listener that is bound and whose service does not run admits
+    /// nothing: the connection is refused within the admission's own
+    /// bound, apart from an exchange's, and nothing was sent on it. The
+    /// wait is measured: it lasts the admission bound and ends well before
+    /// the exchange bound, so a socket held to the wrong one fails here.
+    #[test]
+    fn a_bound_listener_that_admits_nothing_is_not_connected_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, path) = listening(directory.path());
+        let waited = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let refused = connect(
+            &path,
+            me(),
+            Bounds {
+                admission: waited,
+                exchange: BOUNDS.exchange,
+            },
+            LARGEST,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(refused, Err(ClientError::NotAdmitted { waited: bound }) if bound == waited),
+            "{refused:?}"
+        );
+        assert!(
+            elapsed >= waited && elapsed < BOUNDS.exchange / 2,
+            "waited {elapsed:?}, admission bound {waited:?}, exchange bound {:?}",
+            BOUNDS.exchange
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "admission timed out after 100ms"
+        );
+        // A zero bound is the kernel's no bound: refused before anything
+        // is connected.
+        for (admission, exchange, which) in [(0, 1, "admission"), (1, 0, "exchange")] {
+            let unbounded = connect(
+                &path,
+                me(),
+                Bounds {
+                    admission: Duration::from_secs(admission),
+                    exchange: Duration::from_secs(exchange),
+                },
+                LARGEST,
+            );
+            assert!(
+                matches!(unbounded, Err(ClientError::Unbounded { which: named }) if named == which),
+                "{unbounded:?}"
+            );
+        }
+        let accepted =
+            rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+        assert_eq!(
+            rustix::net::recv(&accepted, &mut [0_u8; 1], rustix::net::RecvFlags::empty())
+                .map(|(_, len)| len),
+            Ok(0),
+            "the refused connection carried nothing"
+        );
+    }
+
+    /// A service whose first record is not the admission, and one that
+    /// closes without admitting, are each told as what they are, and
+    /// neither is sent a request.
+    #[test]
+    fn a_service_that_does_not_admit_is_told_by_what_it_did() {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, path) = listening(directory.path());
+        let server = std::thread::spawn(move || {
+            let accepted =
+                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            rustix::net::send(&accepted, b"reply", rustix::net::SendFlags::empty()).unwrap();
+            let closed =
+                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            drop(closed);
+            let mut probe = [0_u8; 1];
+            rustix::net::recv(&accepted, &mut probe, rustix::net::RecvFlags::empty())
+                .map(|(_, len)| len)
+        });
+        let other = connect(&path, me(), BOUNDS, LARGEST);
+        assert!(
+            matches!(other, Err(ClientError::NotAnAdmission)),
+            "{other:?}"
+        );
+        let closed = connect(&path, me(), BOUNDS, LARGEST);
+        assert!(matches!(closed, Err(ClientError::Closed)), "{closed:?}");
+        assert_eq!(server.join().unwrap(), Ok(0), "no request was sent");
     }
 
     #[test]
     fn a_listener_of_another_user_is_refused_before_anything_is_sent() {
         let directory = tempfile::tempdir().unwrap();
         let (listener, path) = listening(directory.path());
-        let refused = connect(&path, me().wrapping_add(1), TIMEOUT, LARGEST);
+        let refused = connect(&path, me().wrapping_add(1), BOUNDS, LARGEST);
         assert!(
             matches!(refused, Err(ClientError::ForeignListener { .. })),
             "{refused:?}"
@@ -370,15 +567,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (listener, path) = listening(directory.path());
         let server = std::thread::spawn(move || {
-            let accepted =
-                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            let accepted = admitting(&listener);
             let mut buffer = [0_u8; 64];
             let (_, len) =
                 rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
             assert_eq!(&buffer[..len], b"request");
             rustix::net::send(accepted.as_fd(), b"reply", rustix::net::SendFlags::empty()).unwrap();
         });
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         assert_eq!(connection.exchange(b"request").unwrap(), b"reply");
         server.join().unwrap();
     }
@@ -386,8 +582,9 @@ mod tests {
     #[test]
     fn capacity_is_what_the_granted_send_buffer_admits_and_no_more_than_the_largest_record() {
         let directory = tempfile::tempdir().unwrap();
-        let (_listener, path) = listening(directory.path());
-        let connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let (listener, path) = listening(directory.path());
+        let _service = admitting_service(listener);
+        let connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         let granted = rustix::net::sockopt::socket_send_buffer_size(&connection.socket).unwrap();
         assert_eq!(
             connection.capacity(),
@@ -398,8 +595,9 @@ mod tests {
     #[test]
     fn a_request_over_capacity_is_refused_before_it_is_sent() {
         let directory = tempfile::tempdir().unwrap();
-        let (_listener, path) = listening(directory.path());
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let (listener, path) = listening(directory.path());
+        let _service = admitting_service(listener);
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         connection.capacity = 8;
         assert!(matches!(
             connection.exchange(b"123456789"),
@@ -415,15 +613,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (listener, path) = listening(directory.path());
         let server = std::thread::spawn(move || {
-            let accepted =
-                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            let accepted = admitting(&listener);
             let mut buffer = vec![0_u8; LARGEST];
             let (_, len) =
                 rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::TRUNC).unwrap();
             rustix::net::send(accepted.as_fd(), b"ok", rustix::net::SendFlags::empty()).unwrap();
             len
         });
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         let request = vec![b'x'; connection.capacity()];
         assert_eq!(connection.exchange(&request).unwrap(), b"ok");
         assert_eq!(server.join().unwrap(), connection.capacity());
@@ -434,8 +631,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (listener, path) = listening(directory.path());
         let server = std::thread::spawn(move || {
-            let accepted =
-                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            let accepted = admitting(&listener);
             let mut buffer = [0_u8; 64];
             rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
             rustix::net::send(
@@ -445,7 +641,7 @@ mod tests {
             )
             .unwrap();
         });
-        let mut connection = connect(&path, me(), TIMEOUT, 64).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, 64).unwrap();
         assert!(matches!(
             connection.exchange(b"request"),
             Err(ClientError::Framing { .. })
@@ -461,8 +657,7 @@ mod tests {
         descriptors: Vec<OwnedFd>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let accepted =
-                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            let accepted = admitting(&listener);
             let mut buffer = [0_u8; 64];
             rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
             let borrowed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
@@ -494,7 +689,7 @@ mod tests {
         let (listener, path) = listening(directory.path());
         let (read, write) = pipe();
         let server = answering_with(listener, b"issued", vec![write]);
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         let (reply, held) = connection.exchange_holding(b"issue").unwrap();
         server.join().unwrap();
         assert_eq!(reply, b"issued");
@@ -517,7 +712,7 @@ mod tests {
         let (listener, path) = listening(directory.path());
         let (read, write) = pipe();
         let server = answering_with(listener, b"reply", vec![write]);
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         assert!(matches!(
             connection.exchange(b"request"),
             Err(ClientError::Descriptors {
@@ -540,7 +735,7 @@ mod tests {
         let (first_read, first_write) = pipe();
         let (second_read, second_write) = pipe();
         let server = answering_with(listener, b"reply", vec![first_write, second_write]);
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         assert!(matches!(
             connection.exchange_holding(b"request"),
             Err(ClientError::Descriptors {
@@ -558,13 +753,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (listener, path) = listening(directory.path());
         let server = std::thread::spawn(move || {
-            let accepted =
-                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            let accepted = admitting(&listener);
             let mut buffer = [0_u8; 64];
             rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
             drop(accepted);
         });
-        let mut connection = connect(&path, me(), TIMEOUT, LARGEST).unwrap();
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         assert!(matches!(
             connection.exchange(b"request"),
             Err(ClientError::Closed)

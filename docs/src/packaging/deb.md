@@ -6,7 +6,9 @@ daemons for COSMIC/Wayland.
 
 The packages take three kinds of input:
 
-- the executables, built on the runner's toolchain, so they link the distribution's glibc;
+- the executables, built by `mise run ci:build`: the flake's Rust toolchain builds them, and the
+  task gives them the distribution's dynamic loader and checks that they require no glibc symbol
+  newer than Ubuntu 24.04's ([Distribution](distribution.md#build-then-package));
 - the files `cargo xtask package-inputs --helper <built helper>` renders under `target/`;
 - the units and presets committed under `contrib/systemd/`.
 
@@ -21,7 +23,7 @@ The packages take three kinds of input:
 - `target/package-scripts/deb/{headless,desktop}/`: each package's maintainer scripts.
 
 An asset glob that matches nothing fails the package build. `cargo-deb` itself comes from the
-devshell (`nix develop -c mise run ci:package:deb`), at the version `flake.lock` pins.
+flake, at the version `flake.lock` pins.
 
 ## Package Overview
 
@@ -240,4 +242,4 @@ the fields `deb-buildinfo(5)` defines:
 - `Build-Date`: when the build ran.
 - `Environment`: `SOURCE_DATE_EPOCH`.
 - `Checksums-Sha256`: every package file.
-- `Build-Tools`: the `--version` of `rustc`, `cargo` and the devshell's `cargo deb`.
+- `Build-Tools`: the `--version` of `rustc`, `cargo` and `cargo deb`.

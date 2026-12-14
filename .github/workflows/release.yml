@@ -28,7 +28,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # mise runs tasks and installs nothing. The setup-devshell action installs
+  # the flake's CI toolchain, which holds every tool a task calls, and a job
+  # runs `mise run <task>`, the command a developer runs.
   MISE_AUTO_INSTALL: "false"
+  # The repository's .mise.toml is trusted in its own checkout.
+  MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
 jobs:
   # ==========================================================================
@@ -36,7 +41,8 @@ jobs:
   # ==========================================================================
   semantic-release:
     name: Semantic Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -47,21 +53,20 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "node"
+      # node and npm are the CI toolchain's.
+      - uses: ./.github/actions/setup-devshell
 
       - name: Install semantic-release plugins
         run: mise run setup:npm
 
       - name: Semantic Release
         id: release
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -121,64 +126,46 @@ jobs:
             target: aarch64-unknown-linux-gnu
             rename_task: ci:release:rename-deb:arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       GITHUB_REF_NAME: ${{ needs.semantic-release.outputs.tag }}
       VERSION: ${{ needs.semantic-release.outputs.version }}
       TARGET: ${{ matrix.target }}
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+      FORMAT: deb
+      ARCH_LABEL: ${{ matrix.arch }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
+      - uses: ./.github/actions/setup-devshell
 
       # The tagged commit's time, for the build record. The package task sets
       # the same time from the same script.
       - name: Source date
         run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
 
-      # The executables, on the runner's toolchain (the distribution's glibc).
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
           mise run ci:build
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
-
-      # cargo-deb from the devshell: the version flake.lock pins.
       - name: Package
-        run: nix develop --accept-flake-config -c mise run ci:package:deb
+        run: mise run ci:package:deb
 
       - run: mise run ${{ matrix.rename_task }}
 
       - name: Build record
-        run: |
-          cargo xtask build-info \
-            --output "open-sesame_${VERSION}_${{ matrix.arch }}_deb.buildinfo" \
-            --version "${VERSION}" --architecture ${{ matrix.arch }} \
-            --tool rustc --tool cargo \
-            --tool "nix develop --accept-flake-config -c cargo deb" \
-            ./*.deb
+        run: mise run ci:release:build-info
 
-      - uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/upload-artifact
         with:
           name: deb-${{ matrix.arch }}
           path: |
             *.deb
             *.buildinfo
+          if-no-files-found: error
           retention-days: 1
 
   # ==========================================================================
@@ -201,43 +188,31 @@ jobs:
             target: aarch64-unknown-linux-gnu
             rename_task: ci:release:rename-rpm:arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       GITHUB_REF_NAME: ${{ needs.semantic-release.outputs.tag }}
       VERSION: ${{ needs.semantic-release.outputs.version }}
       TARGET: ${{ matrix.target }}
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+      FORMAT: rpm
+      ARCH_LABEL: ${{ matrix.arch }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
+      - uses: ./.github/actions/setup-devshell
 
       # The time every package's files carry: the tagged commit's.
       - name: Source date
         run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
 
-      # The executables, on the runner's toolchain (the distribution's glibc).
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
           mise run ci:build
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
-
-      - uses: crazy-max/ghaction-import-gpg@v7
+      - uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7
         id: gpg
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -248,27 +223,21 @@ jobs:
           gpg --armor --export-secret-keys "${{ steps.gpg.outputs.keyid }}" > "$KEY_FILE"
           echo "GPG_SIGNING_KEY_FILE=$KEY_FILE" >> "$GITHUB_ENV"
 
-      # cargo-generate-rpm from the devshell: the version flake.lock pins.
       - name: Package
-        run: nix develop --accept-flake-config -c mise run ci:package:rpm
+        run: mise run ci:package:rpm
 
       - run: mise run ${{ matrix.rename_task }}
 
       - name: Build record
-        run: |
-          cargo xtask build-info \
-            --output "open-sesame_${VERSION}_${{ matrix.arch }}_rpm.buildinfo" \
-            --version "${VERSION}" --architecture ${{ matrix.arch }} \
-            --tool rustc --tool cargo \
-            --tool "nix develop --accept-flake-config -c cargo generate-rpm" \
-            ./*.rpm
+        run: mise run ci:release:build-info
 
-      - uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/upload-artifact
         with:
           name: rpm-${{ matrix.arch }}
           path: |
             *.rpm
             *.buildinfo
+          if-no-files-found: error
           retention-days: 1
 
   # ==========================================================================
@@ -291,28 +260,21 @@ jobs:
             target: aarch64-unknown-linux-gnu
             pacman_arch: aarch64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       GITHUB_REF_NAME: ${{ needs.semantic-release.outputs.tag }}
       VERSION: ${{ needs.semantic-release.outputs.version }}
       TARGET: ${{ matrix.target }}
       ARCH: ${{ matrix.pacman_arch }}
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+      FORMAT: arch
+      ARCH_LABEL: ${{ matrix.arch }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
-
-      # makepkg from the runner's distribution (its signed packages).
-      - name: Install Arch packaging tools
-        run: mise run ci:setup:arch-repo
+      - uses: ./.github/actions/setup-devshell
 
       # The time every package's files carry: the tagged commit's.
       - name: Source date
@@ -327,20 +289,16 @@ jobs:
         run: mise run ci:package:arch
 
       - name: Build record
-        run: |
-          cargo xtask build-info \
-            --output "open-sesame_${VERSION}_${{ matrix.arch }}_arch.buildinfo" \
-            --version "${VERSION}" --architecture ${{ matrix.arch }} \
-            --tool rustc --tool cargo --tool makepkg \
-            ./*.tar.gz ./*.pkg.tar.zst
+        run: mise run ci:release:build-info
 
-      - uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/upload-artifact
         with:
           name: arch-${{ matrix.arch }}
           path: |
             *.tar.gz
             *.pkg.tar.zst
             *.buildinfo
+          if-no-files-found: error
           retention-days: 1
 
   # ==========================================================================
@@ -367,13 +325,14 @@ jobs:
             distro: arch
             artifact: arch-amd64
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           name: ${{ matrix.artifact }}
           path: packages
@@ -388,32 +347,41 @@ jobs:
     name: Attest Build Provenance
     needs: [semantic-release, build, build-rpm, build-arch]
     if: needs.semantic-release.outputs.new_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.semantic-release.outputs.tag }}
+          sparse-checkout: /.github/actions/
+
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: deb-*
+          path: artifacts
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: rpm-*
+          path: artifacts
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: arch-*
+          path: artifacts
           merge-multiple: true
 
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
-            *.deb
-            *.rpm
-            *.tar.gz
-            *.pkg.tar.zst
-            *.buildinfo
+            artifacts/*.deb
+            artifacts/*.rpm
+            artifacts/*.tar.gz
+            artifacts/*.pkg.tar.zst
+            artifacts/*.buildinfo
 
   # ==========================================================================
   # Upload .deb and .rpm assets to GitHub Release
@@ -422,27 +390,28 @@ jobs:
     name: Upload Release Assets
     needs: [semantic-release, build, build-rpm, build-arch, verify-packages]
     if: needs.semantic-release.outputs.new_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       VERSION: ${{ needs.semantic-release.outputs.version }}
       TAG: ${{ needs.semantic-release.outputs.tag }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: deb-*
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: rpm-*
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: arch-*
           merge-multiple: true
@@ -456,7 +425,7 @@ jobs:
         run: ./scripts/release/generate-checksums.sh
 
       - name: Upload assets to release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ env.TAG }}
           files: |
@@ -476,33 +445,25 @@ jobs:
     name: Build Documentation
     needs: semantic-release
     if: needs.semantic-release.outputs.new_release == 'true'
-    runs-on: ubuntu-latest
-    env:
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-devshell
 
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
+      - run: mise run ci:docs:all
 
-      # The devshell provides the toolchain, the system libraries, and mdbook.
-      - run: nix develop --accept-flake-config -c mise run ci:docs:all
+      - run: mise run ci:docs:combine
 
-      - run: nix develop --accept-flake-config -c mise run ci:docs:combine
-
-      - uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/upload-artifact
         with:
           name: documentation
           path: combined-docs/
+          if-no-files-found: error
           retention-days: 1
 
   # ==========================================================================
@@ -512,7 +473,7 @@ jobs:
     name: Publish Repositories & Docs
     needs: [semantic-release, build, build-rpm, build-arch, verify-packages, upload-assets, build-docs]
     if: needs.semantic-release.outputs.new_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment:
       name: github-pages
@@ -526,42 +487,42 @@ jobs:
       RUN_ID: ${{ github.run_id }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: deb-*
           path: packages/
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: rpm-*
           path: packages/
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: arch-*
           path: packages/
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/download-artifact
         with:
           name: documentation
           path: docs-site/
 
-      - uses: crazy-max/ghaction-import-gpg@v7
+      # The signing key enters the runner's own GnuPG, which the repository
+      # tasks sign with.
+      - uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
+      # The repository tools are the CI toolchain's: dpkg-deb, apt-ftparchive,
+      # createrepo_c and repo-add.
+      - uses: ./.github/actions/setup-devshell
 
       - name: Generate APT repository
         run: mise run ci:release:apt-repo
@@ -580,7 +541,7 @@ jobs:
           cp -rL arch-site/. gh-pages/arch/
 
       - id: pages-artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           name: ${{ env.PAGES_ARTIFACT }}
           path: gh-pages/
@@ -595,7 +556,7 @@ jobs:
         run: ./scripts/release/await-pages-artifact.sh
 
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         with:
           artifact_name: ${{ env.PAGES_ARTIFACT }}
 
@@ -620,20 +581,15 @@ jobs:
     name: AUR Publish
     needs: [semantic-release, upload-assets]
     if: needs.semantic-release.outputs.new_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       VERSION: ${{ needs.semantic-release.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
-
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
 
       - name: Download SHA256SUMS.txt from release
         run: |
@@ -665,10 +621,11 @@ jobs:
     name: Cleanup Old Releases
     needs: [semantic-release, publish]
     if: needs.semantic-release.outputs.new_release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
-      - uses: dev-drprasad/delete-older-releases@v0.3.4
+      - uses: dev-drprasad/delete-older-releases@dfbe6be2a006e9475dfcbe5b8d201f1824c2a9fe # v0.3.4
         with:
           keep_latest: 10
           delete_tags: false

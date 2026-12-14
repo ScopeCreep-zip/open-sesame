@@ -1,0 +1,35 @@
+name: Setup development shell
+description: >
+  Install Nix and the flake's CI toolchain (`packages.ci`) into a profile on
+  PATH: the Rust toolchain, the C compiler, the packaging, repository and QA
+  tools, node, and mise. The profile's mise carries the build environment, so
+  a job's steps run `mise run <task>` and nothing else. mise runs tasks and
+  installs nothing.
+
+inputs:
+  cachix-auth-token:
+    description: Cachix auth token (empty skips Cachix push)
+    required: false
+    default: ""
+  enable-kvm:
+    description: Enable KVM for hardware-accelerated virtualization on Linux
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Nix
+      uses: ./.github/actions/setup-nix
+      with:
+        cachix-auth-token: ${{ inputs.cachix-auth-token }}
+        enable-kvm: ${{ inputs.enable-kvm }}
+
+    - name: Install CI toolchain
+      shell: bash
+      run: |
+        nix profile install .#ci --accept-flake-config --profile "$RUNNER_TEMP/ci-env" -L
+        echo "$RUNNER_TEMP/ci-env/bin" >> "$GITHUB_PATH"
+        test -x "$RUNNER_TEMP/ci-env/bin/mise" || { echo "::error::mise not found in CI toolchain profile"; exit 1; }
+        test -x "$RUNNER_TEMP/ci-env/bin/cargo" || { echo "::error::cargo not found in CI toolchain profile"; exit 1; }
+        test -x "$RUNNER_TEMP/ci-env/bin/node" || { echo "::error::node not found in CI toolchain profile"; exit 1; }

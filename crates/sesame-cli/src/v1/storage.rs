@@ -31,8 +31,8 @@ use std::collections::HashMap;
 
 use sesame_storage_protocol::v1::{
     self as protocol, ApplyRequest, AuditCustodyRequest, AuthorizeRecoveryRequest, CallError,
-    CancelRequest, CustodyOperation, CustodyResult, HelperCall, HelperCapability, InspectRequest,
-    NegotiationError, PrepareRequest, StatusRequest, VerifyRequest,
+    CancelRequest, CustodyOperation, CustodyResult, HelperCall, HelperCapability, HelperHello,
+    InspectRequest, NegotiationError, PrepareRequest, StatusRequest, VerifyRequest,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::error::{TransportErrorKind, WorkspaceStorageError};
@@ -124,7 +124,8 @@ const REQUIRED: [HelperCapability; 8] = [
 pub(crate) struct StorageClient<C: Connector, P: ProofSource> {
     connector: C,
     proofs: P,
-    connection: Option<C::Transport>,
+    /// The negotiated connection, with the hello the helper answered it.
+    connection: Option<(C::Transport, HelperHello)>,
     /// The last state observed of each operation, for transition legality.
     observed: HashMap<OperationId, OperationState>,
 }
@@ -139,16 +140,33 @@ impl<C: Connector, P: ProofSource> StorageClient<C, P> {
         }
     }
 
-    /// The current negotiated connection, established if there is none.
-    fn connection(&mut self) -> Result<&mut C::Transport, WorkspaceStorageError> {
+    /// The current negotiated connection and its hello, established if
+    /// there is none.
+    fn negotiated(&mut self) -> Result<&mut (C::Transport, HelperHello), WorkspaceStorageError> {
         if self.connection.is_none() {
             let mut transport = self.connector.connect()?;
-            negotiate(&mut transport)?;
-            self.connection = Some(transport);
+            let hello = negotiate(&mut transport)?;
+            self.connection = Some((transport, hello));
         }
         self.connection
             .as_mut()
             .ok_or_else(|| transport_error(TransportErrorKind::Unavailable, "no helper connection"))
+    }
+
+    /// The current negotiated connection, established if there is none.
+    fn connection(&mut self) -> Result<&mut C::Transport, WorkspaceStorageError> {
+        self.negotiated().map(|(transport, _)| transport)
+    }
+
+    /// The hello the helper answered this client's negotiation with: its
+    /// version, what it offers, and the conditions it states of its own
+    /// deployment.
+    ///
+    /// # Errors
+    ///
+    /// The helper is not reached, or does not serve this client.
+    pub(crate) fn hello(&mut self) -> Result<&HelperHello, WorkspaceStorageError> {
+        self.negotiated().map(|(_, hello)| &*hello)
     }
 
     /// One typed call on the current connection. A transport failure lets
@@ -407,9 +425,9 @@ pub(crate) fn transport_error(kind: TransportErrorKind, detail: &str) -> Workspa
     }
 }
 
-/// Negotiate this build's protocol and require [`REQUIRED`]
-/// (`protocol::negotiate`).
-fn negotiate<T: HelperTransport>(transport: &mut T) -> Result<(), WorkspaceStorageError> {
+/// Negotiate this build's protocol through `protocol::negotiate`, require
+/// [`REQUIRED`], and return the helper's hello.
+fn negotiate<T: HelperTransport>(transport: &mut T) -> Result<HelperHello, WorkspaceStorageError> {
     let request_id = uuid::Uuid::now_v7().to_string();
     protocol::negotiate(
         |record| transport.exchange(record),
@@ -417,7 +435,6 @@ fn negotiate<T: HelperTransport>(transport: &mut T) -> Result<(), WorkspaceStora
         env!("CARGO_PKG_VERSION"),
         &REQUIRED,
     )
-    .map(drop)
     .map_err(|error| match error {
         NegotiationError::Call(call) => call_failure(call),
         NegotiationError::Incompatible(incompatible) => {
@@ -457,7 +474,7 @@ fn call_failure(error: CallError<WorkspaceStorageError>) -> WorkspaceStorageErro
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::installed;
+pub(crate) use linux::{installed, observer};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -469,8 +486,8 @@ mod linux {
     use sesame_storage_types::v1::authorization::AuthorizationEvidence;
     use sesame_storage_types::v1::error::{TransportErrorKind, WorkspaceStorageError};
     use sesame_types::v1::{
-        AuthorizationInteraction, AuthorizationRight, HELPER_EXCHANGE_TIMEOUT,
-        LINUX_HELPER_SOCKET_PATH,
+        AUDIT_CUSTODY_EXCHANGE_TIMEOUT, AuthorizationInteraction, AuthorizationRight,
+        HELPER_EXCHANGE_TIMEOUT, LINUX_HELPER_SOCKET_PATH,
     };
 
     use super::{
@@ -487,14 +504,32 @@ mod linux {
         StorageClient::new(
             SeqpacketConnector {
                 path: PathBuf::from(LINUX_HELPER_SOCKET_PATH),
+                exchange: HELPER_EXCHANGE_TIMEOUT,
             },
             PolkitProofs { interaction },
+        )
+    }
+
+    /// The client `sesame status` reads the helper's hello with. It asks
+    /// for nothing the platform authorizes, so no exchange waits on the
+    /// user: each is bounded as custody's non-interactive ones are.
+    pub(crate) fn observer() -> InstalledClient {
+        StorageClient::new(
+            SeqpacketConnector {
+                path: PathBuf::from(LINUX_HELPER_SOCKET_PATH),
+                exchange: AUDIT_CUSTODY_EXCHANGE_TIMEOUT,
+            },
+            PolkitProofs {
+                interaction: AuthorizationInteraction::Refused,
+            },
         )
     }
 
     /// Connector for the systemd-activated helper socket.
     pub(crate) struct SeqpacketConnector {
         path: PathBuf,
+        /// The bound of one send or one receive.
+        exchange: std::time::Duration,
     }
 
     /// A connected, peer-verified helper socket.
@@ -504,7 +539,7 @@ mod linux {
         type Transport = SeqpacketTransport;
 
         fn connect(&self) -> Result<Self::Transport, WorkspaceStorageError> {
-            seqpacket::connect_to_root(&self.path, HELPER_EXCHANGE_TIMEOUT, MAX_MESSAGE_SIZE)
+            seqpacket::connect_to_root(&self.path, self.exchange, MAX_MESSAGE_SIZE)
                 .map(SeqpacketTransport)
                 .map_err(|error| storage_error(&error))
         }
@@ -523,13 +558,16 @@ mod linux {
     /// reports the exchange malformed.
     fn storage_error(error: &ClientError) -> WorkspaceStorageError {
         let kind = match error {
-            ClientError::Unavailable { .. } | ClientError::ForeignListener { .. } => {
-                TransportErrorKind::Unavailable
-            }
+            ClientError::Unavailable { .. }
+            | ClientError::ForeignListener { .. }
+            | ClientError::Unbounded { .. } => TransportErrorKind::Unavailable,
             ClientError::OverCapacity { .. }
             | ClientError::Framing { .. }
-            | ClientError::Descriptors { .. } => TransportErrorKind::Framing,
-            ClientError::Timeout { .. } => TransportErrorKind::Timeout,
+            | ClientError::Descriptors { .. }
+            | ClientError::NotAnAdmission => TransportErrorKind::Framing,
+            ClientError::Timeout { .. } | ClientError::NotAdmitted { .. } => {
+                TransportErrorKind::Timeout
+            }
             ClientError::Interrupted { .. } | ClientError::Closed => {
                 TransportErrorKind::Interrupted
             }
@@ -623,6 +661,17 @@ mod linux {
                     TransportErrorKind::Unavailable,
                 ),
                 (
+                    ClientError::Unbounded { which: "admission" },
+                    TransportErrorKind::Unavailable,
+                ),
+                (
+                    ClientError::NotAdmitted {
+                        waited: std::time::Duration::from_secs(30),
+                    },
+                    TransportErrorKind::Timeout,
+                ),
+                (ClientError::NotAnAdmission, TransportErrorKind::Framing),
+                (
                     ClientError::OverCapacity {
                         len: 2,
                         capacity: 1,
@@ -695,7 +744,7 @@ mod linux {
 // ============================================================================
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::installed;
+pub(crate) use macos::{installed, observer};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -721,6 +770,12 @@ mod macos {
     /// `AuthorizationUnavailable` before anything reaches the helper.
     pub(crate) fn installed(interaction: AuthorizationInteraction) -> InstalledClient {
         StorageClient::new(LibXpcConnector, AuthorizationServicesProofs { interaction })
+    }
+
+    /// The client `sesame status` reads the helper's hello with: it asks
+    /// for no right, so Authorization Services is never asked.
+    pub(crate) fn observer() -> InstalledClient {
+        installed(AuthorizationInteraction::Refused)
     }
 
     /// Connector for the installed helper's Mach service.

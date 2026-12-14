@@ -1,51 +1,45 @@
 //! The audit log's checkpoint custody: who holds the checkpoints, whether
-//! the system journal witnesses them, and the configured floor with the
-//! layers that set it.
+//! the system journal witnesses them, and the configured floor.
 
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_profile::v1::audit::installed::JournalWitness;
 use sesame_profile::v1::audit::provisioned;
-use sesame_types::v1::{AuditCustody, AuditCustodyFloor, CustodyHolder};
+use sesame_types::v1::{AuditCustody, AuditCustodyFloor, CustodyHolder, Level, Minimum};
 
 use super::{Check, Status};
 
 const ID: &str = "audit.custody";
 const CATEGORY: &str = "audit";
 
-/// The verdict on custody by `holder` (`None` before `sesame init`), with
-/// or without a journal witness, under `floor` as `origin` phrases the
-/// layers that set it. What each custody is and leaves undetected is
-/// `AuditCustody`'s statement.
+/// The verdict on custody by `holder`, with or without a journal witness,
+/// under `floor`. `holder` is `None` before `sesame init`. What each
+/// custody is and leaves undetected is `AuditCustody`'s statement.
 ///
-/// A custody below the floor fails with what meets the floor: the profile
-/// daemon does not open the audit log there. One that leaves something
-/// undetected warns. The storage helper's passes.
+/// The value is `key=value` fields: `holder`, `witness`, `floor`. A
+/// custody below the floor fails with the floor's own line
+/// (`AuditCustody::hold`): the profile daemon does not open the audit log
+/// there. One that leaves something undetected warns. The storage
+/// helper's passes.
 fn verdict(
     holder: Option<CustodyHolder>,
     witnessed: bool,
-    floor: AuditCustodyFloor,
-    origin: &str,
+    floor: &Minimum<AuditCustodyFloor>,
 ) -> Check {
     let witness = if witnessed { "journal" } else { "none" };
+    let level = floor.level();
     let Some(holder) = holder else {
         return Check::new(
             ID,
             CATEGORY,
             Status::Warn,
-            format!("holder=none witness={witness} floor={floor} ({origin})"),
-            "no audit log is provisioned: sesame init",
+            format!("holder=none witness={witness} floor={level}"),
+            "No audit log is provisioned. Run `sesame init`.",
         );
     };
     let standing = AuditCustody { holder, witnessed };
-    let value = format!("holder={holder} witness={witness} floor={floor} ({origin})");
-    if !standing.meets(floor) {
-        return Check::new(
-            ID,
-            CATEGORY,
-            Status::Fail,
-            value,
-            standing.below(floor, origin),
-        );
+    let value = format!("holder={holder} witness={witness} floor={level}");
+    if let Err(below) = standing.hold(floor) {
+        return Check::new(ID, CATEGORY, Status::Fail, value, below);
     }
     match standing.undetected() {
         None => Check::new(ID, CATEGORY, Status::Pass, value, standing.held()),
@@ -55,9 +49,9 @@ fn verdict(
             Status::Warn,
             value,
             format!(
-                "{}: not detected: {undetected}; {}",
+                "{} {undetected} {}",
                 standing.held(),
-                AuditCustodyFloor::Require.met_by()
+                AuditCustodyFloor::Require.remedy()
             ),
         ),
     }
@@ -65,7 +59,6 @@ fn verdict(
 
 fn probe(layout: &Layout) -> anyhow::Result<Check> {
     let config = sesame_config::v1::load_config(layout)?;
-    let origin = sesame_config::v1::FloorOrigins::describe(&config.floors.audit_custody);
     let provisioned = layout.audit_file(AuditFile::Installation)?.try_exists()?;
     let holder = if provisioned {
         provisioned::trust(&provisioned::directory(layout)?)?.map(|trust| trust.custodian)
@@ -75,8 +68,7 @@ fn probe(layout: &Layout) -> anyhow::Result<Check> {
     Ok(verdict(
         holder,
         JournalWitness::available(layout)?,
-        config.global.audit.custody,
-        &origin,
+        &config.global.audit.custody,
     ))
 }
 
@@ -89,15 +81,15 @@ pub(super) fn check(layout: &Layout) -> Check {
 mod tests {
     use super::*;
 
-    /// The helper passes under every floor; the account warns where the
-    /// floor accepts it and fails, with the remedy, where it does not; no
-    /// provisioned log warns.
+    /// The helper passes under every floor. The account warns where the
+    /// floor accepts it and fails with the floor's own line where it does
+    /// not. No provisioned log warns.
     #[test]
     fn custody_is_judged_by_its_holder_its_witness_and_the_floor() {
         use AuditCustodyFloor::{Prefer, Require, Witnessed};
         use CustodyHolder::{Account, Helper};
         let status =
-            |holder, witnessed, floor| verdict(holder, witnessed, floor, "the default").status;
+            |holder, witnessed, floor| verdict(holder, witnessed, &Minimum::from(floor)).status;
         for floor in [Prefer, Witnessed, Require] {
             assert_eq!(status(Some(Helper), false, floor), Status::Pass);
             assert_eq!(status(None, true, floor), Status::Warn);
@@ -108,15 +100,25 @@ mod tests {
         assert_eq!(status(Some(Account), false, Witnessed), Status::Fail);
         assert_eq!(status(Some(Account), true, Require), Status::Fail);
 
-        let refused = verdict(Some(Account), false, Require, "set by /etc/pds/policy.toml");
-        assert_eq!(
-            refused.value,
-            "holder=account witness=none floor=require (set by /etc/pds/policy.toml)"
+        let mut floor = Minimum::default();
+        floor.raise(
+            std::path::Path::new("/etc/pds/policy.toml"),
+            &Minimum::from(Require),
         );
-        assert!(
-            refused.description.contains("sesame audit adopt-helper"),
-            "{}",
-            refused.description
+        let refused = verdict(Some(Account), false, &floor);
+        assert_eq!(refused.value, "holder=account witness=none floor=require");
+        assert_eq!(
+            refused.description,
+            "Policy [global.audit] custody is require. Source: /etc/pds/policy.toml. The account \
+             holds the audit checkpoints. The account is their only witness. Install the \
+             storage helper and run `sesame audit adopt-helper`."
+        );
+        let kept = verdict(Some(Account), true, &Minimum::from(Prefer));
+        assert_eq!(
+            kept.description,
+            "The account holds the audit checkpoints. The system journal witnesses each. With \
+             the storage helper, a rewrite of records the journal has yet to witness is \
+             detected. Install the storage helper and run `sesame audit adopt-helper`."
         );
     }
 
@@ -143,17 +145,16 @@ mod tests {
         provisioned::record_trust(&directory, &enrollment, trust).unwrap();
         let kept = check(&layout);
         assert_eq!(kept.status, Status::Warn, "{kept:?}");
-        assert_eq!(
-            kept.value,
-            "holder=account witness=none floor=prefer (the default)"
-        );
+        assert_eq!(kept.value, "holder=account witness=none floor=prefer");
 
         let policy = layout.system_policy_file().unwrap();
         root.publish_configuration(policy, b"[global.audit]\ncustody = \"require\"\n");
         let refused = check(&layout);
         assert_eq!(refused.status, Status::Fail, "{refused:?}");
         assert!(
-            refused.value.contains(&policy.display().to_string()),
+            refused
+                .description
+                .contains(&format!("Source: {}.", policy.display())),
             "{refused:?}"
         );
     }

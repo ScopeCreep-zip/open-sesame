@@ -59,6 +59,12 @@ RUN systemctl mask \
 
 RUN systemctl set-default multi-user.target
 
+# The image's policy-rc.d refuses every service start a package's scripts
+# ask for, which suits a container with no service manager. systemd is PID
+# 1 here: a package starts its units as it does on a host, the storage
+# helper's socket among them.
+RUN rm -f /usr/sbin/policy-rc.d
+
 COPY .config/docker/data/common/etc/pam.d/systemd-user /etc/pam.d/systemd-user
 
 RUN mkdir -p \

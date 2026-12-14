@@ -487,7 +487,7 @@ fn thread_count(layout: &Layout) -> anyhow::Result<usize> {
 /// `required`, or either layer cannot be applied.
 fn apply_capabilities(
     layout: &Layout,
-    required: &[sesame_types::v1::SandboxProtection],
+    required: &sesame_types::v1::Floor<sesame_types::v1::SandboxProtection>,
     daemon: Daemon,
     capabilities: &[Capability],
     allowed: BTreeSet<&str>,
@@ -520,7 +520,7 @@ fn apply_capabilities(
         architecture: std::env::consts::ARCH.to_owned(),
         capabilities: capabilities.iter().map(|c| format!("{c:?}")).collect(),
         kernel,
-        required: required.to_vec(),
+        required: required.protections().to_vec(),
         allowed_calls,
     })
 }

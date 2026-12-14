@@ -2,9 +2,11 @@
 # tests/protocol_validation.sh — lifecycle validation of an Open Sesame build.
 #
 # Runs this tree's daemons and CLI through their whole lifecycle under an
-# isolated root: first-run `sesame init`, every daemon's request, the lock
-# and activation protocol (V-001 through V-011), sandbox containment, and
-# shutdown. The installation of the user running it is not touched: no
+# isolated root: first-run `sesame init`, every daemon's request, vault lock
+# and unlock, profile activation, recovery from a rejected configuration,
+# sandbox containment, and shutdown. Each check prints one PASS or FAIL line
+# that states what it proves; a FAIL is followed by what was expected and
+# what was observed. The installation of the user running it is not touched: no
 # config, vault, unit, running daemon, or keyring item of theirs is read or
 # changed.
 #
@@ -22,19 +24,17 @@
 #                not restored)
 #
 # Requirements:
-#   - Any Linux kernel: the daemons run under what its Landlock enforces
-#     (no `[global.sandbox] require` floor is configured). L-01 records it
-#     (doctor `platform.kernel`, whose value names the enforcement), and
-#     L-04 expects every daemon's announced confinement (`sesame status
-#     --output json`) to be the one it declares: sandboxed under that
-#     enforcement, the launcher unit-only.
-#   - Any user service manager, whatever user namespaces the host grants:
-#     the units ask it for no namespace. L-12 expects this session, a
-#     process of the daemons' user, to be refused each daemon's namespace
-#     link, each daemon to report itself untraceable
-#     (`process.process_unenforced` empty), and each to report the
-#     namespace protections it runs without (`process.unit_unenforced`).
-#     No `[global.sandbox]` floor is configured.
+#   - Any Linux kernel. The daemons run under the Landlock protections the
+#     kernel has, and no `[global.sandbox]` floor is configured. The run
+#     reads the enforcement from the doctor's `platform.kernel` check and
+#     expects every sandboxed daemon to report the same in `sesame status
+#     --output json`, and the launcher to report `unit-only`.
+#   - Any user service manager, whatever user namespaces the host grants.
+#     The units ask it for no namespace. The run expects the kernel to
+#     block this session from attaching a debugger to a daemon, which it
+#     tests by reading the daemon's `/proc/<pid>/ns/mnt` link, and expects
+#     each daemon to report the same in `process.process_unenforced` and
+#     the unit protections it runs without in `process.unit_unenforced`.
 #   - For desktop mode, a Wayland session of the same user: the socket
 #     `$WAYLAND_DISPLAY` names, or, where it names none, the one `wayland-*`
 #     socket in `/run/user/$UID`. The window manager and the clipboard
@@ -676,7 +676,7 @@ echo "========================================"
 sesame_run status --doctor platform --output json
 kernel=$(jq -r '.checks[] | select(.id == "platform.kernel") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
 OUT=$kernel
-expect_match "L-01: the doctor reports the kernel's Landlock coverage (platform.kernel)" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
+expect_match "sesame status --doctor platform reports the kernel release and its Landlock enforcement" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
 ENFORCEMENT=${kernel##*, Landlock }
 
 systemctl --user start open-sesame-headless.target open-sesame-profile.service
@@ -684,17 +684,17 @@ if [[ $MODE == desktop ]]; then
     systemctl --user start open-sesame-desktop.target
 fi
 sesame_run status
-expect_match "L-02: pre-init daemons answer status" "installation is not initialized"
+expect_match "before sesame init, sesame status answers that the installation is not initialized" "installation is not initialized"
 sesame_with "$PASSWORD" init --no-keybinding
-expect_match "L-02: sesame init sets up config, daemons, and the vault" 'Setup complete'
+expect_match "sesame init completes: configuration, audit log, daemons and vault" 'Setup complete'
 
-expect_convergence "L-02: every pre-init daemon converges after init"
+expect_convergence "after sesame init, every daemon has applied the configuration"
 
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     if alive "$daemon"; then
-        pass "L-03: $daemon is running"
+        pass "$daemon is running after sesame init"
     else
-        fail "L-03: $daemon is running" "$(log_tail "$daemon")"
+        fail "$daemon is running after sesame init" "$(log_tail "$daemon")"
     fi
 done
 # Each started daemon's user namespace and capabilities, as recorded when
@@ -708,16 +708,18 @@ done
 sesame_run status --output json
 STATUS_JSON=$OUT
 
-# L-12: no process of this user attaches to a daemon, and each daemon
-# reports so. This harness is such a process: the kernel gates
-# `/proc/<pid>/ns/*` by the check it gates a ptrace attach by, so a
-# daemon's namespace link that this session reads is a daemon this session
-# attaches to (one that is dumpable, or runs in a user namespace this user
-# owns). Under Yama's scope 3 the link is no evidence: the scope refuses
-# the attach alone. Each daemon reports the namespace protections that are
-# not in effect; its unit asks for none, so on every host those are the
-# system, the home and the network. The session bus of the isolated
-# runtime directory does not exist, so that protection is in effect.
+# The kernel blocks other processes of the user from attaching a debugger
+# to a daemon, and each daemon reports so. This harness is such a process.
+# The kernel gates `/proc/<pid>/ns/*` by the check it gates a ptrace attach
+# by, so a namespace link this session reads is a daemon this session may
+# attach to: one that is dumpable, or one in a user namespace this user
+# owns. Under kernel.yama.ptrace_scope=3 every attach is blocked whatever
+# the link returns, and the daemon's report alone decides.
+#
+# Each daemon also reports the unit protections that are off. Its unit asks
+# the user's service manager for none, so the list is system, home and
+# network on every host. The isolated runtime directory has no session bus
+# socket, so session-bus is on.
 PTRACE_SCOPE=$(cat /proc/sys/kernel/yama/ptrace_scope 2>&1 || true)
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     alive "$daemon" || continue
@@ -735,16 +737,19 @@ for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
         '.daemons[] | select(.daemon == $daemon) | .process.unit_unenforced | join(",")' \
         <<<"$STATUS_JSON" 2>&1 || true)
     if [[ -z $observed && -z $process ]]; then
-        pass "L-12: $daemon is attached to by no process of its user, and reports so"
+        pass "the kernel blocks this user from attaching a debugger to $daemon, and $daemon reports untraceable on"
     else
-        fail "L-12: $daemon is attached to by no process of its user, and reports so" \
-            "this session reads /proc/$pid/ns/mnt as ${link}; ptrace_scope ${PTRACE_SCOPE}; reported without: ${process:-none}; $(cat "$ROOT/caps/$daemon" 2>&1 || true)"
+        fail "the kernel blocks this user from attaching a debugger to $daemon, and $daemon reports untraceable on" \
+            "expected: /proc/$pid/ns/mnt unreadable or ptrace_scope=3, and process_unenforced empty" \
+            "observed: /proc/$pid/ns/mnt=${link} ptrace_scope=${PTRACE_SCOPE} process_unenforced=${process:-none}" \
+            "$(cat "$ROOT/caps/$daemon" 2>&1 || true)"
     fi
     if [[ $unit == system,home,network ]]; then
-        pass "L-12: $daemon reports the namespace protections its unit does not ask for"
+        pass "$daemon reports unit protections system, home and network off under the user service manager"
     else
-        fail "L-12: $daemon reports the namespace protections its unit does not ask for" \
-            "reported not in effect: ${unit:-none}; expected system,home,network"
+        fail "$daemon reports unit protections system, home and network off under the user service manager" \
+            "expected: unit_unenforced=system,home,network" \
+            "observed: unit_unenforced=${unit:-none}"
     fi
 done
 for daemon in "${SANDBOXED[@]}"; do
@@ -755,15 +760,15 @@ for daemon in "${SANDBOXED[@]}"; do
            and .sandbox.architecture != null
            and (.sandbox.allowed_calls | length) > 0' \
         <<<"$STATUS_JSON" >/dev/null; then
-        pass "L-04: $daemon announces its sandbox as the kernel enforces it ($ENFORCEMENT)"
+        pass "$daemon reports confinement=sandboxed with landlock=$ENFORCEMENT, as the doctor reports for the kernel"
     else
-        fail "L-04: $daemon announces its sandbox as the kernel enforces it ($ENFORCEMENT)" \
+        fail "$daemon reports confinement=sandboxed with landlock=$ENFORCEMENT, as the doctor reports for the kernel" \
             "$(jq -c --arg daemon "$daemon" '.daemons[] | select(.daemon == $daemon)' <<<"$STATUS_JSON" 2>&1) $(log_tail "$daemon")"
     fi
 done
 if [[ " ${DAEMONS_HEADLESS[*]} " == *" $LAUNCHER "* ]]; then
     OUT=$(jq -r --arg daemon "$LAUNCHER" '.daemons[] | select(.daemon == $daemon) | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
-    expect_match "L-04: $LAUNCHER announces its unit-only confinement" '^unit-only$'
+    expect_match "$LAUNCHER reports confinement=unit-only" '^unit-only$'
 fi
 # The posture every daemon announced, as `sesame status` shows it.
 sesame_run status
@@ -779,22 +784,22 @@ if [[ $MODE == desktop ]] && alive "$INPUT_DAEMON"; then
     if descriptors=$(find "/proc/$input_pid/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null); then
         devices=$(grep '^/dev/input/' <<<"$descriptors" || true)
         if [[ -z "$devices" ]]; then
-            pass "L-09: $INPUT_DAEMON holds no input device"
+            pass "$INPUT_DAEMON has no /dev/input device open while no configuration claims one"
         else
-            fail "L-09: $INPUT_DAEMON holds no input device" "$devices"
+            fail "$INPUT_DAEMON has no /dev/input device open while no configuration claims one" "$devices"
         fi
     else
-        echo "INFO: L-09 skipped: /proc/$input_pid/fd is not readable by $(id -un)"
+        echo "INFO: input device check skipped: /proc/$input_pid/fd is not readable by $(id -un)"
     fi
 fi
 
 sesame_run status
-expect_match "L-05: the vault is unlocked after init" "$PROFILE +unlocked"
+expect_match "sesame status shows the vault unlocked after sesame init" "$PROFILE +unlocked"
 
 sesame_with "lifecycle-value" secret set -p "$PROFILE" lifecycle-key
-expect_match "L-06: the secrets daemon stores a secret" "stored"
+expect_match "sesame secret set stores a secret" "stored"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "L-06: the secrets daemon returns it" "^lifecycle-value$"
+expect_match "sesame secret get returns the stored value" "^lifecycle-value$"
 
 # The audit log's custody on this host. With the storage helper installed
 # the helper holds the checkpoints; without it the account keeps them, and
@@ -804,60 +809,61 @@ expect_match "L-06: the secrets daemon returns it" "^lifecycle-value$"
 sesame_run status --doctor audit --output json
 CUSTODY=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
 OUT=$CUSTODY
-expect_match "A-01: the doctor reports who holds the audit checkpoints, the witness, and the floor" \
-    '^(pass holder=helper|warn holder=account) witness=(journal|none) floor=prefer \(the default\)$'
+expect_match "sesame status --doctor audit reports the checkpoint holder, the witness and the floor" \
+    '^(pass holder=helper|warn holder=account) witness=(journal|none) floor=prefer$'
 sesame_run audit verify
-expect_match "A-02: the audit log verifies against the checkpoint its custody retains" \
+expect_match "sesame audit verify verifies the log against the retained checkpoint" \
     'OK: [1-9][0-9]* entries verified against the retained checkpoint'
 if [[ $CUSTODY == *witness=journal* ]]; then
     # The journal files an entry after the commit it witnesses returns.
     wait_for 'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+' 10 audit verify
-    expect_match "A-03: the system journal holds the checkpoints the profile daemon witnessed" \
+    expect_match "sesame audit verify reads the witnessed checkpoints back from the system journal" \
         'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+'
 fi
 if [[ $CUSTODY == *holder=account* ]]; then
-    # A floor above what holds the checkpoints fails the doctor, naming the
-    # file that set it and what meets it. Any layer raises a floor.
+    # A floor above what holds the checkpoints fails the doctor with the
+    # policy key and level, the file that set it, and the change that meets
+    # it. Any layer raises a floor.
     FLOOR=$XDG_CONFIG_HOME/pds/config.d/lifecycle-floor.toml
     mkdir -p "$(dirname "$FLOOR")"
     printf '[global.audit]\ncustody = "require"\n' >"$FLOOR"
     sesame_run status --doctor audit --output json
     OUT=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value) \(.description)"' <<<"$OUT" 2>&1 || true)
-    expect_match "A-04: a floor the custody does not meet fails, naming its file and the remedy" \
-        "^fail holder=account .*floor=require \\(set by $FLOOR\\).*sesame audit adopt-helper"
+    expect_match "with [global.audit] custody = require and the account as holder, the doctor fails with the policy key, its file and the adopt-helper command" \
+        "^fail holder=account .*floor=require Policy \\[global\\.audit\\] custody is require\\. Source: $FLOOR\\. .*sesame audit adopt-helper"
     rm "$FLOOR"
-    expect_convergence "A-04: removing the floor restores consumer convergence"
+    expect_convergence "after the custody floor file is removed, every daemon has applied the configuration"
     # The profile daemon holds the account's custody while it runs: the
     # recovery command changes nothing beside it.
     sesame_run audit recover
-    expect_match "A-05: the recovery command does not run beside the profile daemon" \
+    expect_match "sesame audit recover exits 1 while the profile daemon holds the custody lock" \
         'checkpoint custody lock' 1
 fi
 
 if [[ $MODE == desktop ]]; then
     sesame_run wm list
     # A headless compositor can legitimately have no application windows.
-    expect_match "L-07: the window manager lists the compositor's windows" 'ID|^No windows tracked\.$'
+    expect_match "sesame wm list answers with the compositor's windows" 'ID|^No windows tracked\.$'
     # The compiled bindings assign keys that launch (f, g, e, ...): the
     # picker's `?` rows are never empty.
     sesame_run wm hints
-    expect_match "L-07: the window manager lists every assigned hint" 'Keys .*App .*Title'
+    expect_match "sesame wm hints answers with every assigned hint key" 'Keys .*App .*Title'
 fi
 sesame_run launch search a
-expect_match "L-07: the launcher searches desktop entries" "Name|No "
+expect_match "sesame launch search answers from the desktop entries" "Name|No "
 wait_for "$FIXTURE_ID" 10 launch search "$FIXTURE_ID"
-expect_match "L-10: the isolated launch fixture is catalogued" "$FIXTURE_ID"
+expect_match "sesame launch search finds the test desktop entry" "$FIXTURE_ID"
 for mode in main action; do
     action_args=()
     [[ $mode == action ]] && action_args=(--action record)
     sesame_run launch run "$FIXTURE_ID" "${action_args[@]}" \
         "https://example.invalid/one" "https://example.invalid/two"
-    expect_match "L-10: $mode executes through CLI, IPC, systemd, and helper" "^Launched $FIXTURE_ID .*unit .*\\.service"
+    expect_match "sesame launch run starts the test entry's $mode command as a systemd unit" "^Launched $FIXTURE_ID .*unit .*\\.service"
     launch_unit=$(sed -n 's/^Launched .*unit \([^,]*\.service\), .*/\1/p' <<<"$OUT")
     if [[ $launch_unit == app-*.service && $launch_unit != *$'\n'* ]]; then
         printf '%s\n' "$launch_unit" >>"$ROOT/units/launch-fixtures"
     else
-        fail "L-10: $mode returned one application unit" "$OUT"
+        fail "sesame launch run names one app-*.service unit for the $mode command" "$OUT"
     fi
     for _ in $(seq 20); do
         if [[ -f "$ROOT/launch/$mode" ]] \
@@ -878,12 +884,14 @@ for mode in main action; do
             && grep -Fxq 'arg=https://example.invalid/one' <<<"$record" \
             && grep -Fxq 'arg=https://example.invalid/two' <<<"$record" \
             && grep -Eq '^NoNewPrivs:[[:space:]]+0$' <<<"$record"; then
-            pass "L-10: $mode preserves PID, working directory, URIs, and escapes launcher hardening"
+            pass "the launched $mode command runs with the reported PID and unit, its working directory, both URIs, and NoNewPrivs=0"
         else
-            fail "L-10: $mode launch semantics" "$record"
+            fail "the launched $mode command runs with the reported PID and unit, its working directory, both URIs, and NoNewPrivs=0" \
+                "expected: pid=<the PID sesame printed> gio_pid=<same> cwd=$ROOT/launch arg=https://example.invalid/one arg=https://example.invalid/two NoNewPrivs: 0 cgroup=.../$launch_unit" \
+                "observed:" "$record"
         fi
     else
-        fail "L-10: $mode application wrote its execution record" "$OUT"
+        fail "the launched $mode command ran and wrote its record to $ROOT/launch/$mode" "$OUT"
     fi
 done
 # The fixture's two launches are its usage: inspected, ranked for a window
@@ -891,26 +899,26 @@ done
 # application), then forgotten.
 UNKNOWN_APP=sesame-lifecycle-none-$$
 sesame_run launch usage
-expect_match "L-11: the launcher reports the launches as usage" "$FIXTURE_ID .*1\\.00"
+expect_match "sesame launch usage lists the two launches of the test entry" "$FIXTURE_ID .*1\\.00"
 sesame_run launch search "$FIXTURE_ID" --window "$FIXTURE_ID" --window "$UNKNOWN_APP"
-expect_match "L-11: a window app id stands as the application it resolves to" "$FIXTURE_ID .*0\\.00 .*1\\.00"
-expect_match "L-11: a window app id resolving to no application has no standing" "$UNKNOWN_APP .*no one application"
+expect_match "sesame launch search --window ranks the test entry by its window app id" "$FIXTURE_ID .*0\\.00 .*1\\.00"
+expect_match "sesame launch search --window reports an app id that matches no application" "$UNKNOWN_APP .*no one application"
 sesame_run launch usage --query "$FIXTURE_ID"
-expect_match "L-11: usage for a query shows each application's choices" "Chosen"
+expect_match "sesame launch usage --query lists what was chosen for the query" "Chosen"
 sesame_run launch forget "$UNKNOWN_APP"
-expect_match "L-11: forgetting a name no application answers to forgets nothing" "nothing forgotten" 1
+expect_match "sesame launch forget exits 1 for a name that matches no application" "nothing forgotten" 1
 sesame_run launch forget "$FIXTURE_ID"
-expect_match "L-11: forgetting the application deletes its launches" "^Forgot 2 records in $PROFILE$"
+expect_match "sesame launch forget deletes the two launches of the test entry" "^Forgot 2 records in $PROFILE$"
 sesame_run launch usage
-expect_match "L-11: forgotten usage is gone" "No usage recorded in $PROFILE"
+expect_match "sesame launch usage is empty after the forget" "No usage recorded in $PROFILE"
 if [[ $MODE == desktop ]]; then
     sesame_run clipboard history -p "$PROFILE"
-    expect_match "L-07: the clipboard daemon answers history" "."
+    expect_match "sesame clipboard history answers" "."
     sesame_run input status
-    expect_match "L-07: the input daemon answers status" "Active layer"
+    expect_match "sesame input status answers with the active layer" "Active layer"
 fi
 sesame_run snippet list -p "$PROFILE"
-expect_match "L-07: the snippets daemon answers list" "."
+expect_match "sesame snippet list answers" "."
 
 if ((CLIPBOARD)); then
     # The text selection replaced, restored below; empty when there is none.
@@ -918,14 +926,14 @@ if ((CLIPBOARD)); then
     token="lifecycle-clipboard-$RANDOM$RANDOM"
     host wl-copy -- "$token"
     wait_for "$token" 10 clipboard history -p "$PROFILE"
-    expect_match "L-08: the clipboard daemon captures a copied selection" "$token"
+    expect_match "sesame clipboard history lists text copied with wl-copy" "$token"
     entry=""
     [[ $(grep -F -- "$token" <<<"$OUT" || true) =~ (clip-[0-9a-f-]{36}) ]] && entry=${BASH_REMATCH[1]}
     if [[ -n "$entry" ]]; then
         sesame_run clipboard get "$entry"
-        expect_match "L-08: the captured entry's content is served" "^$token$"
+        expect_match "sesame clipboard get returns the copied text" "^$token$"
     else
-        fail "L-08: the captured entry's content is served" "no entry ID listed for the token"
+        fail "sesame clipboard get returns the copied text" "sesame clipboard history lists no entry ID for the copied text"
     fi
     if [[ -n "$saved" ]]; then
         host wl-copy -- "$saved"
@@ -937,60 +945,60 @@ fi
 # -- Lock and activation protocol ---------------------------------------------
 
 sesame_run lock -p "$PROFILE"
-expect_match "V-002: lock zeroizes the vault key" "locked"
+expect_match "sesame lock locks the vault" "locked"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "V-002: a locked vault denies the secret" "vault locked" 1
+expect_match "sesame secret get exits 1 with 'vault locked' while the vault is locked" "vault locked" 1
 sesame_run status
-expect_match "V-006: status after lock reports locked" "$PROFILE +locked"
+expect_match "sesame status shows the vault locked after sesame lock" "$PROFILE +locked"
 
 sesame_with "$PASSWORD" unlock -p "$PROFILE"
-expect_match "V-003: unlock with the password" "unlocked via password"
+expect_match "sesame unlock unlocks the vault with the password" "unlocked via password"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "V-003: unlock without activate denies the secret" "is not active" 1
+expect_match "sesame secret get exits 1 with 'is not active' while the vault is unlocked and the profile inactive" "is not active" 1
 
 sesame_with "$PASSWORD" unlock -p "$PROFILE"
-expect_match "V-008: unlock of an unlocked vault is reported, not repeated" "already unlocked"
+expect_match "sesame unlock on an unlocked vault answers 'already unlocked'" "already unlocked"
 
 sesame_run profile activate "$PROFILE"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "V-004: lock, unlock, activate, then the secret is served" "^lifecycle-value$"
+expect_match "sesame secret get returns the value after lock, unlock and profile activate" "^lifecycle-value$"
 
 sesame_run profile deactivate "$PROFILE"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "V-001: deactivate denies the secret" "is not active" 1
+expect_match "sesame secret get exits 1 with 'is not active' after profile deactivate" "is not active" 1
 sesame_run status
-expect_no_match "V-007: status after deactivate lists no active profile" "- $PROFILE"
+expect_no_match "sesame status lists no active profile after profile deactivate" "- $PROFILE"
 
 sesame_run profile activate "$PROFILE"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "V-005/V-010: deactivate, activate, then the secret is served" "^lifecycle-value$"
+expect_match "sesame secret get returns the value after profile deactivate and activate" "^lifecycle-value$"
 
 sesame_with "$PASSWORD" init --no-keybinding
-expect_match "V-011: sesame init re-run completes" "Setup complete"
+expect_match "sesame init on an initialized installation completes and keeps the vault" "Setup complete"
 
 # -- Configuration rejection and recovery -------------------------------------
 
 mkdir -p "$XDG_CONFIG_HOME/pds/config.d"
 printf '[invalid\n' >"$XDG_CONFIG_HOME/pds/config.d/lifecycle-invalid.toml"
 wait_for "failed to activate profile" 10 profile activate "$PROFILE"
-expect_match "C-01: rejected configuration prevents activation" "failed to activate profile" 1
+expect_match "with a malformed file in config.d, sesame profile activate exits 1" "failed to activate profile" 1
 sesame_run status
-expect_match "C-02: rejected configuration does not hide vault inventory" "$PROFILE +unlocked"
+expect_match "with a malformed file in config.d, sesame status still shows the vault unlocked" "$PROFILE +unlocked"
 cp "$XDG_CONFIG_HOME/pds/installation.toml" "$ROOT/installation.saved"
 printf 'namespace = 7\n' >"$XDG_CONFIG_HOME/pds/installation.toml"
 sesame_run profile deactivate "$PROFILE"
-expect_match "C-03: rejected configuration and identity permit deactivation" "deactivated"
+expect_match "with a malformed config.d file and installation.toml, sesame profile deactivate still works" "deactivated"
 sesame_run lock -p "$PROFILE"
-expect_match "C-04: rejected configuration and identity permit lock" "locked"
+expect_match "with a malformed config.d file and installation.toml, sesame lock still works" "locked"
 mv "$ROOT/installation.saved" "$XDG_CONFIG_HOME/pds/installation.toml"
 rm "$XDG_CONFIG_HOME/pds/config.d/lifecycle-invalid.toml"
-expect_convergence "C-05: removing invalid sources restores consumer convergence"
+expect_convergence "after the malformed files are removed, every daemon has applied the configuration"
 sesame_with "$PASSWORD" unlock -p "$PROFILE"
-expect_match "C-06: recovered policy permits unlock" "unlocked via password"
+expect_match "after the malformed files are removed, sesame unlock works" "unlocked via password"
 sesame_run profile activate "$PROFILE"
-expect_match "C-07: recovered policy permits activation" "activated"
+expect_match "after the malformed files are removed, sesame profile activate works" "activated"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "C-08: recovery preserves vault contents" "^lifecycle-value$"
+expect_match "after the malformed files are removed, sesame secret get returns the value stored before" "^lifecycle-value$"
 
 alive "$SECRETS_DAEMON" && kill -TERM "$(<"$ROOT/pids/$SECRETS_DAEMON")"
 # The hub keeps the secrets daemon's last account while it stands (90 s)
@@ -998,7 +1006,7 @@ alive "$SECRETS_DAEMON" && kill -TERM "$(<"$ROOT/pids/$SECRETS_DAEMON")"
 # guessed, and the status is answered at once, not after a wait for a
 # daemon that holds no session.
 wait_for "not renewed: " 10 status
-expect_match "V-009: with the secrets daemon gone, status reports the account it holds and that it is not renewed" \
+expect_match "with the secrets daemon stopped, sesame status shows the last vault state and 'not renewed' with the cause" \
     "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub"
 
 # -- Containment and shutdown -------------------------------------------------
@@ -1014,9 +1022,9 @@ for _ in $(seq 20); do
     sleep 0.5
 done
 if ((running)); then
-    fail "S-01: every daemon stops on SIGTERM within 10 s" "$(for p in "$ROOT"/pids/*; do kill -0 "$(cat "$p")" 2>/dev/null && basename "$p"; done)"
+    fail "every daemon exits within 10 s of SIGTERM" "still running: $(for p in "$ROOT"/pids/*; do kill -0 "$(cat "$p")" 2>/dev/null && basename "$p"; done)"
 else
-    pass "S-01: every daemon stops on SIGTERM within 10 s"
+    pass "every daemon exits within 10 s of SIGTERM"
 fi
 
 # Each daemon logs, as it ends, the secure memory it holds and the most it
@@ -1025,10 +1033,12 @@ fi
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     usage=$(grep -E 'secure-memory-usage.* peak_locked_bytes=[0-9]+' <<<"$(log_of "$daemon")" || true)
     if [[ -n "$usage" ]]; then
-        pass "M-01: $daemon reports the secure memory it held at most"
+        pass "$daemon logs its peak locked memory as it exits"
         echo "INFO: $daemon $(grep -Eo '(allocations|locked_bytes|peak_locked_bytes|key_locked_bytes|lock_accounting)=[^ ]+' <<<"$usage" | paste -sd' ' -)"
     else
-        fail "M-01: $daemon reports the secure memory it held at most" "$(log_tail "$daemon")"
+        fail "$daemon logs its peak locked memory as it exits" \
+            "expected: a journal line with secure-memory-usage and peak_locked_bytes=<n>" \
+            "observed, last 20 lines:" "$(log_tail "$daemon")"
     fi
 done
 
@@ -1038,12 +1048,14 @@ done
 if [[ $CUSTODY == *holder=account* ]]; then
     before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
     sesame_run audit recover
-    expect_match "A-06: the recovery command recovers the account's log once the daemon has stopped" \
+    expect_match "sesame audit recover runs once the profile daemon has stopped, and finds the log at its checkpoint" \
         'the audit log ends at its retained checkpoint, sequence [1-9][0-9]*'
-    if [[ $(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl") == "$before" ]]; then
-        pass "A-06: a log that ends at its checkpoint is unchanged by recovery"
+    after=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+    if [[ $after == "$before" ]]; then
+        pass "sesame audit recover leaves a log that ends at its checkpoint unchanged"
     else
-        fail "A-06: a log that ends at its checkpoint is unchanged by recovery"
+        fail "sesame audit recover leaves a log that ends at its checkpoint unchanged" \
+            "sha256 before: $before" "sha256 after:  $after"
     fi
 fi
 
@@ -1056,17 +1068,18 @@ for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
 done
 kills=$(host journalctl -k --no-pager --since "$STARTED" | grep 'type=1326' | grep -F "${exe_dirs[@]}" || true)
 if [[ -z "$kills" ]]; then
-    pass "S-02: no daemon was killed by its seccomp filter"
+    pass "the kernel journal holds no seccomp kill of a daemon during the run"
 else
-    fail "S-02: no daemon was killed by its seccomp filter" "$kills"
+    fail "the kernel journal holds no seccomp kill of a daemon during the run" \
+        "journalctl -k records, type=1326, syscall=<number of the call the filter refused>:" "$kills"
 fi
 
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     errors=$(grep -E ' ERROR |^Error:' <<<"$(log_of "$daemon")" || true)
     if [[ -z "$errors" ]]; then
-        pass "S-03: $daemon logged no error"
+        pass "$daemon logged no ERROR line during the run"
     else
-        fail "S-03: $daemon logged no error" "$errors"
+        fail "$daemon logged no ERROR line during the run" "$errors"
     fi
 done
 

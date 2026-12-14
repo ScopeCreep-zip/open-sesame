@@ -11,6 +11,7 @@ use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 use libc::c_int;
+use sesame_types::v1::{Condition, PeerAttestation};
 
 use super::PeerError;
 use super::abi::{self, PIDFD_INFO_CGROUPID, PIDFD_INFO_CREDS, PIDFD_INFO_PID, PidfdInfo};
@@ -163,6 +164,62 @@ pub fn capture(socket: BorrowedFd<'_>) -> Result<PeerIdentity, PeerError> {
         pidfs_inode,
         process: Arc::new(pidfd),
     })
+}
+
+/// The members of [`PeerAttestation`] the running kernel lacks, in their
+/// own order. Each is asked of the kernel with the call [`capture`] and
+/// the listener make of it, on a socket pair and a pidfd of this process,
+/// as `sandbox::kernel_gaps` asks the sandbox's. It takes no privilege,
+/// needs no helper and changes nothing. A member that cannot be asked is
+/// absent.
+#[must_use]
+pub fn absent() -> Vec<PeerAttestation> {
+    PeerAttestation::ALL
+        .iter()
+        .copied()
+        .filter(|member| !present(*member))
+        .collect()
+}
+
+/// Whether the running kernel has `member`.
+fn present(member: PeerAttestation) -> bool {
+    let pair = || {
+        rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .ok()
+    };
+    let own = || {
+        rustix::process::pidfd_open(
+            rustix::process::getpid(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .ok()
+    };
+    let has = |option, operation| {
+        pair().is_some_and(|(socket, _peer)| {
+            sys::getsockopt_int(socket.as_fd(), option, operation).is_ok()
+        })
+    };
+    match member {
+        PeerAttestation::PeerPidfd => {
+            pair().is_some_and(|(socket, _peer)| peer_pidfd(socket.as_fd()).is_ok())
+                && has(abi::SO_PASSPIDFD, "getsockopt(SO_PASSPIDFD)")
+        }
+        PeerAttestation::Pidfs => own().is_some_and(|pidfd| require_pidfs(pidfd.as_fd()).is_ok()),
+        PeerAttestation::PidfdInformation => own().is_some_and(|pidfd| {
+            let asked = PIDFD_INFO_PID | PIDFD_INFO_CREDS;
+            let mut info = PidfdInfo {
+                mask: asked,
+                ..PidfdInfo::default()
+            };
+            sys::pidfd_get_info(pidfd.as_fd(), &mut info).is_ok() && info.mask & asked == asked
+        }),
+        PeerAttestation::DescriptorRefusal => has(abi::SO_PASSRIGHTS, "getsockopt(SO_PASSRIGHTS)"),
+    }
 }
 
 /// `SO_PEERCRED`: `(tgid, euid, egid)` mapped into the helper's user
@@ -405,6 +462,38 @@ mod tests {
             egid,
             ..PidfdInfo::default()
         }
+    }
+
+    /// What the probe reports absent is what the code that uses each
+    /// member fails on: admission succeeds exactly where no required
+    /// member is absent, and a socket is held without the option that
+    /// refuses a descriptor exactly where that member is.
+    #[test]
+    fn the_kernels_absent_members_are_the_ones_admission_and_the_listener_lack() {
+        let lacking = absent();
+        let mut ordered = lacking.clone();
+        ordered.sort();
+        assert_eq!(lacking, ordered, "in the kind's own order");
+        let (socket, _peer) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            capture(socket.as_fd()).is_ok(),
+            !lacking.iter().any(|member| member.required()),
+            "{lacking:?}"
+        );
+        let held = crate::v1::peer::listener::hold_options(socket.as_fd());
+        assert_eq!(
+            held.is_ok_and(|held| held
+                .unsupported
+                .contains(&crate::v1::peer::listener::SO_PASSRIGHTS)),
+            lacking.contains(&PeerAttestation::DescriptorRefusal),
+            "{lacking:?}"
+        );
     }
 
     #[test]

@@ -64,30 +64,34 @@ semantic-release finds no version bump, the pipeline stops after the first job.
 
 ### Build, Then Package
 
-Each package job runs in two stages.
+Each package job runs in two stages. Every tool in both comes from the flake's CI toolchain
+(`packages.ci`), at the versions `flake.lock` pins, served from the `scopecreep-zip` Cachix cache.
+No tool is installed from a registry or from the runner's distribution at release time.
+`mise run build:deb`, `build:rpm` and `build:arch` run the same stages on a developer's machine.
 
-1. **Build** (`mise run ci:build`): the executables are built on the runner's own Rust toolchain
-   (`mise` installs `rust` only), so they link the runner distribution's glibc. Before building,
-   `RLIMIT_MEMLOCK` is raised to 256 MiB with `prlimit`, which `ProtectedAlloc` needs.
-   `ci:build` then makes a host build of the storage helper and runs
-   `cargo xtask package-inputs`. That renders:
-   - the helper's system artifacts;
-   - the man pages;
-   - the completions;
-   - the maintainer scripts and scriptlets.
-2. **Package**: `cargo-deb` and `cargo-generate-rpm` run from the Nix devshell
-   (`nix develop -c mise run ci:package:{deb,rpm}`), at the versions `flake.lock` pins, served from
-   the `scopecreep-zip` Cachix cache. No packaging tool is installed from a registry at release
-   time. The Arch job uses `makepkg` from the runner distribution's signed packages
-   (`ci:setup:arch-repo`).
+1. **Build** (`mise run ci:build`). Before building, `RLIMIT_MEMLOCK` is raised to 256 MiB with
+   `prlimit`, which `ProtectedAlloc` needs. The task runs four steps:
+   - `cargo build --release --locked --target $TARGET` builds the executables with the flake's Rust
+     toolchain.
+   - `cargo:package-inputs` makes a host build of the storage helper and runs
+     `cargo xtask package-inputs`. That renders the helper's system artifacts, the man pages, the
+     completions, and the maintainer scripts and scriptlets.
+   - `cargo:patchelf` gives each executable the distribution's dynamic loader
+     (`/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`) and removes its Nix library
+     path.
+   - `cargo:glibc-floor` fails the build unless each executable names no Nix store path and
+     requires no glibc symbol newer than 2.39. That is the glibc of Ubuntu 24.04, the oldest
+     distribution a package is published for.
+2. **Package**: `ci:package:deb` runs `cargo-deb`, `ci:package:rpm` runs `cargo-generate-rpm`, and
+   `ci:package:arch` runs `makepkg`.
 
 Each package task sets `SOURCE_DATE_EPOCH` to the tagged commit's time, which
 `scripts/common/source-date-epoch.sh` prints. The job exports the same value for the build record.
-`nix develop -c` replaces the caller's `SOURCE_DATE_EPOCH` with the devshell's, so the task sets it
-inside the devshell. Every file in every package and tarball carries that time: rebuilding the same
-tag produces the same bytes.
+Every file in every package and tarball carries that time: rebuilding the same tag produces the
+same bytes.
 
-After packaging, `cargo xtask build-info` writes the job's build record,
+After packaging, `mise run ci:release:build-info` runs `cargo xtask build-info`, which writes the
+job's build record,
 `open-sesame_<version>_<arch>_<format>.buildinfo`. Its fields follow `deb-buildinfo(5)`:
 
 | Field | Content |
@@ -105,29 +109,29 @@ run without `SOURCE_DATE_EPOCH`, with no files, or when a tool's version cannot 
 
 ### Job Details
 
-**semantic-release**: checks out with `fetch-depth: 0`, installs Node.js through mise and runs
-`npx semantic-release`. It outputs `new_release`, `version` and `tag`.
+**semantic-release**: checks out with `fetch-depth: 0`, installs the semantic-release plugins with
+the CI toolchain's Node.js (`mise run setup:npm`) and runs `npx semantic-release`. It outputs
+`new_release`, `version` and `tag`.
 
 **build**: runs on a two-architecture matrix: `ubuntu-24.04` for amd64 (`x86_64-unknown-linux-gnu`)
 and `ubuntu-24.04-arm` for arm64 (`aarch64-unknown-linux-gnu`). Its steps:
 
-1. `ci:build`, then `ci:package:deb` in the devshell.
+1. `ci:build`, then `ci:package:deb`.
 2. Rename the `.deb` files with architecture suffixes.
 3. Write the build record.
 4. Upload the `.deb` files and the `.buildinfo` as artifacts.
 
 **build-rpm**: the same matrix and stages as **build**. Before packaging it imports the GPG key and
-exports it for `cargo-generate-rpm --signing-key`. It packages with `ci:package:rpm` in the
-devshell.
+exports it for `cargo-generate-rpm --signing-key`. It packages with `ci:package:rpm`.
 
 **build-arch**: the same matrix. Its steps:
 
-1. Install `makepkg` and `pacman-package-manager` from Ubuntu universe.
-2. Run `ci:build`.
-3. Run `ci:package:arch`. This assembles the release tarballs with `scripts/arch/build-tarball.sh`,
-   then builds `.pkg.tar.zst` packages with `scripts/arch/build-pkg.sh`, using Ubuntu's native
-   `makepkg` with `CARCH` and `PKGEXT` overrides.
-4. Write the build record.
+1. Run `ci:build`.
+2. Run `ci:package:arch`. This assembles the release tarballs with `scripts/arch/build-tarball.sh`,
+   then builds `.pkg.tar.zst` packages with `scripts/arch/build-pkg.sh`. The script runs the
+   flake's `makepkg` with `CARCH` and `PKGEXT` set. The flake sets `MAKEPKG_CONF` to the
+   `makepkg.conf` its pacman package ships, since only Arch has `/etc/makepkg.conf`.
+3. Write the build record.
 
 **verify-packages**: a matrix over the amd64 artifacts `deb-amd64`, `rpm-amd64` and `arch-amd64`.
 Each artifact is downloaded into `packages/` and installed by `scripts/docker/verify-install.sh` in
@@ -186,12 +190,11 @@ during the publish job. See [Debian Packaging](deb.md) for details.
 The DNF repository is hosted on GitHub Pages alongside the APT repository. The
 `ci:release:rpm-repo` mise task generates it during the publish job:
 
-1. Installs `createrepo-c` from Ubuntu's universe repository.
-2. Copies the `.rpm` packages into `rpm-site/repo/`.
-3. Signs the packages with `rpmsign` inside a Fedora container, when `GPG_PRIVATE_KEY` is set.
-4. Runs `createrepo_c` to generate the `repodata/` metadata.
-5. Generates `manifest.txt` and an HTML index with `scripts/rpm/generate-repo-index.sh`.
-6. Merges `rpm-site/` into the `gh-pages/` tree alongside APT and the documentation.
+1. Copies the `.rpm` packages, which the build job signed, into `rpm-site/repo/`.
+2. Runs `createrepo_c`, from the flake's CI toolchain, to generate the `repodata/` metadata.
+3. Generates `manifest.txt` and an HTML index with `scripts/rpm/generate-repo-index.sh`.
+4. Signs `repomd.xml` with the imported GPG key.
+5. Merges `rpm-site/` into the `gh-pages/` tree alongside APT and the documentation.
 
 See [RPM Packaging](rpm.md) for client configuration, scriptlet semantics and verification.
 

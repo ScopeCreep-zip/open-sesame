@@ -38,6 +38,9 @@ in
     rustc = toolchain;
   };
 
+  # The toolchain itself, for the flake's `ci` package.
+  inherit toolchain;
+
   # The same toolchain plus the editor components, for the devshell.
   devToolchain = rust-bin.fromRustupToolchain (
     lib.recursiveUpdate toolchainSpec {

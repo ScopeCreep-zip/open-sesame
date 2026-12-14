@@ -45,6 +45,7 @@ use sesame_storage_protocol::v1::{
     PROTOCOL_VERSION, PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse, StatusRequest,
     StatusResponse, VerifyRequest, VerifyResponse,
 };
+use sesame_types::v1::HelperProtection;
 use std::os::fd::OwnedFd;
 
 use super::authentication::context::AuthenticatedClient;
@@ -276,6 +277,9 @@ pub struct Session {
     /// The largest reply record the connection carries: the protocol's
     /// largest record, or less where the transport admits less.
     reply_capacity: usize,
+    /// The helper protections the transport reads as not in effect on
+    /// this host, stated in the hello.
+    unenforced: Vec<HelperProtection>,
 }
 
 /// One reply record, and the hold it carries when it issues a lease.
@@ -300,7 +304,16 @@ impl Session {
             #[cfg(target_os = "linux")]
             leases: None,
             reply_capacity: MAX_MESSAGE_SIZE,
+            unenforced: Vec::new(),
         }
+    }
+
+    /// State `unenforced`, the helper protections the transport reads as
+    /// not in effect on this host, in this session's hello.
+    #[must_use]
+    pub fn with_unenforced(mut self, unenforced: Vec<HelperProtection>) -> Self {
+        self.unenforced = unenforced;
+        self
     }
 
     /// Bound each reply record to `bytes`, what the connection's transport
@@ -450,6 +463,7 @@ impl Session {
             protocol_version: PROTOCOL_VERSION,
             helper_version: self.helper_version.to_owned(),
             capabilities: self.capabilities(),
+            unenforced: self.unenforced.clone(),
         })
     }
 

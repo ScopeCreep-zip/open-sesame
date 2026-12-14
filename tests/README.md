@@ -1,8 +1,13 @@
 # Session validation
 
-`mise run test` runs portable formatting, Clippy, rustdoc and default Cargo tests. It requires
-neither a user service manager nor a compositor, so development shells, build servers and package
-build tasks can use it.
+`mise run test` runs, in order, the format check, Clippy, a check of each crate built alone,
+rustdoc and the default Cargo tests, and stops at the first that fails. It requires neither a user
+service manager nor a compositor, so development shells, build servers and package build tasks can
+use it. The per-crate check catches a crate that uses a dependency feature its own manifest does
+not enable: Cargo unifies features across a workspace build, which hides it.
+
+`mise run fmt` formats Rust, TOML and shell sources. `mise run qa:all` adds the TOML, Markdown,
+link, shell, workflow and dependency checks. `mise run help` lists every task.
 
 `mise run test:all` adds `test:session` after those gates. The session task runs the ignored
 `service_start` integration tests, the ignored application activation tests against the session bus,
@@ -34,22 +39,49 @@ exercises both ordinary execution and a desktop action through CLI → IPC → l
 execution helper. Application records verify the reported PID, GIO PID, cgroup, working directory,
 both URI arguments and `NoNewPrivs=0`. A completion marker prevents partial records from satisfying
 the assertions. Fixture units join the harness cleanup list. The two launches are then the
-fixture's usage (L-11): `sesame launch usage` reports it, `sesame launch search --window` shows the
-standing of the fixture's window app ID and none for an app ID no application answers to, and
-`sesame launch forget` deletes exactly the two launches, after which no usage is reported.
+fixture's recorded usage: `sesame launch usage` reports it,
+`sesame launch search --window` shows the standing of the fixture's window app ID and none for an
+app ID no application answers to, and `sesame launch forget` deletes exactly the two launches,
+after which no usage is reported.
 
-No process of the daemons' user attaches to a daemon, and each daemon reports so (L-12). The harness
-is such a process. The kernel gates `/proc/<pid>/ns/*` by the check it gates a ptrace attach by, so
-the check fails where the harness reads a daemon's namespace link (a daemon that is dumpable, or
-runs in a user namespace this user owns), and where a daemon reports itself traceable
-(`process.process_unenforced` of `sesame status --output json`). Under
-`kernel.yama.ptrace_scope = 3` the link is no evidence and the report alone is held. Each daemon
-also reports the namespace protections it runs without (`process.unit_unenforced`): its unit asks
-a user's service manager for none, so they are `system`, `home` and `network` on every host.
+## Reading the lifecycle output
 
-After shutdown every daemon's journal holds the secure memory it held at most over the run (M-01,
-`event_type = "secure-memory-usage"`). The harness prints each daemon's allocations, locked bytes
-and peak: the measure `[global.memory]` is sized against.
+The lifecycle prints one `PASS` or `FAIL` line per check. Each line states what the check proves:
+the command or daemon, and the result it must give. A `FAIL` is followed by `expected:` and
+`observed:` lines. Search `tests/protocol_validation.sh` for the sentence to find the check. A
+failed run ends with every daemon's whole journal.
+
+### Debugger attach
+
+Two lines per daemon:
+
+```text
+PASS: the kernel blocks this user from attaching a debugger to sesame-daemon-secrets, and sesame-daemon-secrets reports untraceable on
+PASS: sesame-daemon-secrets reports unit protections system, home and network off under the user service manager
+```
+
+The first proves that another process of the same user cannot attach a debugger to the daemon. The
+harness runs as that user, so it tries the equivalent read itself: `readlink /proc/<pid>/ns/mnt`,
+which the kernel allows only to a process that may attach. The check passes when that read is
+refused and the daemon's own report agrees. The report is the `process.process_unenforced` list of
+`sesame status --output json`, which is empty when the protection is on and holds `untraceable`
+when it is off. On a host with `kernel.yama.ptrace_scope = 3` every attach is blocked whatever the
+read returns, so the daemon's report alone decides.
+
+A failure prints what the harness read, the host's `ptrace_scope`, and the daemon's report. A
+daemon that runs in a user namespace its user owns fails this check. So does one that is dumpable.
+
+The second proves that each daemon reports the unit protections it runs without, in
+`process.unit_unenforced`. The harness starts the daemons under the user's service manager, which
+gives a unit no read-only mounts and no private network, so the expected list is `system`, `home`
+and `network` on every host. `session-bus` is absent from the list because the harness's isolated
+runtime directory has no session bus socket.
+
+### Secure memory
+
+After shutdown the harness reads each daemon's journal for its `secure-memory-usage` record and
+prints the daemon's live allocations, locked bytes and peak. The peak is the locked memory the
+daemon needed over the run, the number `[global.memory] locked` is sized against.
 
 For retained diagnostics, build the binaries and run `bash tests/protocol_validation.sh --keep`. The
 harness prints the isolated root containing application records and daemon journals. Clipboard

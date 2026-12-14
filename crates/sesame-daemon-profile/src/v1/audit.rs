@@ -11,7 +11,7 @@ use sesame_profile::v1::audit::attestation::AuditAuthority;
 use sesame_profile::v1::audit::installed::InstalledCustody;
 use sesame_profile::v1::audit::provisioned::{self, MAX_TRUST_BYTES};
 use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWriter};
-use sesame_types::v1::{AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditSigner};
+use sesame_types::v1::{AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditSigner, Minimum};
 use uuid::Uuid;
 
 /// The audit writer the daemon records with.
@@ -19,7 +19,7 @@ pub(crate) type ProductionAudit = AuthenticatedAuditWriter<File, InstalledCustod
 
 /// Open the audit log of `installation_id` where `layout` places it,
 /// recording under `agent`, its history hashed under `hash`, its custody
-/// held to `floor` (the configured floor and the layers that set it).
+/// held to the configured `floor`.
 ///
 /// The signing seed and the installation trust are read, never made: a
 /// missing one is an error, so a history is never begun again over one
@@ -40,7 +40,7 @@ pub(crate) fn open(
     agent: AgentId,
     installation_id: Uuid,
     hash: AuditHash,
-    floor: (AuditCustodyFloor, &str),
+    floor: &Minimum<AuditCustodyFloor>,
 ) -> anyhow::Result<ProductionAudit> {
     let directory = provisioned::directory(layout)?;
     let provisioned = provisioned::trust(&directory)?
@@ -56,11 +56,9 @@ pub(crate) fn open(
     let custody = InstalledCustody::open(layout, &directory, &provisioned, authority.public_key())
         .context("the audit log's custody is not opened")?;
     let standing = custody.standing();
-    anyhow::ensure!(
-        standing.meets(floor.0),
-        "{}",
-        standing.below(floor.0, floor.1)
-    );
+    standing
+        .hold(floor)
+        .map_err(|below| anyhow::anyhow!(below))?;
     let witness = custody
         .witness()
         .map(|witness| witness.socket().display().to_string());
@@ -71,7 +69,7 @@ pub(crate) fn open(
             event_type = "audit-custody-opened",
             holder = %standing.holder,
             witness,
-            floor = %floor.0,
+            floor = %floor.level(),
             "audit custody opened"
         ),
         Some(undetected) => tracing::warn!(
@@ -79,7 +77,7 @@ pub(crate) fn open(
             event_type = "audit-custody-opened",
             holder = %standing.holder,
             witness,
-            floor = %floor.0,
+            floor = %floor.level(),
             undetected,
             "audit custody opened"
         ),

@@ -48,7 +48,7 @@ fn run_output(program: &str, args: &[&str]) -> anyhow::Result<std::process::Outp
     std::process::Command::new(program)
         .args(args)
         .output()
-        .with_context(|| format!("failed to run {program} {}", args.join(" ")))
+        .with_context(|| format!("Failed to run {program} {}", args.join(" ")))
 }
 
 /// Run a command whose failure must stop `sesame init`.
@@ -56,7 +56,7 @@ fn run_required(program: &str, args: &[&str]) -> anyhow::Result<()> {
     let out = run_output(program, args)?;
     anyhow::ensure!(
         out.status.success(),
-        "{program} {} failed ({}): {}",
+        "{program} {} exited {}: {}",
         args.join(" "),
         out.status,
         String::from_utf8_lossy(&out.stderr).trim()
@@ -113,18 +113,19 @@ pub(crate) async fn cmd_init(
     layout.bootstrap()?;
     init_config(layout)?;
     let config = sesame_config::v1::load_config(layout)?;
-    let crypto = config.crypto().context("invalid [crypto] configuration")?;
+    let crypto = config
+        .crypto()
+        .context("Failed to parse [crypto] configuration")?;
 
     step_header(2, total_steps, "Installation Identity");
     let (installation_id, unpublished) = init_installation(layout, org)?;
 
     step_header(3, total_steps, "Audit Log");
-    let floor_origin = sesame_config::v1::FloorOrigins::describe(&config.floors.audit_custody);
     init_audit(
         layout,
         installation_id,
         crypto.audit_hash,
-        (config.global.audit.custody, &floor_origin),
+        &config.global.audit.custody,
         interaction,
     )?;
     // The identity is published last of what it names. A profile daemon
@@ -234,7 +235,7 @@ fn init_installation(
         if identity.machine_binding.is_some() {
             "present"
         } else {
-            "absent (no machine ID)"
+            "absent, the host has no machine ID"
         }
     );
     Ok((identity.id, Some(install)))
@@ -244,8 +245,8 @@ fn init_installation(
 
 /// Provision the audit log's writer and record its trust: the signing
 /// seed and the genesis made once (`provisioned::provision`), then the
-/// history's checkpoints placed in custody, held to `floor` (the
-/// configured floor and the layers that set it).
+/// history's checkpoints placed in custody, held to the configured
+/// `floor`.
 ///
 /// Where the storage helper is installed the history is enrolled in its
 /// custody when it is not, under the audit enrollment right, which the
@@ -265,7 +266,7 @@ fn init_audit(
     layout: &Layout,
     installation_id: uuid::Uuid,
     hash: AuditHash,
-    floor: (sesame_types::v1::AuditCustodyFloor, &str),
+    floor: &sesame_types::v1::Minimum<sesame_types::v1::AuditCustodyFloor>,
     interaction: AuthorizationInteraction,
 ) -> anyhow::Result<()> {
     use sesame_profile::v1::audit::installed::{JournalWitness, enroll_account};
@@ -279,22 +280,20 @@ fn init_audit(
     // where it leaves something undetected.
     let standing = |holder: CustodyHolder| -> anyhow::Result<AuditCustody> {
         let standing = AuditCustody { holder, witnessed };
-        anyhow::ensure!(
-            standing.meets(floor.0),
-            "{}",
-            standing.below(floor.0, floor.1)
-        );
+        standing
+            .hold(floor)
+            .map_err(|below| anyhow::anyhow!(below))?;
         Ok(standing)
     };
     let state = |standing: AuditCustody| {
         if let Some(undetected) = standing.undetected() {
-            step_warn(&format!("{}: not detected: {undetected}", standing.held()));
+            step_warn(&format!("{} {undetected}", standing.held()));
         }
     };
     if let Some(trust) = provisioned::trust(&directory)? {
         anyhow::ensure!(
             trust.installation_id == installation_id,
-            "the recorded audit trust is installation {}'s; this installation is {installation_id}",
+            "Audit trust is recorded for installation {}. This installation is {installation_id}.",
             trust.installation_id
         );
         let standing = standing(trust.custodian)?;
@@ -302,8 +301,8 @@ fn init_audit(
         state(standing);
         if trust.custodian == CustodyHolder::Account && helper_installed(layout)? {
             println!(
-                "        The storage helper is installed: `sesame audit adopt-helper` hands \
-                 the checkpoints to it."
+                "        The storage helper is installed. Run `sesame audit adopt-helper` to \
+                 move the checkpoints to it."
             );
         }
         return Ok(());
@@ -314,7 +313,7 @@ fn init_audit(
         step_done("Audit signing key and genesis provisioned");
         let trust = enroll_account(&directory, &enrollment)?;
         provisioned::record_trust(&directory, &enrollment, trust)?;
-        step_done("Audit trust recorded from this account's own custody");
+        step_done("Audit trust recorded. The account holds the checkpoints");
         state(standing);
         return Ok(());
     }
@@ -330,13 +329,13 @@ fn init_audit(
                 &enrollment.genesis,
                 &enrollment.initial,
             )?;
-            step_done("Audit history enrolled in the storage helper's custody");
+            step_done("Audit history enrolled with the storage helper");
             Ok(())
         },
     )?;
     anyhow::ensure!(
         *custody.genesis() == enrollment.genesis,
-        "the storage helper retains another audit genesis for installation {installation_id}"
+        "Storage helper holds a different audit genesis for installation {installation_id}."
     );
     provisioned::record_trust(
         &directory,
@@ -348,7 +347,7 @@ fn init_audit(
             custody_authority: custody.authority(),
         },
     )?;
-    step_done("Audit trust recorded from the storage helper's custody");
+    step_done("Audit trust recorded. The storage helper holds the checkpoints");
     Ok(())
 }
 
@@ -357,10 +356,10 @@ fn init_audit(
     _layout: &Layout,
     _installation_id: uuid::Uuid,
     _hash: AuditHash,
-    _floor: (sesame_types::v1::AuditCustodyFloor, &str),
+    _floor: &sesame_types::v1::Minimum<sesame_types::v1::AuditCustodyFloor>,
     _interaction: AuthorizationInteraction,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("the audit log's custody is not implemented on this platform")
+    anyhow::bail!("Audit custody requires Linux or macOS.")
 }
 
 // ── Step 4: Services ────────────────────────────────────────────────────────
@@ -432,16 +431,22 @@ fn init_services() -> anyhow::Result<()> {
             "open-sesame-profile.service",
         ],
     )
-    .context("failed to start headless daemons\nCheck: journalctl --user -u open-sesame-profile")?;
-    step_done("Starting headless daemons; the bus is up");
+    .context(
+        "Failed to start headless daemons. Run `journalctl --user -u open-sesame-profile` for \
+         the cause.",
+    )?;
+    step_done("Headless daemons started");
 
     if desktop_installed {
         run_required(
             "systemctl",
             &["--user", "start", "open-sesame-desktop.target"],
         )
-        .context("failed to start desktop daemons\nCheck: journalctl --user -u open-sesame-wm")?;
-        step_done("Starting desktop daemons");
+        .context(
+            "Failed to start desktop daemons. Run `journalctl --user -u open-sesame-wm` for the \
+             cause.",
+        )?;
+        step_done("Desktop daemons started");
     }
     Ok(())
 }
@@ -506,12 +511,11 @@ async fn create_vault(
     let keying = meta.keying(sesame_auth::v1::salt::create(layout, profile)?);
 
     let key_bytes = zeroize::Zeroizing::new(
-        sesame_crypto::v1::random_bytes::<32>()
-            .context("failed to generate a random master key")?,
+        sesame_crypto::v1::random_bytes::<32>().context("Failed to generate master key")?,
     );
     let master_key = sesame_crypto::v1::SecureBytes::try_from_slice(&*key_bytes);
     drop(key_bytes);
-    let master_key = master_key.context("no protected memory for the new master key")?;
+    let master_key = master_key.context("Failed to allocate protected memory for master key")?;
 
     let password_backend = match factors.password {
         Some(password) => {
@@ -519,7 +523,7 @@ async fn create_vault(
             backend
                 .enroll(profile, &master_key, layout, &keying, None)
                 .await
-                .context("password enrollment failed")?;
+                .context("Failed to enroll password factor")?;
             step_done("Password factor enrolled");
             Some(backend)
         }
@@ -529,14 +533,14 @@ async fn create_vault(
         sesame_auth::v1::SshAgentBackend::new()
             .enroll(profile, &master_key, layout, &keying, Some(fingerprint))
             .await
-            .context("SSH enrollment failed")?;
-        step_done(&format!("SSH factor enrolled ({fingerprint})"));
+            .context("Failed to enroll SSH agent factor")?;
+        step_done(&format!("SSH factor enrolled, key {fingerprint}"));
     }
     drop(master_key);
 
     meta.save(layout, profile)?;
     step_done(&format!(
-        "Vault metadata written (auth policy: {policy_label})"
+        "Vault metadata written, auth policy {policy_label}"
     ));
 
     // Each factor unwraps its enrollment and is submitted exactly as an
@@ -555,7 +559,8 @@ async fn create_vault(
     }
     anyhow::ensure!(
         progress.is_unlocked(),
-        "the secrets daemon did not unlock the new vault with its enrolled factors"
+        "Failed to unlock the new vault with its enrolled factors. Run `journalctl --user -u \
+         open-sesame-secrets` for the cause."
     );
     Ok(())
 }
@@ -601,8 +606,8 @@ async fn init_vault(
         .await
         .with_context(|| {
             format!(
-                "the profile daemon did not activate profile '{profile}'\n\
-             Check: journalctl --user -u open-sesame-profile -u open-sesame-secrets"
+                "Failed to activate profile '{profile}'. Run `journalctl --user -u \
+                 open-sesame-profile -u open-sesame-secrets` for the cause."
             )
         })?;
     step_done("Default profile activated");
@@ -619,7 +624,7 @@ async fn init_keybinding(layout: &Layout) -> anyhow::Result<()> {
 
 #[cfg(not(all(target_os = "linux", feature = "desktop")))]
 async fn init_keybinding(_layout: &Layout) -> anyhow::Result<()> {
-    anyhow::bail!("keybinding setup needs a Linux desktop build")
+    anyhow::bail!("Keybinding setup requires a Linux desktop build.")
 }
 
 // ============================================================================
@@ -664,7 +669,7 @@ pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
     println!("    - Audit log:      {}", audit_path.display());
     match &runtime_dir {
         Ok(rt) => println!("    - Runtime state:  {}/", rt.display()),
-        Err(e) => println!("    - Runtime state:  none ({e})"),
+        Err(e) => println!("    - Runtime state:  none, {e}"),
     }
     println!();
 
@@ -718,7 +723,7 @@ pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
         .collect();
     anyhow::ensure!(
         failures.is_empty(),
-        "zeroization failed; nothing was removed:\n  {}",
+        "Failed to zero-fill. Every file is kept. Run the command again.\n  {}",
         failures.join("\n  ")
     );
     println!("  Zeroizing sensitive files ... {}", "done".green());
@@ -735,8 +740,8 @@ pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
     println!("  {}", "All data destroyed.".green().bold());
     println!("  Run `sesame init` to start fresh.");
     println!(
-        "  The storage helper's custody of the destroyed installation's audit history is\n  \
-         root's and remains; a new installation is enrolled under its own identity."
+        "  The storage helper keeps the audit checkpoints of the destroyed installation under\n  \
+         root. A new installation is enrolled under its own identity."
     );
     println!();
     Ok(())

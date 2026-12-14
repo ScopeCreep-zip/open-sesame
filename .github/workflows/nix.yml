@@ -1,3 +1,6 @@
+# Pull request runs warm the Cachix binary cache, so reviewers and consumers
+# of the flake fetch built paths. Release runs, called from release.yml,
+# push the cache entries of the branch tip after the release commit.
 name: Nix Build & Cache
 
 on:
@@ -17,6 +20,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   nix-cache:
     name: Nix ${{ matrix.system }}
@@ -29,28 +35,32 @@ jobs:
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: cachix/install-nix-action@v31
+      # With the cache's token, what this job builds is pushed to it. A
+      # pull request from a fork has no token and builds without pushing.
+      - uses: ./.github/actions/setup-nix
         with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          cachix-auth-token: ${{ secrets.SCOPE_CREEP_CACHIX_PRIVATE_KEY }}
 
-      - uses: DeterminateSystems/magic-nix-cache-action@v8
-        with:
-          use-flakehub: false
-          diagnostic-endpoint: ""
-
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
-          authToken: ${{ secrets.SCOPE_CREEP_CACHIX_PRIVATE_KEY }}
+      - name: Flake structure
+        run: nix flake show --accept-flake-config
 
       - name: Build packages (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
           nix build .#packages.${{ matrix.system }}.open-sesame --accept-flake-config -L
           nix build .#packages.${{ matrix.system }}.open-sesame-desktop --accept-flake-config -L
+
+      # The toolchain every other job installs, and the shell a developer
+      # enters: built here, so the cache serves both.
+      - name: Build CI toolchain
+        run: nix build .#packages.${{ matrix.system }}.ci --accept-flake-config --no-link -L
+
+      - name: Build devShell
+        run: nix build .#devShells.${{ matrix.system }}.default --accept-flake-config --no-link -L

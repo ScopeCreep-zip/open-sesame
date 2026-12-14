@@ -83,65 +83,66 @@ impl AuditCustody {
         }
     }
 
-    /// What holds the checkpoints.
+    /// What holds the checkpoints, as sentences.
     #[must_use]
     pub const fn held(self) -> &'static str {
         match (self.holder, self.witnessed) {
-            (CustodyHolder::Helper, _) => {
-                "the storage helper holds the audit checkpoints, under a key and a journal that \
-                 are root's"
-            }
+            (CustodyHolder::Helper, _) => "The storage helper holds the audit checkpoints.",
             (CustodyHolder::Account, true) => {
-                "this account keeps its own audit checkpoints, each witnessed by the system \
-                 journal"
+                "The account holds the audit checkpoints. The system journal witnesses each."
             }
             (CustodyHolder::Account, false) => {
-                "this account keeps its own audit checkpoints and nothing apart from it \
-                 witnesses them"
+                "The account holds the audit checkpoints. The account is their only witness."
             }
         }
     }
 
-    /// What this custody does not detect, `None` for the helper's.
+    /// What a stricter custody detects that this one leaves to the
+    /// account, as a sentence. `None` for the helper's, which is the
+    /// strictest.
     #[must_use]
     pub const fn undetected(self) -> Option<&'static str> {
         match (self.holder, self.witnessed) {
             (CustodyHolder::Helper, _) => None,
             (CustodyHolder::Account, true) => Some(
-                "a rewrite of records the journal has not witnessed, by whoever can write this \
-                 account's files",
+                "With the storage helper, a rewrite of records the journal has yet to witness \
+                 is detected.",
             ),
-            (CustodyHolder::Account, false) => {
-                Some("a rewrite of the history by whoever can write this account's files")
-            }
+            (CustodyHolder::Account, false) => Some(
+                "With the storage helper or a persistent system journal, a rewrite of the \
+                 history is detected.",
+            ),
         }
     }
 
-    /// The refusal of this custody under `floor`, set by the layers
-    /// `origin` phrases: what holds the checkpoints, the floor, where it
-    /// is set, and what meets it.
-    #[must_use]
-    pub fn below(self, floor: AuditCustodyFloor, origin: &str) -> String {
-        format!(
-            "{}; [global.audit] custody = \"{floor}\" ({origin}) does not accept that: {}",
-            self.held(),
-            floor.met_by()
-        )
+    /// Hold this custody to `floor`.
+    ///
+    /// # Errors
+    ///
+    /// The floor's own line (`Minimum::unmet`) for a custody that does not
+    /// meet it, with what holds the checkpoints.
+    pub fn hold(self, floor: &super::Minimum<AuditCustodyFloor>) -> Result<(), String> {
+        if self.meets(floor.level()) {
+            Ok(())
+        } else {
+            Err(floor.unmet(self.held()))
+        }
     }
 }
 
-impl AuditCustodyFloor {
-    /// What meets this floor on an installation that is below it.
-    #[must_use]
-    pub const fn met_by(self) -> &'static str {
+impl super::Level for AuditCustodyFloor {
+    const FLOOR: &'static str = "[global.audit] custody";
+
+    fn remedy(self) -> String {
         match self {
-            Self::Prefer => "every custody meets it",
+            Self::Prefer => "",
             Self::Witnessed => {
-                "install the storage helper and run `sesame audit adopt-helper`, or give the \
-                 system journal persistent storage (journald.conf Storage=persistent)"
+                "Install the storage helper and run `sesame audit adopt-helper`, or set \
+                 Storage=persistent in journald.conf."
             }
-            Self::Require => "install the storage helper and run `sesame audit adopt-helper`",
+            Self::Require => "Install the storage helper and run `sesame audit adopt-helper`.",
         }
+        .to_owned()
     }
 }
 
@@ -200,11 +201,16 @@ mod tests {
         assert_eq!(serde_json::to_string(&Account).unwrap(), "\"account\"");
     }
 
-    /// Only the helper's custody leaves nothing undetected, and a refusal
-    /// names the holder, the floor, where it is set and what meets it.
+    /// Only the helper's custody leaves nothing undetected. A custody
+    /// below the floor is refused with the floor's key and level, the
+    /// layers that set it, what holds the checkpoints, and the remedy. A
+    /// floor is raised by any layer and lowered by none.
     #[test]
     fn each_custody_states_what_it_leaves_undetected_and_its_refusal() {
+        use super::super::Minimum;
+        use AuditCustodyFloor::{Prefer, Require, Witnessed};
         use CustodyHolder::{Account, Helper};
+        use std::path::Path;
         for witnessed in [false, true] {
             let helper = AuditCustody {
                 holder: Helper,
@@ -217,18 +223,36 @@ mod tests {
             assert_eq!(helper.undetected(), None);
             assert!(account.undetected().is_some());
         }
-        let said = AuditCustody {
+        let unwitnessed = AuditCustody {
             holder: Account,
             witnessed: false,
-        }
-        .below(AuditCustodyFloor::Require, "set by /etc/pds/policy.toml");
-        for part in [
-            "nothing apart from it witnesses",
-            "custody = \"require\"",
-            "set by /etc/pds/policy.toml",
-            "sesame audit adopt-helper",
-        ] {
-            assert!(said.contains(part), "{said} lacks {part}");
-        }
+        };
+        let mut floor = Minimum::<AuditCustodyFloor>::default();
+        assert_eq!(floor.origin(), "default");
+        assert_eq!(unwitnessed.hold(&floor), Ok(()));
+        // A layer that states the default raises nothing and is no origin.
+        floor.raise(Path::new("a"), &Minimum::from(Prefer));
+        assert_eq!(floor, Minimum::default());
+        floor.raise(Path::new("/etc/pds/policy.toml"), &Minimum::from(Require));
+        floor.raise(Path::new("c"), &Minimum::from(Witnessed));
+        assert_eq!(floor.level(), Require);
+        assert_eq!(floor.origin(), "/etc/pds/policy.toml, c");
+        assert_eq!(
+            unwitnessed.hold(&floor).unwrap_err(),
+            "Policy [global.audit] custody is require. Source: /etc/pds/policy.toml, c. The \
+             account holds the audit checkpoints. The account is their only witness. Install \
+             the storage helper and run `sesame audit adopt-helper`."
+        );
+        let helper = AuditCustody {
+            holder: Helper,
+            witnessed: false,
+        };
+        assert_eq!(helper.hold(&floor), Ok(()));
+        // A floor is written as the level a file states it as.
+        assert_eq!(serde_json::to_string(&floor).unwrap(), "\"require\"");
+        assert_eq!(
+            serde_json::from_str::<Minimum<AuditCustodyFloor>>("\"witnessed\"").unwrap(),
+            Minimum::from(Witnessed)
+        );
     }
 }

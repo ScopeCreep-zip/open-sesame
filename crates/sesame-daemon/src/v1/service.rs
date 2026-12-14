@@ -32,17 +32,23 @@
 //! the floors of `[global.sandbox]` hold. A helper that serves the daemon
 //! and does not run it is an error: the daemon does not start.
 
-use sesame_types::v1::Daemon;
+#[cfg(not(target_os = "linux"))]
+use sesame_types::v1::Condition;
+use sesame_types::v1::{Daemon, HelperProtection};
 
 /// Run `daemon` as this module states. Returns for the process that is to
-/// run the daemon itself; does not return for the one that stands for a
-/// service.
+/// run the daemon itself, with the helper protections that are not in
+/// effect for it, which its floor is held to (`[global.sandbox]
+/// require_helper`): every one for a process the user's service manager
+/// runs, and for the service the helper started, those the helper stated
+/// to it. Does not return for the process that stands for a service.
 ///
 /// # Errors
 ///
 /// The helper serves the daemon and did not run it; the session variables
-/// could not be handed over or taken; the helper could not be asked.
-pub fn enter(daemon: Daemon) -> anyhow::Result<()> {
+/// could not be handed over or taken; the helper could not be asked, or
+/// its statement to the service is not one.
+pub fn enter(daemon: Daemon) -> anyhow::Result<Vec<HelperProtection>> {
     #[cfg(target_os = "linux")]
     {
         linux::enter(daemon)
@@ -50,7 +56,7 @@ pub fn enter(daemon: Daemon) -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = daemon;
-        Ok(())
+        Ok(HelperProtection::ALL.to_vec())
     }
 }
 
@@ -76,24 +82,51 @@ mod linux {
         NegotiationError,
     };
     use sesame_storage_types::v1::authorization::AuthorizationEvidence;
-    use sesame_types::v1::{Daemon, HELPER_EXCHANGE_TIMEOUT};
+    use sesame_types::v1::{Condition, Daemon, HelperProtection, SERVICE_EXCHANGE_TIMEOUT};
 
     use crate::v1::{Shutdown, Watchdog};
 
-    pub(super) fn enter(daemon: Daemon) -> anyhow::Result<()> {
+    pub(super) fn enter(daemon: Daemon) -> anyhow::Result<Vec<HelperProtection>> {
         let layout = Layout::from_process();
         if is_the_service() {
-            return take_session(&layout, daemon);
+            take_session(&layout, daemon)?;
+            return stated_unenforced();
         }
+        // The user's service manager runs this process: no helper
+        // protection is in effect for it.
+        let unserved = || Ok(<HelperProtection as Condition>::ALL.to_vec());
         let Some(mut connection) = offered(&layout, daemon)? else {
-            return Ok(());
+            return unserved();
         };
         hand_session(&layout, daemon)?;
         let Some(hold) = run(&mut connection, daemon)? else {
-            return Ok(());
+            return unserved();
         };
         drop(connection);
         std::process::exit(stand_for(&layout, daemon, hold)?);
+    }
+
+    /// The helper protections the helper stated, to this service, are not
+    /// in effect: the names its unit's environment holds, which the
+    /// helper alone writes. A unit that states none is not one this
+    /// build's helper started, and its service does not run.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Daemon::HELPER_UNENFORCED_VARIABLE is the storage helper's statement to the service's process, not a location"
+    )]
+    fn stated_unenforced() -> anyhow::Result<Vec<HelperProtection>> {
+        match std::env::var(Daemon::HELPER_UNENFORCED_VARIABLE) {
+            Ok(stated) => sesame_types::v1::named(&stated).map_err(|name| {
+                anyhow::anyhow!(
+                    "Unknown helper protection in {}: {name}",
+                    Daemon::HELPER_UNENFORCED_VARIABLE
+                )
+            }),
+            Err(error) => Err(anyhow::anyhow!(
+                "Failed to read {}: {error}",
+                Daemon::HELPER_UNENFORCED_VARIABLE
+            )),
+        }
     }
 
     /// Whether this process is the service the system's manager runs: the
@@ -117,14 +150,14 @@ mod linux {
             tracing::info!(
                 %daemon,
                 differs,
-                "this session's directory is not the account's default: the daemon runs under \
-                 the user's service manager"
+                "Session directory differs from the account default, running under the user \
+                 service manager"
             );
             return Ok(None);
         }
         let mut connection = match seqpacket::connect_to_root(
             socket,
-            HELPER_EXCHANGE_TIMEOUT,
+            SERVICE_EXCHANGE_TIMEOUT,
             MAX_MESSAGE_SIZE,
         ) {
             Ok(connection) => connection,
@@ -132,12 +165,12 @@ mod linux {
             Err(ClientError::Unavailable { cause, .. })
                 if cause.kind() == std::io::ErrorKind::NotFound =>
             {
-                tracing::debug!(%daemon, "no storage helper: the daemon runs under the user's service manager");
+                tracing::debug!(%daemon, "Storage helper socket absent, running under the user service manager");
                 return Ok(None);
             }
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("the storage helper is not reached at {}", socket.display())
+                    format!("Failed to reach storage helper at {}", socket.display())
                 });
             }
         };
@@ -150,11 +183,11 @@ mod linux {
         match negotiated {
             Ok(_) => Ok(Some(connection)),
             Err(NegotiationError::Incompatible(incompatible)) => {
-                tracing::info!(%daemon, %incompatible, "the storage helper runs no service for this build: the daemon runs under the user's service manager");
+                tracing::info!(%daemon, %incompatible, "Storage helper offers no service capability for this build, running under the user service manager");
                 Ok(None)
             }
             Err(NegotiationError::Call(error)) => Err(anyhow::anyhow!(
-                "the storage helper did not negotiate: {error}"
+                "Failed to negotiate with storage helper: {error}"
             )),
         }
     }
@@ -165,7 +198,7 @@ mod linux {
     fn overridden(layout: &Layout) -> anyhow::Result<Option<&'static str>> {
         let uid = sesame_platform_unix::v1::process::effective_uid();
         let home = sesame_platform_unix::v1::account::home_for_uid(uid)
-            .context("the account database is not read")?;
+            .context("Failed to read account database")?;
         let Some(home) = home else {
             return Ok(Some("home directory"));
         };
@@ -228,12 +261,9 @@ mod linux {
         match running {
             Ok(running) => {
                 let hold = hold.with_context(|| {
-                    format!(
-                        "the storage helper started {} and gave no hold",
-                        running.unit
-                    )
+                    format!("Storage helper started {} without a hold", running.unit)
                 })?;
-                tracing::info!(%daemon, unit = %running.unit, "running as a service of the system's service manager");
+                tracing::info!(%daemon, unit = %running.unit, "Started as a system service");
                 Ok(Some(hold))
             }
             Err(CallError::Helper(refusal)) if not_served(refusal.code) => {
@@ -241,13 +271,13 @@ mod linux {
                     %daemon,
                     code = %refusal.code,
                     reason = %refusal.message,
-                    "the storage helper does not run this daemon: it runs under the user's \
-                     service manager"
+                    "Storage helper declined the service, running under the user service \
+                     manager"
                 );
                 Ok(None)
             }
             Err(error) => Err(anyhow::anyhow!(
-                "the storage helper did not run {daemon} as a service: {error}"
+                "Failed to start {daemon} as a system service: {error}"
             )),
         }
     }
@@ -272,13 +302,14 @@ mod linux {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("failed to start the async runtime")?;
+            .context("Failed to start async runtime")?;
         let status: anyhow::Result<i32> = runtime.block_on(async {
-            let mut shutdown = Shutdown::register().context("the termination listener")?;
+            let mut shutdown =
+                Shutdown::register().context("Failed to register termination signals")?;
             // Registered before READY=1, as a reloading unit requires. A
             // daemon whose unit announces no reload listens for none.
             let mut reload = if daemon.service().reloads {
-                Some(crate::v1::reload_signal().context("the reload listener")?)
+                Some(crate::v1::reload_signal().context("Failed to register reload signal")?)
             } else {
                 None
             };
@@ -289,14 +320,17 @@ mod linux {
                 tokio::select! {
                     biased;
                     signal = shutdown.wait() => {
-                        let signal = signal.context("the termination listener failed")?;
+                        let signal = signal.context("Failed to receive termination signal")?;
                         // Ending closes the hold, and the helper stops the
                         // service.
-                        tracing::info!(%daemon, ?signal, "stopping: the service is stopped with this process");
+                        tracing::info!(%daemon, ?signal, "Stopping, the system service stops with this process");
                         return Ok(0);
                     }
                     end = &mut ended => {
-                        return Ok(exit_status(daemon, end.context("the hold's reader")?));
+                        return Ok(exit_status(
+                            daemon,
+                            end.context("Failed to join service result reader")?,
+                        ));
                     }
                     Some(()) = async {
                         match &mut reload {
@@ -330,14 +364,15 @@ mod linux {
     fn reloaded(layout: &Layout, daemon: Daemon) {
         systemd::notify_reloading();
         let asked = offered(layout, daemon).and_then(|connection| {
-            let mut connection = connection.context("the storage helper serves no reload")?;
+            let mut connection =
+                connection.context("Storage helper offers no service capability")?;
             ask(&mut connection, ReloadServiceRequest { daemon })
                 .map_err(|error| anyhow::anyhow!("{error}"))
         });
         match asked {
-            Ok(reloaded) => tracing::info!(%daemon, unit = %reloaded.unit, "service reloaded"),
+            Ok(reloaded) => tracing::info!(%daemon, unit = %reloaded.unit, "Reloaded service"),
             Err(error) => {
-                tracing::error!(%daemon, error = %format!("{error:#}"), "service not reloaded");
+                tracing::error!(%daemon, error = %format!("{error:#}"), "Failed to reload service");
             }
         }
         systemd::notify_ready();
@@ -365,23 +400,23 @@ mod linux {
     fn exit_status(daemon: Daemon, end: std::io::Result<Option<ServiceEnd>>) -> i32 {
         match end {
             Ok(Some(ServiceEnd::Success)) => {
-                tracing::info!(%daemon, "the service ended");
+                tracing::info!(%daemon, "Service ended");
                 0
             }
             Ok(Some(ServiceEnd::Exited { status })) => {
-                tracing::error!(%daemon, status, "the service exited");
+                tracing::error!(%daemon, status, "Service exited");
                 i32::from(status)
             }
             Ok(Some(ServiceEnd::Failed { result })) => {
-                tracing::error!(%daemon, %result, "the service failed");
+                tracing::error!(%daemon, %result, "Service failed");
                 1
             }
             Ok(None) => {
-                tracing::error!(%daemon, "the storage helper ended without telling the service's end");
+                tracing::error!(%daemon, "Storage helper closed the hold without a service result");
                 1
             }
             Err(error) => {
-                tracing::error!(%daemon, %error, "the service's end is not read");
+                tracing::error!(%daemon, %error, "Failed to read service result");
                 1
             }
         }
@@ -396,12 +431,7 @@ mod linux {
             &encoded(&Environment::session()),
             file::Mode::OwnerOnly,
         )
-        .with_context(|| {
-            format!(
-                "the session variables are not written to {}",
-                path.display()
-            )
-        })
+        .with_context(|| format!("Failed to write session variables to {}", path.display()))
     }
 
     /// Take the session variables handed to this service into the
@@ -414,11 +444,11 @@ mod linux {
             Ok(handed) => handed,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", path.display()));
+                return Err(error).with_context(|| format!("Failed to read {}", path.display()));
             }
         };
         let handed = decoded(&handed)
-            .with_context(|| format!("{} is not a session's variables", path.display()))?;
+            .with_context(|| format!("Failed to parse session variables in {}", path.display()))?;
         let held = Environment::session();
         let missing: Vec<&(&'static str, OsString)> = handed
             .iter()
@@ -427,12 +457,12 @@ mod linux {
         if missing.is_empty() {
             return Ok(());
         }
-        let program = std::env::current_exe().context("this program is not located")?;
+        let program = std::env::current_exe().context("Failed to locate own executable")?;
         let error = std::process::Command::new(&program)
             .args(std::env::args_os().skip(1))
             .envs(missing.iter().map(|(name, value)| (name, value)))
             .exec();
-        Err(error).with_context(|| format!("executing {} again", program.display()))
+        Err(error).with_context(|| format!("Failed to execute {}", program.display()))
     }
 
     /// `variables` as the session file holds them: `NAME=value`, each
@@ -453,28 +483,28 @@ mod linux {
     fn decoded(bytes: &[u8]) -> anyhow::Result<Vec<(&'static str, OsString)>> {
         let mut variables: Vec<(&'static str, OsString)> = Vec::new();
         let Some(records) = bytes.strip_suffix(&[0]) else {
-            anyhow::ensure!(bytes.is_empty(), "the last variable is not ended");
+            anyhow::ensure!(bytes.is_empty(), "Last record lacks its NUL terminator");
             return Ok(variables);
         };
         for record in records.split(|byte| *byte == 0) {
             let at = record
                 .iter()
                 .position(|byte| *byte == b'=')
-                .context("a record holds no `=`")?;
+                .context("Record lacks `=`")?;
             let (name, value) = (&record[..at], &record[at + 1..]);
             let name = Environment::SESSION_VARIABLES
                 .into_iter()
                 .find(|known| known.as_bytes() == name)
                 .with_context(|| {
                     format!(
-                        "{} is no session variable",
+                        "Unknown session variable {}",
                         Path::new(OsStr::from_bytes(name)).display()
                     )
                 })?;
-            anyhow::ensure!(!value.is_empty(), "{name} has no value");
+            anyhow::ensure!(!value.is_empty(), "{name} is empty");
             anyhow::ensure!(
                 variables.iter().all(|(held, _)| *held != name),
-                "{name} is stated twice"
+                "{name} occurs twice"
             );
             variables.push((name, OsString::from_vec(value.to_vec())));
         }

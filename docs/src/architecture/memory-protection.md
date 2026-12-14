@@ -173,8 +173,11 @@ The limit itself is the daemons' configuration, `[global.memory]`
   units). A process raises its soft limit no further than its hard limit. For a user unit the hard
   limit is the user manager's own, which systemd sets from `DefaultLimitMEMLOCK` (8M) and only the
   system's `user@.service` raises.
-- `require_locked` is a floor: a daemon that holds less refuses to start. The greatest floor any
-  layer sets holds, and `/etc/pds/policy.toml` is the layer no user file overrides.
+- `require_locked` is a floor. A daemon that holds less fails its start with the policy key, the
+  file that set it, the limit it holds and the value that meets it: `Policy [global.memory]
+  require_locked is 32M. Source: /etc/pds/policy.toml. RLIMIT_MEMLOCK is 8388608 bytes. The hard
+  limit is 8388608. Set LimitMEMLOCK=32M or more in the system's user@.service.` The greatest
+  floor any layer sets holds, and `/etc/pds/policy.toml` is the layer no user file overrides.
 
 ## Fallback: mmap(MAP_ANONYMOUS)
 

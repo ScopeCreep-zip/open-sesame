@@ -67,47 +67,6 @@ fn refuses_attach(
         || (dumpable == Some(DumpableBehavior::NotDumpable) && initial_user_namespace == Some(true))
 }
 
-/// The process runs without process protections its floor names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessBelowFloor {
-    /// The protections of the floor that are not in effect, in the
-    /// protections' own order.
-    pub unmet: Vec<sesame_types::v1::ProcessProtection>,
-}
-
-impl std::fmt::Display for ProcessBelowFloor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the process runs without process protections the floor names \
-             ([global.sandbox] require_process): {}; a unit of a user's service manager that \
-             states a mount or network namespace setting runs in a user namespace that user \
-             owns (systemd.exec(5), PrivateUsers=), and kernel.yama.ptrace_scope = 3 refuses \
-             every attach on the host",
-            sesame_types::v1::ProcessProtection::describe(&self.unmet)
-        )
-    }
-}
-
-impl std::error::Error for ProcessBelowFloor {}
-
-/// Hold a process running without `unenforced` to `floor`.
-///
-/// # Errors
-///
-/// [`ProcessBelowFloor`] when `floor` names a protection of `unenforced`.
-pub fn hold_process_to_floor(
-    floor: &[sesame_types::v1::ProcessProtection],
-    unenforced: &[sesame_types::v1::ProcessProtection],
-) -> Result<(), ProcessBelowFloor> {
-    let unmet = sesame_types::v1::below_floor(floor, unenforced);
-    if unmet.is_empty() {
-        Ok(())
-    } else {
-        Err(ProcessBelowFloor { unmet })
-    }
-}
-
 /// A limit whose soft and hard values are both `value`.
 fn fixed(value: u64) -> Rlimit {
     Rlimit {
@@ -133,7 +92,9 @@ pub struct ResourceLimits {
     pub memlock_floor_bytes: u64,
 }
 
-/// The process holds a locked-memory limit below its floor.
+/// The process holds a locked-memory limit below its floor. It is printed
+/// as what the process holds, which the floor's owner states with the
+/// floor's own line (`sesame_types::v1::Minimum::unmet`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockedMemoryBelowFloor {
     /// The soft limit the process holds after asking, in bytes.
@@ -148,11 +109,8 @@ impl std::fmt::Display for LockedMemoryBelowFloor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the locked-memory limit (RLIMIT_MEMLOCK) is {} bytes, below the floor of {} bytes \
-             ([global.memory] require_locked); the hard limit is {}, which only a privileged \
-             party raises: for a user unit, LimitMEMLOCK= of the system's user@.service",
+            "RLIMIT_MEMLOCK is {} bytes. The hard limit is {}.",
             self.held,
-            self.floor,
             shown(self.hard)
         )
     }
@@ -272,19 +230,6 @@ mod tests {
         assert!(refuses_attach(None, None, Some("3")));
     }
 
-    #[test]
-    fn the_process_floor_is_met_or_refused_naming_what_is_not_in_effect() {
-        use sesame_types::v1::ProcessProtection::Untraceable;
-        assert_eq!(hold_process_to_floor(&[], &[Untraceable]), Ok(()));
-        assert_eq!(hold_process_to_floor(&[Untraceable], &[]), Ok(()));
-        let refused = hold_process_to_floor(&[Untraceable], &[Untraceable]).unwrap_err();
-        assert_eq!(refused.unmet, [Untraceable]);
-        let said = refused.to_string();
-        for named in ["require_process", "untraceable", "ptrace_scope = 3"] {
-            assert!(said.contains(named), "{named}: {said}");
-        }
-    }
-
     // SECURITY INVARIANT: after harden_process() the process is not
     // dumpable: no core dump holds its memory.
     #[test]
@@ -336,9 +281,9 @@ mod tests {
         assert_eq!(shown(Some(8 * MIB)), "8388608");
     }
 
-    /// A process below its floor is refused naming what it holds, its hard
-    /// limit and the floor; one at the floor, one with no floor and one
-    /// with no limit are not.
+    /// A process below its floor is refused with what it holds and its
+    /// hard limit. One at the floor, one with no floor and one with no
+    /// limit are not.
     #[test]
     fn a_limit_below_the_floor_is_refused_naming_what_is_held() {
         const MIB: u64 = 1 << 20;
@@ -355,10 +300,10 @@ mod tests {
                 floor: 64 * MIB
             }
         );
-        let said = refused.to_string();
-        for named in ["8388608", "67108864", "require_locked", "user@.service"] {
-            assert!(said.contains(named), "{named}: {said}");
-        }
+        assert_eq!(
+            refused.to_string(),
+            "RLIMIT_MEMLOCK is 8388608 bytes. The hard limit is 8388608."
+        );
         assert_eq!(below_floor(&held, 8 * MIB), None);
         assert_eq!(below_floor(&held, 0), None);
         let unlimited = Rlimit {

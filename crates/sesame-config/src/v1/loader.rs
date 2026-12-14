@@ -527,66 +527,26 @@ fn parse_layer(contents: &str) -> Result<(toml::Table, Config), String> {
 /// that set it.
 #[derive(Default)]
 struct Floors {
-    sandbox: Vec<sesame_types::v1::SandboxProtection>,
-    unit: Vec<sesame_types::v1::UnitProtection>,
-    process: Vec<sesame_types::v1::ProcessProtection>,
-    custody: sesame_types::v1::AuditCustodyFloor,
-    locked: crate::v1::schema::ByteSize,
-    origins: crate::v1::schema::FloorOrigins,
+    sandbox: crate::v1::schema::SandboxConfig,
+    custody: sesame_types::v1::Minimum<sesame_types::v1::AuditCustodyFloor>,
+    locked: sesame_types::v1::Minimum<crate::v1::schema::ByteSize>,
 }
 
 impl Floors {
     /// Raise each floor to what the layer at `path` states.
     fn raise(&mut self, path: &Path, stated: &Config) {
-        let sandbox = &stated.global.sandbox;
-        if named(&mut self.sandbox, &sandbox.require) {
-            self.origins.sandbox_require.push(path.to_path_buf());
-        }
-        if named(&mut self.unit, &sandbox.require_unit) {
-            self.origins.sandbox_require_unit.push(path.to_path_buf());
-        }
-        if named(&mut self.process, &sandbox.require_process) {
-            self.origins
-                .sandbox_require_process
-                .push(path.to_path_buf());
-        }
-        let custody = stated.global.audit.custody;
-        if custody > sesame_types::v1::AuditCustodyFloor::default() {
-            self.origins.audit_custody.push(path.to_path_buf());
-            self.custody = self.custody.max(custody);
-        }
-        let locked = stated.global.memory.require_locked;
-        if locked > crate::v1::schema::ByteSize::default() {
-            self.origins.memory_require_locked.push(path.to_path_buf());
-            self.locked = self.locked.max(locked);
-        }
+        self.sandbox.raise(path, &stated.global.sandbox);
+        self.custody.raise(path, &stated.global.audit.custody);
+        self.locked
+            .raise(path, &stated.global.memory.require_locked);
     }
 
-    /// Set `config`'s floors to the raised ones: the sandbox's in the
-    /// order of the releases that introduced them, the unit's and the
-    /// process's in the order of their `ALL`.
-    fn apply(mut self, config: &mut Config) {
-        self.sandbox.sort();
-        self.unit.sort();
-        self.process.sort();
-        config.global.sandbox.require = self.sandbox;
-        config.global.sandbox.require_unit = self.unit;
-        config.global.sandbox.require_process = self.process;
+    /// Set `config`'s floors to the raised ones.
+    fn apply(self, config: &mut Config) {
+        config.global.sandbox = self.sandbox;
         config.global.audit.custody = self.custody;
         config.global.memory.require_locked = self.locked;
-        config.floors = self.origins;
     }
-}
-
-/// Add each protection a layer names (`stated`) to the `floor` that lacks
-/// it. Whether the layer names any.
-fn named<P: Copy + PartialEq>(floor: &mut Vec<P>, stated: &[P]) -> bool {
-    for protection in stated {
-        if !floor.contains(protection) {
-            floor.push(*protection);
-        }
-    }
-    !stated.is_empty()
 }
 
 /// Merge a higher-priority `layer` into `merged`: tables merge key by key
@@ -716,16 +676,19 @@ mod tests {
         for layers in [[strict, lax], [lax, strict]] {
             let config = merged(&layers);
             assert_eq!(
-                config.global.sandbox.require,
+                config.global.sandbox.require.protections(),
                 [Filesystem, Scopes, PathnameSockets]
             );
-            assert_eq!(config.global.audit.custody, Require);
+            assert_eq!(config.global.audit.custody.level(), Require);
         }
         let unset = merged(&[strict, "[global]\ndefault_profile = \"work\"\n"]);
-        assert_eq!(unset.global.sandbox.require, [Filesystem, Scopes]);
-        assert_eq!(unset.global.audit.custody, Require);
+        assert_eq!(
+            unset.global.sandbox.require.protections(),
+            [Filesystem, Scopes]
+        );
+        assert_eq!(unset.global.audit.custody.level(), Require);
         let none = merged(&[lax]);
-        assert_eq!(none.global.audit.custody, Prefer);
+        assert_eq!(none.global.audit.custody.level(), Prefer);
     }
 
     /// The locked-memory floor is the greatest any layer sets, in either
@@ -737,20 +700,21 @@ mod tests {
         let low = "[global.memory]\nrequire_locked = \"16M\"\nlocked = \"32M\"\n";
         for layers in [[high, low], [low, high]] {
             let memory = merged(&layers).global.memory;
-            assert_eq!(memory.require_locked.to_string(), "128M");
+            assert_eq!(memory.require_locked.level().to_string(), "128M");
             assert_eq!(memory.asked().to_string(), "128M");
         }
         assert_eq!(merged(&[high, low]).global.memory.locked.to_string(), "32M");
         assert_eq!(merged(&[low, high]).global.memory.locked.to_string(), "32M");
         let config = merged(&[low, "[global]\ndefault_profile = \"work\"\n", high]);
         assert_eq!(
-            config.floors.memory_require_locked,
-            [PathBuf::from("layer-0.toml"), PathBuf::from("layer-2.toml")]
+            config.global.memory.require_locked.origin(),
+            "layer-0.toml, layer-2.toml"
         );
         let unset = merged(&["[global.memory]\nlocked = \"8M\"\n"])
             .global
             .memory;
-        assert_eq!(unset.require_locked.bytes(), 0);
+        assert_eq!(unset.require_locked.level().bytes(), 0);
+        assert_eq!(unset.require_locked.origin(), "default");
         assert_eq!(unset.asked().to_string(), "8M");
     }
 
@@ -764,16 +728,41 @@ mod tests {
             "[global.audit]\ncustody = \"require\"\n[global.sandbox]\nrequire = [\"udp\"]\n",
         ]);
         assert_eq!(
-            config.floors.sandbox_require,
-            [PathBuf::from("layer-0.toml"), PathBuf::from("layer-2.toml")]
+            config.global.sandbox.require.origin(),
+            "layer-0.toml, layer-2.toml"
         );
-        assert_eq!(config.floors.audit_custody, [PathBuf::from("layer-2.toml")]);
-        let defaults = merged(&["[global]\ndefault_profile = \"work\"\n"]);
-        assert_eq!(defaults.floors, crate::v1::schema::FloorOrigins::default());
+        // A daemon below the floor is told the floor's key, those layers
+        // and what it lacks.
+        let below = config
+            .global
+            .sandbox
+            .require
+            .hold(
+                &[sesame_types::v1::SandboxProtection::Udp],
+                "Host runs Linux 7.1.0.",
+            )
+            .unwrap_err();
         assert_eq!(
-            crate::v1::schema::FloorOrigins::describe(&defaults.floors.audit_custody),
-            "the default"
+            below,
+            "Policy [global.sandbox] require names udp. Source: layer-0.toml, layer-2.toml. Host \
+             runs Linux 7.1.0. udp is off. Requires Linux 7.2. When on: Landlock blocks UDP \
+             bind, connect and send. Run Linux 7.2 or later."
         );
+        assert_eq!(config.global.audit.custody.origin(), "layer-2.toml");
+        let defaults = merged(&["[global]\ndefault_profile = \"work\"\n"]);
+        assert_eq!(
+            defaults.global.sandbox,
+            crate::v1::schema::SandboxConfig::default()
+        );
+        assert_eq!(
+            defaults.global.audit,
+            crate::v1::schema::AuditCustodyConfig::default()
+        );
+        assert_eq!(
+            defaults.global.memory,
+            crate::v1::schema::MemoryConfig::default()
+        );
+        assert_eq!(defaults.global.audit.custody.origin(), "default");
     }
 
     /// The unit floor is every protection any layer names, in either
@@ -786,27 +775,44 @@ mod tests {
         let other = "[global.sandbox]\nrequire_unit = [\"home\"]\nrequire = [\"scopes\"]\n";
         for layers in [[one, other], [other, one]] {
             let config = merged(&layers);
-            assert_eq!(config.global.sandbox.require_unit, [System, Home, Network]);
             assert_eq!(
-                config.global.sandbox.require,
+                config.global.sandbox.require_unit.protections(),
+                [System, Home, Network]
+            );
+            assert_eq!(
+                config.global.sandbox.require.protections(),
                 [sesame_types::v1::SandboxProtection::Scopes]
             );
         }
         let config = merged(&[one, "[global]\ndefault_profile = \"work\"\n", other]);
-        assert_eq!(
-            config.floors.sandbox_require_unit,
-            [PathBuf::from("layer-0.toml"), PathBuf::from("layer-2.toml")]
-        );
-        assert_eq!(
-            config.floors.sandbox_require,
-            [PathBuf::from("layer-2.toml")]
-        );
+        let sandbox = &config.global.sandbox;
+        assert_eq!(sandbox.require_unit.origin(), "layer-0.toml, layer-2.toml");
+        assert_eq!(sandbox.require.origin(), "layer-2.toml");
         let unset = merged(&[one, "[global.sandbox]\nrequire_unit = []\n"]);
-        assert_eq!(unset.global.sandbox.require_unit, [System, Network]);
         assert_eq!(
-            unset.floors.sandbox_require_unit,
-            [PathBuf::from("layer-0.toml")]
+            unset.global.sandbox.require_unit.protections(),
+            [System, Network]
         );
+        assert_eq!(unset.global.sandbox.require_unit.origin(), "layer-0.toml");
+    }
+
+    /// The helper floor is raised as every floor is: every protection any
+    /// layer names, in the kind's order, with the layers that name one.
+    #[test]
+    fn the_helper_floor_is_every_protection_any_layer_names() {
+        use sesame_types::v1::HelperProtection::{DescriptorRefusal, Serving};
+        let one = "[global.sandbox]\nrequire_helper = [\"descriptor-refusal\"]\n";
+        let other = "[global.sandbox]\nrequire_helper = [\"serving\"]\n";
+        for layers in [[one, other], [other, one]] {
+            let floor = merged(&layers).global.sandbox.require_helper;
+            assert_eq!(floor.protections(), [Serving, DescriptorRefusal]);
+            assert_eq!(floor.origin(), "layer-0.toml, layer-1.toml");
+            assert_eq!(floor.hold(&[], ""), Ok(()));
+            assert!(floor.hold(&[Serving], "").unwrap_err().starts_with(
+                "Policy [global.sandbox] require_helper names serving. Source: \
+                     layer-0.toml, layer-1.toml. serving is off."
+            ));
+        }
     }
 
     /// The process floor is every protection any layer names, names the
@@ -818,15 +824,24 @@ mod tests {
         let empty = "[global.sandbox]\nrequire_process = []\n";
         for layers in [[stated, empty], [empty, stated]] {
             let config = merged(&layers);
-            assert_eq!(config.global.sandbox.require_process, [Untraceable]);
-            assert!(config.global.sandbox.require_unit.is_empty());
-            assert_eq!(config.floors.sandbox_require_process.len(), 1);
+            assert_eq!(
+                config.global.sandbox.require_process.protections(),
+                [Untraceable]
+            );
+            assert!(config.global.sandbox.require_unit.protections().is_empty());
         }
         assert_eq!(
-            merged(&[empty, stated]).floors.sandbox_require_process,
-            [PathBuf::from("layer-1.toml")]
+            merged(&[empty, stated])
+                .global
+                .sandbox
+                .require_process
+                .origin(),
+            "layer-1.toml"
         );
-        assert!(merged(&[empty]).floors.sandbox_require_process.is_empty());
+        assert_eq!(
+            merged(&[empty]).global.sandbox.require_process.origin(),
+            "default"
+        );
     }
 
     /// What the system policy sets, no user layer overrides: it is the
@@ -888,7 +903,7 @@ mod tests {
             assert!(error.contains("policy.toml"), "{error}");
             assert!(error.contains("not read as the system policy"), "{error}");
         };
-        let floor = || load_config(&layout).unwrap().global.audit.custody;
+        let floor = || load_config(&layout).unwrap().global.audit.custody.level();
 
         let stated = "[global.audit]\ncustody = \"require\"\n";
         let path = write_policy(&root, &layout, stated);
@@ -922,12 +937,9 @@ mod tests {
         assert!(load_config(&layout).is_ok());
         let path = write_policy(&root, &layout, "");
         std::fs::remove_file(&path).unwrap();
-        assert!(
-            load_config(&layout)
-                .unwrap()
-                .floors
-                .audit_custody
-                .is_empty()
+        assert_eq!(
+            load_config(&layout).unwrap().global.audit.custody.origin(),
+            "default"
         );
     }
 

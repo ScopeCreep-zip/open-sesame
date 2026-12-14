@@ -77,7 +77,7 @@ pub(crate) fn cmd_audit_verify(layout: &Layout) -> anyhow::Result<()> {
         witnessed: matches!(&witness, Witness::Held(report) if report.highest.is_some()),
     };
     println!(
-        "{} {} entries verified against the retained checkpoint: {}.",
+        "{} {} entries verified against the retained checkpoint. {}",
         "OK:".green().bold(),
         recovery.head.sequence(),
         standing.held()
@@ -113,7 +113,7 @@ pub(crate) fn cmd_audit_verify(layout: &Layout) -> anyhow::Result<()> {
         }
     }
     if let Some(undetected) = standing.undetected() {
-        println!("{} not detected: {undetected}.", "WARN:".yellow().bold());
+        println!("{} {undetected}", "WARN:".yellow().bold());
     }
     if recovery.has_uncommitted_tail {
         println!(

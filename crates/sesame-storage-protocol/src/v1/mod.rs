@@ -42,13 +42,14 @@ use sesame_storage_types::v1::plan::{
 };
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 use sesame_storage_types::v1::state::WorkspaceStorageState;
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, CustodyAcknowledgement};
+use sesame_types::v1::{AuditCheckpoint, AuditGenesis, CustodyAcknowledgement, HelperProtection};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Current protocol version. Development of this unreleased capability keeps
-/// this version; deployed compatibility boundaries determine future increments.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Current protocol version. A client and a helper of different versions
+/// do not serve each other ([`HelperHello::serves`]): a change to a
+/// message's shape raises it.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Maximum serialized message size in bytes, enforced before decode.
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
@@ -75,6 +76,12 @@ pub struct HelperHello {
     pub helper_version: String,
     /// Operations this helper accepts on this connection.
     pub capabilities: Vec<HelperCapability>,
+    /// The helper protections that are not in effect on this host, as
+    /// the helper reads them of itself, in the kind's own order: what
+    /// `sesame status` reports and `[global.sandbox] require_helper` is
+    /// held to. `serving` is never among them: a helper that answers
+    /// serves.
+    pub unenforced: Vec<HelperProtection>,
 }
 
 /// An operation the helper advertises.
@@ -1137,6 +1144,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 helper_version: "t".into(),
                 capabilities: Vec::new(),
+                unenforced: Vec::new(),
             }),
             HelperResult::Inspected(InspectResponse { state: state() }),
             HelperResult::Prepared(PrepareResponse {
@@ -1327,7 +1335,32 @@ mod tests {
             protocol_version,
             helper_version: "t".into(),
             capabilities: capabilities.to_vec(),
+            unenforced: Vec::new(),
         }
+    }
+
+    /// A hello states the protections that are not in effect by their
+    /// configuration names, and one that states none is no hello: a
+    /// helper of another shape does not pass for one that lacks nothing.
+    #[test]
+    fn a_hello_states_what_is_not_in_effect_and_one_that_does_not_is_refused() {
+        let mut stated = hello(PROTOCOL_VERSION, &[]);
+        stated.unenforced = vec![
+            HelperProtection::ListenerOptions,
+            HelperProtection::DescriptorRefusal,
+        ];
+        let wire = serde_json::to_value(&stated).unwrap();
+        assert_eq!(
+            wire["unenforced"],
+            serde_json::json!(["listener-options", "descriptor-refusal"])
+        );
+        assert_eq!(
+            serde_json::from_value::<HelperHello>(wire.clone()).unwrap(),
+            stated
+        );
+        let mut silent = wire;
+        silent.as_object_mut().unwrap().remove("unenforced");
+        assert!(serde_json::from_value::<HelperHello>(silent).is_err());
     }
 
     #[test]

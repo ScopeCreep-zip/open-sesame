@@ -1,29 +1,48 @@
 //! What a daemon's process runs under beside its confinement
 //! ([`ProcessPosture`]): the I/O its bus sessions run on, the user
 //! namespace it runs in, the home directory custody's user policy is
-//! bounded at, and the namespace and process protections that are not in
-//! effect. Read once, by [`crate::v1::confine`], after the process is
+//! bounded at, and the namespace, process and helper protections that are
+//! not in effect. Read once, by [`crate::v1::confine`], after the process is
 //! hardened and before the sandbox applies: a confined daemon is granted
 //! neither its uid map nor the account database.
 
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{ProcessPosture, ProcessProtection, UnitProtection, UserNamespace};
+use sesame_types::v1::{
+    Condition, HelperProtection, ProcessPosture, ProcessProtection, UnitProtection, UserNamespace,
+};
 
 /// This process's posture, fixed by [`fix`].
 static PROCESS: std::sync::OnceLock<ProcessPosture> = std::sync::OnceLock::new();
+
+/// The helper protections that are not in effect for this process, stated
+/// by [`state_helper`].
+static HELPER: std::sync::OnceLock<Vec<HelperProtection>> = std::sync::OnceLock::new();
+
+/// State the helper protections that are not in effect for this process,
+/// as its start learned them (`crate::v1::service::enter`). The first
+/// statement stands.
+pub(crate) fn state_helper(unenforced: Vec<HelperProtection>) {
+    HELPER.get_or_init(|| unenforced);
+}
 
 /// Read this process's posture and keep it for the process's life. The
 /// first call reads; a later one returns what the first kept.
 ///
 /// # Errors
 ///
-/// The platform's process filesystem is not known, or the uid map is read
-/// and is not in its documented form. A namespace the process is refused
-/// is no error: it is reported unread.
+/// The helper protections are not stated: [`crate::v1::startup`] has not
+/// run. The platform's process filesystem is not known, or the uid map is
+/// read and is not in its documented form. A namespace the process is
+/// refused is no error: it is reported unread.
 pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessPosture> {
+    use anyhow::Context;
     if let Some(fixed) = PROCESS.get() {
         return Ok(fixed);
     }
+    let helper_unenforced = HELPER
+        .get()
+        .cloned()
+        .context("Helper protections unset. startup runs before confine.")?;
     let custody_home = custody_home();
     let user_namespace = user_namespace(layout)?;
     let read = ProcessPosture {
@@ -31,6 +50,7 @@ pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessPosture> {
         user_namespace,
         unit_unenforced: unit_unenforced(layout, custody_home.as_deref()),
         process_unenforced: process_unenforced(layout, user_namespace),
+        helper_unenforced,
         custody_home,
     };
     Ok(PROCESS.get_or_init(|| read))
@@ -101,7 +121,7 @@ fn user_namespace(layout: &Layout) -> anyhow::Result<UserNamespace> {
         use std::os::unix::fs::MetadataExt;
         let process = layout
             .proc_root()
-            .context("this platform has no process filesystem")?
+            .context("Process filesystem unsupported on this platform")?
             .join("self");
         let namespace = process.join("ns/user");
         let link = std::fs::metadata(&namespace).map(|metadata| metadata.ino());
@@ -115,20 +135,20 @@ fn user_namespace(layout: &Layout) -> anyhow::Result<UserNamespace> {
                 tracing::warn!(
                     path = %path.display(),
                     %error,
-                    "the uid map is not read: the process posture reports the user namespace unread"
+                    "Failed to read uid map, user namespace reported unread"
                 );
                 return Ok(UserNamespace::Unread);
             }
         };
         let mapped = mapped_uids(&map)
-            .with_context(|| format!("{} is malformed: {map:?}", path.display()))?;
+            .with_context(|| format!("Failed to parse {}: {map:?}", path.display()))?;
         match link {
             Err(error) if is_initial_map(&map) => {
                 tracing::warn!(
                     path = %namespace.display(),
                     %error,
-                    "the user namespace link is not read and the uid map is the initial \
-                     namespace's: the process posture reports the user namespace unread"
+                    "Failed to read user namespace link, uid map is the initial namespace's, \
+                     user namespace reported unread"
                 );
                 Ok(UserNamespace::Unread)
             }
@@ -137,7 +157,7 @@ fn user_namespace(layout: &Layout) -> anyhow::Result<UserNamespace> {
                     path = %namespace.display(),
                     %error,
                     mapped,
-                    "the user namespace link is not read: the uid map is a private namespace's"
+                    "Failed to read user namespace link, uid map shows a private namespace"
                 );
                 Ok(UserNamespace::Private { mapped })
             }
@@ -195,7 +215,7 @@ fn unit_unenforced(layout: &Layout, home: Option<&std::path::Path>) -> Vec<UnitP
         let session_bus = layout.session_bus_socket().ok();
         let interfaces = layout.proc_root().map(|proc| proc.join("self/net/dev"));
         unenforced(
-            &UnitProtection::ALL,
+            UnitProtection::ALL,
             &Places {
                 root: std::path::Path::new(ROOT),
                 home,

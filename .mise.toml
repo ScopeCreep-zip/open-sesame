@@ -2,29 +2,17 @@
 # Usage: mise run <task>
 # Help:  mise run help
 
-# Local dev tools provided by nix flake devshell (flake.nix devShells.default),
-# including mise itself and the QA tools (taplo, markdownlint-cli2, lychee,
-# shellcheck, shfmt, actionlint, cargo-deny, mdbook); the CI `qa` and
-# documentation jobs (`ci:qa`, `ci:docs`, `ci:docs:all`) run inside it.
-# CI-only tools below: the other GitHub Actions jobs install these via mise-action.
-# Local dev: `direnv allow` loads the devshell with all deps including cargo-deb.
-[tools]
-node = "22"
-"cargo:cargo-deb" = "3.7.0"
-"cargo:cargo-generate-rpm" = "0.21.0"
-"cargo:cross" = "0.2.5"
-
-# npm packages installed via `mise run setup:npm` for proper dependency resolution
-# "npm:@commitlint/cli" = "latest"                 # Commit message linter
-# "npm:@commitlint/config-conventional" = "latest"
-# "npm:semantic-release" = "24.2.9"
-# "npm:@semantic-release/git" = "10.0.1"
-# "npm:@semantic-release/changelog" = "6.0.3"
-# "npm:@semantic-release/exec" = "7.1.0"
-# "npm:@semantic-release/commit-analyzer" = "13.0.1"
-# "npm:@semantic-release/release-notes-generator" = "14.1.0"
-# "npm:@semantic-release/github" = "11.0.6"
-# "npm:conventional-changelog-conventionalcommits" = "9.1.0"
+# mise runs tasks and installs nothing: this file has no [tools] table. Every
+# tool a task calls comes from the Nix flake (flake.nix), pinned by
+# flake.lock: the Rust toolchain rust-toolchain.toml names, the C compiler,
+# the packaging and repository tools, the QA tools, node and mise itself.
+#
+# The flake gives that toolchain two ways, from one definition:
+#   - `devShells.default`, which `direnv allow` loads for a developer;
+#   - `packages.ci`, which a CI job installs into a profile (`nix profile
+#     install .#ci`, .github/actions/setup-devshell). Its mise carries the
+#     tools and the build environment, so `mise run <task>` is the whole
+#     command in CI and here alike.
 
 [vars]
 bin = "sesame"
@@ -33,7 +21,11 @@ dir_cfg = ".config/open-sesame"
 dir_cache = ".cache/open-sesame"
 arch_amd64 = "x86_64-unknown-linux-gnu"
 arch_arm64 = "aarch64-unknown-linux-gnu"
-apt_deps = "pkg-config libwayland-dev libxkbcommon-dev libseccomp-dev libfontconfig1-dev"
+# The executables the packages install.
+bins = "sesame sesame-storage-helper sesame-daemon-profile sesame-daemon-secrets sesame-daemon-wm sesame-daemon-launcher sesame-daemon-clipboard sesame-daemon-input sesame-daemon-snippets"
+# The glibc of the oldest distribution a package is published for: Ubuntu
+# 24.04. A packaged executable requires no newer symbol version.
+glibc_floor = "2.39"
 
 [env]
 RUST_BACKTRACE = "1"
@@ -59,6 +51,20 @@ run = [
   "cargo clippy --all-targets --all-features -- -D warnings",
   "cargo clippy -p sesame-fuzzy --no-default-features --all-targets -- -D warnings",
 ]
+
+[tasks."cargo:check:each"]
+hide = true
+description = "Check each workspace crate alone: a crate that uses a dependency feature only another member enables builds in the workspace and fails here"
+# Cargo unifies features across the members it builds together, so the
+# workspace build cannot see a member whose manifest omits a feature it uses.
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | while IFS= read -r crate; do
+  echo "==> cargo check -p ${crate} --all-targets"
+  cargo check -p "${crate}" --all-targets
+done
+"""
 
 [tasks."cargo:test"]
 hide = true
@@ -112,16 +118,15 @@ run = "cargo deb -p sesame-daemon-wm --no-build --target ${TARGET}"
 
 [tasks."cargo:patchelf"]
 hide = true
-description = "Strip nix store interpreter and rpath from release binaries"
+description = "Give the release executables the distribution's dynamic loader and no Nix library path: what a package installs runs on its distribution"
+# The flake's toolchain links an executable to the Nix store's loader and
+# library directories. One patchelf call per executable (patchelf#244:
+# aarch64 .dynstr corruption). TARGET names a triple; without it the
+# executables are target/release's.
+env.BINS = "{{vars.bins}}"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
-# Single patchelf invocation per binary to avoid aarch64 .dynstr corruption
-# (patchelf#244). Only needed when building inside nix devShell — CI uses
-# rustup and produces FHS-standard binaries without nix store paths.
-# Accepts TARGET env var for cross-compilation (e.g. x86_64-unknown-linux-gnu).
-# Without TARGET, operates on target/release/.
-BINS=(sesame sesame-storage-helper sesame-daemon-profile sesame-daemon-secrets sesame-daemon-wm sesame-daemon-launcher sesame-daemon-clipboard sesame-daemon-input sesame-daemon-snippets)
 if [ -n "${TARGET:-}" ]; then
   RELEASE_DIR="target/${TARGET}/release"
 else
@@ -134,9 +139,9 @@ case "$ARCH" in
   *)       echo "ERROR: unsupported architecture '$ARCH' for patchelf" >&2; exit 1 ;;
 esac
 patched=0
-for bin in "${BINS[@]}"; do
+for bin in ${BINS}; do
   if [ -f "${RELEASE_DIR}/${bin}" ]; then
-    current_interp="$(patchelf --print-interpreter "${RELEASE_DIR}/${bin}" 2>/dev/null || true)"
+    current_interp="$(patchelf --print-interpreter "${RELEASE_DIR}/${bin}")"
     if [[ "${current_interp}" == /nix/store/* ]]; then
       patchelf --set-interpreter "$INTERP" --remove-rpath "${RELEASE_DIR}/${bin}"
       echo "patchelf: ${bin}"
@@ -144,11 +149,49 @@ for bin in "${BINS[@]}"; do
     fi
   fi
 done
-if [ "$patched" -eq 0 ]; then
-  echo "patchelf: no nix interpreters found (CI or already patched)"
+echo "patchelf: ${patched} executables given ${INTERP}"
+"""
+
+[tasks."cargo:glibc-floor"]
+hide = true
+description = "Fail unless every release executable runs on the oldest distribution a package is published for: the distribution's loader, no Nix path, and no glibc symbol newer than the floor"
+env.BINS = "{{vars.bins}}"
+env.GLIBC_FLOOR = "{{vars.glibc_floor}}"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${TARGET:-}" ]; then
+  RELEASE_DIR="target/${TARGET}/release"
 else
-  echo "patchelf: ${patched} binary(ies) patched"
+  RELEASE_DIR="target/release"
 fi
+checked=0
+failed=0
+for bin in ${BINS}; do
+  path="${RELEASE_DIR}/${bin}"
+  [ -f "$path" ] || continue
+  checked=$((checked + 1))
+  interp=$(patchelf --print-interpreter "$path")
+  rpath=$(patchelf --print-rpath "$path")
+  # The newest glibc symbol version among the executable's dynamic symbols.
+  needs=$(objdump -T "$path" | grep -o 'GLIBC_[0-9.]*' | sort -V -u | tail -n 1)
+  needs=${needs#GLIBC_}
+  newest=$(printf '%s\\n%s\\n' "$GLIBC_FLOOR" "$needs" | sort -V | tail -n 1)
+  if [[ "$interp" == /nix/store/* || "$rpath" == */nix/store/* ]]; then
+    echo "ERROR: ${bin} names the Nix store (loader ${interp}, library path ${rpath:-none}). Run mise run cargo:patchelf." >&2
+    failed=1
+  elif [ "$newest" != "$GLIBC_FLOOR" ]; then
+    echo "ERROR: ${bin} requires glibc ${needs}. The floor is ${GLIBC_FLOOR}, the glibc of the oldest distribution a package is published for. objdump -T ${path} lists the symbols." >&2
+    failed=1
+  else
+    echo "glibc floor: ${bin} requires glibc ${needs}, floor ${GLIBC_FLOOR}"
+  fi
+done
+if [ "$checked" -eq 0 ]; then
+  echo "ERROR: no release executable in ${RELEASE_DIR}. Build first." >&2
+  exit 1
+fi
+exit "$failed"
 """
 
 [tasks."cargo:package-inputs"]
@@ -170,27 +213,56 @@ run = "cargo clean"
 
 # =============================================================================
 # QUALITY GATES (composable checkpoints)
+#
+# A gate runs its steps one after another, in the order written, and stops at
+# the first that fails. mise runs the entries of `depends` in parallel: steps
+# that share cargo's target directory then wait on one lock and interleave
+# their output in one log, so a gate lists its steps in `run`.
 # =============================================================================
 
 [tasks.fmt]
 alias = ["f"]
-description = "Format code"
-depends = ["cargo:fmt"]
+description = "Format code (Rust, TOML, shell)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run cargo:fmt
+mise run qa:toml:fix
+mise run qa:shell:fix
+"""
 
 [tasks.lint]
 alias = ["l"]
 description = "Lint code (rustfmt check, clippy, rustdoc)"
-depends = ["cargo:fmt:check", "cargo:clippy", "cargo:doc"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run cargo:fmt:check
+mise run cargo:clippy
+mise run cargo:doc
+"""
 
 [tasks.test]
 alias = ["t"]
 description = "Portable quality gates and default tests (no live session required)"
-depends = ["cargo:fmt:check", "cargo:clippy", "cargo:doc", "cargo:test"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run cargo:fmt:check
+mise run cargo:clippy
+mise run cargo:check:each
+mise run cargo:doc
+mise run cargo:test
+"""
 
 [tasks."test:all"]
 description = "Quality gates and real-session validation (desktop when available)"
-depends = ["test"]
-run = "mise run test:session"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run test
+mise run test:session
+"""
 
 # =============================================================================
 # BUILD (all gated by quality checks)
@@ -199,20 +271,40 @@ run = "mise run test:session"
 [tasks.build]
 alias = ["b"]
 description = "Build release binary"
-depends = ["test", "cargo:build"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run test
+mise run cargo:build
+"""
 
 [tasks."build:debug"]
 alias = ["bd"]
 description = "Build debug binary"
-depends = ["test", "cargo:build:debug"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run test
+mise run cargo:build:debug
+"""
 
 [tasks."build:amd64"]
-depends = ["test", "cargo:build:amd64"]
 description = "Build release binary (amd64)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run test
+mise run cargo:build:amd64
+"""
 
 [tasks."build:arm64"]
-depends = ["test", "cargo:build:arm64"]
 description = "Build release binary (arm64)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run test
+mise run cargo:build:arm64
+"""
 
 [tasks."build:deb"]
 alias = ["bde"]
@@ -224,6 +316,7 @@ mise run test
 mise run cargo:build
 mise run cargo:package-inputs
 mise run cargo:patchelf
+mise run cargo:glibc-floor
 
 echo "==> Building headless .deb (open-sesame)..."
 cargo deb -p sesame-cli --no-build
@@ -256,43 +349,50 @@ mise run cargo:deb:arm64
 [tasks."build:deb:all"]
 alias = ["bda"]
 description = "Build all .deb packages (all architectures)"
-depends = ["build:deb", "build:deb:arm64"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run build:deb
+mise run build:deb:arm64
+"""
 
 [tasks."build:rpm"]
 alias = ["brpm"]
 description = "Build all .rpm packages (headless + desktop)"
-depends = ["test"]
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
+mise run test
 mise run cargo:build
 mise run cargo:package-inputs
 mise run cargo:patchelf
+mise run cargo:glibc-floor
 ./scripts/rpm/build-rpm.sh
 """
 
 [tasks."build:arch"]
 alias = ["barch"]
-description = "Build Arch tarballs (headless + desktop)"
-depends = ["test"]
+description = "Build the Arch tarballs and .pkg.tar.zst packages (headless + desktop), as CI's ci:build and ci:package:arch build them"
 env.TARGET = "{{vars.arch_amd64}}"
 env.ARCH = "x86_64"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --release --target ${TARGET}
-mise run cargo:package-inputs
-mise run cargo:patchelf
-VERSION=$(./scripts/common/cargo-version.sh)
-SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)
-export VERSION SOURCE_DATE_EPOCH
-./scripts/arch/build-tarball.sh
+mise run test
+mise run ci:build
+mise run ci:package:arch
 """
 
 [tasks."build:all"]
 alias = ["ba"]
 description = "Build all packages"
-depends = ["build:deb:all", "build:rpm", "build:arch"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run build:deb:all
+mise run build:rpm
+mise run build:arch
+"""
 
 # =============================================================================
 # TEST: ARCH PACKAGING
@@ -303,14 +403,9 @@ description = "Lint PKGBUILDs with namcap (Arch container)"
 run = "./scripts/arch/lint-pkgbuild.sh"
 
 [tasks."test:arch:pkg"]
-description = "Build .pkg.tar.zst + install + verify in Arch container (from local tarballs)"
+description = "Build .pkg.tar.zst with Arch's own makepkg + install + verify in Arch container (from local tarballs)"
 depends = ["build:arch"]
 run = "./scripts/arch/test-install.sh"
-
-[tasks."test:arch:ci"]
-description = "Reproduce CI arch build on ubuntu:24.04 (from local tarballs)"
-depends = ["build:arch"]
-run = "./scripts/arch/test-ci-build.sh"
 
 [tasks."clean:docker"]
 alias = ["cd"]
@@ -348,9 +443,9 @@ description = "Fedora: install from GitHub Pages DNF repo"
 run = "./scripts/docker/verify-install.sh fedora repo"
 
 [tasks."test:docker:arch:local"]
-description = "Arch: install from locally built .pkg.tar.zst (target/arch)"
-depends = ["test:arch:pkg"]
-run = "./scripts/docker/verify-install.sh arch local target/arch"
+description = "Arch: install from the locally built .pkg.tar.zst, the packages CI's install job builds"
+depends = ["build:arch"]
+run = "./scripts/docker/verify-install.sh arch local ."
 
 [tasks."test:docker:ubuntu:local"]
 description = "Ubuntu: install from locally built .deb (target/debian)"
@@ -580,13 +675,12 @@ run = "./target/debug/${BIN}"
 
 [tasks.setup]
 alias = ["s"]
-description = "Install tools + deps"
+description = "Install the npm packages of semantic-release and commitlint, and the git hooks; every other tool comes from the flake"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
-mise install
-sudo apt install -y {{vars.apt_deps}}
 mise run setup:npm
+mise run hooks:install
 echo "✓ Setup complete"
 """
 
@@ -691,15 +785,12 @@ cd docs && mdbook serve --port 3000
 [tasks."qa:all"]
 alias = ["qa"]
 description = "Run all QA checks"
-depends = [
-  "lint",
-  "qa:toml",
-  "qa:markdown",
-  "qa:links",
-  "qa:shell",
-  "qa:actions",
-  "qa:deps",
-]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run lint
+mise run ci:qa
+"""
 
 [tasks."qa:toml"]
 description = "Lint and format TOML files"
@@ -743,52 +834,45 @@ description = "Lint GitHub Actions workflows"
 run = "actionlint"
 
 [tasks."qa:deps"]
-description = "Check dependency advisories, licenses, sources, and bans (deny.toml)"
+description = "Check dependency advisories, licenses, sources, and bans (deny.toml): a crate in two versions fails unless deny.toml lists it with its cause"
 run = "cargo deny --locked check"
+
+[tasks."qa:deps:outdated"]
+description = "List locked crates that have a newer release, and what a lockfile update would change; writes nothing"
+run = "cargo update --dry-run --verbose"
+
+[tasks."qa:deps:duplicates"]
+description = "List every crate present in two versions with the crates that depend on each: the evidence for a deny.toml skip entry"
+run = "cargo tree --workspace --all-features --target all --locked --duplicates --depth 1"
 
 # =============================================================================
 # CI (GitHub Actions entry points - mirrors local workflows)
 # =============================================================================
 
-[tasks."ci:setup"]
-description = "CI install system dependencies and rust components"
-run = """
-#!/usr/bin/env bash
-set -euxo pipefail
-sudo apt-get update && sudo apt-get install -y {{vars.apt_deps}}
-rustup component add rustfmt clippy
-"""
-
-[tasks."ci:setup:apt-repo"]
-description = "CI install APT repository tools"
-run = "sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils"
-
 [tasks."ci:test"]
-description = "CI headless quality gates; the lifecycle job runs test:session"
+description = "CI portable gate: the test gate, then a debug build; the lifecycle job runs test:session"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
-mise run ci:setup
-mise run cargo:fmt:check
-mise run cargo:clippy
-mise run cargo:doc
-mise run cargo:test
+mise run test
 mise run cargo:build:debug
 """
 
 [tasks."ci:qa"]
-description = "CI QA job (TOML, Markdown, links, shell, workflows, dependencies); tools come from the nix devshell"
-depends = [
-  "qa:toml",
-  "qa:markdown",
-  "qa:links",
-  "qa:shell",
-  "qa:actions",
-  "qa:deps",
-]
+description = "CI QA job (TOML, Markdown, links, shell, workflows, dependencies)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+mise run qa:toml
+mise run qa:markdown
+mise run qa:links
+mise run qa:shell
+mise run qa:actions
+mise run qa:deps
+"""
 
 [tasks."ci:docs"]
-description = "CI documentation job (rustdoc + man + completions + mdbook); tools come from the nix devshell"
+description = "CI documentation job (rustdoc + man + completions + mdbook)"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
@@ -799,36 +883,63 @@ mise run docs:book
 """
 
 [tasks."ci:lifecycle:packaged"]
-description = "CI lifecycle of release binaries built as the packages build them (rustup, system libraries), desktop mode with clipboard capture; TARGET names the triple"
-run = """
-#!/usr/bin/env bash
-set -euxo pipefail
-mise run ci:setup
-cargo build --release --target "${TARGET}"
-bash tests/protocol_validation.sh --check-session
-bash tests/protocol_validation.sh --bin "target/${TARGET}/release" --mode desktop --clipboard
-"""
-
-# The packages are built in two halves. The executables are built on the
-# runner's toolchain (rustup, rust-toolchain.toml), so they link the
-# distribution's glibc and carry its symbol versions; the packaging tools
-# (cargo-deb, cargo-generate-rpm) run from the devshell, their versions pinned
-# by flake.lock, and read only the built files. TARGET names the triple.
-# Each package task takes SOURCE_DATE_EPOCH, the time every package's files
-# carry, from scripts/common/source-date-epoch.sh.
-[tasks."ci:build"]
-description = "CI build the executables and the package inputs for TARGET (the runner's toolchain)"
+description = "CI lifecycle of the release executables as the packages install them (the distribution's loader and libraries), desktop mode with clipboard capture; TARGET names the triple"
+# The harness hands its own LD_LIBRARY_PATH to the daemons it starts. A
+# packaged daemon finds its libraries through the distribution's loader, so
+# the harness runs without the build environment's library path.
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
-mise run ci:setup
+cargo build --release --locked --target "${TARGET}"
+mise run cargo:patchelf
+mise run cargo:glibc-floor
+bash tests/protocol_validation.sh --check-session
+env -u LD_LIBRARY_PATH bash tests/protocol_validation.sh --bin "target/${TARGET}/release" --mode desktop --clipboard
+"""
+
+# The packages are built as `mise run build:deb` builds them here: the
+# flake's toolchain builds the executables, cargo:patchelf gives them the
+# distribution's dynamic loader, and cargo:glibc-floor fails the build unless
+# they run on the oldest distribution a package is published for. The
+# packaging tools read only the built files. TARGET names the triple. Each
+# package task takes SOURCE_DATE_EPOCH, the time every package's files carry,
+# from scripts/common/source-date-epoch.sh.
+[tasks."ci:build"]
+description = "CI build the executables and the package inputs for TARGET, as the packages install them"
+run = """
+#!/usr/bin/env bash
+set -euxo pipefail
+: "${TARGET:?TARGET names the triple}"
 cargo build --release --locked --target "${TARGET}"
 mise run cargo:package-inputs
+mise run cargo:patchelf
+mise run cargo:glibc-floor
+"""
+
+[tasks."ci:release:build-info"]
+description = "CI write the build record of FORMAT's packages (deb, rpm or arch) for ARCH_LABEL at VERSION: their checksums, the build's time, and the versions of the tools that built and packaged them"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+: "${FORMAT:?FORMAT names the package format: deb, rpm or arch}"
+: "${ARCH_LABEL:?ARCH_LABEL names the release architecture: amd64 or arm64}"
+: "${VERSION:?VERSION names the release}"
+case "$FORMAT" in
+  deb)  packager="cargo deb"; files=(./*.deb) ;;
+  rpm)  packager="cargo generate-rpm"; files=(./*.rpm) ;;
+  arch) packager="makepkg"; files=(./*.tar.gz ./*.pkg.tar.zst) ;;
+  *)    echo "ERROR: unknown FORMAT '${FORMAT}'. One of: deb, rpm, arch." >&2; exit 1 ;;
+esac
+cargo xtask build-info \\
+  --output "open-sesame_${VERSION}_${ARCH_LABEL}_${FORMAT}.buildinfo" \\
+  --version "${VERSION}" --architecture "${ARCH_LABEL}" \\
+  --tool rustc --tool cargo --tool "${packager}" \\
+  "${files[@]}"
 """
 
 [tasks."ci:package:deb"]
-description = "CI package both .deb packages for TARGET (run in the devshell)"
+description = "CI package both .deb packages for TARGET, after ci:build"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
@@ -839,12 +950,8 @@ cargo deb -p sesame-cli --no-build --target "${TARGET}"
 cargo deb -p sesame-daemon-wm --no-build --target "${TARGET}"
 """
 
-[tasks."ci:setup:rpm-repo"]
-description = "CI install RPM repository tools"
-run = "sudo apt-get update && sudo apt-get install -y createrepo-c"
-
 [tasks."ci:package:rpm"]
-description = "CI package both .rpm packages for TARGET (run in the devshell)"
+description = "CI package both .rpm packages for TARGET, after ci:build"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
@@ -871,7 +978,6 @@ description = "CI generate DNF repository structure"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
-mise run ci:setup:rpm-repo
 
 RPM_SITE="rpm-site"
 mkdir -p "$RPM_SITE/repo"
@@ -901,12 +1007,8 @@ echo "RPM repo generated at $RPM_SITE"
 ls -la "$RPM_SITE" "$RPM_SITE/repo" "$RPM_SITE/repo/repodata"
 """
 
-[tasks."ci:setup:arch-repo"]
-description = "CI install Arch packaging tools"
-run = "sudo apt-get update && sudo apt-get install -y makepkg pacman-package-manager zstd binutils libarchive-tools"
-
 [tasks."ci:package:arch"]
-description = "CI package the Arch tarballs and .pkg.tar.zst for TARGET and ARCH (makepkg from the runner's distribution, after ci:build)"
+description = "CI package the Arch tarballs and .pkg.tar.zst for TARGET and ARCH, after ci:build"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
@@ -924,7 +1026,6 @@ description = "CI generate Arch pacman repository"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
-mise run ci:setup:arch-repo
 GPG_KEY_ID=$(gpg --list-keys --with-colons | awk -F: '/^pub/ {print $5; exit}')
 ./scripts/arch/generate-arch-repo.sh arch-site packages "${GPG_KEY_ID}"
 """
@@ -940,7 +1041,7 @@ export VERSION SHA256SUMS=SHA256SUMS.txt PKGBUILD_DIR=aur/open-sesame-bin
 """
 
 [tasks."ci:docs:all"]
-description = "CI generate all documentation for release; tools come from the nix devshell"
+description = "CI generate all documentation for release"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
@@ -984,7 +1085,6 @@ description = "CI generate APT repository structure"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
-mise run ci:setup:apt-repo
 
 REPO_DIR="apt-repo"
 mkdir -p "$REPO_DIR/pool"
@@ -1148,10 +1248,10 @@ run = """
 cat << 'EOF'
 Open Sesame
 
-QUALITY GATES:
-  fmt              (f)    Format code
+QUALITY GATES (each runs its steps in order and stops at the first failure):
+  fmt              (f)    Format Rust, TOML and shell
   lint             (l)    Format check + clippy + rustdoc
-  test             (t)    Portable format check + clippy + rustdoc + default tests
+  test             (t)    Format check + clippy + each crate alone + rustdoc + default tests
   test:all                Portable gates, then real-session validation
 
 BUILD (all run quality gates first):
@@ -1160,8 +1260,8 @@ BUILD (all run quality gates first):
   build:deb        (bde)  Both .deb packages (headless + desktop)
   build:deb:debug         .deb with debug logging
   build:rpm        (brpm) Both .rpm packages (headless + desktop)
-  build:arch       (barch) Arch tarballs (headless + desktop)
-  build:all        (ba)   All packages (deb + rpm + arch tarballs)
+  build:arch       (barch) Arch tarballs and .pkg.tar.zst (headless + desktop)
+  build:all        (ba)   All packages (deb + rpm + arch)
 
 INSTALL:
   install          (i)    Build + install both .debs (headless + desktop)
@@ -1171,8 +1271,7 @@ INSTALL:
 
 TEST (Arch packaging):
   test:arch:namcap        Lint PKGBUILDs with namcap (Arch container)
-  test:arch:pkg           Build + install + verify from local tarballs (Arch container)
-  test:arch:ci            Reproduce CI arch build on ubuntu:24.04 container
+  test:arch:pkg           Build with Arch's makepkg + install + verify from local tarballs (Arch container)
 
 TEST (lifecycle, Nix):
   test:session               The ignored tests (user service manager, session bus), then test:lifecycle; CI's session job
@@ -1212,7 +1311,9 @@ QA (linting, formatting, validation):
   qa:shell                Lint + format-check shell scripts
   qa:shell:fix            Format shell scripts
   qa:actions              Lint GitHub Actions
-  qa:deps                 Check dependency advisories, licenses, sources, bans
+  qa:deps                 Check dependency advisories, licenses, sources, bans, duplicate versions
+  qa:deps:outdated        List locked crates with a newer release (writes nothing)
+  qa:deps:duplicates      List crates present in two versions and what depends on each
 
 GIT HOOKS:
   hooks:install           Install lefthook git hooks
@@ -1236,17 +1337,15 @@ RELEASE (semantic-release automation):
   release:ci              Run semantic-release in CI
 
 CI (GitHub Actions entry points):
-  ci:setup                Install system dependencies
-  ci:setup:apt-repo       Install APT repository tools
-  ci:setup:rpm-repo       Install RPM repository tools
-  ci:test                 Headless quality gates (CI lifecycle job runs test:session)
-  ci:lifecycle:packaged   Release binaries through the desktop lifecycle (TARGET triple)
+  ci:test                 The test gate and a debug build
+  ci:lifecycle:packaged   Release executables as packaged, through the desktop lifecycle (TARGET triple)
   ci:qa                   CI QA job (TOML, Markdown, links, shell, workflows, dependencies)
   ci:docs                 CI documentation job
-  ci:build                Build the executables and package inputs for TARGET (runner toolchain)
-  ci:package:deb          Package both .deb for TARGET (devshell)
-  ci:package:rpm          Package both .rpm for TARGET (devshell)
+  ci:build                Build the executables and package inputs for TARGET, as the packages install them
+  ci:package:deb          Package both .deb for TARGET
+  ci:package:rpm          Package both .rpm for TARGET
   ci:package:arch         Package the Arch tarballs + .pkg.tar.zst for TARGET, ARCH
+  ci:release:build-info   Write the build record of FORMAT's packages (ARCH_LABEL, VERSION)
   ci:docs:all             CI generate all documentation
   ci:docs:combine         Combine rustdoc + mdBook
   ci:release:rename-deb   Rename .deb with version (amd64)
@@ -1259,7 +1358,7 @@ CI (GitHub Actions entry points):
   ci:release:aur-update    Update AUR PKGBUILD with version + checksums
 
 OTHER:
-  setup            (s)    Install tools + deps
+  setup            (s)    Install the npm packages and the git hooks
   status           (ss)   Show status
   config:edit      (ce)   Edit config
   config:show      (cs)   Show config

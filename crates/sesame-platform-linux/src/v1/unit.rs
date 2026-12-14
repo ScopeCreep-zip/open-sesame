@@ -156,46 +156,6 @@ pub fn unenforced(stated: &[UnitProtection], places: &Places<'_>) -> Vec<UnitPro
         .collect()
 }
 
-/// The process runs without unit protections its floor names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BelowFloor {
-    /// The protections of the floor that are not in effect, in the
-    /// protections' own order.
-    pub unmet: Vec<UnitProtection>,
-}
-
-impl std::fmt::Display for BelowFloor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the process runs without namespace protections the floor names \
-             ([global.sandbox] require_unit): {}; the system's service manager builds them \
-             for a unit that states them, and a user's builds them only in a user namespace \
-             that user owns",
-            UnitProtection::describe(&self.unmet)
-        )
-    }
-}
-
-impl std::error::Error for BelowFloor {}
-
-/// Hold a process running without `unenforced` to `floor`.
-///
-/// # Errors
-///
-/// [`BelowFloor`] when `floor` names a protection of `unenforced`.
-pub fn hold_to_floor(
-    floor: &[UnitProtection],
-    unenforced: &[UnitProtection],
-) -> Result<(), BelowFloor> {
-    let unmet = sesame_types::v1::below_floor(floor, unenforced);
-    if unmet.is_empty() {
-        Ok(())
-    } else {
-        Err(BelowFloor { unmet })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,27 +273,5 @@ mod tests {
             unenforced(&[System, Home, SessionBus, Network], &unnamed),
             [System, Home, SessionBus, Network]
         );
-    }
-
-    /// The floor is met where it names nothing that is not in effect, and
-    /// refused naming each protection it names that is not, its unit line
-    /// and the host's controls.
-    #[test]
-    fn a_floor_is_met_or_refused_naming_what_is_not_in_effect() {
-        assert_eq!(hold_to_floor(&[], &[System, Network]), Ok(()));
-        assert_eq!(hold_to_floor(&[SessionBus], &[System, Network]), Ok(()));
-        assert_eq!(hold_to_floor(&[System, Home], &[]), Ok(()));
-        let refused = hold_to_floor(&[Network, Home, System], &[System, Network]).unwrap_err();
-        assert_eq!(refused.unmet, [System, Network]);
-        let said = refused.to_string();
-        for named in [
-            "require_unit",
-            "PrivateNetwork=yes",
-            "ProtectSystem=strict",
-            "the system's service manager",
-        ] {
-            assert!(said.contains(named), "{named}: {said}");
-        }
-        assert!(!said.contains("ProtectHome"), "{said}");
     }
 }

@@ -7,6 +7,13 @@
 //!
 //! The expected name and path are parameters: product identity belongs
 //! to the caller, not to this platform crate.
+//!
+//! The record-passing options are the service's own to hold, through
+//! [`hold_options`]. A service manager states them where its version has
+//! the settings: `PassPIDFD=` and `AcceptFileDescriptors=` are systemd
+//! 258's. An older manager ignores both keys, and any manager ignores a
+//! failure to set an option, as `socket_apply_socket_options` of systemd's
+//! `src/core/socket.c` does. The service sets what its manager left.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -222,13 +229,19 @@ fn check_activation(
     Ok(())
 }
 
-/// Validate the listener before the first `accept`.
+/// Validate the listener before the first `accept`, hold it to the
+/// record-passing options with [`hold_options`], and return how it was
+/// held: the options its service manager left at the kernel's defaults,
+/// and the ones this kernel lacks.
 ///
 /// # Errors
 ///
-/// Any deviation in socket kind, state, address, filesystem custody, or
-/// credential-passing options.
-pub fn validate(listener: BorrowedFd<'_>, expected_path: &Path) -> Result<(), ListenerError> {
+/// Any deviation in socket kind, state, address or filesystem custody, or
+/// a required option the kernel lacks or does not take.
+pub fn validate(
+    listener: BorrowedFd<'_>,
+    expected_path: &Path,
+) -> Result<HeldOptions, ListenerError> {
     if rustix::net::sockopt::socket_domain(listener).map_err(io_error("getsockopt(SO_DOMAIN)"))?
         != rustix::net::AddressFamily::UNIX
     {
@@ -258,11 +271,111 @@ pub fn validate(listener: BorrowedFd<'_>, expected_path: &Path) -> Result<(), Li
     }
     validate_custody(expected_path)?;
 
-    require_option(listener, abi::SO_PASSPIDFD, "SO_PASSPIDFD", 1)?;
-    require_option(listener, abi::SO_PASSRIGHTS, "SO_PASSRIGHTS", 0)?;
-    require_option(listener, abi::SO_PASSCRED, "SO_PASSCRED", 0)?;
-    require_option(listener, abi::SO_PASSSEC, "SO_PASSSEC", 0)?;
-    Ok(())
+    hold_options(listener)
+}
+
+/// One record-passing option of the service's sockets.
+struct SocketOption {
+    option: c_int,
+    name: &'static str,
+    value: c_int,
+    /// Whether the service does not run without it. An option that is
+    /// not required is held where the kernel has it and reported where it
+    /// does not.
+    required: bool,
+}
+
+/// What every socket of the service holds: each record carries its
+/// sender's pidfd, and no descriptor, credential or security label is
+/// passed.
+///
+/// `SO_PASSRIGHTS` refuses a descriptor at its sender and is Linux 6.16's.
+/// Without it a descriptor reaches the receiver, where every record's
+/// control data is adopted and closed before the record is refused, so the
+/// service runs on an older kernel and states the difference.
+const OPTIONS: [SocketOption; 4] = [
+    SocketOption {
+        option: abi::SO_PASSPIDFD,
+        name: "SO_PASSPIDFD",
+        value: 1,
+        required: true,
+    },
+    SocketOption {
+        option: abi::SO_PASSRIGHTS,
+        name: SO_PASSRIGHTS,
+        value: 0,
+        required: false,
+    },
+    SocketOption {
+        option: abi::SO_PASSCRED,
+        name: "SO_PASSCRED",
+        value: 0,
+        required: true,
+    },
+    SocketOption {
+        option: abi::SO_PASSSEC,
+        name: "SO_PASSSEC",
+        value: 0,
+        required: true,
+    },
+];
+
+/// The name of the option that refuses a descriptor at its sender.
+pub const SO_PASSRIGHTS: &str = "SO_PASSRIGHTS";
+
+/// How a socket was held to the record-passing options.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HeldOptions {
+    /// The options set here: the ones the socket did not have.
+    pub set: Vec<&'static str>,
+    /// The options this kernel has no such thing as, none of them
+    /// required.
+    pub unsupported: Vec<&'static str>,
+}
+
+/// Hold `socket`, the listener or a connection accepted from it, to the
+/// record-passing options, and return how it was held: `SO_PASSPIDFD`
+/// set, and `SO_PASSRIGHTS`, `SO_PASSCRED` and `SO_PASSSEC` clear.
+///
+/// An option that reads otherwise is set and read back. A listener has
+/// the kernel's defaults where its service manager predates the unit
+/// settings that state the options. A connection has what its listener
+/// had when the peer called `connect()`, as `unix_stream_connect` of
+/// `net/unix/af_unix.c` copies them, so one queued before the listener
+/// was held has the defaults too. The kernel attaches the sender's
+/// credentials to every record sent to a connection nothing has accepted
+/// yet, so a record sent before the accept is received with the pidfd
+/// once the connection is held. A record sent between the accept and the
+/// hold carries none and is refused: its connection closes, and its peer
+/// connects again to a listener that is held.
+///
+/// # Errors
+///
+/// The kernel has no such required option, refuses to set an option, or
+/// reads back another value.
+pub fn hold_options(socket: BorrowedFd<'_>) -> Result<HeldOptions, ListenerError> {
+    let mut held = HeldOptions::default();
+    for SocketOption {
+        option,
+        name,
+        value,
+        required,
+    } in OPTIONS
+    {
+        match require_option(socket, option, name, value) {
+            Ok(()) => {}
+            Err(ListenerError::WrongOption { .. }) => {
+                sys::setsockopt_int(socket, option, value, name)?;
+                require_option(socket, option, name, value)?;
+                held.set.push(name);
+            }
+            Err(ListenerError::UnsupportedOption { .. }) if !required => {
+                held.unsupported.push(name);
+            }
+            Err(unsupported) => return Err(unsupported),
+        }
+    }
+    Ok(held)
 }
 
 fn io_error(operation: &'static str) -> impl FnOnce(rustix::io::Errno) -> ListenerError {
@@ -489,17 +602,38 @@ mod tests {
         ));
     }
 
+    /// A listener the service manager left at the kernel's defaults is
+    /// held to the options, naming the ones set; a listener that has them
+    /// is left as it is; an option set against them is set back.
     #[test]
-    fn configured_listener_options_pass_readback() {
+    fn a_listener_is_held_to_the_options_whoever_set_them() {
         let directory = tempfile::tempdir().unwrap();
         let socket = listening_seqpacket(directory.path());
-        sys::test_set_int(socket.as_fd(), abi::SO_PASSPIDFD, 1);
-        sys::test_set_int(socket.as_fd(), abi::SO_PASSRIGHTS, 0);
-        require_option(socket.as_fd(), abi::SO_PASSPIDFD, "SO_PASSPIDFD", 1).unwrap();
-        require_option(socket.as_fd(), abi::SO_PASSRIGHTS, "SO_PASSRIGHTS", 0).unwrap();
-        require_option(socket.as_fd(), abi::SO_PASSCRED, "SO_PASSCRED", 0).unwrap();
-        require_option(socket.as_fd(), abi::SO_PASSSEC, "SO_PASSSEC", 0).unwrap();
-        sys::test_set_int(socket.as_fd(), abi::SO_PASSCRED, 1);
+        let held = hold_options(socket.as_fd()).unwrap();
+        assert_eq!(held.set, ["SO_PASSPIDFD", SO_PASSRIGHTS]);
+        assert!(held.unsupported.is_empty());
+        for SocketOption {
+            option,
+            name,
+            value,
+            ..
+        } in OPTIONS
+        {
+            require_option(socket.as_fd(), option, name, value).unwrap();
+        }
+        assert_eq!(
+            hold_options(socket.as_fd()).unwrap(),
+            HeldOptions::default()
+        );
+        // Only the option that refuses a descriptor at its sender is one
+        // the service runs without.
+        let optional: Vec<&str> = OPTIONS
+            .iter()
+            .filter(|option| !option.required)
+            .map(|option| option.name)
+            .collect();
+        assert_eq!(optional, [SO_PASSRIGHTS]);
+        sys::setsockopt_int(socket.as_fd(), abi::SO_PASSCRED, 1, "SO_PASSCRED").unwrap();
         assert!(matches!(
             require_option(socket.as_fd(), abi::SO_PASSCRED, "SO_PASSCRED", 0),
             Err(ListenerError::WrongOption {
@@ -507,6 +641,50 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(hold_options(socket.as_fd()).unwrap().set, ["SO_PASSCRED"]);
+    }
+
+    /// The connection that activates the service is queued, and its first
+    /// record sent, before the service holds its listener: it has the
+    /// kernel's defaults whatever the listener is held to afterwards. Held
+    /// itself before its first receive, that record carries its sender's
+    /// pidfd; not held, it carries none.
+    #[test]
+    fn a_connection_queued_before_the_listener_was_held_is_held_itself() {
+        let received_pidfd = |hold_connection: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let listener = listening_seqpacket(directory.path());
+            let client = rustix::net::socket_with(
+                rustix::net::AddressFamily::UNIX,
+                rustix::net::SocketType::SEQPACKET,
+                rustix::net::SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let address =
+                rustix::net::SocketAddrUnix::new(directory.path().join("helper.sock")).unwrap();
+            rustix::net::connect(&client, &address).unwrap();
+            assert_eq!(sys::send_once(client.as_fd(), b"hello").unwrap(), 5);
+            hold_options(listener.as_fd()).unwrap();
+            let connection =
+                rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC).unwrap();
+            if hold_connection {
+                assert_eq!(
+                    hold_options(connection.as_fd()).unwrap().set,
+                    ["SO_PASSPIDFD", SO_PASSRIGHTS]
+                );
+            }
+            let mut buffer = [0_u8; 16];
+            let record = sys::recv_record(connection.as_fd(), &mut buffer).unwrap();
+            assert_eq!(&buffer[..record.data_len], b"hello");
+            record.control.adopt().into_single_pidfd()
+        };
+        let pidfd = received_pidfd(true).expect("the queued record carries its sender's pidfd");
+        assert_eq!(
+            super::super::credentials::pidfs_inode(pidfd.as_fd()).unwrap(),
+            own_pidfs_inode().unwrap()
+        );
+        assert!(received_pidfd(false).is_err());
     }
 
     const OWN: OwnProcess = OwnProcess {

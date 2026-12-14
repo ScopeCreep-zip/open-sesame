@@ -6,13 +6,12 @@ package that adds the GUI daemons for COSMIC/Wayland.
 
 The RPM packages take the same inputs as the [Debian packages](deb.md):
 
-- the executables, built on the runner's toolchain;
+- the executables, built by `mise run ci:build`;
 - what `cargo xtask package-inputs --helper <built helper>` renders under `target/` (the storage
   helper's artifacts, the man pages, the completions and the scriptlets);
 - the units and presets under `contrib/systemd/`.
 
-`cargo-generate-rpm` comes from the devshell (`nix develop -c mise run ci:package:rpm`), at the
-version `flake.lock` pins.
+`cargo-generate-rpm` comes from the flake, at the version `flake.lock` pins.
 
 ## Package Overview
 
@@ -106,16 +105,18 @@ Key configuration:
 - The scriptlet fields (`post_install_script`, `pre_uninstall_script`, `post_trans_script`) name the
   files `package-inputs` renders under `target/package-scripts/rpm/{headless,desktop}/`.
 
-Build workflow (what `mise run ci:build` followed by `ci:package:rpm` runs):
+Build workflow, in CI and on a developer's machine alike:
 
 ```bash
-cargo build --release --locked --target x86_64-unknown-linux-gnu
-cargo build --release --locked --package sesame-storage-helper
-cargo xtask package-inputs --helper target/release/sesame-storage-helper
-TARGET=x86_64-unknown-linux-gnu nix develop -c mise run ci:package:rpm
+export TARGET=x86_64-unknown-linux-gnu
+mise run ci:build
+mise run ci:package:rpm
 ```
 
-`ci:package:rpm` sets `SOURCE_DATE_EPOCH` to the commit's time and runs `scripts/rpm/build-rpm.sh`.
+`ci:build` builds the executables, renders the package inputs, gives the executables the
+distribution's dynamic loader, and checks the glibc floor
+([Distribution](distribution.md#build-then-package)). `ci:package:rpm` sets `SOURCE_DATE_EPOCH` to
+the commit's time and runs `scripts/rpm/build-rpm.sh`.
 The script runs `cargo generate-rpm -p crates/<crate>` from the workspace root for each package;
 `-p` takes the crate's directory.
 
@@ -259,8 +260,7 @@ build job exports the GPG key that signs the APT Release file to a temporary fil
 
 ### Metadata Generation
 
-`createrepo_c`, from Ubuntu's `universe` repository, generates the repository metadata. Version
-0.17.3 compresses the metadata with gzip by default.
+`createrepo_c`, from the flake's CI toolchain, generates the repository metadata.
 
 All RPMs, whatever their architecture, go into a single `repodata/` set. At install time DNF
 filters by `$basearch` using each package's architecture tag.
@@ -293,7 +293,7 @@ records:
 - the build's time (`Build-Date`);
 - the `SOURCE_DATE_EPOCH` the packages' files carry (the tagged commit's time);
 - each package's SHA-256 and size;
-- the `--version` of `rustc`, `cargo` and the devshell's `cargo generate-rpm`.
+- the `--version` of `rustc`, `cargo` and `cargo generate-rpm`.
 
 `SHA256SUMS.txt` covers the record as well.
 
