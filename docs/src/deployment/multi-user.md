@@ -23,7 +23,7 @@ When user `alice` and user `bob` both log into the same machine:
 | Vaults | Separate SQLCipher databases per user, per profile |
 | Audit logs | Separate BLAKE3 hash chains per user |
 | Secret memory | `memfd_secret(2)` pages are per-process; invisible to other UIDs and to root |
-| Process isolation | Landlock + seccomp per daemon; `ProtectHome=read-only` prevents cross-user access |
+| Process isolation | Landlock + seccomp per daemon; owner-only directories and files keep other users out |
 
 ## memfd_secret Isolation
 
@@ -34,11 +34,13 @@ this syscall are:
 - Removed from the kernel direct map.
 - Invisible to `/proc/pid/mem` reads.
 - Inaccessible to kernel modules and DMA.
-- Inaccessible via `ptrace` even as root.
+- Not read by a ptrace peek or `process_vm_readv(2)`, by root either.
 
-This means that even a root-level compromise on the shared workstation cannot read another
-user's decrypted secrets from memory. The secrets exist only in the virtual address space of
-the owning process.
+Another user's process, and root's, cannot read those pages from outside the owning process. A
+process that attaches to the daemon with ptrace directs the daemon itself, which the pages do
+not prevent: the kernel refuses that attach to another unprivileged user, and to the same
+user's other processes where the daemon reports `untraceable`
+([Sandbox Model](../architecture/sandbox-model.md#threat-model-and-controls)).
 
 When `memfd_secret` is unavailable, the fallback is `mmap(MAP_ANONYMOUS)` with `mlock(2)` and
 `MADV_DONTDUMP`. This prevents secrets from being swapped to disk or appearing in core dumps,
@@ -84,25 +86,27 @@ This file is read-only at runtime and applies to all users on the machine.
 ```toml
 # /etc/pds/policy.toml
 
-[[policy]]
-key = "crypto.kdf"
-value = "argon2id"
-source = "enterprise-security-policy"
+[crypto]
+kdf = "argon2id"
 
-[[policy]]
-key = "audit.enabled"
-value = true
-source = "enterprise-security-policy"
+[global.audit]
+custody = "require"
 
-[[policy]]
-key = "clipboard.max_history"
-value = 0
-source = "enterprise-data-loss-prevention"
+[profiles.default.audit]
+enabled = true
+
+[profiles.default.clipboard]
+max_history = 0
 ```
 
-Each entry corresponds to a `PolicyOverride` struct (`core-config/src/schema.rs`) with a
-dotted key path, enforced value, and source identifier. Policy overrides take precedence
-over user configuration. Users cannot override a policy-locked key.
+The policy is the highest configuration layer, written in the same form as `config.toml`:
+a key it sets is one no user's file, drop-in or profile override changes. It is read only as
+root's regular `0644` file in root's `0755` directory; a link in its place, or a file another
+account can write, is an error and no configuration loads.
+
+`[global.audit] custody = "require"` is a floor on who holds each user's audit checkpoints:
+with it, a user's `sesame init` refuses unless the storage helper holds them, and
+`sesame status --doctor audit` names `/etc/pds/policy.toml` as the file that set it.
 
 ### Policy Distribution
 

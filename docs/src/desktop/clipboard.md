@@ -119,8 +119,10 @@ The daemon ignores messages it published itself, and other message kinds.
 
 ## Process Hardening
 
-On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
-(`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
+On Linux the daemon calls `platform_linux::security::harden_process()`, sets its resource limits
+and initializes secure memory under them (`sesame_daemon::v1::prepare_resources`: 4096 open files,
+the locked memory `[global.memory]` states, which each held secret counts against, and the
+`memfd_secret` probe),
 and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`) before the
 runtime and the capture thread start: `BusClient`, `ConfigRead`, `Notify`, `Wayland` (the
 compositor socket; libwayland-client is loaded before the sandbox),
@@ -138,14 +140,15 @@ its history without capturing.
 
 ## Lifecycle
 
-1. **Startup**: process hardening; `core_daemon::startup()` (layout, directory bootstrap,
+1. **Startup**: `sesame_daemon::v1::startup` (the service of the system's service manager where
+   the storage helper runs the daemon, process hardening, layout, directory bootstrap,
    configuration load); the database; the sandbox; the installation identity; the configuration
-   watch; capture; the bus connection (`core_daemon::connect_bus`); the default profile
+   watch; capture; the bus connection (`sesame_daemon::v1::connect_bus`); the default profile
    (`StatusRequest`).
 2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
    `["clipboard", "history"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
-4. **Event loop** (`core_daemon::EventLoop`): the 15-second watchdog, bus messages, captured
+4. **Event loop** (`core_daemon::EventLoop`): the watchdog keepalive, bus messages, captured
    selections, the next secret's expiry, configuration reloads (`ConfigReloaded { changed_keys:
    ["clipboard"] }` is published), and SIGINT/SIGTERM. A closed bus ends the process (exit status
    1) for systemd to restart.

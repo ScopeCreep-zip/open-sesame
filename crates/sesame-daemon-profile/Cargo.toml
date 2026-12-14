@@ -1,0 +1,53 @@
+[package]
+name = "sesame-daemon-profile"
+description = "Profile orchestrator daemon: the bus's hub, context evaluation, concurrent profile activation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sesame-daemon-profile"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["sesame-platform-linux/desktop"]
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-config = { workspace = true }
+sesame-daemon = { workspace = true }
+sesame-layout = { workspace = true }
+sesame-bus = { workspace = true }
+sesame-profile = { workspace = true }
+# rt-multi-thread: the hub's sessions run on the multi-threaded runtime.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+# The audit log's directory in custody, and the process's user.
+[target.'cfg(unix)'.dependencies]
+sesame-platform-unix = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-platform-linux = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+# The pre-init tests' isolated layout (bus socket, configuration).
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# A directory custody accepts, for the audit publication tests.
+sesame-platform-unix = { workspace = true, features = ["test-seams"] }

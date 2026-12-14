@@ -6,7 +6,8 @@
 # re-execs itself inside archlinux:base-devel via docker with the repo and
 # tarballs mounted by exact path.
 #
-# Expects tarballs at repo root (produced by mise run build:arch):
+# Expects tarballs at repo root (produced by mise run build:arch, which runs
+# scripts/arch/build-tarball.sh):
 #   open-sesame-v<VERSION>-x86_64.tar.gz
 #   open-sesame-desktop-v<VERSION>-x86_64.tar.gz
 #
@@ -53,7 +54,9 @@ fi
 echo "=== Version: ${VERSION} ==="
 
 # ── Install base deps ───────────────────────────────────────────────────────
-pacman -Sy --noconfirm --needed base-devel zstd >/dev/null 2>&1
+# A full upgrade with the sync: Arch supports no partial upgrade, and a
+# package's dependency can replace a file an older installed package owns.
+pacman -Syu --noconfirm --needed base-devel zstd
 
 # ── Create build user (makepkg refuses to run as root) ───────────────────────
 useradd -m builder 2>/dev/null || true
@@ -126,7 +129,7 @@ cat /usr/lib/systemd/user-preset/90-open-sesame.preset 2>/dev/null || echo "MISS
 cat /usr/lib/systemd/user-preset/90-open-sesame-desktop.preset 2>/dev/null || echo "MISSING: 90-open-sesame-desktop.preset"
 
 echo "--- Binary interpreter check (no nix store paths) ---"
-for bin in sesame daemon-profile daemon-secrets daemon-launcher daemon-snippets daemon-wm daemon-clipboard daemon-input; do
+for bin in sesame sesame-storage-helper sesame-daemon-profile sesame-daemon-secrets sesame-daemon-launcher sesame-daemon-snippets sesame-daemon-wm sesame-daemon-clipboard sesame-daemon-input; do
     interp="$(readelf -l "/usr/bin/${bin}" 2>/dev/null | grep 'interpreter:' | sed 's/.*interpreter: \(.*\)]/\1/' || echo "NOT FOUND")"
     if [[ "${interp}" == /nix/store/* ]]; then
         echo "FAIL: ${bin} has nix interpreter: ${interp}"

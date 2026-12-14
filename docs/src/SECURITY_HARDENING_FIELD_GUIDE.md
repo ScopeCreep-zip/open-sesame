@@ -401,8 +401,9 @@ escape from any sandbox. Request ABI 9's `ResolveUnix` (it is part of
 (`ResolveUnix`, part of `AccessFs::from_file`, on the socket or on its
 directory), and report a kernel below ABI 9 as one where this gap is open.
 seccomp cannot close it: it cannot read the address `connect` points to. On
-such a kernel, systemd's `InaccessiblePaths=-%t/bus` removes the session bus
-socket from the unit's mount namespace.
+such a kernel, `InaccessiblePaths=` on the socket in a unit of the system's
+service manager removes it from the unit's mount namespace. In a unit of a
+user's service manager the same setting costs more than it buys (4.1).
 
 **`NOTIFY_SOCKET` path:**
 `sd_notify()` sends to the socket in `$NOTIFY_SOCKET`. A user service
@@ -429,7 +430,32 @@ network namespace is reachable.
 systemd can create per-service mount namespaces that restrict the filesystem
 view. This is the outermost sandbox layer.
 
-Key directives for `[Service]` sections:
+**These settings are for units of the system's service manager.** A user's
+service manager (`systemctl --user`) has no privilege to make a mount or
+network namespace, so for a unit that states any of them (`ProtectSystem=`,
+`ProtectHome=`, `ReadWritePaths=`, `ReadOnlyPaths=`, `InaccessiblePaths=`,
+`PrivateNetwork=`, `PrivateTmp=`, `PrivateDevices=`, `ProtectKernel*=`,
+`ProtectControlGroups=`, `ProtectClock=`, `ProtectHostname=`, bind mounts) it
+first makes a user namespace owned by the user (systemd
+`src/core/exec-invoke.c`, `exec_needs_cap_sys_admin`). Two consequences:
+
+- The owner of a user namespace holds every capability over the processes in
+  it. Any other process of the same user then attaches to the service with
+  ptrace, whatever `PR_SET_DUMPABLE(0)` and Yama's scopes 0 to 2 say
+  (`kernel/ptrace.c` `__ptrace_may_access`, `security/commoncap.c`
+  `cap_capable`). Only `kernel.yama.ptrace_scope = 3` still refuses it.
+- Where the namespace cannot be made (`user.max_user_namespaces=0`; Ubuntu
+  24.04's `kernel.apparmor_restrict_unprivileged_userns=1`), systemd starts
+  the service without the setting and reports nothing to it.
+
+A user service that holds secrets therefore states none of these settings,
+confines itself in-process (Landlock, seccomp), and reads the protections it
+has by their effect instead of trusting its unit. `NoNewPrivileges=`,
+`RestrictAddressFamilies=`, `SystemCallArchitectures=`, `LockPersonality=`,
+`RestrictSUIDSGID=`, the limits and the `*Directory=` settings make no user
+namespace and are safe in a user unit.
+
+Key directives for `[Service]` sections of a system unit:
 
 ```ini
 [Service]
@@ -788,12 +814,11 @@ addresses a specific failure mode described in this guide.
 - [ ] `WatchdogSec=30s` (adjust to your heartbeat interval)
 - [ ] `TimeoutStopSec=10s` (enough for graceful shutdown)
 - [ ] `Restart=on-failure`, `RestartSec=2s`
-- [ ] `ProtectSystem=strict`
-- [ ] `ProtectHome=read-only`
-- [ ] `ReadWritePaths=` for every writable directory
 - [ ] `NoNewPrivileges=yes`
-- [ ] `PrivateTmp=yes`
-- [ ] tmpfiles.d rules for every directory in `ReadWritePaths`
+- [ ] System unit: `ProtectSystem=strict`, `ProtectHome=read-only`,
+      `ReadWritePaths=` for every writable directory, `PrivateTmp=yes`, and
+      tmpfiles.d rules for every directory in `ReadWritePaths`
+- [ ] User unit: none of the mount or network namespace settings (4.1)
 
 ### Application bootstrap
 

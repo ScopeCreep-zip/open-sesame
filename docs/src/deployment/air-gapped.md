@@ -7,10 +7,9 @@
 
 ## Offline-First Architecture
 
-Open Sesame's core functionality requires no network access. The secrets daemon
-(`daemon-secrets`) runs with `PrivateNetwork=yes` in its systemd unit, enforcing network
-isolation at the kernel level. All inter-daemon communication occurs over a local Unix domain
-socket via the Noise IK protocol.
+Open Sesame's core functionality requires no network access. Every sandboxed daemon's seccomp
+filter admits Unix-domain sockets alone, enforced by the kernel. All inter-daemon communication
+occurs over a local Unix domain socket via the Noise IK protocol.
 
 Operations that work fully offline:
 
@@ -86,19 +85,18 @@ machine:
    - `Fido2`, `Tpm`, `Yubikey` -- Hardware factors (defined in `AuthFactorId`; backends
      not yet implemented).
 
-4. **Policy Lock.** Deploy `/etc/pds/policy.toml` to enforce cryptographic algorithm
-   selection:
+4. **Policy Lock.** Deploy `/etc/pds/policy.toml`, root's `0644` file in root's `0755`
+   directory, before `sesame init` runs. It is the configuration layer no user file
+   overrides, and here it fixes the cryptographic algorithms and requires the storage
+   helper to hold the audit checkpoints:
 
    ```toml
-   [[policy]]
-   key = "crypto.kdf"
-   value = "argon2id"
-   source = "airgap-key-ceremony-2025"
+   [crypto]
+   kdf = "argon2id"
+   minimum_peer_profile = "leading-edge"
 
-   [[policy]]
-   key = "crypto.minimum_peer_profile"
-   value = "leading-edge"
-   source = "airgap-key-ceremony-2025"
+   [global.audit]
+   custody = "require"
    ```
 
 5. **Verification.** Run `sesame status` and `sesame audit verify` to confirm the

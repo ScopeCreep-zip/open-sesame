@@ -1,7 +1,7 @@
 [Unit]
 Description=Open Sesame Desktop Suite
 Documentation=https://github.com/scopecreep-zip/open-sesame
-# Desktop layer: window manager, clipboard, input capture.
+# Desktop layer: window manager, clipboard, input programmability.
 # Requires the headless target for core infrastructure.
 Requires=open-sesame-headless.target
 BindsTo=graphical-session.target

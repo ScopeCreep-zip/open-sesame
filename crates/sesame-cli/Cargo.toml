@@ -1,0 +1,194 @@
+[package]
+name = "sesame-cli"
+description = "Open Sesame - Programmable Desktop System CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sesame"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = []
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-workspace-types = { workspace = true }
+sesame-layout = { workspace = true }
+sesame-daemon = { workspace = true }
+sesame-memory = { workspace = true }
+sesame-config = { workspace = true }
+sesame-bus = { workspace = true }
+sesame-profile = { workspace = true }
+sesame-auth = { workspace = true }
+sesame-crypto = { workspace = true }
+sesame-workspace = { workspace = true }
+sesame-storage-types = { workspace = true }
+sesame-storage-protocol = { workspace = true }
+# process: the program `sesame env` and `sesame workspace shell` run.
+tokio = { workspace = true, features = ["process"] }
+tracing = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+comfy-table = { workspace = true }
+dialoguer = { workspace = true }
+owo-colors = { workspace = true }
+zeroize = { workspace = true }
+notify = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+ssh-key = { workspace = true }
+flate2 = { workspace = true }
+# param: clock ticks; system: uname, sysinfo; process: getgid, getgroups;
+# fs: the overlay resident's flock claim.
+rustix = { workspace = true, features = ["param", "system", "process", "fs"] }
+
+[target.'cfg(unix)'.dependencies]
+# signal(2): the default SIGPIPE action restored before the runtime starts.
+libc = { workspace = true }
+# A password typed at the controlling terminal (v1::hidden_entry).
+sesame-platform-unix = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-platform-linux = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sesame-platform-macos = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = { workspace = true }
+predicates = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# A directory custody accepts, for the tests that keep files through it.
+sesame-platform-unix = { workspace = true, features = ["test-seams"] }
+
+# The packages take beside the executables what `cargo xtask package-inputs
+# --helper <built helper>` renders under target/: the storage helper's units
+# (target/helper, rendered by the built helper, named from its identity), the
+# man pages, the completions, and the maintainer scripts. A glob that matches
+# nothing fails the package build.
+[package.metadata.deb]
+name = "open-sesame"
+maintainer = "user <user@example.invalid>"
+copyright = "2024-2026 scopecreep.zip"
+license-file = ["../../LICENSE", "0"]
+# init-system-helpers 1.66: `deb-systemd-invoke --user` and its
+# daemon-reload, which the user units' maintainer scripts call. polkitd: the
+# storage helper asks it for each right.
+depends = "libc6, libgcc-s1, libseccomp2, init-system-helpers (>= 1.66~), polkitd"
+recommends = "openssh-client"
+suggests = "open-sesame-desktop"
+section = "utils"
+priority = "optional"
+extended-description = """\
+Open Sesame headless suite: encrypted secret vaults, trust profiles, \
+application launching, snippet expansion, and the storage helper that \
+holds the audit history and the managed workspace storage. Suitable for \
+servers, containers, VMs, and headless environments. Install \
+open-sesame-desktop for window management and the clipboard on \
+COSMIC/Wayland."""
+
+maintainer-scripts = "../../target/package-scripts/deb/headless/"
+# The storage helper's system units (the assets under
+# /usr/lib/systemd/system/ and /usr/lib/tmpfiles.d/): enabled, started, and
+# restarted after an upgrade completes, by cargo-deb's dh_installsystemd
+# fragments at #DEBHELPER#.
+systemd-units = { enable = true, start = true, restart-after-upgrade = true }
+
+assets = [
+  # The command line and the headless daemons
+  ["target/release/sesame", "/usr/bin/sesame", "755"],
+  ["target/release/sesame-daemon-profile", "/usr/bin/sesame-daemon-profile", "755"],
+  ["target/release/sesame-daemon-secrets", "/usr/bin/sesame-daemon-secrets", "755"],
+  ["target/release/sesame-daemon-launcher", "/usr/bin/sesame-daemon-launcher", "755"],
+  ["target/release/sesame-daemon-snippets", "/usr/bin/sesame-daemon-snippets", "755"],
+  # The storage helper and its system artifacts
+  ["target/release/sesame-storage-helper", "/usr/bin/sesame-storage-helper", "755"],
+  ["../../target/helper/*.socket", "/usr/lib/systemd/system/", "644"],
+  ["../../target/helper/*.service", "/usr/lib/systemd/system/", "644"],
+  ["../../target/helper/*.conf", "/usr/lib/tmpfiles.d/", "644"],
+  ["../../target/helper/*.policy", "/usr/share/polkit-1/actions/", "644"],
+  ["../../target/helper/*.preset", "/usr/lib/systemd/system-preset/", "644"],
+  ["../../target/helper/product-identity.json", "/usr/share/open-sesame/product-identity.json", "644"],
+  # The headless user units and their preset
+  ["../../contrib/systemd/open-sesame-headless.target", "/usr/lib/systemd/user/open-sesame-headless.target", "644"],
+  ["../../contrib/systemd/open-sesame-profile.service", "/usr/lib/systemd/user/open-sesame-profile.service", "644"],
+  ["../../contrib/systemd/open-sesame-secrets.service", "/usr/lib/systemd/user/open-sesame-secrets.service", "644"],
+  ["../../contrib/systemd/open-sesame-launcher.service", "/usr/lib/systemd/user/open-sesame-launcher.service", "644"],
+  ["../../contrib/systemd/open-sesame-snippets.service", "/usr/lib/systemd/user/open-sesame-snippets.service", "644"],
+  ["../../contrib/systemd/user-preset/90-open-sesame.preset", "/usr/lib/systemd/user-preset/90-open-sesame.preset", "644"],
+  # Every man page: the command's and each subcommand's
+  ["../../target/man/*.1.gz", "/usr/share/man/man1/", "644"],
+  # Shell completions
+  ["../../target/completions/sesame.bash", "/usr/share/bash-completion/completions/sesame", "644"],
+  ["../../target/completions/_sesame", "/usr/share/zsh/vendor-completions/_sesame", "644"],
+  ["../../target/completions/sesame.fish", "/usr/share/fish/vendor_completions.d/sesame.fish", "644"],
+  ["../../target/completions/sesame.elv", "/usr/share/elvish/lib/sesame.elv", "644"],
+  ["../../target/completions/sesame.nu", "/usr/share/nushell/vendor/autoload/sesame.nu", "644"],
+  # Example configuration
+  ["../../config.example.toml", "/usr/share/doc/open-sesame/config.example.toml", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "open-sesame"
+summary = "Open Sesame headless suite: encrypted secret vaults, trust profiles, application launching, snippet expansion, and the storage helper"
+vendor = "scopecreep.zip"
+url = "https://github.com/ScopeCreep-zip/open-sesame"
+release = "1"
+auto-req = "no"
+
+post_install_script = "../../target/package-scripts/rpm/headless/post"
+pre_uninstall_script = "../../target/package-scripts/rpm/headless/preun"
+post_trans_script = "../../target/package-scripts/rpm/headless/posttrans"
+
+assets = [
+  { source = "target/release/sesame", dest = "/usr/bin/sesame", mode = "755" },
+  { source = "target/release/sesame-daemon-profile", dest = "/usr/bin/sesame-daemon-profile", mode = "755" },
+  { source = "target/release/sesame-daemon-secrets", dest = "/usr/bin/sesame-daemon-secrets", mode = "755" },
+  { source = "target/release/sesame-daemon-launcher", dest = "/usr/bin/sesame-daemon-launcher", mode = "755" },
+  { source = "target/release/sesame-daemon-snippets", dest = "/usr/bin/sesame-daemon-snippets", mode = "755" },
+  { source = "target/release/sesame-storage-helper", dest = "/usr/bin/sesame-storage-helper", mode = "755" },
+  { source = "../../target/helper/*.socket", dest = "/usr/lib/systemd/system/", mode = "644" },
+  { source = "../../target/helper/*.service", dest = "/usr/lib/systemd/system/", mode = "644" },
+  { source = "../../target/helper/*.conf", dest = "/usr/lib/tmpfiles.d/", mode = "644" },
+  { source = "../../target/helper/*.policy", dest = "/usr/share/polkit-1/actions/", mode = "644" },
+  { source = "../../target/helper/*.preset", dest = "/usr/lib/systemd/system-preset/", mode = "644" },
+  { source = "../../target/helper/product-identity.json", dest = "/usr/share/open-sesame/product-identity.json", mode = "644" },
+  { source = "../../contrib/systemd/open-sesame-headless.target", dest = "/usr/lib/systemd/user/open-sesame-headless.target", mode = "644" },
+  { source = "../../contrib/systemd/open-sesame-profile.service", dest = "/usr/lib/systemd/user/open-sesame-profile.service", mode = "644" },
+  { source = "../../contrib/systemd/open-sesame-secrets.service", dest = "/usr/lib/systemd/user/open-sesame-secrets.service", mode = "644" },
+  { source = "../../contrib/systemd/open-sesame-launcher.service", dest = "/usr/lib/systemd/user/open-sesame-launcher.service", mode = "644" },
+  { source = "../../contrib/systemd/open-sesame-snippets.service", dest = "/usr/lib/systemd/user/open-sesame-snippets.service", mode = "644" },
+  { source = "../../contrib/systemd/user-preset/90-open-sesame.preset", dest = "/usr/lib/systemd/user-preset/90-open-sesame.preset", mode = "644" },
+  { source = "../../target/man/*.1.gz", dest = "/usr/share/man/man1/", mode = "644", doc = true },
+  { source = "../../target/completions/sesame.bash", dest = "/usr/share/bash-completion/completions/sesame", mode = "644" },
+  { source = "../../target/completions/_sesame", dest = "/usr/share/zsh/site-functions/_sesame", mode = "644" },
+  { source = "../../target/completions/sesame.fish", dest = "/usr/share/fish/vendor_completions.d/sesame.fish", mode = "644" },
+  { source = "../../target/completions/sesame.elv", dest = "/usr/share/elvish/lib/sesame.elv", mode = "644" },
+  { source = "../../target/completions/sesame.nu", dest = "/usr/share/nushell/vendor/autoload/sesame.nu", mode = "644" },
+  { source = "../../config.example.toml", dest = "/usr/share/doc/open-sesame/config.example.toml", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+glibc = "*"
+libgcc = "*"
+libseccomp = "*"
+# The storage helper asks polkit for each right.
+polkit = "*"
+
+[package.metadata.generate-rpm.recommends]
+openssh-clients = "*"
+
+[package.metadata.generate-rpm.suggests]
+open-sesame-desktop = "*"

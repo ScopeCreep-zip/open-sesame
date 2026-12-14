@@ -1,0 +1,35 @@
+[package]
+name = "sesame-auth"
+description = "Pluggable authentication backends for vault unlock (password, SSH-agent, platform keyring)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sesame-types.workspace = true
+sesame-crypto.workspace = true
+sesame-layout.workspace = true
+
+zeroize = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
+thiserror.workspace = true
+tracing.workspace = true
+async-trait = { workspace = true }
+ssh-key.workspace = true
+signature.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Custody of the vault directory: the vault metadata is read and replaced
+# relative to a directory opened without following a link and verified.
+sesame-platform-unix.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# A directory custody accepts, for the tests that keep files through it.
+sesame-platform-unix = { workspace = true, features = ["test-seams"] }
+
+[lints]
+workspace = true

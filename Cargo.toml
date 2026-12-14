@@ -1,32 +1,45 @@
 [workspace]
 members = [
-  "core-memory",
-  "core-types",
-  "core-workspace-types",
-  "core-layout",
-  "core-daemon",
-  "core-config",
-  "core-ipc",
-  "core-crypto",
-  "core-fuzzy",
-  "core-secrets",
-  "core-profile",
-  "core-auth",
-  "platform-linux",
-  "platform-macos",
-  "platform-windows",
-  "daemon-wm",
-  "daemon-launcher",
-  "daemon-clipboard",
-  "daemon-input",
-  "daemon-snippets",
-  "daemon-profile",
-  "daemon-secrets",
-  "open-sesame",
-  "sesame-workspace",
-  "extension-host",
-  "extension-sdk",
-  "xtask",
+  "crates/sesame-arch-tests",
+  "crates/sesame-memory",
+  "crates/sesame-workspace-types",
+  "crates/sesame-product-identity",
+  "crates/sesame-types",
+  "crates/sesame-platform-unix",
+  "crates/sesame-layout",
+  "crates/sesame-storage-types",
+  "crates/sesame-crypto",
+  "crates/sesame-fuzzy",
+  "crates/sesame-profile",
+  "crates/sesame-secrets",
+  "crates/sesame-config",
+  "crates/sesame-auth",
+  "crates/sesame-platform-linux",
+  "crates/sesame-platform-macos",
+  "crates/sesame-platform-windows",
+  "crates/sesame-storage-protocol",
+  "crates/sesame-bus",
+  "crates/sesame-daemon",
+  "crates/sesame-storage-backend",
+  "crates/sesame-storage-engine",
+  "crates/sesame-storage-enrollment",
+  "crates/sesame-storage-linux",
+  "crates/sesame-storage-macos",
+  "crates/sesame-workspace",
+  "crates/sesame-daemon-profile",
+  "crates/sesame-daemon-secrets",
+  "crates/sesame-daemon-launcher",
+  "crates/sesame-daemon-snippets",
+  "crates/sesame-daemon-clipboard",
+  "crates/sesame-daemon-input",
+  "crates/sesame-daemon-wm",
+  "crates/sesame-storage-helper",
+  "crates/sesame-storage-mounter",
+  "crates/sesame-storage-session-enter",
+  "crates/sesame-cli",
+  "crates/sesame-extension-sdk",
+  "crates/sesame-extension-host",
+  "crates/xtask",
 ]
 resolver = "2"
 
@@ -51,23 +64,44 @@ publish = false
 [workspace.dependencies]
 
 # -- Internal crates --
-core-memory = { path = "core-memory" }
-core-types = { path = "core-types" }
-core-workspace-types = { path = "core-workspace-types" }
-core-layout = { path = "core-layout" }
-core-daemon = { path = "core-daemon" }
-core-config = { path = "core-config" }
-core-ipc = { path = "core-ipc" }
-core-crypto = { path = "core-crypto" }
-# Members opt into `frecency` (SQLite usage ranking); daemon-wm matches
-# windows without it.
-core-fuzzy = { path = "core-fuzzy", default-features = false }
-core-secrets = { path = "core-secrets" }
-core-profile = { path = "core-profile" }
-core-auth = { path = "core-auth" }
-platform-linux = { path = "platform-linux" }
-sesame-workspace = { path = "sesame-workspace" }
-open-sesame = { path = "open-sesame" }
+sesame-memory = { path = "crates/sesame-memory" }
+sesame-product-identity = { path = "crates/sesame-product-identity" }
+sesame-types = { path = "crates/sesame-types" }
+sesame-platform-unix = { path = "crates/sesame-platform-unix" }
+sesame-workspace-types = { path = "crates/sesame-workspace-types" }
+sesame-layout = { path = "crates/sesame-layout" }
+sesame-storage-types = { path = "crates/sesame-storage-types" }
+sesame-storage-protocol = { path = "crates/sesame-storage-protocol" }
+sesame-storage-backend = { path = "crates/sesame-storage-backend" }
+sesame-storage-engine = { path = "crates/sesame-storage-engine" }
+sesame-storage-enrollment = { path = "crates/sesame-storage-enrollment" }
+sesame-storage-linux = { path = "crates/sesame-storage-linux" }
+sesame-storage-macos = { path = "crates/sesame-storage-macos" }
+sesame-daemon = { path = "crates/sesame-daemon" }
+sesame-config = { path = "crates/sesame-config" }
+sesame-bus = { path = "crates/sesame-bus" }
+sesame-crypto = { path = "crates/sesame-crypto" }
+# Members opt into `frecency` (SQLite usage ranking); the window manager
+# matches windows without it.
+sesame-fuzzy = { path = "crates/sesame-fuzzy", default-features = false }
+sesame-secrets = { path = "crates/sesame-secrets" }
+sesame-profile = { path = "crates/sesame-profile" }
+sesame-auth = { path = "crates/sesame-auth" }
+sesame-platform-linux = { path = "crates/sesame-platform-linux" }
+sesame-platform-macos = { path = "crates/sesame-platform-macos" }
+sesame-workspace = { path = "crates/sesame-workspace" }
+# The command line's definition, linked by the repository tool alone, whose
+# own `desktop` feature selects which build's commands it documents.
+sesame-cli = { path = "crates/sesame-cli", default-features = false }
+
+# -- The bus's transport (sesame-bus) --
+# Tip of rekindle's branch feat/transport-ipc-v4-open-sesame. Pinned by rev
+# for nix build reproducibility: without it builtins.fetchGit resolves to
+# HEAD at fetch time.
+rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "c2ae18ea1036b857d7ec23fe6697f11c74627285" }
+# A delivery's payload as the transport hands it to a router.
+# >= 1.11.1 required: RUSTSEC-2026-0007.
+bytes = "1.11.1"
 
 # -- Serialization --
 serde = { version = "1", features = ["derive"] }
@@ -75,7 +109,7 @@ serde = { version = "1", features = ["derive"] }
 # only encodes to and decodes from Vec<u8>.
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 toml = "1"
-toml_edit = "0.25" # format-preserving config writes (core-config::edit)
+toml_edit = "0.25" # format-preserving config writes (sesame_config::v1::edit)
 serde_json = "1"
 
 # -- Types & Errors --
@@ -88,7 +122,7 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 async-trait = "0.1"
 # The lock tokio is built on in this graph (its `parking_lot` feature): the
-# runtime probe contends one (core-daemon/tests/sandbox_probes.rs).
+# runtime probe contends one (crates/sesame-daemon/tests/v1/sandbox_probes.rs).
 parking_lot = "0.12"
 
 # -- Crypto --
@@ -100,17 +134,20 @@ aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
 blake3 = "1.8"
+# Signs and verifies the audit log's origin, checkpoints and custody
+# acknowledgements (sesame-profile). 3 is the release ssh-key resolves in
+# this graph (sha2 0.11, signature 3); `zeroize` wipes a signing key on drop.
+ed25519-dalek = { version = "3", features = ["zeroize"] }
 # std: OS error descriptions in Display.
 getrandom = { version = "0.4", features = ["std"] }
 governor = { version = "0.10", default-features = false, features = ["std"] }
-snow = "0.10"
 # Default `hmac` feature: `pbkdf2_hmac`.
 pbkdf2 = "0.13"
 sha2 = "0.11"
 hkdf = "0.13"
 hex = "0.4"
 # Public keys, certificates, and signatures: the agent holds the private
-# keys and signs (core-auth::agent); `crypto` (ed25519, rsa, p256/p384/p521)
+# keys and signs (sesame_auth::v1::agent); `crypto` (ed25519, rsa, p256/p384/p521)
 # verifies each agent signature against the listed key before key material
 # is derived from it, and decodes ECDSA keys so they are named and
 # rejected. 0.7 is the release on rsa 0.10 (RUSTSEC-2023-0071) and the
@@ -124,9 +161,9 @@ signature = { version = "3.0.0", default-features = false }
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
 
 # -- Search --
-# Fuzzy matching with typo resistance (core-fuzzy's fuzzy and typo tiers).
+# Fuzzy matching with typo resistance (sesame-fuzzy's fuzzy and typo tiers).
 frizbee = "0.13"
-# Compatibility decomposition and combining marks (core-fuzzy::Folded).
+# Compatibility decomposition and combining marks (sesame_fuzzy::v1::Folded).
 unicode-normalization = "0.1.26"
 
 # -- Parallel workspace inspection --
@@ -146,6 +183,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "jso
 # -- CLI --
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
+clap_complete_nushell = "4"
 # env: renders the `env = "SESAME_PROFILES"` arguments' ENVIRONMENT entries.
 clap_mangen = { version = "0.3", features = ["env"] }
 comfy-table = "8"
@@ -153,21 +191,17 @@ dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 owo-colors = "4"
 
 # -- Linux platform --
-evdev = { version = "0.13", features = ["tokio", "stream-trait"] }
-# daemon-input's evdev keysym translation (its own xkb context; no xkb type
-# crosses into smithay-client-toolkit, which links its own xkbcommon 0.8).
-xkbcommon = "0.9"
 wayland-client = "0.31"
-# The libwayland backend, declared by platform-linux (client_system, dlopen;
+# The libwayland backend, declared by sesame-platform-linux (client_system, dlopen;
 # smithay-clipboard's default features enable dlopen as well).
 wayland-backend = "0.3"
-# libwayland-client's loader (client, dlopen): platform-linux loads the
-# library before the sandbox applies, so a confined process never resolves
-# a library (platform_linux::sandbox::apply_sandbox).
+# libwayland-client's loader (client, dlopen): sesame-platform-linux loads
+# the library before the sandbox applies, so a confined process never
+# resolves a library (sesame_platform_linux::v1::sandbox::apply_sandbox).
 wayland-sys = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-# daemon-clipboard's capture (platform-linux::clipboard): ext-data-control-v1,
+# The clipboard daemon's capture (sesame_platform_linux::v1::clipboard): ext-data-control-v1,
 # falling back to wlr-data-control-v1.
 wl-clipboard-rs = "0.9.5"
 smithay-client-toolkit = { version = "0.21.1", features = ["xkbcommon"] }
@@ -183,27 +217,39 @@ cosmic-theme = { git = "https://github.com/pop-os/libcosmic", rev = "009fb9d4", 
 cosmic-config = { git = "https://github.com/pop-os/libcosmic", rev = "009fb9d4", package = "cosmic-config", default-features = false, features = ["macro"] }
 # tokio: connections run on the daemons' runtime; proxy: Proxy and #[proxy].
 zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy"] }
-# The GlobalShortcuts portal (platform-linux::global_shortcuts), on the same
+# The GlobalShortcuts portal (sesame_platform_linux::v1::global_shortcuts), on the same
 # zbus 6 and tokio runtime.
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "global_shortcuts"] }
-# Secret Service / Secret portal client (platform-linux::keyring), on the
+# Secret Service / Secret portal client (sesame_platform_linux::v1::keyring), on the
 # same zbus 6 and tokio runtime; native_crypto: the pure-Rust session cipher.
 oo7 = { version = "0.7.3", default-features = false, features = ["tokio", "native_crypto"] }
 # The Secret Service implementation of the same release, as the test
-# service for platform-linux::keyring (test-util: TestServiceSetup).
+# service for sesame_platform_linux::v1::keyring (test-util: TestServiceSetup).
 oo7-daemon = { version = "0.7.3", default-features = false, features = ["test-util", "native_crypto"] }
 landlock = "0.4"
 libseccomp = "0.4"
 sd-notify = "0.5"
 libc = "0.2"
+# The kernel's own constants where libc exports none
+# (sesame_platform_linux::v1::peer::abi): the release rustix 1 resolves.
+linux-raw-sys = { version = "0.12", features = ["net"] }
 # std: rustix::fd is std::os::fd (AsFd/OwnedFd interoperate with std types);
 # without it rustix substitutes its own no_std fd traits.
 rustix = { version = "1", default-features = false, features = ["std", "process", "event"] }
 
-# -- Session identity (core-layout: the login user's account name) --
-# Unix: User::from_uid, reentrant getpwuid_r(3) through NSS with ERANGE
-# buffer growth.
-nix = { version = "0.32", default-features = false, features = ["user"] }
+# -- macOS platform (sesame-platform-macos) --
+# SecRequirement, and the Authorization Services and code-signing
+# declarations.
+security-framework = "3"
+security-framework-sys = "2"
+# The block type of libxpc's handlers.
+block2 = "0.6.1"
+core-foundation = "0.10"
+# diskutil's -plist output (sesame-storage-macos).
+plist = "1.10.1"
+
+# -- Session identity (sesame-layout: the login user's account name) --
+# Unix: sesame_platform_unix::v1::account (getpwuid_r(3) through libc).
 # Windows: username_os, GetUserNameW. std: the OS-backed implementation.
 whoami = { version = "2.1.3", default-features = false, features = ["std"] }
 
@@ -233,7 +279,7 @@ git2 = { version = "0.21.0", default-features = false, features = ["vendored-lib
 # -- HTTP client (forge API calls) --
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
-# -- gzip: /proc/config.gz (sesame status --doctor), xtask man page --
+# -- gzip: /proc/config.gz (sesame status --doctor), the man pages (xtask) --
 flate2 = "1"
 
 # ============================================================================

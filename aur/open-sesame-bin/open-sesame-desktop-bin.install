@@ -1,17 +1,13 @@
+# pacman's hooks reload the user managers after the transaction (the
+# systemd package's 30-systemd-daemon-reload-user.hook); Arch enables no
+# unit for its administrator.
+
 post_install() {
-    echo ""
-    echo ":: open-sesame-desktop installed"
-    echo "   Enable services: systemctl --user enable --now open-sesame-desktop.target"
-    echo ""
-    echo "   NOTE: daemon-input requires 'input' group membership for keyboard capture."
-    echo "     sudo usermod -aG input \$USER"
-    echo "     (logout and login required)"
-    echo ""
+    echo ":: open-sesame-desktop: as the user, enable the desktop services:"
+    echo "     systemctl --user enable --now open-sesame-desktop.target"
 }
 
 post_upgrade() {
-    echo ""
-    echo ":: open-sesame-desktop upgraded"
-    echo "   Restart services: systemctl --user restart open-sesame-desktop.target"
-    echo ""
+    echo ":: open-sesame-desktop: restart the running user services:"
+    echo "     systemctl --user try-restart open-sesame-desktop.target"
 }

@@ -1,0 +1,44 @@
+[package]
+name = "sesame-storage-macos"
+description = "Native APFS storage adapters and macOS activation integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The mechanisms (diskutil output parsing, synthetic.conf and fstab
+# content, LaunchDaemon plists) are plain data transforms and build and
+# test on every target.
+[dependencies]
+serde = { workspace = true }
+uuid = { workspace = true }
+# diskutil's -plist output.
+plist = { workspace = true }
+thiserror = { workspace = true }
+
+# The backend reaches the host through one trait, so it builds and is
+# tested on every Unix target; the system behind the trait is macOS's.
+[target.'cfg(unix)'.dependencies]
+sesame-types = { workspace = true }
+# The macOS system directories the backend keeps custody of.
+sesame-product-identity = { workspace = true }
+sesame-storage-types = { workspace = true }
+# The contract the adapter meets, the enrollment record it keeps through
+# the store the helper gives it, and what every backend reads from a
+# specification.
+sesame-storage-backend = { workspace = true }
+# Custody of /private/etc and /Library/LaunchDaemons.
+sesame-platform-unix = { workspace = true }
+# The mount root's inode: fstatat, openat, fchown, fchmod.
+rustix = { workspace = true, features = ["fs"] }
+# The canonical form the evidence digest is taken over.
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# A directory custody accepts, for the backend's conformance tests.
+sesame-platform-unix = { workspace = true, features = ["test-seams"] }

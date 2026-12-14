@@ -1,0 +1,29 @@
+[package]
+name = "sesame-storage-mounter"
+description = "Boot-time storage activation with enrollment and activation-publication authority"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sesame-storage-mounter"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# The mounter is a macOS LaunchDaemon. It reads the enrollment and links
+# the APFS primitives only there; on every other target the binary
+# refuses to run (src/v1/mod.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+sesame-storage-enrollment = { workspace = true }
+sesame-storage-macos = { workspace = true }
+sesame-types = { workspace = true }
+uuid = { workspace = true }

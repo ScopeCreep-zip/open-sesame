@@ -62,10 +62,15 @@ Tracing spans and events use structured key-value fields throughout the codebase
 Daemon-profile follows this startup sequence (other daemons follow a similar pattern):
 
 1. `"daemon-profile starting"` -- logged immediately after CLI parsing.
-2. `harden_process()` and `apply_resource_limits()` -- the platform layer hardens the process
-   (RLIMIT_NOFILE, RLIMIT_MEMLOCK, etc.).
-3. `init_secure_memory()` -- probes `memfd_secret(2)` availability and logs whether the kernel
-   supports sealed anonymous memory for secret storage.
+2. `harden_process()`, then, with the configuration loaded, `prepare_resources()` -- the platform
+   layer hardens the process and sets `RLIMIT_NOFILE` and the `RLIMIT_MEMLOCK` of
+   `[global.memory]`.
+3. `init_secure_memory()`, called by `prepare_resources()` -- probes `memfd_secret(2)`
+   availability and logs the backend, the locked-memory limit, how the kernel counts secret memory
+   against it (`lock_accounting`), and the keys the limit has room for (`key_room`). A secure
+   allocation the limit refuses is logged at `error` with `event_type = "lock-limit-refused"`. As
+   a daemon ends it logs `event_type = "secure-memory-usage"`: the secure memory it holds and the
+   most it held (`peak_locked_bytes`).
 4. Sandbox application -- logs the Landlock and seccomp result via `?status` structured field.
 5. IPC bus server bind -- logs `path` and confirms Noise IK encryption.
 6. Per-daemon keypair generation -- logs `daemon`, `clearance` for each of the six known daemons.

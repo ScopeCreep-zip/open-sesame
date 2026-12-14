@@ -36,7 +36,7 @@ let
             {
               home.username = "check";
               home.homeDirectory = "/home/check";
-              home.stateVersion = "25.11";
+              home.stateVersion = "26.11";
               programs.open-sesame = {
                 enable = true;
                 inherit headless logLevel;

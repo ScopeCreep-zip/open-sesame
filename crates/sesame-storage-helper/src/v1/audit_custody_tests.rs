@@ -1,0 +1,551 @@
+use std::io::Write;
+
+use sesame_platform_unix::v1::process::effective_uid;
+use sesame_platform_unix::v1::test_seams::CustodyRoot;
+use sesame_profile::v1::audit::attestation::AuditAuthority;
+use sesame_profile::v1::audit::history::link_digest;
+use sesame_storage_engine::v1::authentication::AuthorizationRefusal;
+use sesame_types::v1::{AuditHash, AuthorizationInteraction};
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::v1::authentication::AuthorizationError;
+
+/// The helper's authority as a test states it: one outcome for every ask,
+/// each ask recorded with the uid it was about.
+struct Authority {
+    outcome: fn() -> Result<(), AuthorizationError>,
+    asked: Mutex<Vec<(u32, AuthorizationAsk, AuthorizationEvidence)>>,
+}
+
+impl Authority {
+    fn answering(outcome: fn() -> Result<(), AuthorizationError>) -> Arc<Self> {
+        Arc::new(Self {
+            outcome,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl OperationAuthorizer for Authority {
+    fn authorize(&self, request: OperationAuthorization<'_>) -> Result<(), AuthorizationError> {
+        self.asked.lock().unwrap().push((
+            request.principal.effective_uid().as_raw(),
+            request.asked,
+            request.evidence.clone(),
+        ));
+        (self.outcome)()
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "an outcome the stand-in authority answers with, of the type every outcome has"
+)]
+fn granted() -> Result<(), AuthorizationError> {
+    Ok(())
+}
+
+fn principal(uid: u32) -> AuthenticatedClient {
+    AuthenticatedClient::unix_peer(uid, uid, &[], 5)
+}
+
+fn interactive() -> AuthorizationEvidence {
+    AuthorizationEvidence {
+        proof: None,
+        interaction: AuthorizationInteraction::Allowed,
+    }
+}
+
+/// A custodian over a fresh state directory of this user's, asking
+/// `authority`.
+fn custodian(authority: Arc<Authority>) -> (CustodyRoot, AuditCustodian) {
+    let temporary = CustodyRoot::new();
+    let service = AuditCustodian::new(temporary.held(), authority);
+    (temporary, service)
+}
+
+fn history(signer: &AuditAuthority) -> (AuditGenesis, AuditCheckpoint) {
+    let genesis =
+        AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), signer).unwrap();
+    let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), signer).unwrap();
+    (genesis, initial)
+}
+
+fn enroll(genesis: &AuditGenesis, initial: &AuditCheckpoint) -> AuditCustodyRequest {
+    request(
+        genesis,
+        CustodyOperation::Enroll {
+            genesis: genesis.clone(),
+            initial: initial.clone(),
+            authorization: interactive(),
+        },
+    )
+}
+
+fn request(genesis: &AuditGenesis, operation: CustodyOperation) -> AuditCustodyRequest {
+    AuditCustodyRequest {
+        installation_id: genesis.installation_id,
+        operation,
+    }
+}
+
+/// The directory where `uid`'s history of that installation is stored.
+fn stored(temporary: &CustodyRoot, uid: u32, genesis: &AuditGenesis) -> std::path::PathBuf {
+    temporary
+        .path()
+        .join(uid.to_string())
+        .join(genesis.installation_id.to_string())
+}
+
+/// A custodian holding one enrolled history of this user's.
+fn fixture() -> (
+    CustodyRoot,
+    AuditCustodian,
+    AuditAuthority,
+    AuditGenesis,
+    AuditCheckpoint,
+) {
+    let (temporary, service) = custodian(Authority::answering(granted));
+    let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let (genesis, initial) = history(&signer);
+    service
+        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .unwrap();
+    (temporary, service, signer, genesis, initial)
+}
+
+/// Enrollment asks the helper's authority for the audit enrollment right,
+/// about the connection's own uid, naming the installation and carrying
+/// the request's evidence; it answers with what custody then retains, the
+/// owner being the uid admitted.
+#[test]
+fn an_enrollment_is_authorized_about_the_admitted_uid_and_answered_with_what_is_held() {
+    let authority = Authority::answering(granted);
+    let (_temporary, service) = custodian(Arc::clone(&authority));
+    let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let (genesis, initial) = history(&signer);
+    let CustodyResult::Retained {
+        genesis: held,
+        custody_authority,
+        checkpoint,
+    } = service
+        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .unwrap()
+    else {
+        panic!("an enrollment is answered with what is retained");
+    };
+    assert_eq!(held, genesis);
+    assert_eq!(checkpoint, initial);
+    assert_ne!(custody_authority, genesis.authority);
+    assert_eq!(
+        *authority.asked.lock().unwrap(),
+        [(
+            effective_uid(),
+            AuthorizationAsk::AuditEnrollment {
+                installation: genesis.installation_id
+            },
+            interactive()
+        )]
+    );
+    assert!(
+        service
+            .execute(
+                &principal(effective_uid()),
+                request(&genesis, CustodyOperation::Retained)
+            )
+            .is_ok()
+    );
+}
+
+/// An enrollment the authority does not grant is refused by its class,
+/// and nothing is written.
+#[test]
+fn an_enrollment_the_authority_refuses_writes_nothing() {
+    for (outcome, refusal) in [
+        (
+            (|| Err(AuthorizationError::InteractionRequired))
+                as fn() -> Result<(), AuthorizationError>,
+            AuthorizationRefusal::Required,
+        ),
+        (
+            || Err(AuthorizationError::Denied),
+            AuthorizationRefusal::Denied,
+        ),
+        (
+            || Err(AuthorizationError::Cancelled),
+            AuthorizationRefusal::Cancelled,
+        ),
+    ] {
+        let (temporary, service) = custodian(Authority::answering(outcome));
+        let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+        let (genesis, initial) = history(&signer);
+        match service.execute(&principal(effective_uid()), enroll(&genesis, &initial)) {
+            Err(CustodyServiceError::Authorization(error)) => assert_eq!(error.refusal, refusal),
+            other => panic!("expected a refusal of class {refusal:?}: {other:?}"),
+        }
+        assert!(!temporary.path().join(effective_uid().to_string()).exists());
+    }
+}
+
+/// A history is stored under the uid that enrolled it, and each uid
+/// reaches the histories under its own directory alone. A second uid that
+/// names the first's installation is answered `NotEnrolled`, enrolls a
+/// history of its own under the same installation id, and leaves the
+/// first's files unchanged.
+#[test]
+fn a_history_is_stored_under_its_owner_and_reached_by_no_other_uid() {
+    let (temporary, service, _signer, genesis, initial) = fixture();
+    let owner = effective_uid();
+    let other = owner.wrapping_add(1);
+    let names = ["custody.seed", "enrollment.json", "checkpoints.jsonl"];
+    let directory = stored(&temporary, owner, &genesis);
+    let before = names.map(|name| std::fs::read(directory.join(name)).unwrap());
+    assert!(
+        !temporary
+            .path()
+            .join(genesis.installation_id.to_string())
+            .exists(),
+        "no history is stored beside the owners' directories"
+    );
+    assert!(matches!(
+        service.execute(
+            &principal(other),
+            request(&genesis, CustodyOperation::Retained)
+        ),
+        Err(CustodyServiceError::NotEnrolled { installation })
+            if installation == genesis.installation_id
+    ));
+    let CustodyResult::Retained {
+        custody_authority: others,
+        ..
+    } = service
+        .execute(&principal(other), enroll(&genesis, &initial))
+        .unwrap()
+    else {
+        panic!("an enrollment is answered with what is retained");
+    };
+    assert!(
+        stored(&temporary, other, &genesis)
+            .join("enrollment.json")
+            .exists()
+    );
+    let CustodyResult::Retained {
+        custody_authority: owners,
+        ..
+    } = service
+        .execute(
+            &principal(owner),
+            request(&genesis, CustodyOperation::Retained),
+        )
+        .unwrap()
+    else {
+        panic!("the owner's history is retained");
+    };
+    assert_ne!(owners, others, "each history has its own custody authority");
+    assert_eq!(
+        names.map(|name| std::fs::read(directory.join(name)).unwrap()),
+        before
+    );
+}
+
+/// An account enrolls `MAX_HISTORIES_PER_OWNER` histories. The next
+/// installation is refused `OwnerCapacity` and nothing is written for it.
+/// An installation already enrolled is still answered, and another uid
+/// enrolls.
+#[test]
+fn an_account_at_its_bound_enrolls_no_further_installation() {
+    let (temporary, service) = custodian(Authority::answering(granted));
+    let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let owner = effective_uid();
+    let account = temporary.path().join(owner.to_string());
+    std::fs::create_dir(&account).unwrap();
+    std::fs::set_permissions(
+        &account,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    for _ in 0..MAX_HISTORIES_PER_OWNER - 1 {
+        std::fs::create_dir(account.join(Uuid::new_v4().to_string())).unwrap();
+    }
+    let (last, last_initial) = history(&signer);
+    service
+        .execute(&principal(owner), enroll(&last, &last_initial))
+        .unwrap();
+    let (refused, refused_initial) = history(&signer);
+    assert!(matches!(
+        service.execute(&principal(owner), enroll(&refused, &refused_initial)),
+        Err(CustodyServiceError::OwnerCapacity)
+    ));
+    assert!(!stored(&temporary, owner, &refused).exists());
+    assert!(
+        service
+            .execute(&principal(owner), enroll(&last, &last_initial))
+            .is_ok(),
+        "an enrolled installation is answered at the bound"
+    );
+    assert!(
+        service
+            .execute(
+                &principal(owner.wrapping_add(1)),
+                enroll(&refused, &refused_initial)
+            )
+            .is_ok(),
+        "the bound is each account's own"
+    );
+}
+
+/// The same enrollment asked again (a lost reply) is answered with the
+/// same history and writes nothing; another genesis for the installation
+/// is refused.
+#[test]
+fn an_enrollment_asked_again_is_answered_alike_and_another_genesis_is_refused() {
+    let (temporary, service, signer, genesis, initial) = fixture();
+    let directory = stored(&temporary, effective_uid(), &genesis);
+    let names = ["custody.seed", "enrollment.json", "checkpoints.jsonl"];
+    let before = names.map(|name| std::fs::read(directory.join(name)).unwrap());
+    let first = service
+        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .unwrap();
+    let second = service
+        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&first).unwrap(),
+        serde_json::to_vec(&second).unwrap()
+    );
+    let foreign = AuditGenesis::create(
+        AuditHash::Blake3,
+        Uuid::new_v4(),
+        genesis.installation_id,
+        &signer,
+    )
+    .unwrap();
+    let foreign_initial = AuditCheckpoint::create(&foreign, 0, foreign.digest(), &signer).unwrap();
+    assert!(matches!(
+        service.execute(
+            &principal(effective_uid()),
+            enroll(&foreign, &foreign_initial)
+        ),
+        Err(CustodyServiceError::Enrollment(_))
+    ));
+    assert_eq!(
+        names.map(|name| std::fs::read(directory.join(name)).unwrap()),
+        before
+    );
+}
+
+/// An enrollment whose genesis is another installation's than the request
+/// names is refused before anything is asked or written.
+#[test]
+fn an_enrollment_of_another_installations_genesis_is_refused() {
+    let authority = Authority::answering(granted);
+    let (temporary, service) = custodian(Arc::clone(&authority));
+    let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let (genesis, initial) = history(&signer);
+    let named = Uuid::new_v4();
+    assert!(matches!(
+        service.execute(
+            &principal(effective_uid()),
+            AuditCustodyRequest {
+                installation_id: named,
+                operation: CustodyOperation::Enroll {
+                    genesis: genesis.clone(),
+                    initial,
+                    authorization: interactive(),
+                },
+            }
+        ),
+        Err(CustodyServiceError::WrongInstallation)
+    ));
+    assert!(!temporary.path().join(effective_uid().to_string()).exists());
+}
+
+/// A record stored under one uid that names another owner is refused
+/// `ForeignPrincipal`.
+#[test]
+fn a_record_that_names_another_owner_than_its_directory_is_refused() {
+    let (temporary, service, _signer, genesis, _initial) = fixture();
+    let owner = effective_uid();
+    let other = owner.wrapping_add(1);
+    drop(service);
+    std::fs::rename(
+        temporary.path().join(owner.to_string()),
+        temporary.path().join(other.to_string()),
+    )
+    .unwrap();
+    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    assert!(matches!(
+        service.execute(
+            &principal(other),
+            request(&genesis, CustodyOperation::Retained)
+        ),
+        Err(CustodyServiceError::ForeignPrincipal)
+    ));
+}
+
+#[test]
+fn retained_checkpoint_is_native_principal_bound_before_and_after_cache_admission() {
+    let (_temporary, service, _signer, genesis, initial) = fixture();
+    let unenrolled = |outcome| {
+        matches!(
+            outcome,
+            Err(CustodyServiceError::NotEnrolled { installation })
+                if installation == genesis.installation_id
+        )
+    };
+    assert!(unenrolled(service.execute(
+        &principal(effective_uid().wrapping_add(1)),
+        request(&genesis, CustodyOperation::Retained)
+    )));
+    let CustodyResult::Retained {
+        checkpoint,
+        custody_authority,
+        ..
+    } = service
+        .execute(
+            &principal(effective_uid()),
+            request(&genesis, CustodyOperation::Retained),
+        )
+        .unwrap()
+    else {
+        panic!("expected enrolled checkpoint");
+    };
+    assert_eq!(checkpoint, initial);
+    assert_ne!(custody_authority, genesis.authority);
+    assert!(unenrolled(service.execute(
+        &principal(effective_uid().wrapping_add(1)),
+        request(&genesis, CustodyOperation::Retained)
+    )));
+}
+
+/// A history never enrolled, and the nil installation, are each refused by
+/// their own class.
+#[test]
+fn an_unenrolled_history_and_the_nil_installation_are_refused_by_their_class() {
+    let (_temporary, service, _signer, _genesis, _initial) = fixture();
+    let absent = Uuid::new_v4();
+    assert!(matches!(
+        service.execute(
+            &principal(effective_uid()),
+            AuditCustodyRequest {
+                installation_id: absent,
+                operation: CustodyOperation::Retained,
+            }
+        ),
+        Err(CustodyServiceError::NotEnrolled { installation }) if installation == absent
+    ));
+    assert!(matches!(
+        service.execute(
+            &principal(effective_uid()),
+            AuditCustodyRequest {
+                installation_id: Uuid::nil(),
+                operation: CustodyOperation::Retained,
+            }
+        ),
+        Err(CustodyServiceError::WrongInstallation)
+    ));
+}
+
+#[test]
+fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
+    let (temporary, service, signer, genesis, initial) = fixture();
+    let digest = link_digest(genesis.digest(), genesis.digest(), 1, b"exact-record").unwrap();
+    let next = AuditCheckpoint::create(&genesis, 1, digest, &signer).unwrap();
+    let operation = CustodyOperation::Commit {
+        expected: initial.clone(),
+        next: next.clone(),
+    };
+    let CustodyResult::Acknowledged(first) = service
+        .execute(
+            &principal(effective_uid()),
+            request(&genesis, operation.clone()),
+        )
+        .unwrap()
+    else {
+        panic!("expected durable acknowledgement");
+    };
+    let path = stored(&temporary, effective_uid(), &genesis).join("checkpoints.jsonl");
+    let length = std::fs::metadata(&path).unwrap().len();
+    drop(service);
+    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    let CustodyResult::Acknowledged(retry) = service
+        .execute(&principal(effective_uid()), request(&genesis, operation))
+        .unwrap()
+    else {
+        panic!("expected retained acknowledgement");
+    };
+    assert_eq!(first, retry);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), length);
+    let conflict = AuditCheckpoint::create(&genesis, 1, genesis.digest(), &signer).unwrap();
+    assert!(
+        service
+            .execute(
+                &principal(effective_uid()),
+                request(
+                    &genesis,
+                    CustodyOperation::Commit {
+                        expected: initial,
+                        next: conflict
+                    }
+                )
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn partial_checkpoint_tail_is_rejected_and_preserved_without_reenrollment() {
+    let (temporary, service, _signer, genesis, initial) = fixture();
+    let path = stored(&temporary, effective_uid(), &genesis).join("checkpoints.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"{partial").unwrap();
+    file.sync_all().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    drop(service);
+    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    assert!(
+        service
+            .execute(
+                &principal(effective_uid()),
+                request(&genesis, CustodyOperation::Retained)
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn symlinked_private_authority_is_rejected() {
+    let (temporary, service, _signer, genesis, _initial) = fixture();
+    let directory = stored(&temporary, effective_uid(), &genesis);
+    std::fs::rename(
+        directory.join("custody.seed"),
+        directory.join("original.seed"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        directory.join("original.seed"),
+        directory.join("custody.seed"),
+    )
+    .unwrap();
+    drop(service);
+    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    assert!(matches!(
+        service.execute(
+            &principal(effective_uid()),
+            request(&genesis, CustodyOperation::Retained)
+        ),
+        Err(CustodyServiceError::Files(
+            CustodyError::SymbolicLink { .. }
+        ))
+    ));
+}

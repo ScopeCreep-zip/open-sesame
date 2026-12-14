@@ -1,0 +1,9 @@
+{
+  "request_id": "fixture-negotiate",
+  "operation": {
+    "Negotiate": {
+      "protocol_version": 3,
+      "client_version": "1.18.0"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "sesame-product-identity"
+description = "Product identity: build input validation, derived identifiers and locations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

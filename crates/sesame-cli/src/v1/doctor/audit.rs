@@ -1,0 +1,160 @@
+//! The audit log's checkpoint custody: who holds the checkpoints, whether
+//! the system journal witnesses them, and the configured floor with the
+//! layers that set it.
+
+use sesame_layout::v1::{AuditFile, Layout};
+use sesame_profile::v1::audit::installed::JournalWitness;
+use sesame_profile::v1::audit::provisioned;
+use sesame_types::v1::{AuditCustody, AuditCustodyFloor, CustodyHolder};
+
+use super::{Check, Status};
+
+const ID: &str = "audit.custody";
+const CATEGORY: &str = "audit";
+
+/// The verdict on custody by `holder` (`None` before `sesame init`), with
+/// or without a journal witness, under `floor` as `origin` phrases the
+/// layers that set it. What each custody is and leaves undetected is
+/// `AuditCustody`'s statement.
+///
+/// A custody below the floor fails with what meets the floor: the profile
+/// daemon does not open the audit log there. One that leaves something
+/// undetected warns. The storage helper's passes.
+fn verdict(
+    holder: Option<CustodyHolder>,
+    witnessed: bool,
+    floor: AuditCustodyFloor,
+    origin: &str,
+) -> Check {
+    let witness = if witnessed { "journal" } else { "none" };
+    let Some(holder) = holder else {
+        return Check::new(
+            ID,
+            CATEGORY,
+            Status::Warn,
+            format!("holder=none witness={witness} floor={floor} ({origin})"),
+            "no audit log is provisioned: sesame init",
+        );
+    };
+    let standing = AuditCustody { holder, witnessed };
+    let value = format!("holder={holder} witness={witness} floor={floor} ({origin})");
+    if !standing.meets(floor) {
+        return Check::new(
+            ID,
+            CATEGORY,
+            Status::Fail,
+            value,
+            standing.below(floor, origin),
+        );
+    }
+    match standing.undetected() {
+        None => Check::new(ID, CATEGORY, Status::Pass, value, standing.held()),
+        Some(undetected) => Check::new(
+            ID,
+            CATEGORY,
+            Status::Warn,
+            value,
+            format!(
+                "{}: not detected: {undetected}; {}",
+                standing.held(),
+                AuditCustodyFloor::Require.met_by()
+            ),
+        ),
+    }
+}
+
+fn probe(layout: &Layout) -> anyhow::Result<Check> {
+    let config = sesame_config::v1::load_config(layout)?;
+    let origin = sesame_config::v1::FloorOrigins::describe(&config.floors.audit_custody);
+    let provisioned = layout.audit_file(AuditFile::Installation)?.try_exists()?;
+    let holder = if provisioned {
+        provisioned::trust(&provisioned::directory(layout)?)?.map(|trust| trust.custodian)
+    } else {
+        None
+    };
+    Ok(verdict(
+        holder,
+        JournalWitness::available(layout)?,
+        config.global.audit.custody,
+        &origin,
+    ))
+}
+
+/// `audit.custody`.
+pub(super) fn check(layout: &Layout) -> Check {
+    probe(layout).unwrap_or_else(|error| Check::probe_failed(ID, CATEGORY, &error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The helper passes under every floor; the account warns where the
+    /// floor accepts it and fails, with the remedy, where it does not; no
+    /// provisioned log warns.
+    #[test]
+    fn custody_is_judged_by_its_holder_its_witness_and_the_floor() {
+        use AuditCustodyFloor::{Prefer, Require, Witnessed};
+        use CustodyHolder::{Account, Helper};
+        let status =
+            |holder, witnessed, floor| verdict(holder, witnessed, floor, "the default").status;
+        for floor in [Prefer, Witnessed, Require] {
+            assert_eq!(status(Some(Helper), false, floor), Status::Pass);
+            assert_eq!(status(None, true, floor), Status::Warn);
+        }
+        assert_eq!(status(Some(Account), true, Prefer), Status::Warn);
+        assert_eq!(status(Some(Account), false, Prefer), Status::Warn);
+        assert_eq!(status(Some(Account), true, Witnessed), Status::Warn);
+        assert_eq!(status(Some(Account), false, Witnessed), Status::Fail);
+        assert_eq!(status(Some(Account), true, Require), Status::Fail);
+
+        let refused = verdict(Some(Account), false, Require, "set by /etc/pds/policy.toml");
+        assert_eq!(
+            refused.value,
+            "holder=account witness=none floor=require (set by /etc/pds/policy.toml)"
+        );
+        assert!(
+            refused.description.contains("sesame audit adopt-helper"),
+            "{}",
+            refused.description
+        );
+    }
+
+    /// The probe reads the layout's own files: nothing provisioned, then a
+    /// trust recorded from the account's custody, then a floor the policy
+    /// raises above it.
+    #[test]
+    fn the_probe_reads_the_recorded_trust_and_the_configured_floor() {
+        use sesame_platform_unix::v1::test_seams::CustodyRoot;
+        use sesame_profile::v1::audit::installed::enroll_account;
+        use sesame_types::v1::AuditHash;
+
+        let root = CustodyRoot::new();
+        let layout = Layout::under(root.path());
+        layout.bootstrap().unwrap();
+        let before = check(&layout);
+        assert_eq!(before.status, Status::Warn, "{before:?}");
+        assert!(before.value.starts_with("holder=none"), "{before:?}");
+
+        let directory = provisioned::directory(&layout).unwrap();
+        let enrollment =
+            provisioned::provision(&directory, AuditHash::Blake3, uuid::Uuid::new_v4()).unwrap();
+        let trust = enroll_account(&directory, &enrollment).unwrap();
+        provisioned::record_trust(&directory, &enrollment, trust).unwrap();
+        let kept = check(&layout);
+        assert_eq!(kept.status, Status::Warn, "{kept:?}");
+        assert_eq!(
+            kept.value,
+            "holder=account witness=none floor=prefer (the default)"
+        );
+
+        let policy = layout.system_policy_file().unwrap();
+        root.publish_configuration(policy, b"[global.audit]\ncustody = \"require\"\n");
+        let refused = check(&layout);
+        assert_eq!(refused.status, Status::Fail, "{refused:?}");
+        assert!(
+            refused.value.contains(&policy.display().to_string()),
+            "{refused:?}"
+        );
+    }
+}

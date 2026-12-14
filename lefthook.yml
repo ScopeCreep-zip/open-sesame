@@ -24,14 +24,6 @@ pre-commit:
         Rust format check failed.
         Fix with: cargo fmt
 
-    rust-clippy:
-      glob: "*.rs"
-      run: cargo clippy --all-targets --all-features -- -D warnings
-      tags: [rust, lint]
-      fail_text: |
-        Clippy check failed.
-        Fix warnings before committing.
-
     # TOML validation
     toml-format:
       glob: "*.toml"
@@ -147,15 +139,43 @@ pre-push:
         Link validation failed.
         Run: mise exec -- lychee '**/*.md'
 
-# Commit message validation for conventional commits
+# Commit message validation for conventional commits, then clippy, in that
+# order: piped stops at the first failure. Git hands the message to
+# commit-msg alone, and clippy is the slow check of a commit.
 commit-msg:
+  piped: true
   commands:
     conventional-commits:
+      priority: 1
       run: npx commitlint --edit {1}
       fail_text: |
         Commit message does not follow conventional commits format.
         Format: <type>(<scope>): <subject>
         Types: feat, fix, perf, revert, docs, style, refactor, test, build, ci, chore
+
+    # Lefthook hides the unstaged part of a partially staged file in
+    # pre-commit alone. Clippy reads the working tree here, so a Rust file
+    # staged in part is refused.
+    rust-staged-whole:
+      priority: 2
+      files: git diff --name-only --cached
+      glob: "*.rs"
+      run: "! git status --porcelain -- '*.rs' | grep -q '^[MARC][MD]'"
+      tags: [rust, lint]
+      fail_text: |
+        A staged Rust file has unstaged changes: clippy would lint what the
+        commit does not hold. Stage the file whole, or stash the rest.
+
+    rust-clippy:
+      priority: 3
+      # The staged Rust files decide whether clippy runs.
+      files: git diff --name-only --cached
+      glob: "*.rs"
+      run: cargo clippy --all-targets --all-features -- -D warnings
+      tags: [rust, lint]
+      fail_text: |
+        Clippy check failed.
+        Fix warnings before committing.
 
 # Post-merge hook - Update after merging
 post-merge:

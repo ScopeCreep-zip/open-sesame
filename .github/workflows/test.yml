@@ -44,7 +44,7 @@ jobs:
         run: sudo journalctl -k --no-pager | grep 'type=1326' || echo "no seccomp audit records"
 
   qa:
-    name: QA (TOML, Markdown, links, shell, workflows, dependencies, sandbox tables)
+    name: QA (TOML, Markdown, links, shell, workflows, dependencies)
     runs-on: ubuntu-24.04
     env:
       # The repository's .mise.toml is trusted in its own checkout.
@@ -75,23 +75,28 @@ jobs:
         include:
           - format: deb
             distro: ubuntu
-            tools: "rust cargo:cargo-deb"
             setup_task: ""
-            build_task: ci:build:deb
+            package_task: ci:package:deb
+            devshell: true
             packages: target/x86_64-unknown-linux-gnu/debian
           - format: rpm
             distro: fedora
-            tools: "rust cargo:cargo-generate-rpm"
             setup_task: ""
-            build_task: ci:build:rpm
+            package_task: ci:package:rpm
+            devshell: true
             packages: target/x86_64-unknown-linux-gnu/generate-rpm
           - format: pkg.tar.zst
             distro: arch
-            tools: "rust"
             setup_task: ci:setup:arch-repo
-            build_task: ci:build:arch
+            package_task: ci:package:arch
+            devshell: false
             packages: .
     runs-on: ubuntu-24.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      ARCH: x86_64
+      # The repository's .mise.toml is trusted in its own checkout.
+      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
     steps:
       - uses: actions/checkout@v7
@@ -99,23 +104,43 @@ jobs:
       - uses: jdx/mise-action@v4
         with:
           minimum_release_age: 7d
-          install_args: ${{ matrix.tools }}
+          install_args: "rust"
           cache: true
 
       - name: Install packaging tools
         if: matrix.setup_task != ''
         run: mise run ${{ matrix.setup_task }}
 
-      - name: Build packages (with raised mlock limit for ProtectedAlloc)
+      - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
-          mise run ${{ matrix.build_task }}
+          mise run ci:build
+
+      - uses: cachix/install-nix-action@v31
+        if: matrix.devshell
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: cachix/cachix-action@v17
+        if: matrix.devshell
+        with:
+          name: scopecreep-zip
+
+      - name: Package with the devshell's packaging tools
+        if: matrix.devshell
+        run: nix develop --accept-flake-config -c mise run ${{ matrix.package_task }}
+
+      - name: Package with the distribution's packaging tools
+        if: ${{ !matrix.devshell }}
+        run: mise run ${{ matrix.package_task }}
 
       - name: Install the package and run its units
         run: ./scripts/docker/verify-install.sh ${{ matrix.distro }} local ${{ matrix.packages }}
 
-  # The flake evaluated and checked: both packages built, and the Home
-  # Manager module checked against the units they ship.
+  # The flake evaluated and checked: both packages built, the NixOS and
+  # Home Manager modules checked against the units they ship, and the NixOS
+  # module run in virtual machines. On x86_64 alone: the machines run on
+  # KVM.
   nix:
     name: Nix flake check
     runs-on: ubuntu-24.04
@@ -128,10 +153,21 @@ jobs:
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          # A udev rule that opens /dev/kvm to the Nix build users.
+          enable_kvm: true
 
       - uses: cachix/cachix-action@v17
         with:
           name: scopecreep-zip
+
+      # The install action reports a runner without KVM and goes on. The VM
+      # test would then run emulated, so the job stops here.
+      - name: Require KVM for the Nix build users
+        run: |
+          if ! sudo -u nixbld1 sh -c 'test -r /dev/kvm && test -w /dev/kvm'; then
+            echo "::error::a Nix build user cannot open /dev/kvm: the NixOS VM test would run emulated"
+            exit 1
+          fi
 
       - name: Run the flake's checks (with raised mlock limit for ProtectedAlloc)
         run: |
@@ -176,7 +212,7 @@ jobs:
             echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
           } >> "$GITHUB_ENV"
 
-      # daemon-wm and daemon-clipboard need a compositor: sway's headless
+      # The window manager and the clipboard daemon need a compositor: sway's headless
       # backend offers the wlr toplevel and data-control protocols.
       - name: Start a headless Wayland compositor
         if: matrix.mode == 'desktop'

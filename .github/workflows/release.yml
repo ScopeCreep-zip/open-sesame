@@ -114,15 +114,19 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
-            build_task: ci:build:deb
+            target: x86_64-unknown-linux-gnu
             rename_task: ci:release:rename-deb
           - arch: arm64
             runner: ubuntu-24.04-arm
-            build_task: ci:build:deb:arm64
+            target: aarch64-unknown-linux-gnu
             rename_task: ci:release:rename-deb:arm64
     runs-on: ${{ matrix.runner }}
     env:
       GITHUB_REF_NAME: ${{ needs.semantic-release.outputs.tag }}
+      VERSION: ${{ needs.semantic-release.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      # The repository's .mise.toml is trusted in its own checkout.
+      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
     steps:
       - uses: actions/checkout@v7
@@ -132,20 +136,49 @@ jobs:
       - uses: jdx/mise-action@v4
         with:
           minimum_release_age: 7d
-          install_args: "rust cargo:cargo-deb"
+          install_args: "rust"
           cache: true
 
-      - name: Build packages (with raised mlock limit for ProtectedAlloc)
+      # The tagged commit's time, for the build record. The package task sets
+      # the same time from the same script.
+      - name: Source date
+        run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
+
+      # The executables, on the runner's toolchain (the distribution's glibc).
+      - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
-          mise run ${{ matrix.build_task }}
+          mise run ci:build
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: cachix/cachix-action@v17
+        with:
+          name: scopecreep-zip
+
+      # cargo-deb from the devshell: the version flake.lock pins.
+      - name: Package
+        run: nix develop --accept-flake-config -c mise run ci:package:deb
 
       - run: mise run ${{ matrix.rename_task }}
+
+      - name: Build record
+        run: |
+          cargo xtask build-info \
+            --output "open-sesame_${VERSION}_${{ matrix.arch }}_deb.buildinfo" \
+            --version "${VERSION}" --architecture ${{ matrix.arch }} \
+            --tool rustc --tool cargo \
+            --tool "nix develop --accept-flake-config -c cargo deb" \
+            ./*.deb
 
       - uses: actions/upload-artifact@v7
         with:
           name: deb-${{ matrix.arch }}
-          path: "*.deb"
+          path: |
+            *.deb
+            *.buildinfo
           retention-days: 1
 
   # ==========================================================================
@@ -161,15 +194,19 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
-            build_task: ci:build:rpm
+            target: x86_64-unknown-linux-gnu
             rename_task: ci:release:rename-rpm
           - arch: arm64
             runner: ubuntu-24.04-arm
-            build_task: ci:build:rpm:arm64
+            target: aarch64-unknown-linux-gnu
             rename_task: ci:release:rename-rpm:arm64
     runs-on: ${{ matrix.runner }}
     env:
       GITHUB_REF_NAME: ${{ needs.semantic-release.outputs.tag }}
+      VERSION: ${{ needs.semantic-release.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      # The repository's .mise.toml is trusted in its own checkout.
+      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
     steps:
       - uses: actions/checkout@v7
@@ -179,8 +216,26 @@ jobs:
       - uses: jdx/mise-action@v4
         with:
           minimum_release_age: 7d
-          install_args: "rust cargo:cargo-generate-rpm"
+          install_args: "rust"
           cache: true
+
+      # The time every package's files carry: the tagged commit's.
+      - name: Source date
+        run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
+
+      # The executables, on the runner's toolchain (the distribution's glibc).
+      - name: Build the executables (with raised mlock limit for ProtectedAlloc)
+        run: |
+          sudo prlimit --pid $$ --memlock=268435456:268435456
+          mise run ci:build
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: cachix/cachix-action@v17
+        with:
+          name: scopecreep-zip
 
       - uses: crazy-max/ghaction-import-gpg@v7
         id: gpg
@@ -193,17 +248,27 @@ jobs:
           gpg --armor --export-secret-keys "${{ steps.gpg.outputs.keyid }}" > "$KEY_FILE"
           echo "GPG_SIGNING_KEY_FILE=$KEY_FILE" >> "$GITHUB_ENV"
 
-      - name: Build packages (with raised mlock limit for ProtectedAlloc)
-        run: |
-          sudo prlimit --pid $$ --memlock=268435456:268435456
-          mise run ${{ matrix.build_task }}
+      # cargo-generate-rpm from the devshell: the version flake.lock pins.
+      - name: Package
+        run: nix develop --accept-flake-config -c mise run ci:package:rpm
 
       - run: mise run ${{ matrix.rename_task }}
+
+      - name: Build record
+        run: |
+          cargo xtask build-info \
+            --output "open-sesame_${VERSION}_${{ matrix.arch }}_rpm.buildinfo" \
+            --version "${VERSION}" --architecture ${{ matrix.arch }} \
+            --tool rustc --tool cargo \
+            --tool "nix develop --accept-flake-config -c cargo generate-rpm" \
+            ./*.rpm
 
       - uses: actions/upload-artifact@v7
         with:
           name: rpm-${{ matrix.arch }}
-          path: "*.rpm"
+          path: |
+            *.rpm
+            *.buildinfo
           retention-days: 1
 
   # ==========================================================================
@@ -219,13 +284,20 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
-            build_task: ci:build:arch
+            target: x86_64-unknown-linux-gnu
+            pacman_arch: x86_64
           - arch: arm64
             runner: ubuntu-24.04-arm
-            build_task: ci:build:arch:arm64
+            target: aarch64-unknown-linux-gnu
+            pacman_arch: aarch64
     runs-on: ${{ matrix.runner }}
     env:
       GITHUB_REF_NAME: ${{ needs.semantic-release.outputs.tag }}
+      VERSION: ${{ needs.semantic-release.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.pacman_arch }}
+      # The repository's .mise.toml is trusted in its own checkout.
+      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
     steps:
       - uses: actions/checkout@v7
@@ -238,13 +310,29 @@ jobs:
           install_args: "rust"
           cache: true
 
+      # makepkg from the runner's distribution (its signed packages).
       - name: Install Arch packaging tools
         run: mise run ci:setup:arch-repo
 
-      - name: Build packages (with raised mlock limit for ProtectedAlloc)
+      # The time every package's files carry: the tagged commit's.
+      - name: Source date
+        run: echo "SOURCE_DATE_EPOCH=$(./scripts/common/source-date-epoch.sh)" >> "$GITHUB_ENV"
+
+      - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
-          mise run ${{ matrix.build_task }}
+          mise run ci:build
+
+      - name: Package
+        run: mise run ci:package:arch
+
+      - name: Build record
+        run: |
+          cargo xtask build-info \
+            --output "open-sesame_${VERSION}_${{ matrix.arch }}_arch.buildinfo" \
+            --version "${VERSION}" --architecture ${{ matrix.arch }} \
+            --tool rustc --tool cargo --tool makepkg \
+            ./*.tar.gz ./*.pkg.tar.zst
 
       - uses: actions/upload-artifact@v7
         with:
@@ -252,6 +340,7 @@ jobs:
           path: |
             *.tar.gz
             *.pkg.tar.zst
+            *.buildinfo
           retention-days: 1
 
   # ==========================================================================
@@ -324,6 +413,7 @@ jobs:
             *.rpm
             *.tar.gz
             *.pkg.tar.zst
+            *.buildinfo
 
   # ==========================================================================
   # Upload .deb and .rpm assets to GitHub Release
@@ -374,6 +464,7 @@ jobs:
             *.rpm
             *.tar.gz
             *.pkg.tar.zst
+            *.buildinfo
             SHA256SUMS.txt
           body_path: install_instructions.md
           append_body: true

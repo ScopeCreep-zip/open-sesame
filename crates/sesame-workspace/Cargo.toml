@@ -1,0 +1,32 @@
+[package]
+name = "sesame-workspace"
+description = "Workspace directory convention, git operations, and discovery for Open Sesame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-config = { workspace = true }
+sesame-layout = { workspace = true }
+sesame-types = { workspace = true }
+sesame-workspace-types = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+gix = { workspace = true }
+git2 = { workspace = true }
+ureq = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+crossbeam-channel = { workspace = true }
+dua-core = { workspace = true }
+
+# Atomic no-replace rename (renameat2 RENAME_NOREPLACE / renameatx_np RENAME_EXCL).
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { workspace = true, features = ["fs"] }

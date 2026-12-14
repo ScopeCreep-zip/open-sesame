@@ -9,7 +9,7 @@
 # systemctl --user operates on the correct user manager instance.
 #
 # Does NOT run sesame init directly. sesame-init.service handles initialization
-# via systemd, including the daemon-profile Type=notify-reload transition from
+# via systemd, including the profile daemon Type=notify-reload transition from
 # pre-install to full mode.
 set -euo pipefail
 
@@ -31,11 +31,11 @@ systemctl --user start open-sesame-headless.target
 # Explicitly start sesame-init in case it was rate-limited before reset-failed
 systemctl --user start sesame-init.service 2>/dev/null || true
 
-# Wait for daemon-profile to complete its mode transition.
-# With Type=notify-reload, daemon-profile sends RELOADING=1 when it detects
+# Wait for the profile daemon to complete its mode transition.
+# With Type=notify-reload, the profile daemon sends RELOADING=1 when it detects
 # installation.toml, then READY=1 after full mode initialization completes.
 # SubState transitions: running -> reload-notify -> running.
-echo "Waiting for daemon-profile mode transition..."
+echo "Waiting for the profile daemon mode transition..."
 for i in $(seq 1 60); do
     sub=$(systemctl --user show open-sesame-profile.service --property=SubState --value 2>/dev/null || echo "unknown")
 
@@ -43,19 +43,19 @@ for i in $(seq 1 60); do
     # transition completed (READY=1 received). Check for installation.toml
     # to distinguish.
     if [ "$sub" = "running" ] && [ -f "${HOME}/.config/pds/installation.toml" ]; then
-        echo "  daemon-profile in full mode (attempt ${i}/60)"
+        echo "  the profile daemon in full mode (attempt ${i}/60)"
         break
     fi
 
     # reload-notify means RELOADING=1 sent, transition in progress -- keep waiting.
     if [ "$sub" = "reload-notify" ]; then
         if [ "$((i % 5))" -eq 0 ]; then
-            echo "  daemon-profile transitioning (SubState=reload-notify, attempt ${i}/60)..."
+            echo "  the profile daemon transitioning (SubState=reload-notify, attempt ${i}/60)..."
         fi
     fi
 
     if [ "${i}" -eq 60 ]; then
-        echo "ERROR: daemon-profile did not complete mode transition after 60s" >&2
+        echo "ERROR: the profile daemon did not complete mode transition after 60s" >&2
         systemctl --user status open-sesame-profile.service --no-pager 2>&1 || true
         exit 1
     fi
@@ -65,7 +65,7 @@ done
 
 # Wait for sesame-init.service to complete initialization.
 # The service creates installation.toml, enrolls SSH key, unlocks vault.
-# With the Type=notify-reload fix, daemon-profile's mode transition is
+# With the Type=notify-reload fix, the profile daemon's mode transition is
 # synchronized -- sesame-init should succeed on its first attempt.
 echo "Waiting for sesame-init.service..."
 for i in $(seq 1 60); do
@@ -96,14 +96,14 @@ for i in $(seq 1 60); do
 done
 
 # Final reachability check
-echo "Verifying daemon-profile reachable..."
+echo "Verifying the profile daemon reachable..."
 for i in $(seq 1 15); do
     if sesame status 2>/dev/null; then
-        echo "  daemon-profile reachable (attempt ${i}/15)"
+        echo "  the profile daemon reachable (attempt ${i}/15)"
         break
     fi
     if [ "${i}" -eq 15 ]; then
-        echo "ERROR: daemon-profile not reachable after 15s" >&2
+        echo "ERROR: the profile daemon not reachable after 15s" >&2
         systemctl --user status open-sesame-profile.service --no-pager 2>&1 || true
         exit 1
     fi
@@ -112,7 +112,7 @@ done
 
 # Every daemon of the headless target running under its installed unit: a
 # daemon that fails at startup (its unit's sandbox included) fails here,
-# whatever daemon-profile alone reports.
+# whatever the profile daemon alone reports.
 echo "Verifying the headless daemons..."
 failed=0
 for unit in open-sesame-profile open-sesame-secrets open-sesame-launcher open-sesame-snippets; do

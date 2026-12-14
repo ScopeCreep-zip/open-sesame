@@ -1,0 +1,33 @@
+[package]
+name = "sesame-bus"
+description = "open-sesame's sessions on rekindle-transport-ipc: levels, topics, payloads, the dialler and the hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-layout = { workspace = true }
+rekindle-transport-ipc = { workspace = true }
+serde = { workspace = true }
+postcard = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+blake3 = { workspace = true }
+hex = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The io_uring vocabulary the transport states its rings' restriction in
+# (v1::confinement).
+rustix = { workspace = true, features = ["io_uring"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

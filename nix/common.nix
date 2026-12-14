@@ -15,18 +15,22 @@ let
   toolchainSpec = (builtins.fromTOML (builtins.readFile ../rust-toolchain.toml)).toolchain;
   toolchain = rust-bin.fromRustupToolchain toolchainSpec;
 
-  # Every workspace member: Cargo.lock names them all, and cargo resolves the
-  # lock from their manifests even when a package builds only some of them.
-  isCrateDir =
-    name:
-    lib.hasPrefix "core-" name
-    || lib.hasPrefix "daemon-" name
-    || lib.hasPrefix "platform-" name
-    || lib.hasPrefix "extension-" name
-    || lib.hasPrefix "sesame-" name
-    || name == "open-sesame"
-    || name == "xtask";
-  crateDirs = lib.filter isCrateDir (builtins.attrNames (builtins.readDir rootDir));
+  # The build and test flags naming each crate of a list.
+  packageFlags = lib.concatMap (crate: [
+    "--package"
+    crate
+  ]);
+
+  # The crates whose tests the build sandbox cannot run, each with why. The
+  # workspace gates run them. A test that cannot run here fails naming the
+  # condition it lacks, so a crate missing from this list fails the check.
+  repositoryFiles = "reads docs/, scripts/, aur/ and .github/, which the package's source holds none of";
+  testsOutsideTheSandbox = {
+    sesame-arch-tests = repositoryFiles;
+    xtask = repositoryFiles;
+  };
+  outside = lib.attrNames testsOutsideTheSandbox;
+
 in
 {
   rustPlatform = makeRustPlatform {
@@ -46,23 +50,26 @@ in
 
   inherit (workspace) version;
 
+  # Every workspace member is under crates/: Cargo.lock names them all, and
+  # cargo resolves the lock from their manifests even when a package builds
+  # only some of them.
   src = lib.fileset.toSource {
     root = rootDir;
-    fileset = lib.fileset.unions (
-      [
-        ../Cargo.toml
-        ../Cargo.lock
-        ../rust-toolchain.toml
-        ../config.example.toml
-        ../.cargo
-        ../contrib
-      ]
-      ++ map (name: rootDir + "/${name}") crateDirs
-    );
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../rust-toolchain.toml
+      ../config.example.toml
+      ../.cargo
+      ../contrib
+      ../crates
+    ];
   };
 
-  # One entry per git source in Cargo.lock; a pinned rev change in
-  # Cargo.toml changes its hash here.
+  # One sha256 per git source in Cargo.lock (importCargoLock: a fixed-output
+  # fetchgit; a hash with no git dependency behind it, or a git dependency
+  # with no hash, fails evaluation). A pinned rev change in Cargo.toml changes
+  # its hash here.
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes = {
@@ -73,14 +80,37 @@ in
       "cosmic-theme-1.0.0" = "sha256-s2JQufF1l23bJKYQ7m1Tb6bFqYv+QBqwZoTUQ9p2OwY=";
       "smithay-clipboard-0.8.0" = "sha256-GojAFRbhJcP0Rpr+v9WOivgW9x38PZdeBWTbMhkDB3A=";
       "window_clipboard-0.4.1" = "sha256-WO3JFbE+6ESRAfkxrnEFeZyGuhUHLOKOVHcGQyHwoK0=";
+      # The bus transport (one revision of the Rekindle repository serves
+      # rekindle-aead, rekindle-transport-buff and rekindle-transport-ipc)
+      # and its io_uring binding.
+      "rekindle-transport-ipc-0.1.0" = "sha256-QsOXMhNPfxDY0MJqEWvIXvJHXLikAzdMrif9WCLYmDI=";
+      "io-uring-0.7.12" = "sha256-lr+dmCwXny+NU413w0fh5Fn7AFcZbFe+NZB7YWBBRv4=";
     };
   };
 
-  # The packages' build and test flags for a list of crates.
-  packageFlags = lib.concatMap (crate: [
-    "--package"
+  inherit packageFlags testsOutsideTheSandbox;
+
+  # The test flags of a package's own crates, less those the sandbox cannot
+  # run; every failure reported, not the first. Refused when none is left:
+  # cargo would then test the whole workspace.
+  packageTestFlags =
+    crates:
+    let
+      tested = lib.subtractLists outside crates;
+    in
+    assert lib.assertMsg (tested != [ ]) "none of ${toString crates} is tested in the build sandbox";
+    [ "--no-fail-fast" ] ++ packageFlags tested;
+
+  # The test flags of the whole workspace, less the crates the sandbox
+  # cannot run.
+  workspaceTestFlags = [
+    "--workspace"
+    "--no-fail-fast"
+  ]
+  ++ lib.concatMap (crate: [
+    "--exclude"
     crate
-  ]);
+  ]) outside;
 
   meta = {
     homepage = workspace.repository;

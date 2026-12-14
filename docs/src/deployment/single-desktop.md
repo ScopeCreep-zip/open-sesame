@@ -118,7 +118,7 @@ Starting the desktop target starts all headless daemons first. Stopping the desk
 leaves headless daemons running, so secret management continues when the graphical session
 is inactive.
 
-All daemon services use `Type=notify` with `WatchdogSec=30`. Services that fail restart
+All daemon services use `Type=notify` with `WatchdogSec=3min`. Services that fail restart
 after `RestartSec=5`.
 
 ### Service Dependency Graph
@@ -147,11 +147,13 @@ graphical-session.target
 | `~/.config/pds/config.toml` | User configuration: profiles, crypto, agents, extensions |
 | `~/.config/pds/installation.toml` | Installation identity: UUID, namespace, org, machine binding |
 | `~/.config/pds/ssh-agent.env` | SSH agent socket path for factor enrollment |
-| `/etc/pds/policy.toml` | System policy overrides (enterprise-managed, read-only at runtime) |
+| `/etc/pds/policy.toml` | System policy (administrator-managed, root's file, read-only at runtime) |
 
-Configuration follows layered inheritance: system policy > user config > built-in defaults.
-Each `PolicyOverride` (`core-config/src/schema.rs`) records a dotted key path, enforced value,
-and source string (e.g., `/etc/pds/policy.toml`).
+Configuration is layered, highest first: system policy, profile overrides, drop-ins, user
+config, built-in defaults. The policy is written in the same form as `config.toml`, and a
+key it sets is one no user layer changes. A floor (`[global.audit] custody`,
+`[global.sandbox] require`, `require_process` and `require_unit`, `[global.memory]
+require_locked`) is the strictest value any layer sets.
 
 ### Runtime
 
@@ -181,20 +183,25 @@ underscores, max 64 bytes, no path traversal components.
 Each daemon service applies the following systemd directives (see `contrib/systemd/*.service`):
 
 - `NoNewPrivileges=yes` -- prevents privilege escalation.
-- `ProtectSystem=strict` -- mounts the filesystem read-only except explicit `ReadWritePaths`.
-- `ProtectHome=read-only` -- prevents writes outside `~/.config/pds/` and
-  `$XDG_RUNTIME_DIR/pds/`.
+- `RestrictAddressFamilies=AF_UNIX`, `SystemCallArchitectures=native` -- Unix-domain sockets of
+  the native ABI only.
 - `LimitCORE=0` -- disables core dumps.
 - `LimitMEMLOCK=64M` -- permits `memfd_secret(2)` and `mlock(2)` allocations for secure
   memory.
 - `MemoryMax` -- per-daemon ceiling (128M for profile, 256M for secrets).
 
-The secrets daemon additionally declares `PrivateNetwork=yes`, preventing all network access
-from the process that holds decrypted vault keys.
+The units state no mount or network namespace setting (`ProtectSystem=`, `ProtectHome=`,
+`PrivateNetwork=`, ...). A user's service manager applies one in a user namespace the user
+owns, where any other process of the user attaches to the daemon and reads its keys. With the
+storage helper installed, the process each unit starts has the system's service manager run the
+daemon with those settings in the initial user namespace
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
 
-Landlock filesystem sandboxing and seccomp-bpf syscall filtering are applied in-process by
-each daemon at startup. Partially-enforced Landlock is treated as a fatal error; the daemon
-does not start with degraded isolation.
+Landlock, the `io_uring` restriction and seccomp-bpf are applied in-process by each daemon at
+startup, with every protection the running kernel enforces. `sesame status` shows what each
+daemon runs under, `sesame status --doctor sandbox` warns of each risk left open, and
+`[global.sandbox]` makes a protection a floor below which a daemon does not start
+([Sandbox Model](../architecture/sandbox-model.md)).
 
 ## Desktop Overlay
 

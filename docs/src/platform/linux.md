@@ -1,6 +1,6 @@
 # Linux Platform
 
-The `platform-linux` crate wraps the Linux APIs the daemons use: Wayland toplevel and clipboard
+The `sesame-platform-linux` crate wraps the Linux APIs the daemons use: Wayland toplevel and clipboard
 protocols, evdev input, D-Bus, the Secret Service, systemd notification, Landlock, and seccomp. It
 holds no business logic. Every module is compiled only on Linux (`#[cfg(target_os = "linux")]`).
 
@@ -13,8 +13,9 @@ holds no business logic. Every module is compiled only on Linux (`#[cfg(target_o
 | `cosmic` | implies `desktop`; adds `backend_cosmic`, `cosmic_theme` | cosmic-client-toolkit, cosmic-protocols, cosmic-theme, cosmic-config (GPL-3.0) |
 
 The `cosmic` feature isolates the GPL-3.0 obligation of the COSMIC crates to builds that opt in.
-daemon-wm builds with `cosmic`; daemon-clipboard, daemon-input, and daemon-profile (with its own
-`desktop` feature) build with `desktop`; the headless daemons use the default.
+sesame-daemon-wm builds with `cosmic`; sesame-daemon-clipboard, sesame-daemon-input, and
+sesame-daemon-profile (with its own `desktop` feature) build with `desktop`; the headless daemons
+use the default.
 
 ## Compositor
 
@@ -27,19 +28,19 @@ blocking thread.
 
 | Method | Result |
 | --- | --- |
-| `list_windows()` | The open toplevels as `core_types::Window`s, in the compositor's announcement order |
+| `list_windows()` | The open toplevels as `sesame_types::v1::Window`s, in the compositor's announcement order |
 | `activate_window(id)` | The window brought to the foreground with input focus |
 | `close_window(id)` | The window asked to close |
 | `name()` | `cosmic` or `wlr`, for diagnostics |
 
-An unknown window or an undeliverable request is `core_types::Error::Platform`.
+An unknown window or an undeliverable request is `sesame_types::v1::Error::Platform`.
 
 `detect_compositor(socket, activations)` connects once to the compositor at `socket`
 (`Layout::wayland_socket`, through `wayland::connect`) and returns the first backend whose
 protocols the compositor offers on that connection: with the `cosmic` feature the COSMIC backend,
 then the wlr backend. Its `DetectError` is `Connect` (the connection failed) or `Unsupported`
 (neither backend's protocols); `is_defect()` is true for a connection the sandbox refuses or a
-libwayland-client the installation lacks. daemon-wm and daemon-profile each detect one at startup
+libwayland-client the installation lacks. sesame-daemon-wm and sesame-daemon-profile each detect one at startup
 and log a defect as an error, any other failure as a warning.
 
 ### Activation Reports
@@ -55,15 +56,15 @@ surface or a tiling group holds focus or the workspace is empty. The reports are
 compositor's focus history, whatever caused each change: pointer, keyboard shortcut, a newly mapped
 window, a workspace switch, or an activation request.
 
-- **daemon-wm** records each report in its MRU stack, the one writer of window recency.
-- **daemon-profile** sends `ContextSignal::AppFocused` when the focused app changes.
+- **sesame-daemon-wm** records each report in its MRU stack, the one writer of window recency.
+- **sesame-daemon-profile** sends `ContextSignal::AppFocused` when the focused app changes.
 
 ### Shared Wayland Plumbing
 
 `wayland.rs` holds what both backends share:
 
 - `connect(socket)`: the one connection to the compositor every client of the crate makes, on the
-  libwayland backend (`wayland-backend`'s `client_system` and `dlopen`, declared by platform-linux:
+  libwayland backend (`wayland-backend`'s `client_system` and `dlopen`, declared by sesame-platform-linux:
   `libwayland-client.so.0` is loaded by `sandbox::apply_sandbox` before the sandbox applies). Its
   `ConnectFailure` is `NoLibrary` (the dynamic loader found no libwayland-client: the
   installation's), `NoCompositor` (no compositor answers: the session's), or `Denied`
@@ -110,7 +111,7 @@ Hyprland, niri, Wayfire, and cosmic-comp.
 
 ## Clipboard
 
-`clipboard::spawn_capture(socket, tx)` captures the regular clipboard for daemon-clipboard through
+`clipboard::spawn_capture(socket, tx)` captures the regular clipboard for sesame-daemon-clipboard through
 wl-clipboard-rs's `Watcher`, over `ext-data-control-v1` or `wlr-data-control-v1`, after reaching the
 compositor at `socket` through `wayland::connect`. cosmic-comp, sway, Hyprland, niri, and KWin offer
 data-control to clients outside a security context; Mutter does not. Its `CaptureUnavailable` is
@@ -133,7 +134,7 @@ start); `is_defect()` is true for a defect `ConnectFailure` and for `Failed`.
 
 ## Input
 
-`input.rs` reads evdev devices for daemon-input:
+`input.rs` reads evdev devices for sesame-daemon-input:
 
 - `enumerate_devices()`: the `/dev/input/event*` devices the process can open (the evdev crate's
   enumerator skips the rest), each a keyboard when it has `KEY_A`, `KEY_Z`, and `KEY_ENTER`, a
@@ -145,7 +146,7 @@ group membership, never root. Nothing is injected; there is no uinput device.
 
 ## D-Bus: the NetworkManager SSID Monitor
 
-`dbus::ssid_monitor(system_bus, tx)` reports the active Wi-Fi SSID for daemon-profile's context
+`dbus::ssid_monitor(system_bus, tx)` reports the active Wi-Fi SSID for sesame-daemon-profile's context
 engine. It connects to the system bus socket at `system_bus` (`Layout::system_bus_socket`, from
 `DBUS_SYSTEM_BUS_ADDRESS` or `/var/run/dbus/system_bus_socket`) through
 `zbus::connection::Builder::unix_stream`, on zbus with `default-features = false, features =
@@ -167,7 +168,7 @@ monitoring continues with the next state change.
 
 ## Secret Service: `keyring`
 
-`keyring::SecretServiceStore` is the Linux `core_types::CredentialStore`, over oo7: the freedesktop
+`keyring::SecretServiceStore` is the Linux `sesame_types::v1::CredentialStore`, over oo7: the freedesktop
 Secret Service default collection (gnome-keyring, KWallet, oo7-daemon, KeePassXC) on the host, or
 the Secret portal's file keyring inside a Flatpak. `connect()` uses the session bus;
 `with_connection(conn)` uses a given connection.
@@ -180,12 +181,12 @@ the Secret portal's file keyring inside a Flatpak. `connect()` uses the session 
 - **Errors**: a dismissed prompt is `Dismissed`, a locked collection or portal keyring is `Locked`,
   and anything else is `Platform`.
 
-The sandboxed daemons have no session bus; daemon-launcher reads the platform keyring factor
+The sandboxed daemons have no session bus; sesame-daemon-launcher reads the platform keyring factor
 ([Platform Keyring](../authentication/platform-keyring.md)).
 
 ## Overlay Shortcuts
 
-The four overlay activations are `core_types::OverlayRequest`. Each request owns its bus event
+The four overlay activations are `sesame_types::v1::OverlayRequest`. Each request owns its bus event
 (`WmActivateOverlay…`), its id, its description, its `sesame` arguments (`wm overlay` with
 `--launcher` and `--backward`), and its shortcut, `OverlayRequest::trigger(launcher)`:
 
@@ -196,7 +197,7 @@ The four overlay activations are `core_types::OverlayRequest`. Each request owns
 | `Launcher` | `[global] launcher_key` (default `alt+space`) |
 | `LauncherBackward` | the launcher key with Shift |
 
-The launcher key is a `core_types::KeyCombo`. Its modifiers are `super` (`mod`, `logo`, `win`),
+The launcher key is a `sesame_types::v1::KeyCombo`. Its modifiers are `super` (`mod`, `logo`, `win`),
 `ctrl` (`control`), `alt`, and `shift`, and its key is an XKB keysym name. An invalid
 combination fails the configuration load with the accepted modifiers named.
 
@@ -204,7 +205,7 @@ combination fails the configuration load with the accepted modifiers named.
 
 One backend binds a session's shortcuts, never both, so a key cannot fire twice. It is chosen
 by what the session and the system provide, not by the calling shell's environment
-(`open-sesame/src/keybinding.rs`):
+(`crates/sesame-cli/src/v1/keybinding.rs`):
 
 1. **The `GlobalShortcuts` portal**, when the session's portal implements
    `org.freedesktop.portal.GlobalShortcuts` (KDE, GNOME 48 and later, Hyprland).
@@ -220,19 +221,19 @@ chosen backend; `sesame init` binds the configured key.
 
 ### Portal: `global_shortcuts`
 
-daemon-launcher holds the portal session, since it is outside the sandboxes and on the session
+sesame-daemon-launcher holds the portal session, since it is outside the sandboxes and on the session
 bus. At start it creates a session and binds every request:
 
 - **Binding**: each request is bound under its id and description, with its trigger in the XDG
   shortcuts format as the preferred trigger (`ALT+Tab`, `ALT+SHIFT+Tab`, `ALT+space`,
   `ALT+SHIFT+space`). The desktop assigns the final keys, may ask the user to confirm them, and
   lets the user change them in its settings. The assigned triggers are logged.
-- **Activation**: each `Activated` signal becomes the request of its id, published to daemon-wm.
-- **Lifetime**: the session lives on daemon-launcher's session-bus connection.
+- **Activation**: each `Activated` signal becomes the request of its id, published to sesame-daemon-wm.
+- **Lifetime**: the session lives on sesame-daemon-launcher's session-bus connection.
 - **Rebinding**: a reloaded configuration with another `launcher_key` ends the session and binds a
   new one, because a portal session binds once.
 
-Without a session bus or a portal implementing the interface, daemon-launcher logs it and binds
+Without a session bus or a portal implementing the interface, sesame-daemon-launcher logs it and binds
 nothing.
 
 ### COSMIC: `cosmic_keys`
@@ -258,7 +259,7 @@ change.
 ## COSMIC Theme: `cosmic_theme` (feature `cosmic`)
 
 `cosmic_theme::CosmicTheme::load(cosmic_dir)` reads the theme of the COSMIC configuration under
-`cosmic_dir` (`Layout::cosmic_config_dir`) for daemon-wm's overlay: the mode from
+`cosmic_dir` (`Layout::cosmic_config_dir`) for sesame-daemon-wm's overlay: the mode from
 `com.system76.CosmicTheme.Mode`, then `com.system76.CosmicTheme.Dark` or `.Light`. It returns the
 container, component, and accent colors as 8-bit RGBA, the medium corner radii, the frosted
 settings and the blurred-container alpha, and the interface font family.
@@ -283,19 +284,47 @@ systemd every notification is a no-op.
 
 ## Sandbox and Process Hardening: `sandbox`, `security`
 
-`security::harden_process()` sets `PR_SET_DUMPABLE(0)` and `RLIMIT_CORE` 0;
-`security::apply_resource_limits` sets `RLIMIT_NOFILE` and `RLIMIT_MEMLOCK`. Both log a failure
-and continue.
+`security::harden_process()` sets `PR_SET_DUMPABLE(0)` and `RLIMIT_CORE` 0, logging a failure and
+continuing. `security::untraceable` reads whether the kernel refuses another process of the user an
+attach to this one: under Yama's scope 3, or for a process that is not dumpable in the initial user
+namespace. `hold_process_to_floor`'s error `ProcessBelowFloor` names each protection of
+`[global.sandbox] require_process` that is not in effect. `security::apply_resource_limits` sets
+`RLIMIT_NOFILE` and `RLIMIT_MEMLOCK` from a `ResourceLimits`: a limit the kernel refuses is capped
+at the hard limit the process holds and logged. A locked-memory limit that is then below
+`memlock_floor_bytes` is the error
+`LockedMemoryBelowFloor`, naming what is held, the hard limit and the floor. Every daemon calls it
+through `sesame_daemon::v1::prepare_resources`, which takes both values from `[global.memory]` and
+then initializes secure memory under the limit.
+
+`unit` reads what a service manager's namespaces give a process, as the process observes it:
+`in_effect` of a `sesame_types::v1::UnitProtection` at the `Places` its effect is read (the root,
+the home directory, the session bus socket, the process's interface list), `unenforced` of a list
+of them, and `hold_to_floor`, whose error `BelowFloor` names each protection of
+`[global.sandbox] require_unit` that is not in effect. A daemon calls it once, before its sandbox,
+through `sesame_daemon::v1::confine`.
+
+`systemd::SystemManager::start_account_service` has the system's service manager start a transient
+service under an account from an `AccountService`: the uid and gid, the executable, the settings
+and protections of `sesame_types::v1::Daemon`, in `user-<uid>.slice` and bound to the account's
+runtime directory. `service_end` waits for the unit to end and reads its result. The storage
+helper is the caller
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
 
 `sandbox` holds the one Landlock ruleset definition (every access right and scope of ABI 10,
-best-effort, so the kernel enforces the part it supports; `landlock_gaps()` names each
-`core_types::SandboxProtection` it does not, and the configured floor, `[global.sandbox]
-require`, is a hard requirement) and the seccomp filter
+best-effort, so the kernel enforces the part it supports; `kernel_gaps()` names each
+`sesame_types::v1::SandboxProtection` it does not, and the configured floor, `[global.sandbox]
+require`, is a hard requirement), the task's `io_uring` restriction (`restrict_io_uring` of an
+`IoUringAllowance`: the operations, registrations and submission flags every ring the process
+creates afterwards may use, Linux 7.0), and the seccomp filter
 (default action kill-process, other architectures killed, `socket`/`socketpair` only for `AF_UNIX`,
-synchronized onto every thread). `apply_sandbox(rules, required, seccomp)` applies both and
-returns the `LandlockPosture` the kernel applied (`restrict_self`'s enforcement and the protections
-the kernel lacks). The capabilities each daemon declares, and their grants and system calls, are
-described in [Sandbox Model](../architecture/sandbox-model.md).
+synchronized onto every thread). `apply_sandbox(rules, required, io_uring, seccomp)` applies the
+three in that order and returns the `KernelPosture` the kernel applied (`restrict_self`'s
+enforcement and the protections the kernel lacks). `io_uring` is `None` for a process whose kernel
+refuses its rings (`sesame_bus::v1::confinement::runs_on_rings`). The bus's transport runs that
+process's sessions on blocking reads and writes, and no restriction is registered. Docker's default
+seccomp profile refuses `io_uring_register` with `io_uring_setup`. The capabilities each daemon
+declares, and their grants and system calls, are described in
+[Sandbox Model](../architecture/sandbox-model.md).
 
 ## Adding a Compositor Backend
 

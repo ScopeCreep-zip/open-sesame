@@ -1,0 +1,1410 @@
+//! Linux workspace backend: a root-provisioned directory at the
+//! canonical mount point, owned by the workspace user.
+//!
+//! The target is fixed: `CANONICAL_WORKSPACE_MOUNT` split into a trusted
+//! parent directory and one entry name. Journaled native intent carries
+//! no path, so persisted actions cannot be redirected. Every inspection
+//! and mutation is descriptor-relative from a handle on the parent
+//! resolved with no symlink in any component (`openat2`
+//! `RESOLVE_NO_SYMLINKS`): the entry is examined with
+//! `fstatat(AT_SYMLINK_NOFOLLOW)` and repaired through a descriptor opened
+//! with `O_DIRECTORY | O_NOFOLLOW` (`fchown`, `fchmod`), so a symlink or
+//! swapped node at the entry is never followed.
+//!
+//! The directory appears at its name complete or not at all. It is made
+//! under a staging name that is the operation's own, entered through a
+//! handle that refuses a symlink and another mount, given its owner and
+//! mode on that handle, and published by a rename that replaces nothing.
+//! Until the rename the workspace entry does not exist; a failure removes
+//! the staging directory, and one left by a stopped attempt is the same
+//! operation's and is replaced.
+//!
+//! A directory this backend did not create and that another account owns
+//! is a conflict. It becomes the workspace owner's only when the
+//! specification says to adopt it (`ConflictResolution::AdoptIfValid`).
+//! The backend destroys nothing.
+//!
+//! This backend provides no dedicated volume, boot mount, or encryption,
+//! and its capabilities say so.
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
+use serde::{Deserialize, Serialize};
+use sesame_storage_backend::v1::specification::{self, AccountResolver, OwnerAccount};
+use sesame_storage_backend::v1::{
+    ActionOutcome, BackendError, ConditionResult, DerivedPlan, NativeAction, StorageBackend,
+    Verification,
+};
+use sesame_storage_types::v1::diagnostic::{DiagnosticSeverity, StorageDiagnostic};
+use sesame_storage_types::v1::identity::StorageIdentity;
+use sesame_storage_types::v1::operation::ActionId;
+use sesame_storage_types::v1::plan::{Digest, InterruptionRequirement, OperationId, StorageEffect};
+use sesame_storage_types::v1::policy::{ConflictResolution, WorkspaceStorageSpec};
+use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
+use sesame_storage_types::v1::state::{
+    BootIntegrationState, EncryptionState, MountState, OwnershipState, StorageAvailability,
+    StorageHealth, StorageIdentityState, WorkspaceStorageCapabilities, WorkspaceStorageState,
+};
+use sesame_types::v1::CANONICAL_WORKSPACE_MOUNT;
+
+const BACKEND_VERSION: &str = "linux-directory-v3";
+
+/// Mode of the staging directory until its owner and the requested mode
+/// are set on its handle: the creating account's alone.
+const STAGING_MODE: u32 = 0o700;
+
+/// Longest file name the kernel takes (`NAME_MAX`).
+const NAME_MAX: usize = 255;
+
+// ============================================================================
+// Native types
+// ============================================================================
+
+/// Observed node at the workspace entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Node {
+    Absent,
+    Directory {
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
+    /// Anything else, including a symlink; never followed.
+    Other {
+        file_type: String,
+    },
+}
+
+/// Canonical native evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxEvidence {
+    node: Node,
+    owner: OwnerAccount,
+    requested_mode: u32,
+    /// What the specification says of a directory already at the entry.
+    existing: ConflictResolution,
+}
+
+/// Exact native action. Carries no path: the target is fixed, and a
+/// staging name is one file name beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LinuxAction {
+    /// Make the directory under `staging`, give it its owner and mode,
+    /// and publish it at the workspace entry without replacing anything.
+    CreateDirectory {
+        staging: String,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
+    /// Give the directory the owner `uid:gid`. `found_uid:found_gid` is
+    /// the owner the plan observes: the directory's owner is read on the
+    /// handle the change is made through, and a third owner is refused.
+    SetOwner {
+        uid: u32,
+        gid: u32,
+        found_uid: u32,
+        found_gid: u32,
+    },
+    /// Give the directory the mode `mode`, where the plan observes
+    /// `found_mode`, held the same way.
+    SetMode { mode: u32, found_mode: u32 },
+}
+
+/// Typed condition on the workspace entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LinuxCondition {
+    Absent,
+    Directory,
+    Owner {
+        uid: u32,
+        gid: u32,
+    },
+    Mode {
+        mode: u32,
+    },
+    /// A directory with this owner and this mode.
+    Provisioned {
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
+}
+
+/// One step of a plan, before an operation names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Create {
+        owner: OwnerAccount,
+        mode: u32,
+    },
+    SetOwner {
+        owner: OwnerAccount,
+        found: OwnerAccount,
+    },
+    SetMode {
+        mode: u32,
+        found: u32,
+    },
+}
+
+impl Step {
+    const fn effect(self) -> StorageEffect {
+        match self {
+            Self::Create { .. } => StorageEffect::CreateStorage,
+            Self::SetOwner { .. } => StorageEffect::RepairOwnership,
+            Self::SetMode { .. } => StorageEffect::RepairPermissions,
+        }
+    }
+}
+
+/// Helper-private plan.
+#[derive(Debug, Clone)]
+pub struct LinuxPlan {
+    steps: Vec<Step>,
+}
+
+// ============================================================================
+// Backend
+// ============================================================================
+
+/// Directory backend rooted at a trusted parent directory. `R` resolves
+/// the owner's name; the helper gives it the system's name service.
+pub struct LinuxBackend<R: AccountResolver> {
+    parent: PathBuf,
+    entry: String,
+    accounts: R,
+}
+
+impl<R: AccountResolver> LinuxBackend<R> {
+    /// The production backend for `CANONICAL_WORKSPACE_MOUNT`, resolving
+    /// owners through `accounts`.
+    ///
+    /// # Errors
+    ///
+    /// The canonical mount is not an absolute path with one final
+    /// component (a build-time constant; checked for completeness).
+    pub fn canonical(accounts: R) -> Result<Self, BackendError> {
+        Self::at(Path::new(CANONICAL_WORKSPACE_MOUNT), accounts)
+    }
+
+    /// A backend managing `mount_point`.
+    ///
+    /// # Errors
+    ///
+    /// `mount_point` is not absolute or has no final normal component.
+    pub fn at(mount_point: &Path, accounts: R) -> Result<Self, BackendError> {
+        let inconsistent = || BackendError::Inconsistent {
+            detail: format!(
+                "workspace mount point {} is not an absolute path ending in one UTF-8 file \
+                 name; the directory backend manages one entry of one parent directory",
+                mount_point.display()
+            ),
+        };
+        if !mount_point.is_absolute() {
+            return Err(inconsistent());
+        }
+        let parent = mount_point.parent().ok_or_else(inconsistent)?.to_path_buf();
+        let entry = match mount_point.components().next_back() {
+            Some(std::path::Component::Normal(name)) => {
+                name.to_str().ok_or_else(inconsistent)?.to_owned()
+            }
+            _ => return Err(inconsistent()),
+        };
+        Ok(Self {
+            parent,
+            entry,
+            accounts,
+        })
+    }
+
+    fn mount_point(&self) -> PathBuf {
+        self.parent.join(&self.entry)
+    }
+
+    fn managed(&self, spec: &WorkspaceStorageSpec) -> Result<(), BackendError> {
+        specification::managed(spec, &self.mount_point())
+    }
+
+    /// Why an existing directory of another owner is not planned for, with
+    /// what resolves it.
+    fn foreign_owner(&self, uid: u32, gid: u32, owner: OwnerAccount) -> String {
+        format!(
+            "{} exists with owner {uid}:{gid}; the specification names owner {}:{} and \
+             conflict_resolution = Reject; set conflict_resolution = AdoptIfValid to \
+             transfer the directory to {}:{}, or remove the directory",
+            self.mount_point().display(),
+            owner.uid,
+            owner.gid,
+            owner.uid,
+            owner.gid
+        )
+    }
+
+    /// The staging name of `operation`'s creation: one file name beside
+    /// the entry that no other operation derives.
+    fn staging_name(&self, operation: &OperationId) -> Result<String, BackendError> {
+        let name = format!(".{}.{operation}.creating", self.entry);
+        if name.len() > NAME_MAX {
+            return Err(BackendError::Inconsistent {
+                detail: format!(
+                    "staging name {name:?} for the workspace entry {:?} is {} bytes; a file \
+                     name holds at most {NAME_MAX}",
+                    self.entry,
+                    name.len()
+                ),
+            });
+        }
+        Ok(name)
+    }
+
+    /// Make the staging directory, give it its owner and mode on its
+    /// handle, and publish it at the entry. Nothing is at the entry until
+    /// the rename, and the rename replaces nothing.
+    fn create(
+        &self,
+        parent: &OwnedFd,
+        staging: &str,
+        owner: OwnerAccount,
+        mode: u32,
+    ) -> Result<(), BackendError> {
+        match rustix::fs::mkdirat(parent, staging, Mode::from_raw_mode(STAGING_MODE)) {
+            Ok(()) => {}
+            // The name is this operation's: a directory already under it is
+            // what an attempt of the same operation left when it stopped.
+            // `unlinkat(AT_REMOVEDIR)` removes an empty directory and
+            // nothing else, so anything other than that leftover is refused.
+            Err(rustix::io::Errno::EXIST) => {
+                rustix::fs::unlinkat(parent, staging, AtFlags::REMOVEDIR).map_err(|errno| {
+                    BackendError::Inconsistent {
+                        detail: format!(
+                            "{} exists and is not the empty directory a stopped attempt of \
+                             this operation leaves (unlinkat: {errno}); nothing is created; \
+                             remove it and run the operation again",
+                            self.parent.join(staging).display()
+                        ),
+                    }
+                })?;
+                rustix::fs::mkdirat(parent, staging, Mode::from_raw_mode(STAGING_MODE))
+                    .map_err(|errno| io_error("mkdirat workspace staging directory", errno))?;
+            }
+            Err(errno) => return Err(io_error("mkdirat workspace staging directory", errno)),
+        }
+        let Err(failure) = self.publish(parent, staging, owner, mode) else {
+            return Ok(());
+        };
+        // Nothing is at the workspace entry. The staging directory is
+        // removed; when it cannot be, the failure says so beside the one
+        // that stopped the creation.
+        match rustix::fs::unlinkat(parent, staging, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Err(failure),
+            Err(errno) => Err(BackendError::Inconsistent {
+                detail: format!(
+                    "{failure}; the staging directory {} is not removed (unlinkat: {errno}); \
+                     the next attempt of this operation replaces it",
+                    self.parent.join(staging).display()
+                ),
+            }),
+        }
+    }
+
+    fn publish(
+        &self,
+        parent: &OwnedFd,
+        staging: &str,
+        owner: OwnerAccount,
+        mode: u32,
+    ) -> Result<(), BackendError> {
+        // The handle is to the directory just made: not a symlink put in
+        // its place, and not another filesystem mounted over it.
+        let directory = rustix::fs::openat2(
+            parent,
+            staging,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map_err(|errno| io_error("openat2 workspace staging directory", errno))?;
+        rustix::fs::fchown(
+            directory.as_fd(),
+            Some(rustix::process::Uid::from_raw(owner.uid)),
+            Some(rustix::process::Gid::from_raw(owner.gid)),
+        )
+        .map_err(|errno| io_error("fchown workspace staging directory", errno))?;
+        // After the owner: a change of owner clears set-ID bits, and the
+        // mode set here is the one the directory is published with.
+        rustix::fs::fchmod(directory.as_fd(), Mode::from_raw_mode(mode))
+            .map_err(|errno| io_error("fchmod workspace staging directory", errno))?;
+        rustix::fs::renameat_with(
+            parent,
+            staging,
+            parent,
+            self.entry.as_str(),
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|errno| match errno {
+            rustix::io::Errno::EXIST => BackendError::Inconsistent {
+                detail: format!(
+                    "{} appears while the workspace directory is being created; nothing is \
+                     replaced; inspect it and run the operation again",
+                    self.mount_point().display()
+                ),
+            },
+            errno => io_error(
+                "renameat2 workspace staging directory to workspace entry",
+                errno,
+            ),
+        })?;
+        rustix::fs::fsync(parent)
+            .map_err(|errno| io_error("fsync workspace parent directory", errno))
+    }
+
+    /// Directory handle on the trusted parent. `openat2` with
+    /// `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` refuses a symlink or
+    /// magic link in *every* component (`fs/open.c` `build_open_flags`),
+    /// not only the last one as `O_NOFOLLOW` would.
+    fn open_parent(&self) -> Result<OwnedFd, BackendError> {
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            &self.parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|errno| io_error("open workspace parent", errno))
+    }
+
+    fn observe(&self) -> Result<Node, BackendError> {
+        let parent = self.open_parent()?;
+        match rustix::fs::statat(&parent, self.entry.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                let file_type = FileType::from_raw_mode(stat.st_mode);
+                if file_type == FileType::Directory {
+                    Ok(Node::Directory {
+                        uid: stat.st_uid,
+                        gid: stat.st_gid,
+                        mode: stat.st_mode & 0o7777,
+                    })
+                } else {
+                    Ok(Node::Other {
+                        file_type: format!("{file_type:?}"),
+                    })
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => Ok(Node::Absent),
+            Err(rustix::io::Errno::ACCESS) => Err(BackendError::Inaccessible {
+                subject: self.mount_point().display().to_string(),
+                source: Box::new(std::io::Error::from(rustix::io::Errno::ACCESS)),
+            }),
+            Err(errno) => Err(io_error("stat workspace entry", errno)),
+        }
+    }
+
+    /// No-follow directory handle on the workspace entry itself.
+    fn open_entry(&self, parent: &OwnedFd) -> Result<OwnedFd, BackendError> {
+        rustix::fs::openat(
+            parent,
+            self.entry.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| io_error("open workspace entry", errno))
+    }
+
+    fn evaluate(node: &Node, condition: &LinuxCondition) -> bool {
+        match (condition, node) {
+            (LinuxCondition::Absent, Node::Absent)
+            | (LinuxCondition::Directory, Node::Directory { .. }) => true,
+            (
+                LinuxCondition::Owner { uid, gid },
+                Node::Directory {
+                    uid: actual_uid,
+                    gid: observed_group,
+                    ..
+                },
+            ) => uid == actual_uid && gid == observed_group,
+            (LinuxCondition::Mode { mode }, Node::Directory { mode: actual, .. }) => mode == actual,
+            (
+                LinuxCondition::Provisioned { uid, gid, mode },
+                Node::Directory {
+                    uid: actual_uid,
+                    gid: observed_group,
+                    mode: actual,
+                },
+            ) => uid == actual_uid && gid == observed_group && mode == actual,
+            (
+                LinuxCondition::Absent
+                | LinuxCondition::Directory
+                | LinuxCondition::Owner { .. }
+                | LinuxCondition::Mode { .. }
+                | LinuxCondition::Provisioned { .. },
+                Node::Absent | Node::Directory { .. } | Node::Other { .. },
+            ) => false,
+        }
+    }
+
+    fn state(&self, evidence: &LinuxEvidence) -> WorkspaceStorageState {
+        let owner = evidence.owner;
+        match &evidence.node {
+            Node::Absent => state(
+                StorageAvailability::Absent,
+                OwnershipState::Unknown,
+                StorageHealth::Unknown,
+                Vec::new(),
+            ),
+            Node::Other { file_type } => state(
+                StorageAvailability::Conflicting,
+                OwnershipState::NotApplicable,
+                StorageHealth::Error,
+                vec![StorageDiagnostic::new(
+                    "linux.workspace.not-directory",
+                    DiagnosticSeverity::Error,
+                    format!(
+                        "{} is a {file_type}, not a directory",
+                        self.mount_point().display()
+                    ),
+                )],
+            ),
+            Node::Directory { uid, gid, mode } => {
+                let owner_correct = *uid == owner.uid && *gid == owner.gid;
+                let mode_correct = *mode == evidence.requested_mode;
+                let ownership = if owner_correct {
+                    OwnershipState::Correct
+                } else {
+                    OwnershipState::Incorrect {
+                        expected_owner: format!("{}:{}", owner.uid, owner.gid),
+                        actual_owner: format!("{uid}:{gid}"),
+                    }
+                };
+                let mut diagnostics = Vec::new();
+                if !mode_correct {
+                    diagnostics.push(StorageDiagnostic::new(
+                        "linux.workspace.mode",
+                        DiagnosticSeverity::Warning,
+                        format!("mode is {mode:o}, expected {:o}", evidence.requested_mode),
+                    ));
+                }
+                if owner_correct && mode_correct {
+                    state(
+                        StorageAvailability::Available,
+                        ownership,
+                        StorageHealth::Healthy,
+                        diagnostics,
+                    )
+                } else if !owner_correct && evidence.existing == ConflictResolution::Reject {
+                    diagnostics.push(StorageDiagnostic::new(
+                        "linux.workspace.foreign-owner",
+                        DiagnosticSeverity::Error,
+                        self.foreign_owner(*uid, *gid, owner),
+                    ));
+                    state(
+                        StorageAvailability::Conflicting,
+                        ownership,
+                        StorageHealth::Error,
+                        diagnostics,
+                    )
+                } else {
+                    state(
+                        StorageAvailability::Degraded,
+                        ownership,
+                        StorageHealth::Warning,
+                        diagnostics,
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
+    type Evidence = LinuxEvidence;
+    type NativePlan = LinuxPlan;
+    type Action = LinuxAction;
+    type Condition = LinuxCondition;
+
+    fn inspect(
+        &self,
+        spec: &WorkspaceStorageSpec,
+    ) -> Result<(WorkspaceStorageState, Self::Evidence), BackendError> {
+        // What the specification asks is held before anything is observed.
+        self.managed(spec)?;
+        let existing = specification::existing_storage(
+            spec,
+            "Linux directory backend",
+            "it removes no directory",
+        )?;
+        let requested_mode = specification::permission_bits(spec)?;
+        let owner = specification::owner(&self.accounts, spec)?;
+        let evidence = LinuxEvidence {
+            node: self.observe()?,
+            owner,
+            requested_mode,
+            existing,
+        };
+        Ok((self.state(&evidence), evidence))
+    }
+
+    fn evidence_digest(&self, evidence: &Self::Evidence) -> Result<Digest, BackendError> {
+        let bytes = serde_json::to_vec(evidence).map_err(|error| BackendError::Encoding {
+            detail: error.to_string(),
+        })?;
+        Ok(Digest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+    }
+
+    fn derive_plan(
+        &self,
+        spec: &WorkspaceStorageSpec,
+        evidence: &Self::Evidence,
+    ) -> Result<DerivedPlan<Self::NativePlan>, BackendError> {
+        self.managed(spec)?;
+        let owner = evidence.owner;
+        let mode = evidence.requested_mode;
+        let mut steps = Vec::new();
+        match &evidence.node {
+            Node::Other { file_type } => {
+                return Err(BackendError::Inconsistent {
+                    detail: format!(
+                        "{} is a {file_type}, not a directory; nothing is planned; remove \
+                         it or name another mount point",
+                        self.mount_point().display()
+                    ),
+                });
+            }
+            // Created with its owner and mode: one step, nothing to repair.
+            Node::Absent => steps.push(Step::Create { owner, mode }),
+            Node::Directory {
+                uid,
+                gid,
+                mode: actual,
+            } => {
+                if *uid != owner.uid || *gid != owner.gid {
+                    if evidence.existing == ConflictResolution::Reject {
+                        return Err(BackendError::Inconsistent {
+                            detail: self.foreign_owner(*uid, *gid, owner),
+                        });
+                    }
+                    steps.push(Step::SetOwner {
+                        owner,
+                        found: OwnerAccount {
+                            uid: *uid,
+                            gid: *gid,
+                        },
+                    });
+                }
+                if *actual != mode {
+                    steps.push(Step::SetMode {
+                        mode,
+                        found: *actual,
+                    });
+                }
+            }
+        }
+        Ok(DerivedPlan {
+            effects: steps.iter().map(|step| step.effect()).collect(),
+            risks: Vec::new(),
+            interruption: InterruptionRequirement::None,
+            native_plan: LinuxPlan { steps },
+            storage_identity: None,
+            backend_version: BACKEND_VERSION.into(),
+        })
+    }
+
+    fn plan_actions(
+        &self,
+        plan: &Self::NativePlan,
+        operation: &OperationId,
+    ) -> Result<Vec<NativeAction<Self::Action, Self::Condition>>, BackendError> {
+        plan.steps
+            .iter()
+            .map(|step| match *step {
+                // The staging name is derived from the operation, so a
+                // stopped attempt leaves a directory only the same
+                // operation's recovery names.
+                Step::Create { owner, mode } => native_action(
+                    "create-directory",
+                    step.effect(),
+                    LinuxAction::CreateDirectory {
+                        staging: self.staging_name(operation)?,
+                        uid: owner.uid,
+                        gid: owner.gid,
+                        mode,
+                    },
+                    LinuxCondition::Absent,
+                    LinuxCondition::Provisioned {
+                        uid: owner.uid,
+                        gid: owner.gid,
+                        mode,
+                    },
+                ),
+                Step::SetOwner { owner, found } => native_action(
+                    "set-owner",
+                    step.effect(),
+                    LinuxAction::SetOwner {
+                        uid: owner.uid,
+                        gid: owner.gid,
+                        found_uid: found.uid,
+                        found_gid: found.gid,
+                    },
+                    LinuxCondition::Owner {
+                        uid: found.uid,
+                        gid: found.gid,
+                    },
+                    LinuxCondition::Owner {
+                        uid: owner.uid,
+                        gid: owner.gid,
+                    },
+                ),
+                Step::SetMode { mode, found } => native_action(
+                    "set-mode",
+                    step.effect(),
+                    LinuxAction::SetMode {
+                        mode,
+                        found_mode: found,
+                    },
+                    LinuxCondition::Mode { mode: found },
+                    LinuxCondition::Mode { mode },
+                ),
+            })
+            .collect()
+    }
+
+    // Every action names the one workspace entry; none takes its
+    // subject from the operation's established identity.
+    fn apply_action(
+        &self,
+        action: &Self::Action,
+        _established: Option<&StorageIdentity>,
+    ) -> Result<ActionOutcome, BackendError> {
+        let parent = self.open_parent()?;
+        match action {
+            LinuxAction::CreateDirectory {
+                staging,
+                uid,
+                gid,
+                mode,
+            } => {
+                // A journaled staging name is one file name, so the journal
+                // directs the creation nowhere but beside the entry.
+                if staging.is_empty() || staging.contains('/') || staging == "." || staging == ".."
+                {
+                    return Err(BackendError::Inconsistent {
+                        detail: format!(
+                            "journaled staging name {staging:?} is not one file name; the \
+                             action is refused and nothing is created"
+                        ),
+                    });
+                }
+                self.create(
+                    &parent,
+                    staging,
+                    OwnerAccount {
+                        uid: *uid,
+                        gid: *gid,
+                    },
+                    *mode,
+                )?;
+            }
+            // The directory is examined on the handle the change is made
+            // through: what `fstat` reports is what `fchown` or `fchmod`
+            // changes, whatever the entry's name holds afterwards.
+            LinuxAction::SetOwner {
+                uid,
+                gid,
+                found_uid,
+                found_gid,
+            } => {
+                let entry = self.open_entry(&parent)?;
+                let stat = rustix::fs::fstat(&entry)
+                    .map_err(|errno| io_error("fstat workspace entry", errno))?;
+                if (stat.st_uid, stat.st_gid) == (*uid, *gid) {
+                    // Already the owner asked for: a repeated action.
+                } else if (stat.st_uid, stat.st_gid) == (*found_uid, *found_gid) {
+                    rustix::fs::fchown(
+                        entry.as_fd(),
+                        Some(rustix::process::Uid::from_raw(*uid)),
+                        Some(rustix::process::Gid::from_raw(*gid)),
+                    )
+                    .map_err(|errno| io_error("fchown workspace entry", errno))?;
+                } else {
+                    return Err(BackendError::Inconsistent {
+                        detail: format!(
+                            "{} has owner {}:{}; the plan observes {found_uid}:{found_gid} \
+                             and sets {uid}:{gid}; the owner changes between the plan and \
+                             its execution, so nothing is changed; inspect and plan again",
+                            self.mount_point().display(),
+                            stat.st_uid,
+                            stat.st_gid
+                        ),
+                    });
+                }
+            }
+            LinuxAction::SetMode { mode, found_mode } => {
+                let entry = self.open_entry(&parent)?;
+                let stat = rustix::fs::fstat(&entry)
+                    .map_err(|errno| io_error("fstat workspace entry", errno))?;
+                let actual = stat.st_mode & 0o7777;
+                if actual == *mode {
+                    // Already the mode asked for: a repeated action.
+                } else if actual == *found_mode {
+                    rustix::fs::fchmod(entry.as_fd(), Mode::from_raw_mode(*mode))
+                        .map_err(|errno| io_error("fchmod workspace entry", errno))?;
+                } else {
+                    return Err(BackendError::Inconsistent {
+                        detail: format!(
+                            "{} has mode {actual:o}; the plan observes {found_mode:o} and sets \
+                             {mode:o}; the mode changes between the plan and its execution, \
+                             so nothing is changed; inspect and plan again",
+                            self.mount_point().display()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(ActionOutcome::Executed {
+            detail: format!("{action:?}"),
+        })
+    }
+
+    fn inspect_condition(
+        &self,
+        spec: &WorkspaceStorageSpec,
+        condition: &Self::Condition,
+        _established: Option<&StorageIdentity>,
+    ) -> Result<ConditionResult, BackendError> {
+        self.managed(spec)?;
+        let node = self.observe()?;
+        let satisfied = Self::evaluate(&node, condition);
+        Ok(ConditionResult {
+            satisfied,
+            detail: format!("{condition:?} against {node:?}: {satisfied}"),
+            observed_identity: None,
+        })
+    }
+
+    fn verify_final(
+        &self,
+        spec: &WorkspaceStorageSpec,
+        _identity: Option<&StorageIdentity>,
+    ) -> Result<Verification, BackendError> {
+        let (state, evidence) = self.inspect(spec)?;
+        let all_satisfied = Self::evaluate(
+            &evidence.node,
+            &LinuxCondition::Provisioned {
+                uid: evidence.owner.uid,
+                gid: evidence.owner.gid,
+                mode: evidence.requested_mode,
+            },
+        );
+        Ok(Verification {
+            state,
+            all_satisfied,
+            detail: if all_satisfied {
+                "workspace directory has the requested owner and mode".into()
+            } else {
+                "workspace directory does not have the requested owner and mode".into()
+            },
+        })
+    }
+}
+
+fn native_action(
+    id: &str,
+    effect: StorageEffect,
+    action: LinuxAction,
+    precondition: LinuxCondition,
+    postcondition: LinuxCondition,
+) -> Result<NativeAction<LinuxAction, LinuxCondition>, BackendError> {
+    Ok(NativeAction {
+        action_id: ActionId::new(id).map_err(|error| BackendError::Inconsistent {
+            detail: format!("action id {id:?}: {error}"),
+        })?,
+        effect,
+        action,
+        precondition,
+        postcondition,
+        recovery: RecoveryPolicy::RetryIfPreconditionsUnchanged,
+        convergence: ConvergencePolicy::IMMEDIATE,
+    })
+}
+
+fn io_error(operation: &'static str, errno: rustix::io::Errno) -> BackendError {
+    BackendError::Io {
+        operation,
+        source: errno.into(),
+    }
+}
+
+const fn capabilities() -> WorkspaceStorageCapabilities {
+    WorkspaceStorageCapabilities {
+        global_mount: true,
+        boot_mount: false,
+        dedicated_encryption: false,
+        platform_encryption: false,
+        privilege_escalation: true,
+    }
+}
+
+fn state(
+    availability: StorageAvailability,
+    ownership: OwnershipState,
+    health: StorageHealth,
+    diagnostics: Vec<StorageDiagnostic>,
+) -> WorkspaceStorageState {
+    WorkspaceStorageState {
+        availability,
+        identity: StorageIdentityState::None,
+        mount: if availability == StorageAvailability::Absent {
+            MountState::MountPointAbsent
+        } else {
+            MountState::NotApplicable
+        },
+        encryption: EncryptionState::NotApplicable,
+        ownership,
+        boot: BootIntegrationState::NotApplicable,
+        health,
+        capabilities: capabilities(),
+        diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use sesame_storage_backend::v1::conformance;
+    use sesame_storage_types::v1::policy::WorkspaceMountPoint;
+
+    use super::*;
+
+    struct Fixed(Option<OwnerAccount>);
+
+    impl AccountResolver for Fixed {
+        fn resolve(&self, _name: &str) -> Result<Option<OwnerAccount>, BackendError> {
+            Ok(self.0)
+        }
+    }
+
+    /// The owner of what this process creates: its effective ids.
+    fn me() -> OwnerAccount {
+        OwnerAccount {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        }
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        mount: PathBuf,
+        backend: LinuxBackend<Fixed>,
+        spec: WorkspaceStorageSpec,
+    }
+
+    fn fixture(mode: u32) -> Fixture {
+        fixture_for(me(), mode)
+    }
+
+    /// A fixture whose specification's owner resolves to `owner`.
+    fn fixture_for(owner: OwnerAccount, mode: u32) -> Fixture {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().canonicalize().unwrap().join("workspace");
+        let backend = LinuxBackend::at(&mount, Fixed(Some(owner))).unwrap();
+        let mut spec = WorkspaceStorageSpec::default_for_user(
+            sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+        );
+        spec.mount_point = WorkspaceMountPoint::new(&mount).unwrap();
+        spec.root_mode = mode;
+        Fixture {
+            _temp: temp,
+            mount,
+            backend,
+            spec,
+        }
+    }
+
+    /// Bring the fixture's backend to its specification by the contract's
+    /// own procedure, which holds every clause of the contract on the way.
+    fn converge(f: &Fixture) -> conformance::Converged {
+        conformance::converge(&f.backend, &f.spec, &OperationId::generate())
+            .unwrap_or_else(|violation| panic!("the backend breaks its contract: {violation}"))
+    }
+
+    #[test]
+    fn the_backend_holds_its_contract_from_absent_from_a_wrong_mode_and_when_converged() {
+        let f = fixture(0o750);
+        assert_eq!(converge(&f).applied, ["create-directory"]);
+        assert!(
+            converge(&f).applied.is_empty(),
+            "converged: nothing to apply"
+        );
+
+        std::fs::set_permissions(&f.mount, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(converge(&f).applied, ["set-mode"]);
+        assert_eq!(
+            std::fs::metadata(&f.mount).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn a_repair_acts_only_on_the_state_its_plan_observes() {
+        let f = fixture(0o755);
+        converge(&f);
+        let mode = || std::fs::metadata(&f.mount).unwrap().permissions().mode() & 0o7777;
+
+        // The mode is neither the one observed nor the one asked for.
+        let drifted = f.backend.apply_action(
+            &LinuxAction::SetMode {
+                mode: 0o700,
+                found_mode: 0o711,
+            },
+            None,
+        );
+        assert!(
+            matches!(&drifted, Err(BackendError::Inconsistent { detail }) if detail.contains("plan again")),
+            "{drifted:?}"
+        );
+        assert_eq!(mode(), 0o755, "nothing is changed");
+
+        // Observed as planned: changed. Applied again: already as asked.
+        let planned = LinuxAction::SetMode {
+            mode: 0o700,
+            found_mode: 0o755,
+        };
+        f.backend.apply_action(&planned, None).unwrap();
+        assert_eq!(mode(), 0o700);
+        f.backend.apply_action(&planned, None).unwrap();
+        assert_eq!(mode(), 0o700);
+
+        // An owner that is neither the one observed nor the one asked for.
+        let (me, other) = (me(), another());
+        let drifted = f.backend.apply_action(
+            &LinuxAction::SetOwner {
+                uid: other.uid,
+                gid: other.gid,
+                found_uid: other.uid + 1,
+                found_gid: other.gid + 1,
+            },
+            None,
+        );
+        assert!(
+            matches!(&drifted, Err(BackendError::Inconsistent { detail }) if detail.contains("plan again")),
+            "{drifted:?}"
+        );
+        let metadata = std::fs::metadata(&f.mount).unwrap();
+        assert_eq!(
+            (
+                std::os::unix::fs::MetadataExt::uid(&metadata),
+                std::os::unix::fs::MetadataExt::gid(&metadata)
+            ),
+            (me.uid, me.gid)
+        );
+    }
+
+    /// Another account than the one the tests run as.
+    fn another() -> OwnerAccount {
+        let me = me();
+        OwnerAccount {
+            uid: me.uid + 1,
+            gid: me.gid + 1,
+        }
+    }
+
+    fn creation(staging: &str, mode: u32) -> LinuxAction {
+        let me = me();
+        LinuxAction::CreateDirectory {
+            staging: staging.to_owned(),
+            uid: me.uid,
+            gid: me.gid,
+            mode,
+        }
+    }
+
+    /// The names in the directory the workspace entry is in.
+    fn beside(f: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(f.mount.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_absent_directory_is_created_with_its_owner_and_mode_in_one_action() {
+        let f = fixture(0o750);
+        let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.availability, StorageAvailability::Absent);
+        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
+        assert_eq!(plan.effects, [StorageEffect::CreateStorage]);
+        converge(&f);
+        assert_eq!(
+            std::fs::metadata(&f.mount).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        assert!(f.backend.verify_final(&f.spec, None).unwrap().all_satisfied);
+        assert_eq!(beside(&f), ["workspace"], "no staging directory is left");
+    }
+
+    #[test]
+    fn each_operation_stages_under_a_name_of_its_own() {
+        let f = fixture(0o755);
+        let (_, evidence) = f.backend.inspect(&f.spec).unwrap();
+        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
+        let staging = |operation: &OperationId| {
+            let actions = f
+                .backend
+                .plan_actions(&plan.native_plan, operation)
+                .unwrap();
+            let [
+                NativeAction {
+                    action: LinuxAction::CreateDirectory { staging, .. },
+                    ..
+                },
+            ] = actions.as_slice()
+            else {
+                panic!("one creation is planned, got {actions:?}");
+            };
+            staging.clone()
+        };
+        let (first, second) = (OperationId::generate(), OperationId::generate());
+        assert_eq!(staging(&first), staging(&first));
+        assert_ne!(staging(&first), staging(&second));
+        assert!(!staging(&first).contains('/'));
+    }
+
+    #[test]
+    fn a_staging_directory_a_stopped_attempt_left_is_replaced() {
+        let f = fixture(0o755);
+        std::fs::create_dir(f.mount.with_file_name(".staging")).unwrap();
+        f.backend
+            .apply_action(&creation(".staging", 0o755), None)
+            .unwrap();
+        assert_eq!(beside(&f), ["workspace"]);
+    }
+
+    #[test]
+    fn a_staging_name_that_holds_something_else_is_refused_and_left_as_it_is() {
+        let f = fixture(0o755);
+        let occupied = f.mount.with_file_name(".staging");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("kept"), b"kept").unwrap();
+        let error = f
+            .backend
+            .apply_action(&creation(".staging", 0o755), None)
+            .unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Inconsistent { detail } if detail.contains(".staging")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(occupied.join("kept")).unwrap(), b"kept");
+        assert!(!f.mount.exists(), "nothing is at the workspace entry");
+    }
+
+    #[test]
+    fn an_entry_that_appears_during_creation_is_not_replaced() {
+        let f = fixture(0o755);
+        std::fs::create_dir(&f.mount).unwrap();
+        std::fs::write(f.mount.join("kept"), b"kept").unwrap();
+        let error = f
+            .backend
+            .apply_action(&creation(".staging", 0o700), None)
+            .unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Inconsistent { detail } if detail.contains("nothing is replaced")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(f.mount.join("kept")).unwrap(), b"kept");
+        assert_eq!(
+            beside(&f),
+            ["workspace"],
+            "the staging directory is removed"
+        );
+    }
+
+    #[test]
+    fn a_journaled_staging_name_that_is_not_one_file_name_creates_nothing() {
+        let f = fixture(0o755);
+        for staging in ["", ".", "..", "a/b", "/etc"] {
+            assert!(
+                matches!(
+                    f.backend.apply_action(&creation(staging, 0o755), None),
+                    Err(BackendError::Inconsistent { .. })
+                ),
+                "{staging:?}"
+            );
+        }
+        assert!(beside(&f).is_empty());
+    }
+
+    #[test]
+    fn a_directory_of_another_owner_is_a_conflict_unless_the_specification_adopts_it() {
+        let mut f = fixture_for(another(), 0o755);
+        std::fs::create_dir(&f.mount).unwrap();
+        std::fs::set_permissions(&f.mount, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.availability, StorageAvailability::Conflicting);
+        assert!(
+            state
+                .diagnostics
+                .iter()
+                .any(|diagnostic| format!("{diagnostic:?}").contains("AdoptIfValid")),
+            "the diagnostic names what resolves it: {:?}",
+            state.diagnostics
+        );
+        let refused = f.backend.derive_plan(&f.spec, &evidence).unwrap_err();
+        assert!(
+            matches!(&refused, BackendError::Inconsistent { detail } if detail.contains("conflict_resolution = Reject")),
+            "{refused}"
+        );
+
+        f.spec.conflict_resolution = ConflictResolution::AdoptIfValid;
+        let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.availability, StorageAvailability::Degraded);
+        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
+        assert_eq!(plan.effects, [StorageEffect::RepairOwnership]);
+    }
+
+    #[test]
+    fn a_specification_that_purges_is_refused_before_anything_is_inspected() {
+        let mut f = fixture(0o755);
+        f.spec.conflict_resolution = ConflictResolution::PurgeAndRecreate;
+        let error = f.backend.inspect(&f.spec).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Inconsistent { detail } if detail.contains("PurgeAndRecreate")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn healthy_directory_needs_no_actions() {
+        let f = fixture(0o755);
+        converge(&f);
+        let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.health, StorageHealth::Healthy);
+        assert!(
+            f.backend
+                .derive_plan(&f.spec, &evidence)
+                .unwrap()
+                .effects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn wrong_mode_plans_only_mode_repair() {
+        let f = fixture(0o755);
+        converge(&f);
+        std::fs::set_permissions(&f.mount, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.availability, StorageAvailability::Degraded);
+        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
+        assert_eq!(plan.effects, [StorageEffect::RepairPermissions]);
+    }
+
+    #[test]
+    fn symlink_at_entry_is_a_conflict_and_never_followed() {
+        let f = fixture(0o755);
+        let target = f.mount.with_file_name("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, &f.mount).unwrap();
+        let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.availability, StorageAvailability::Conflicting);
+        assert!(f.backend.derive_plan(&f.spec, &evidence).is_err());
+        assert!(matches!(
+            f.backend.apply_action(
+                &LinuxAction::SetMode {
+                    mode: 0o777,
+                    found_mode: 0o700
+                },
+                None
+            ),
+            Err(BackendError::Io {
+                operation: "open workspace entry",
+                ..
+            })
+        ));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn symlink_in_an_intermediate_parent_component_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        let mount = root.join("link").join("workspace");
+        let backend = LinuxBackend::at(&mount, Fixed(Some(me()))).unwrap();
+        let mut spec = WorkspaceStorageSpec::default_for_user(
+            sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+        );
+        spec.mount_point = WorkspaceMountPoint::new(&mount).unwrap();
+        assert!(matches!(
+            backend.inspect(&spec),
+            Err(BackendError::Io {
+                operation: "open workspace parent",
+                ..
+            })
+        ));
+        assert!(matches!(
+            backend.apply_action(&creation(".staging", 0o755), None),
+            Err(BackendError::Io {
+                operation: "open workspace parent",
+                ..
+            })
+        ));
+        assert!(!real.join("workspace").exists());
+    }
+
+    #[test]
+    fn unmanaged_mount_point_is_rejected() {
+        let f = fixture(0o755);
+        let mut other = f.spec.clone();
+        other.mount_point = WorkspaceMountPoint::new("/somewhere/else").unwrap();
+        assert!(matches!(
+            f.backend.inspect(&other),
+            Err(BackendError::Inconsistent { .. })
+        ));
+    }
+
+    #[test]
+    fn special_mode_bits_are_rejected() {
+        let f = fixture(0o4755);
+        assert!(matches!(
+            f.backend.inspect(&f.spec),
+            Err(BackendError::Inconsistent { .. })
+        ));
+    }
+
+    #[test]
+    fn unresolved_owner_is_inconsistent_not_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().canonicalize().unwrap().join("workspace");
+        let backend = LinuxBackend::at(&mount, Fixed(None)).unwrap();
+        let mut spec = WorkspaceStorageSpec::default_for_user(
+            sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+        );
+        spec.mount_point = WorkspaceMountPoint::new(&mount).unwrap();
+        assert!(matches!(
+            backend.inspect(&spec),
+            Err(BackendError::Inconsistent { .. })
+        ));
+    }
+
+    #[test]
+    fn evidence_digest_changes_with_the_node() {
+        let f = fixture(0o755);
+        let (_, before) = f.backend.inspect(&f.spec).unwrap();
+        converge(&f);
+        let (_, after) = f.backend.inspect(&f.spec).unwrap();
+        assert_ne!(
+            f.backend.evidence_digest(&before).unwrap(),
+            f.backend.evidence_digest(&after).unwrap()
+        );
+    }
+
+    #[test]
+    fn canonical_backend_manages_the_canonical_mount() {
+        let backend = LinuxBackend::canonical(Fixed(Some(me()))).unwrap();
+        assert_eq!(backend.mount_point(), Path::new(CANONICAL_WORKSPACE_MOUNT));
+    }
+
+    #[test]
+    fn journaled_actions_carry_no_path() {
+        let f = fixture(0o755);
+        let (_, evidence) = f.backend.inspect(&f.spec).unwrap();
+        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
+        let actions = f
+            .backend
+            .plan_actions(&plan.native_plan, &OperationId::generate())
+            .unwrap();
+        let json = serde_json::to_string(&actions).unwrap();
+        assert!(!json.contains('/'), "{json}");
+        let json = serde_json::to_string(&LinuxAction::SetOwner {
+            uid: 1,
+            gid: 2,
+            found_uid: 0,
+            found_gid: 0,
+        })
+        .unwrap();
+        assert!(!json.contains('/'));
+    }
+
+    /// Every action and condition variant round-trips through the journal
+    /// encoding. The matches are exhaustive on purpose: a new variant fails
+    /// to compile here until it is added to the round-tripped lists.
+    #[test]
+    fn every_variant_round_trips_through_the_journal_encoding() {
+        let actions = vec![
+            LinuxAction::CreateDirectory {
+                staging: ".workspace.0190.creating".into(),
+                uid: 1000,
+                gid: 1000,
+                mode: 0o755,
+            },
+            LinuxAction::SetOwner {
+                uid: 1000,
+                gid: 1000,
+                found_uid: 0,
+                found_gid: 0,
+            },
+            LinuxAction::SetMode {
+                mode: 0o755,
+                found_mode: 0o700,
+            },
+        ];
+        for action in &actions {
+            match action {
+                LinuxAction::CreateDirectory { .. }
+                | LinuxAction::SetOwner { .. }
+                | LinuxAction::SetMode { .. } => {}
+            }
+        }
+        for action in actions {
+            let json = serde_json::to_string(&action).unwrap();
+            let back: LinuxAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, action, "{json}");
+            assert!(!json.contains('/'), "no path in {json}");
+        }
+
+        let conditions = vec![
+            LinuxCondition::Absent,
+            LinuxCondition::Directory,
+            LinuxCondition::Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            LinuxCondition::Mode { mode: 0o755 },
+            LinuxCondition::Provisioned {
+                uid: 1000,
+                gid: 1000,
+                mode: 0o755,
+            },
+        ];
+        for condition in &conditions {
+            match condition {
+                LinuxCondition::Absent
+                | LinuxCondition::Directory
+                | LinuxCondition::Owner { .. }
+                | LinuxCondition::Mode { .. }
+                | LinuxCondition::Provisioned { .. } => {}
+            }
+        }
+        for condition in conditions {
+            let json = serde_json::to_string(&condition).unwrap();
+            let back: LinuxCondition = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, condition, "{json}");
+        }
+    }
+}

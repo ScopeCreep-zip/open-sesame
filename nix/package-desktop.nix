@@ -1,17 +1,16 @@
 {
   lib,
   stdenv,
+  buildPackages,
   callPackage,
   pkg-config,
   installShellFiles,
-  makeWrapper,
   perl,
   openssl,
   fontconfig,
   wayland,
   wayland-protocols,
   libxkbcommon,
-  xkeyboard-config,
   libseccomp,
   makeFontsConf,
   dejavu_fonts,
@@ -21,20 +20,38 @@
 let
   common = callPackage ./common.nix { };
 
-  # Desktop-only binary crates + CLI (rebuilt with desktop features).
+  # The desktop daemons, and the command line built with its desktop
+  # commands.
   binaryCrates = [
-    "open-sesame"
-    "daemon-wm"
-    "daemon-clipboard"
-    "daemon-input"
+    "sesame-cli"
+    "sesame-daemon-wm"
+    "sesame-daemon-clipboard"
+    "sesame-daemon-input"
   ];
 
   expectedBinaries = [
     "sesame"
-    "daemon-wm"
-    "daemon-clipboard"
-    "daemon-input"
+    "sesame-daemon-wm"
+    "sesame-daemon-clipboard"
+    "sesame-daemon-input"
   ];
+
+  # The desktop user units (contrib/systemd), each daemon's and their target.
+  userUnits = [
+    "open-sesame-desktop.target"
+    "open-sesame-wm.service"
+    "open-sesame-clipboard.service"
+    "open-sesame-input.service"
+  ];
+
+  # The user preset enables these units.
+  userPreset = "90-open-sesame-desktop.preset";
+
+  # The repository tool renders the man pages and completions of this build
+  # of the command line (with its desktop commands), under the host's
+  # emulator in a cross build.
+  canRun = stdenv.hostPlatform.emulatorAvailable buildPackages;
+  run = stdenv.hostPlatform.emulator buildPackages;
 in
 common.rustPlatform.buildRustPackage {
   pname = "open-sesame-desktop";
@@ -43,7 +60,6 @@ common.rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     installShellFiles
-    makeWrapper
     perl
   ];
 
@@ -63,18 +79,21 @@ common.rustPlatform.buildRustPackage {
     libseccomp
   ];
 
-  # Build desktop crates with default features (desktop enabled).
-  cargoBuildFlags = common.packageFlags binaryCrates;
+  # Built with default features (desktop enabled), the repository tool
+  # beside them.
+  cargoBuildFlags = common.packageFlags (binaryCrates ++ [ "xtask" ]);
 
-  cargoTestFlags = [ "--workspace" ];
+  # Every crate's tests but those the build sandbox cannot run
+  # (`common.testsOutsideTheSandbox`, each with why), which the workspace
+  # gates run.
+  cargoTestFlags = common.workspaceTestFlags;
 
-  # daemon-wm's text tests shape with real fonts; daemon-input's XKB tests
-  # compile the default keymap. platform-linux loads libwayland-client by
-  # its soname (dlopen), which nothing in a build resolves: the tests find it
-  # on the library path, the installed daemons in their RUNPATH (postFixup).
+  # The window manager's text tests shape with real fonts. The platform
+  # crate loads libwayland-client by its soname (dlopen), which nothing in a
+  # build resolves: the tests find it on the library path, the installed
+  # daemons in their RUNPATH (postFixup).
   preCheck = ''
     export HOME=$(mktemp -d)
-    export XKB_CONFIG_ROOT=${xkeyboard-config}/etc/X11/xkb
     export FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
     export LD_LIBRARY_PATH=${lib.makeLibraryPath [ wayland ]}
   '';
@@ -87,45 +106,54 @@ common.rustPlatform.buildRustPackage {
   installPhase = ''
     runHook preInstall
 
-    mkdir -p $out/bin
     releaseDir=target/${stdenv.hostPlatform.rust.cargoShortTarget}/release
     for bin in ${lib.concatStringsSep " " expectedBinaries}; do
       install -Dm755 "$releaseDir/$bin" "$out/bin/$bin"
     done
 
-    # daemon-input compiles the system keymap from XKB data
-    # (xkb_keymap_new_from_names); daemon-wm takes the compositor's keymap.
-    wrapProgram $out/bin/daemon-input \
-      --set XKB_CONFIG_ROOT "${xkeyboard-config}/etc/X11/xkb"
-
-    # Desktop systemd units
-    install -Dm644 contrib/systemd/open-sesame-desktop.target \
-      $out/lib/systemd/user/open-sesame-desktop.target
-    for svc in wm clipboard input; do
-      install -Dm644 "contrib/systemd/open-sesame-$svc.service" \
-        "$out/lib/systemd/user/open-sesame-$svc.service"
+    for unit in ${lib.concatStringsSep " " userUnits}; do
+      install -Dm644 "contrib/systemd/$unit" "$out/lib/systemd/user/$unit"
     done
+    install -Dm644 "contrib/systemd/user-preset/${userPreset}" "$out/lib/systemd/user-preset/${userPreset}"
 
-    # Patch systemd unit ExecStart from FHS /usr/bin/ to nix store path.
+    # Every unit's ExecStart names the FHS /usr/bin/; the store's is $out/bin.
     for unit in $out/lib/systemd/user/*.service; do
-      substituteInPlace "$unit" \
-        --replace-fail "/usr/bin/" "$out/bin/"
+      substituteInPlace "$unit" --replace-fail "/usr/bin/" "$out/bin/"
     done
-
+  ''
+  + lib.optionalString canRun ''
+    # The man page of the command and of each subcommand, and the
+    # completions, of the command line with its desktop commands.
+    ${run} "$releaseDir/xtask" man
+    ${run} "$releaseDir/xtask" completions
+    installManPage target/man/*.1.gz
+    installShellCompletion --cmd sesame \
+      --bash target/completions/sesame.bash \
+      --fish target/completions/sesame.fish \
+      --nushell target/completions/sesame.nu \
+      --zsh target/completions/_sesame
+    # The hook knows no elvish; elvish loads modules from share/elvish/lib.
+    install -Dm644 target/completions/sesame.elv $out/share/elvish/lib/sesame.elv
+  ''
+  + ''
     runHook postInstall
   '';
 
   # The Wayland clients load libwayland-client with dlopen(3) by its soname
-  # (platform-linux, before the sandbox): their RUNPATH names it. Added after
-  # fixupPhase's RUNPATH shrinking, which keeps only the directories of
+  # (the platform crate, before the sandbox): their RUNPATH names it. Added
+  # after fixupPhase's RUNPATH shrinking, which keeps only the directories of
   # linked (DT_NEEDED) libraries.
   postFixup = ''
-    for bin in daemon-wm daemon-clipboard; do
+    for bin in sesame-daemon-wm sesame-daemon-clipboard; do
       patchelf --add-rpath ${lib.makeLibraryPath [ wayland ]} "$out/bin/$bin"
     done
   '';
 
+  passthru = {
+    inherit userUnits userPreset;
+  };
+
   meta = lib.recursiveUpdate common.meta {
-    description = "Open Sesame desktop — window switcher, clipboard, input for COSMIC/Wayland (requires open-sesame)";
+    description = "Open Sesame desktop — window switcher and clipboard for COSMIC/Wayland (requires open-sesame)";
   };
 }

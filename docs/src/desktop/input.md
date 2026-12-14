@@ -112,8 +112,9 @@ selection twice.
 
 ## Process Hardening
 
-On Linux the daemon calls `platform_linux::security::harden_process()`, sets resource limits
-(`nofile = 4096`, `memlock_bytes = 0`), probes `memfd_secret` (`core_types::init_secure_memory()`),
+On Linux the daemon calls `platform_linux::security::harden_process()`, sets its resource limits
+and initializes secure memory under them (`sesame_daemon::v1::prepare_resources`: 4096 open files,
+the locked memory `[global.memory]` states, the `memfd_secret` probe),
 and applies the sandbox of the capabilities it declares (`core_daemon::sandbox`): `BusClient`,
 `ConfigRead`, `Notify`, and `Evdev` (`/dev/input` with device ioctls, `/sys/class/input` for the
 enumeration symlinks and `/sys/devices` for their targets' metadata; `ioctl` for the evdev
@@ -127,14 +128,15 @@ arrive after the triggering keystroke.
 
 ## Lifecycle
 
-1. **Startup**: process hardening; `core_daemon::startup()` (layout, directory bootstrap,
-   configuration load); the XKB context; the sandbox (`core_daemon::confine`, on the only thread);
-   the configuration watch; the keyboard readers; the bus connection (`core_daemon::connect_bus`, up
-   to 5 attempts 500 ms apart).
+1. **Startup**: `sesame_daemon::v1::startup` (the service of the system's service manager where
+   the storage helper runs the daemon, process hardening, layout, directory bootstrap,
+   configuration load); the XKB context; the sandbox (`sesame_daemon::v1::confine`, on the only
+   thread); the configuration watch; the keyboard readers; the bus connection
+   (`sesame_daemon::v1::connect_bus`, up to 5 attempts 500 ms apart).
 2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
    `["input", "remap"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).
-4. **Event loop**: `tokio::select!` over the 15-second watchdog, keyboard events, bus messages,
+4. **Event loop**: `tokio::select!` over the watchdog keepalive, keyboard events, bus messages,
    configuration reloads (`ConfigReloaded { changed_keys: ["input"] }` is published), and
    SIGINT/SIGTERM. A closed bus ends the process (exit status 1) for systemd to restart.
 5. **Shutdown**: `DaemonStopped { reason: "shutdown" }`.

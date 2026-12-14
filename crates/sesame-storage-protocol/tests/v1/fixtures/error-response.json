@@ -1,0 +1,9 @@
+{
+  "request_id": "fixture-error",
+  "result": {
+    "Error": {
+      "code": "AuthorizationCancelled",
+      "message": "authorization cancelled"
+    }
+  }
+}

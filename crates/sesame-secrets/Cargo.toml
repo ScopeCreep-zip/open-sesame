@@ -1,0 +1,29 @@
+[package]
+name = "sesame-secrets"
+description = "Secret storage: SQLCipher vaults keyed per profile by derived vault keys, JIT delivery, and the durable record of profile-transition execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sesame-types = { workspace = true }
+sesame-crypto = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+tokio = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# hooks: the tests install an authorizer to hold a statement at a boundary
+# and to refuse one.
+rusqlite = { workspace = true, features = ["hooks"] }
+tempfile = { workspace = true }

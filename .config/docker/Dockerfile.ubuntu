@@ -6,7 +6,8 @@
 #   source: base + compiled binaries + units from builder stage
 
 # =============================================================================
-# Builder: compile headless binaries from source
+# Builder: compile the headless binaries and the storage helper from source,
+# and render the helper's system artifacts
 # =============================================================================
 FROM rust:1.97-bookworm AS builder
 
@@ -19,15 +20,18 @@ COPY . /src
 WORKDIR /src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release \
-    --package open-sesame \
-    --package daemon-profile \
-    --package daemon-secrets \
-    --package daemon-launcher \
-    --package daemon-snippets \
-    && cp target/release/sesame target/release/daemon-profile \
-       target/release/daemon-secrets target/release/daemon-launcher \
-       target/release/daemon-snippets /tmp/
+    cargo build --release --locked --no-default-features \
+    --package sesame-cli \
+    --package sesame-daemon-profile \
+    --package sesame-daemon-secrets \
+    --package sesame-daemon-launcher \
+    --package sesame-daemon-snippets \
+    --package sesame-storage-helper \
+    && mkdir -p /tmp/bin /tmp/helper \
+    && cp target/release/sesame target/release/sesame-daemon-profile \
+       target/release/sesame-daemon-secrets target/release/sesame-daemon-launcher \
+       target/release/sesame-daemon-snippets target/release/sesame-storage-helper /tmp/bin/ \
+    && /tmp/bin/sesame-storage-helper render-linux-units /tmp/helper >/dev/null
 
 # =============================================================================
 # Base: systemd + user + ssh-agent (no open-sesame packages)
@@ -88,11 +92,22 @@ ENTRYPOINT ["/lib/systemd/systemd"]
 # =============================================================================
 FROM base AS source
 
-COPY --from=builder /tmp/sesame /usr/bin/sesame
-COPY --from=builder /tmp/daemon-profile /usr/bin/daemon-profile
-COPY --from=builder /tmp/daemon-secrets /usr/bin/daemon-secrets
-COPY --from=builder /tmp/daemon-launcher /usr/bin/daemon-launcher
-COPY --from=builder /tmp/daemon-snippets /usr/bin/daemon-snippets
+# polkitd: the storage helper asks it for each right.
+RUN apt-get update && apt-get install -y --no-install-recommends polkitd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /tmp/bin/ /usr/bin/
+# The storage helper's system artifacts, as the built helper rendered them
+# (named from its identity), installed where the packages install them; its
+# socket enabled by its system preset.
+COPY --from=builder /tmp/helper/ /tmp/helper/
+RUN install -Dm644 -t /usr/lib/systemd/system /tmp/helper/*.socket /tmp/helper/*.service \
+    && install -Dm644 -t /usr/lib/tmpfiles.d /tmp/helper/*.conf \
+    && install -Dm644 -t /usr/share/polkit-1/actions /tmp/helper/*.policy \
+    && install -Dm644 -t /usr/lib/systemd/system-preset /tmp/helper/*.preset \
+    && install -Dm644 /tmp/helper/product-identity.json /usr/share/open-sesame/product-identity.json \
+    && systemctl preset "$(basename /tmp/helper/*.socket)" \
+    && rm -rf /tmp/helper
 COPY --from=builder /src/contrib/systemd/open-sesame-headless.target /usr/lib/systemd/user/
 COPY --from=builder /src/contrib/systemd/open-sesame-profile.service /usr/lib/systemd/user/
 COPY --from=builder /src/contrib/systemd/open-sesame-secrets.service /usr/lib/systemd/user/

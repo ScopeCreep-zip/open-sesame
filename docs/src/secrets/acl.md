@@ -1,137 +1,107 @@
 # Access Control
 
-The secrets daemon enforces per-daemon per-key access control over secret operations. ACL rules
-are defined in the configuration file and evaluated as pure functions over config state with no
-I/O or mutable state. Rate limiting provides a second layer of defense against enumeration
-attacks.
+The secrets daemon enforces per-principal per-key access control over secret operations. The
+access rule is a pure function over the applied configuration with no I/O or mutable state.
+Rate limiting bounds secret enumeration, and regulation bounds failed unlock attempts.
 
-## Per-Daemon Per-Key ACL
+## Who a Requester Is
 
-Access control is implemented in `daemon-secrets/src/acl.rs` as two pure functions:
-`check_secret_access()` for get/set/delete operations, and `check_secret_list_access()` for
-list operations.
+A requester is the principal the bus admitted its session under: a daemon's name
+(`sesame-daemon-launcher`), or `user` for the user's own tools (the `sesame` CLI). The bus
+admits a session only under a key it issued, so every request has a named requester; nothing a
+request states names it. The secrets daemon reads the name the hub states for the asker and
+the id of the asker's key.
+
+The hub carries a secret read from the user and from the launcher, and a secret write, delete
+or listing from the user alone. `check_secret_requester()` in
+`crates/sesame-daemon-secrets/src/v1/acl.rs` logs an anomaly if any other principal's secret
+request arrives.
+
+## Per-Principal Per-Key Access
+
+Access control is `check_access()` in `crates/sesame-daemon-secrets/src/v1/acl.rs`, over a
+`Request` that is one key (get, set, delete) or the key names (list).
 
 ### Configuration
 
-ACL rules are defined in the config file under `[profiles.<name>.secrets.access]`. Each entry
-maps a daemon name to a list of secret key names that daemon is permitted to access:
+Rules are under `[profiles.<name>.secrets.access]`. Each entry maps a principal's name to the
+secret keys that principal may use:
 
 ```toml
 [profiles.work.secrets.access]
-daemon-launcher = ["api-key", "db-password"]
-daemon-wm = []
+user = ["api-key", "db-password", "deploy-token"]
+sesame-daemon-launcher = ["api-key", "db-password"]
 ```
 
-In this example, `daemon-launcher` can access `api-key` and `db-password` in the `work`
-profile. `daemon-wm` has an explicit empty list, which denies all access including listing.
+Here the user's tools use three keys of the `work` profile and the launcher two. A profile's
+map grants what it lists and nothing else: a principal the map does not name has no access to
+that profile's secrets. **A profile with an access map therefore lists `user` for the CLI to
+read or write its secrets.** A principal listed with an empty list has no access either.
 
-### Evaluation Rules for Get/Set/Delete
+### Evaluation Rules
 
-The `check_secret_access()` function evaluates the following rules in order. The first matching
-rule determines the outcome:
+The first matching rule decides:
 
 | Condition | Result | Rationale |
 | --- | --- | --- |
-| Profile not in config, no ACL policy on any profile | **Allow** | Backward compatibility with pre-ACL deployments. |
-| Profile not in config, ACL policy exists on any other profile | **Deny** | Fail-closed. An attacker must not bypass ACL by requesting a nonexistent profile. |
-| Profile in config, empty access map | **Allow** | No ACL policy configured for this profile. |
-| Unregistered client (`verified_sender_name` is `None`), ACL policy exists | **Deny** | Unregistered clients cannot be identity-verified. |
-| Daemon name absent from access map | **Allow** | Backward compatible default. Only daemons explicitly listed are restricted. |
-| Daemon name present, key in allowed list | **Allow** | Explicit grant. |
-| Daemon name present, key not in allowed list | **Deny** | Allowlist is strict. |
-| Daemon name present, empty allowed list | **Deny** | Explicit deny-all. Empty list means no access, not unrestricted access. |
+| No profile has an access map | **Allow** | There is no policy. |
+| Profile not in the configuration, and another profile has an access map | **Deny** | A request cannot step around a policy by naming a profile the configuration does not have. |
+| Profile has no access map | **Allow** | There is no policy for this profile. |
+| Profile's map does not name the requester | **Deny** | A policy grants what it lists and nothing else. |
+| Requester listed, key in its list | **Allow** | Explicit grant. |
+| Requester listed, key not in its list | **Deny** | The list is exact. |
+| Requester listed, listing asked, at least one key in its list | **Allow** | It may see the key names. |
+| Requester listed with an empty list | **Deny** | No key, and not the key names. |
 
-### Evaluation Rules for List
+The rule is evaluated against the configuration this daemon has applied. While no accepted
+configuration is applied (a rejected edit, a reload in progress), every secret operation is
+denied with `PolicyUnavailable`; lock and the vault inventory stay available.
 
-The `check_secret_list_access()` function follows the same rules as get/set/delete with one
-difference at the daemon-level check:
+## Unlock Regulation
 
-| Condition | Result |
-| --- | --- |
-| Daemon name present, non-empty allowed list | **Allow** (has at least some access) |
-| Daemon name present, empty allowed list | **Deny** ("no keys allowed" means "cannot even see what keys exist") |
-
-All other conditions match `check_secret_access()`.
-
-### Test Coverage
-
-The ACL module contains 15 tests (`acl_001` through `acl_015`) that verify every branch of
-both functions. Each test is prefixed with a `SECURITY INVARIANT` comment documenting the
-property it protects.
-
-## Unregistered Client Handling
-
-Client identity is determined by the `verified_sender_name` field on each IPC message. This
-field is stamped by the IPC bus server from the Noise IK static key registry -- it is not
-self-declared by the client. The `check_secret_requester()` function in
-`daemon-secrets/src/acl.rs` logs an anomaly warning if a daemon other than `daemon-secrets` or
-`daemon-launcher` requests secrets, since those are the only expected requesters.
-
-Unregistered clients (those with `verified_sender_name` set to `None`) are CLI relay connections
-that transit through daemon-profile with Open clearance. When any ACL policy is active,
-unregistered clients are denied access to both individual secrets and the key listing. This
-prevents bypass via unauthenticated connections.
+A factor whose key does not open its vault is a failed attempt by the requester that submitted
+it against the profile it named. `Regulator`
+(`crates/sesame-daemon-secrets/src/v1/unlock/regulation.rs`) refuses a requester further
+attempts on a profile after 5 failures within 2 minutes, until 5 minutes after the last
+failure. A successful unlock clears the count. The count is per requester and profile: one
+requester's failures refuse no other requester, so a daemon that fails cannot keep the user
+from unlocking. The table is kept in `~/.config/pds/operations/unlock-regulation.json` and
+read at start, so restarting the daemon does not reset it; a time in it later than the
+present (the clock was set back) is forgotten.
 
 ## Audit Logging
 
-Every secret operation emits a structured audit log entry via the `audit_secret_access()`
-function, regardless of whether the operation succeeds or is denied. The log entry includes:
+Every secret operation and every unlock step is recorded whether it succeeds or is denied, in
+two places:
 
-- `event_type`: The operation (`get`, `set`, `delete`, `list`, `unlock`, `lock`).
-- `requester`: The `DaemonId` (UUID) of the requesting client.
-- `profile`: The target trust profile name.
-- `key`: The secret key name (or `-` for operations that do not target a specific key).
-- `outcome`: The result (`success`, `denied-locked`, `denied-acl`, `rate-limited`,
-  `not-found`, etc.).
+- a structured local log entry (`audit_secret_access()`), and
+- a `SecretOperationAudit` event told to the hub, which the profile daemon commits to the
+  authenticated audit log.
 
-In addition to local `tracing` logs, each operation also emits a `SecretOperationAudit` IPC
-event that is published to the bus for persistent logging by daemon-profile. This event is
-fire-and-forget: delivery failure does not block or fail the secret operation. Both audit paths
-are required; the code comments explicitly state that neither should be removed assuming the
-other is sufficient.
+Each carries:
+
+- `action`: `get`, `set`, `delete`, `list`, `factor-submit`, `factor-unlock`, `lock`.
+- `requester`: the id of the requester's key, and the name the hub admitted it under.
+- `profile`: the target trust profile.
+- `key`: the secret key name, when the operation names one.
+- `outcome`: `success`, `denied-locked`, `denied-profile-not-active`, `denied-acl`,
+  `denied-policy-unavailable`, `rate-limited`, `not-found`, `accepted-partial`,
+  `factor-verification-failed`, `refused-regulated`, and so on.
+
+Neither record holds a secret value or a factor's key. The event is best effort: one that is
+not told fails no operation and is logged.
 
 ## Rate Limiting
 
-Rate limiting is implemented in `daemon-secrets/src/rate_limit.rs` using the `governor` crate's
-in-memory GCRA (Generic Cell Rate Algorithm) token bucket.
-
-### Configuration
-
-The rate limiter is configured with a fixed quota:
+`crates/sesame-daemon-secrets/src/v1/rate_limit.rs` uses the `governor` crate's in-memory GCRA
+token bucket:
 
 - **Sustained rate**: 10 requests per second
 - **Burst capacity**: 20 requests
 
-These values are hardcoded in `SecretRateLimiter::new()`.
+Each principal has its own bucket, keyed on the name the hub admitted it under and created on
+its first request. Every session of one principal shares its bucket, so a requester gains
+nothing by dialling again, and one principal exhausting its quota does not take another's.
 
-### Per-Daemon Buckets
-
-Each daemon receives an independent rate limit bucket, keyed on its `verified_sender_name`.
-Exhausting one daemon's quota does not affect any other daemon's ability to access secrets.
-Buckets are created lazily on first request from each daemon.
-
-### Anonymous Client Isolation
-
-All unregistered clients (those with `verified_sender_name` set to `None`) share a single rate
-limit bucket keyed on the sentinel value `__anonymous__`. This prevents bypass via the
-new-connection-per-request pattern: an attacker who opens a fresh IPC connection for every
-request still draws from the same shared anonymous bucket.
-
-The anonymous bucket is independent from all named daemon buckets. Exhausting the anonymous
-bucket does not affect registered daemons, and vice versa.
-
-### Rate Limiter Reset
-
-When a lock-all operation succeeds (no profile specified in `LockRequest`), the rate limiter is
-reset to a fresh instance with empty buckets. This occurs in `handle_lock_request()` in
-`daemon-secrets/src/unlock.rs`.
-
-### Test Coverage
-
-The rate limiting module contains five tests (`rate_001` through `rate_005`) that verify:
-
-- Burst capacity of 20 requests is allowed (`rate_001`).
-- The 21st request after burst exhaustion is denied (`rate_002`).
-- Daemon buckets are independent (`rate_003`).
-- The anonymous bucket is independent from named daemon buckets (`rate_004`).
-- All anonymous clients share a single bucket (`rate_005`).
+A lock resets the limiter to empty buckets (`handle_lock_request()` in
+`crates/sesame-daemon-secrets/src/v1/unlock/lock.rs`).

@@ -1,5 +1,5 @@
 {
-  description = "Open Sesame v2 — Programmable Desktop Suite";
+  description = "Open Sesame — Programmable Desktop System";
 
   nixConfig = {
     extra-substituters = [ "https://scopecreep-zip.cachix.org" ];
@@ -9,10 +9,18 @@
   };
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # A NixOS release, and Home Manager's branch of the same release: Home
+    # Manager's release check (home.enableNixpkgsReleaseCheck) compares the
+    # two and warns on every evaluation where they differ.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    home-manager = {
+      url = "github:nix-community/home-manager/release-26.11";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     konductor = {
       url = "github:braincraftio/konductor";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
       # konductor takes open-sesame as an input; this flake is that input,
       # so the lock does not nest another open-sesame and konductor pair on
       # every update.
@@ -24,6 +32,7 @@
     {
       self,
       nixpkgs,
+      home-manager,
       konductor,
       ...
     }:
@@ -56,10 +65,19 @@
       checks = forAllSystems (system: {
         user-config = (pkgsFor system).callPackage ./nix/config-check.nix { };
         home-manager-module = (pkgsFor system).callPackage ./nix/home-manager-check.nix {
-          homeManager = konductor.inputs.home-manager;
-          module = self.homeManagerModules.default;
+          homeManager = home-manager;
+          module = self.homeModules.default;
           headlessPkg = self.packages.${system}.open-sesame;
           desktopPkg = self.packages.${system}.open-sesame-desktop;
+        };
+        nixos-module = (pkgsFor system).callPackage ./nix/nixos-module-check.nix {
+          inherit nixpkgs system;
+          module = self.nixosModules.default;
+          headlessPkg = self.packages.${system}.open-sesame;
+        };
+        nixos-module-vm = (pkgsFor system).callPackage ./nix/nixos-module-test.nix {
+          module = self.nixosModules.default;
+          headlessPkg = self.packages.${system}.open-sesame;
         };
       });
 
@@ -70,7 +88,10 @@
         };
       };
 
-      homeManagerModules.default =
+      # The Home Manager module, under the output name `nix flake check`
+      # knows (src/nix/flake.cc: homeModule, homeModules); it warns
+      # "unknown flake output" on any other.
+      homeModules.default =
         {
           config,
           lib,
@@ -88,22 +109,15 @@
           userConfig = import ./nix/config.nix { inherit lib; };
 
           # The units are the packages' own (contrib/systemd, ExecStart
-          # patched to the store), the units the .deb, .rpm, and Arch
-          # packages ship and the lifecycle validation runs: linked into
-          # ~/.config/systemd/user where Home Manager links the units it
-          # generates, with the [Install] links `systemctl enable` creates,
-          # so sd-switch starts and restarts them on activation.
-          headlessServices = map (svc: "open-sesame-${svc}.service") [
-            "profile"
-            "secrets"
-            "launcher"
-            "snippets"
-          ];
-          desktopServices = map (svc: "open-sesame-${svc}.service") [
-            "wm"
-            "clipboard"
-            "input"
-          ];
+          # patched to the store, named by each package's passthru), the
+          # units the .deb, .rpm, and Arch packages ship and the lifecycle
+          # validation runs: linked into ~/.config/systemd/user where Home
+          # Manager links the units it generates, with the [Install] links
+          # `systemctl enable` creates, so sd-switch starts and restarts them
+          # on activation.
+          unitsOf = import ./nix/user-units.nix { inherit lib; };
+          headlessShipped = unitsOf headlessPkg;
+          desktopShipped = unitsOf desktopPkg;
           unitSource = pkg: unit: { source = "${pkg}/lib/systemd/user/${unit}"; };
           unitFiles =
             pkg: units:
@@ -126,16 +140,16 @@
               ) units
             );
           headlessUnits = lib.mergeAttrsList [
-            (unitFiles headlessPkg ([ "open-sesame-headless.target" ] ++ headlessServices))
-            (wantedBy "default.target" headlessPkg [ "open-sesame-headless.target" ])
-            (wantedBy "open-sesame-headless.target" headlessPkg headlessServices)
-            (logLevel headlessServices)
+            (unitFiles headlessPkg headlessPkg.passthru.userUnits)
+            (wantedBy "default.target" headlessPkg [ headlessShipped.target ])
+            (wantedBy headlessShipped.target headlessPkg headlessShipped.services)
+            (logLevel headlessShipped.services)
           ];
           desktopUnits = lib.mergeAttrsList [
-            (unitFiles desktopPkg ([ "open-sesame-desktop.target" ] ++ desktopServices))
-            (wantedBy "graphical-session.target" desktopPkg [ "open-sesame-desktop.target" ])
-            (wantedBy "open-sesame-desktop.target" desktopPkg desktopServices)
-            (logLevel desktopServices)
+            (unitFiles desktopPkg desktopPkg.passthru.userUnits)
+            (wantedBy "graphical-session.target" desktopPkg [ desktopShipped.target ])
+            (wantedBy desktopShipped.target desktopPkg desktopShipped.services)
+            (logLevel desktopShipped.services)
           ];
         in
         {
@@ -155,7 +169,7 @@
             package = lib.mkOption {
               type = lib.types.package;
               default = if isHeadless then headlessPkg else desktopPkg;
-              defaultText = lib.literalExpression "open-sesame or open-sesame-headless (based on headless option)";
+              defaultText = lib.literalExpression "if headless then open-sesame else open-sesame-desktop";
               description = "The open-sesame package to use.";
             };
 
@@ -226,22 +240,6 @@
               { xdg.configFile = headlessUnits; }
               (lib.mkIf (!isHeadless) { xdg.configFile = desktopUnits; })
               {
-                warnings =
-                  lib.optional
-                    (
-                      !isHeadless
-                      && builtins.pathExists "/dev/input"
-                      && !(builtins.elem "input" (config.home.extraGroups or [ ]))
-                    )
-                    ''
-                      open-sesame: daemon-input requires 'input' group membership for
-                      keyboard capture on desktops without a focused window.
-                      Run: sudo usermod -aG input $USER (logout/login required)
-                      This requirement will be removed once cosmic-comp is patched
-                      to grant keyboard focus to exclusive layer-shell surfaces
-                      when no window is focused.
-                    '';
-
                 home.packages = [ cfg.package ];
 
                 # Stable SSH_AUTH_SOCK for systemd user services.
@@ -258,13 +256,10 @@
                   });
                 };
 
-                # The units' ReadWritePaths (%t/pds, %E/pds, %C/open-sesame)
-                # bind-mount into each service's namespace and must exist on the
-                # real filesystem first: the daemons that do not declare the
-                # matching *Directory= (secrets, snippets, wm, clipboard, input)
-                # fail with 226/NAMESPACE until daemon-profile has created them.
-                # Created owner-only, as the daemons keep them; fontconfig's cache
-                # (optional in open-sesame-wm.service) so daemon-wm caches fonts.
+                # The daemons' runtime, configuration and cache directories,
+                # owner-only, as the daemons keep them, present before the
+                # first daemon starts; fontconfig's cache so the window
+                # manager caches fonts.
                 systemd.user.tmpfiles.rules = [
                   "d %t/pds 0700 - - -"
                   "d ${config.xdg.configHome}/pds 0700 - - -"
@@ -276,6 +271,156 @@
               }
             ]
           );
+        };
+
+      # Open Sesame on NixOS: the package and its units (systemd.packages, as
+      # nixpkgs' tailscale module), the system policy, the storage helper,
+      # and the user daemons.
+      #
+      # storageHelper is a system service, which a user's Home Manager cannot
+      # install: its tmpfiles (systemd.tmpfiles.packages), its polkit actions
+      # (share/polkit-1, linked into the system profile by the polkit
+      # module), and its socket wanted by sockets.target, since NixOS reads
+      # no package's own .wants links (nixos/lib/systemd-lib.nix). Without
+      # it the socket is never bound, and each account keeps its own audit
+      # checkpoints.
+      #
+      # policy is /etc/pds/policy.toml, the configuration layer no user file
+      # overrides. It is read only as root's regular 0644 file in root's 0755
+      # directory, so the entry states a mode: environment.etc copies a file
+      # with a mode and links one without (nixos/modules/system/etc).
+      #
+      # userDaemons enables the package's user units for every user.
+      # systemd.packages installs the units into /etc/systemd/user. Each
+      # systemd.user.units entry has empty text and generates two files: the
+      # .wants link that the unit's [Install] section names, and an empty
+      # overrides.conf. A systemd.user.services entry would also write PATH,
+      # LOCALE_ARCHIVE and TZDIR into that overrides.conf.
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.open-sesame;
+          tomlFormat = pkgs.formats.toml { };
+          shipped = import ./nix/user-units.nix { inherit lib; } cfg.package;
+          enabledFor = wantedBy: {
+            text = "";
+            inherit wantedBy;
+          };
+        in
+        {
+          options.services.open-sesame = {
+            enable = lib.mkEnableOption ''
+              Open Sesame: the package, its units, and the system policy
+            '';
+
+            storageHelper.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = ''
+                Run the storage helper: the privileged service that holds each
+                account's audit checkpoints and the managed workspace storage,
+                socket-activated and authorizing each operation through polkit.
+                Without it each account keeps its own audit checkpoints, which
+                `sesame status --doctor audit` reports as a warning.
+              '';
+            };
+
+            policy = lib.mkOption {
+              type = tomlFormat.type;
+              default = { };
+              example = lib.literalExpression ''
+                {
+                  global.audit.custody = "require";
+                  global.sandbox.require = [ "filesystem" "scopes" ];
+                  global.sandbox.require_process = [ "untraceable" ];
+                  global.memory.require_locked = "64M";
+                }
+              '';
+              description = ''
+                The system policy, `/etc/pds/policy.toml`: configuration no
+                user file overrides. A floor it sets (`global.audit.custody`,
+                `global.sandbox.require`, `global.sandbox.require_unit`,
+                `global.sandbox.require_process`,
+                `global.memory.require_locked`) is one no user file lowers. A
+                daemon that runs below a floor refuses to start. The user
+                units ask for no namespace, so a `require_unit` floor is met
+                only where the storage helper has the system's service
+                manager run the daemons (`storageHelper.enable`), and only
+                for the protections each daemon's service states.
+              '';
+            };
+
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.stdenv.hostPlatform.system}.open-sesame;
+              defaultText = lib.literalExpression "open-sesame";
+              description = "The headless package, which ships the storage helper and the user units.";
+            };
+
+            userDaemons.enable = lib.mkEnableOption ''
+              the headless daemons (profile, secrets, launcher, snippets) in every
+              user's systemd instance: the package's own user units, enabled as
+              their [Install] sections name, and the directories the units grant
+              created for each user
+            '';
+          };
+
+          config = lib.mkMerge [
+            {
+              assertions = [
+                {
+                  assertion = cfg.userDaemons.enable -> cfg.enable;
+                  message = "services.open-sesame.userDaemons.enable requires services.open-sesame.enable, which installs the user units.";
+                }
+              ];
+            }
+            (lib.mkIf cfg.enable {
+              environment.systemPackages = [ cfg.package ];
+              systemd.packages = [ cfg.package ];
+              environment.etc."pds/policy.toml" = lib.mkIf (cfg.policy != { }) {
+                source = tomlFormat.generate "open-sesame-policy.toml" cfg.policy;
+                mode = "0644";
+              };
+            })
+            (lib.mkIf (cfg.enable && cfg.storageHelper.enable) {
+              security.polkit.enable = true;
+              systemd.tmpfiles.packages = [ cfg.package ];
+              systemd.sockets.${lib.removeSuffix ".socket" cfg.package.passthru.helperSocketUnit}.wantedBy = [
+                "sockets.target"
+              ];
+            })
+            (lib.mkIf (cfg.enable && cfg.userDaemons.enable) {
+              systemd.user.units = {
+                ${shipped.target} = enabledFor [ "default.target" ];
+              }
+              // lib.genAttrs shipped.services (_: enabledFor [ shipped.target ]);
+              # The daemons' directories, owner-only, present before the first
+              # daemon starts.
+              # The units name the configuration directory %E. tmpfiles.d has
+              # no such specifier. %h/.config equals %E while XDG_CONFIG_HOME
+              # is unset in the user manager.
+              systemd.user.tmpfiles.rules = [
+                "d %t/pds 0700 - - -"
+                "d %h/.config/pds 0700 - - -"
+                "d %C/open-sesame 0700 - - -"
+              ];
+              # A user unit's LimitMEMLOCK= is granted by the user's manager,
+              # which is unprivileged: it gives a unit no more than its own
+              # hard limit. systemd starts that manager under
+              # DefaultLimitMEMLOCK, 8M. This is the LimitMEMLOCK= of the
+              # package's user units and the default of [global.memory]
+              # locked, so each daemon holds the limit it asks for. A policy
+              # whose global.memory.locked or require_locked is greater
+              # needs this raised to match. The VM test compares every
+              # service's limit with its unit.
+              systemd.services."user@".serviceConfig.LimitMEMLOCK = "64M";
+            })
+          ];
         };
 
       devShells = forAllSystems (
@@ -331,7 +476,7 @@
               # SQLCipher (rusqlite bundled-sqlcipher)
               openssl
 
-              # Wayland (platform-linux, daemon-wm overlay)
+              # Wayland (the platform crate, the window manager's overlay)
               wayland
               wayland-protocols
               libxkbcommon

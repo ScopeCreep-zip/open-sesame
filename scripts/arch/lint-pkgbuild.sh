@@ -23,7 +23,8 @@ if [ ! -f /etc/arch-release ]; then
     exec docker run --rm -v "${ROOT}:/src:ro" archlinux:base-devel /src/scripts/arch/lint-pkgbuild.sh
 fi
 
-pacman -Sy --noconfirm --needed namcap >/dev/null 2>&1
+# A full upgrade with the sync: Arch supports no partial upgrade.
+pacman -Syu --noconfirm --needed namcap
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT

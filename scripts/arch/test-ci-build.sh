@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-ci-build.sh -- reproduce the CI ci:build:arch makepkg step on ubuntu:24.04.
+# test-ci-build.sh -- reproduce the CI ci:package:arch makepkg step on ubuntu:24.04.
 # Verifies that ci:setup:arch-repo installs all dependencies (including bsdtar)
 # and that build-pkg.sh succeeds on the same OS the GitHub runner uses.
 #

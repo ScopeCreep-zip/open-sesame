@@ -166,10 +166,10 @@ journald = true    # journald integration on systemd hosts
 
 ## Security Notes
 
-The secrets daemon runs with `PrivateNetwork=yes`, which is particularly relevant on servers
-where network-facing services coexist. Even if an adjacent service is compromised, it cannot
-reach the secrets daemon over the network. All access is via the authenticated Noise IK IPC
-bus over a Unix domain socket.
+The secrets daemon listens on no network address and creates no network socket: its seccomp
+filter admits `AF_UNIX` sockets alone, and from Linux 7.0 its `io_uring` rings run only the
+operations the bus uses. A compromised adjacent service has no network path to it. All access is
+via the authenticated Noise IK IPC bus over a Unix domain socket.
 
 On headless systems without `memfd_secret(2)` support (e.g., older kernels or containers
 without `CONFIG_SECRETMEM=y`), the daemons fall back to `mmap(MAP_ANONYMOUS)` with `mlock(2)`

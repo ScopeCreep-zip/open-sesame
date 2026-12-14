@@ -1,0 +1,580 @@
+//! systemd-activated `SOCK_SEQPACKET` listener: adoption and validation.
+//!
+//! Activation protocol (`sd_listen_fds(3)`, `sd-daemon.c`): descriptors
+//! start at fd 3, `LISTEN_PID` names the receiving process,
+//! `LISTEN_FDS` counts them, `LISTEN_FDNAMES` names them. The service
+//! must set close-on-exec and validate each descriptor itself.
+//!
+//! The expected name and path are parameters: product identity belongs
+//! to the caller, not to this platform crate.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use libc::c_int;
+
+use super::PeerError;
+use super::abi;
+use super::sys;
+
+/// First activation descriptor (`SD_LISTEN_FDS_START`).
+const LISTEN_FDS_START: c_int = 3;
+
+/// Required socket node mode (`SocketMode=0666`).
+pub const SOCKET_MODE: u32 = 0o666;
+
+const ACTIVATION_VARIABLES: [&str; 4] = [
+    "LISTEN_PID",
+    "LISTEN_PIDFDID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
+
+/// Why the activated listener is unusable. Every variant is fatal at
+/// startup; there is no fallback transport.
+#[derive(Debug, thiserror::Error)]
+pub enum ListenerError {
+    #[error("socket activation variable {0} is missing or not UTF-8")]
+    MissingVariable(&'static str),
+    #[error("LISTEN_PID {actual} is not this process ({expected})")]
+    WrongProcess { actual: String, expected: u32 },
+    #[error("LISTEN_PIDFDID {actual} is not this process's pidfs identity ({expected})")]
+    WrongProcessIdentity { actual: String, expected: u64 },
+    #[error("LISTEN_FDS is {0}; exactly one descriptor is required")]
+    DescriptorCount(String),
+    #[error("activation descriptor name {actual:?} is not {expected:?}")]
+    WrongName { actual: String, expected: String },
+    #[error("activation descriptor 3 is not open: {0}")]
+    NotOpen(#[source] io::Error),
+    #[error("listener is not AF_UNIX")]
+    NotUnix,
+    #[error("listener is not SOCK_SEQPACKET")]
+    NotSeqpacket,
+    #[error("listener is not listening")]
+    NotListening,
+    #[error("listener is not close-on-exec")]
+    NotCloexec,
+    #[error("listener is bound to an abstract or unnamed address")]
+    NotFilesystem,
+    #[error("listener is bound to {actual:?}, expected {expected:?}")]
+    WrongPath { actual: PathBuf, expected: PathBuf },
+    #[error("socket path {path:?}: {reason}")]
+    UnsafeCustody { path: PathBuf, reason: &'static str },
+    #[error("socket option {option} is {actual}, required {required}")]
+    WrongOption {
+        option: &'static str,
+        actual: c_int,
+        required: c_int,
+    },
+    #[error("socket option {option} is unsupported by this kernel: {source}")]
+    UnsupportedOption {
+        option: &'static str,
+        #[source]
+        source: PeerError,
+    },
+    #[error(transparent)]
+    Peer(#[from] PeerError),
+}
+
+/// Adopt the single socket-activation descriptor and consume the
+/// activation environment.
+///
+/// # Safety
+///
+/// Must be called at most once, while the process is single-threaded
+/// (it removes environment variables), and before any other code takes
+/// ownership of descriptor 3.
+///
+/// # Errors
+///
+/// Missing or inconsistent activation state.
+#[expect(
+    unsafe_code,
+    reason = "this kernel interface has no safe form; the SAFETY comment states why the call is sound"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LISTEN_PID, LISTEN_PIDFDID, LISTEN_FDS and LISTEN_FDNAMES are sd_listen_fds(3)'s; this function is their one reader"
+)]
+pub unsafe fn take_activated_listener(expected_name: &str) -> Result<OwnedFd, ListenerError> {
+    let [listen_pid, listen_pidfdid, listen_fds, listen_fdnames] =
+        ACTIVATION_VARIABLES.map(|name| std::env::var(name).ok());
+    for name in ACTIVATION_VARIABLES {
+        // SAFETY: the caller guarantees single-threaded execution.
+        unsafe { std::env::remove_var(name) };
+    }
+    let own = OwnProcess {
+        pid: std::process::id(),
+        pidfs_inode: own_pidfs_inode()?,
+    };
+    check_activation(
+        &Activation {
+            listen_pid,
+            listen_pidfdid,
+            listen_fds,
+            listen_fdnames,
+        },
+        own,
+        expected_name,
+    )?;
+
+    // SAFETY: F_GETFD only queries descriptor flags.
+    if unsafe { libc::fcntl(LISTEN_FDS_START, libc::F_GETFD) } == -1 {
+        return Err(ListenerError::NotOpen(io::Error::last_os_error()));
+    }
+    // SAFETY: the activation protocol hands descriptor 3 to this
+    // process; the environment naming it was consumed above, and the
+    // caller guarantees no other owner.
+    let listener = unsafe { OwnedFd::from_raw_fd(LISTEN_FDS_START) };
+    rustix::io::fcntl_setfd(&listener, rustix::io::FdFlags::CLOEXEC).map_err(|errno| {
+        ListenerError::Peer(PeerError::Io {
+            operation: "fcntl(listener, F_SETFD, FD_CLOEXEC)",
+            source: errno.into(),
+        })
+    })?;
+    Ok(listener)
+}
+
+/// Activation environment as read, before interpretation.
+#[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "each field is the sd_listen_fds(3) variable of its name (LISTEN_PID, LISTEN_FDS, ...)"
+)]
+struct Activation {
+    listen_pid: Option<String>,
+    listen_pidfdid: Option<String>,
+    listen_fds: Option<String>,
+    listen_fdnames: Option<String>,
+}
+
+/// This process's identity for comparison with the activation
+/// environment.
+#[derive(Debug, Clone, Copy)]
+struct OwnProcess {
+    pid: u32,
+    pidfs_inode: u64,
+}
+
+/// pidfs inode of this process, from `pidfd_open(getpid())`.
+fn own_pidfs_inode() -> Result<u64, ListenerError> {
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .map_err(io_error("pidfd_open(self)"))?;
+    Ok(super::credentials::pidfs_inode(std::os::fd::AsFd::as_fd(
+        &pidfd,
+    ))?)
+}
+
+/// Interpret the activation environment (`sd-daemon.c`
+/// `sd_listen_fds`): `LISTEN_PID` must name this process; when the
+/// manager supplies `LISTEN_PIDFDID` it must equal this process's pidfs
+/// inode, closing the PID-reuse window; exactly one descriptor, carrying
+/// the expected name. The name is correlation only, not authority.
+fn check_activation(
+    activation: &Activation,
+    own: OwnProcess,
+    expected_name: &str,
+) -> Result<(), ListenerError> {
+    let listen_pid = activation
+        .listen_pid
+        .clone()
+        .ok_or(ListenerError::MissingVariable("LISTEN_PID"))?;
+    if listen_pid.parse::<u32>().ok() != Some(own.pid) {
+        return Err(ListenerError::WrongProcess {
+            actual: listen_pid,
+            expected: own.pid,
+        });
+    }
+    if let Some(pidfdid) = &activation.listen_pidfdid
+        && pidfdid.parse::<u64>().ok() != Some(own.pidfs_inode)
+    {
+        return Err(ListenerError::WrongProcessIdentity {
+            actual: pidfdid.clone(),
+            expected: own.pidfs_inode,
+        });
+    }
+    let listen_fds = activation
+        .listen_fds
+        .clone()
+        .ok_or(ListenerError::MissingVariable("LISTEN_FDS"))?;
+    if listen_fds.parse::<u32>().ok() != Some(1) {
+        return Err(ListenerError::DescriptorCount(listen_fds));
+    }
+    let listen_fdnames = activation
+        .listen_fdnames
+        .clone()
+        .ok_or(ListenerError::MissingVariable("LISTEN_FDNAMES"))?;
+    if listen_fdnames != expected_name {
+        return Err(ListenerError::WrongName {
+            actual: listen_fdnames,
+            expected: expected_name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate the listener before the first `accept`.
+///
+/// # Errors
+///
+/// Any deviation in socket kind, state, address, filesystem custody, or
+/// credential-passing options.
+pub fn validate(listener: BorrowedFd<'_>, expected_path: &Path) -> Result<(), ListenerError> {
+    if rustix::net::sockopt::socket_domain(listener).map_err(io_error("getsockopt(SO_DOMAIN)"))?
+        != rustix::net::AddressFamily::UNIX
+    {
+        return Err(ListenerError::NotUnix);
+    }
+    if rustix::net::sockopt::socket_type(listener).map_err(io_error("getsockopt(SO_TYPE)"))?
+        != rustix::net::SocketType::SEQPACKET
+    {
+        return Err(ListenerError::NotSeqpacket);
+    }
+    if !rustix::net::sockopt::socket_acceptconn(listener)
+        .map_err(io_error("getsockopt(SO_ACCEPTCONN)"))?
+    {
+        return Err(ListenerError::NotListening);
+    }
+    let flags = rustix::io::fcntl_getfd(listener).map_err(io_error("fcntl(F_GETFD)"))?;
+    if !flags.contains(rustix::io::FdFlags::CLOEXEC) {
+        return Err(ListenerError::NotCloexec);
+    }
+
+    let bound = bound_path(listener)?;
+    if bound != expected_path {
+        return Err(ListenerError::WrongPath {
+            actual: bound,
+            expected: expected_path.to_owned(),
+        });
+    }
+    validate_custody(expected_path)?;
+
+    require_option(listener, abi::SO_PASSPIDFD, "SO_PASSPIDFD", 1)?;
+    require_option(listener, abi::SO_PASSRIGHTS, "SO_PASSRIGHTS", 0)?;
+    require_option(listener, abi::SO_PASSCRED, "SO_PASSCRED", 0)?;
+    require_option(listener, abi::SO_PASSSEC, "SO_PASSSEC", 0)?;
+    Ok(())
+}
+
+fn io_error(operation: &'static str) -> impl FnOnce(rustix::io::Errno) -> ListenerError {
+    move |errno| {
+        ListenerError::Peer(PeerError::Io {
+            operation,
+            source: errno.into(),
+        })
+    }
+}
+
+fn require_option(
+    listener: BorrowedFd<'_>,
+    option: c_int,
+    name: &'static str,
+    required: c_int,
+) -> Result<(), ListenerError> {
+    let actual = sys::getsockopt_int(listener, option, name).map_err(|source| {
+        ListenerError::UnsupportedOption {
+            option: name,
+            source,
+        }
+    })?;
+    // Boolean options read back as 0 or 1.
+    if (actual != 0) != (required != 0) {
+        return Err(ListenerError::WrongOption {
+            option: name,
+            actual,
+            required,
+        });
+    }
+    Ok(())
+}
+
+/// Filesystem path the listener is bound to.
+fn bound_path(listener: BorrowedFd<'_>) -> Result<PathBuf, ListenerError> {
+    let mut address = libc::sockaddr_un {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut len = sys::socklen(size_of::<libc::sockaddr_un>(), "getsockname")?;
+    #[expect(
+        unsafe_code,
+        reason = "this kernel interface has no safe form; the SAFETY comment states why the call is sound"
+    )]
+    // SAFETY: `address` is an exclusively borrowed `sockaddr_un` of
+    // `len` bytes; the kernel writes at most `len` bytes.
+    let rc = unsafe {
+        libc::getsockname(
+            listener.as_raw_fd(),
+            (&raw mut address).cast::<libc::sockaddr>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(PeerError::last_os("getsockname").into());
+    }
+    let len = sys::from_socklen(len, "getsockname")?;
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    if c_int::from(address.sun_family) != libc::AF_UNIX || len <= path_offset {
+        return Err(ListenerError::NotFilesystem);
+    }
+    let path_len = (len - path_offset).min(address.sun_path.len());
+    let raw: Vec<u8> = address
+        .sun_path
+        .iter()
+        .take(path_len)
+        .map(|c| u8::from_ne_bytes(c.to_ne_bytes()))
+        .take_while(|b| *b != 0)
+        .collect();
+    if raw.is_empty() {
+        return Err(ListenerError::NotFilesystem);
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&raw)))
+}
+
+/// Socket node: root-owned socket, mode exactly 0666, not a symlink.
+/// Every ancestor: a root-owned directory, not a symlink, not group- or
+/// world-writable.
+///
+/// The socket is reachable by every local user so the unprivileged CLI
+/// can connect. Reachability grants nothing: authentication is the
+/// kernel's connect-time credentials, authorization the installed
+/// default-deny policy. What must not be possible is replacing or
+/// unlinking the node, which root-owned non-writable ancestors prevent.
+fn validate_custody(path: &Path) -> Result<(), ListenerError> {
+    let unsafe_path = |path: &Path, reason| ListenerError::UnsafeCustody {
+        path: path.to_owned(),
+        reason,
+    };
+    if !path.is_absolute() {
+        return Err(unsafe_path(path, "not absolute"));
+    }
+    let node = fs::symlink_metadata(path).map_err(|_| unsafe_path(path, "cannot be inspected"))?;
+    if !node.file_type().is_socket() {
+        return Err(unsafe_path(path, "is not a socket"));
+    }
+    if node.uid() != 0 {
+        return Err(unsafe_path(path, "is not owned by root"));
+    }
+    if node.mode() & 0o7777 != SOCKET_MODE {
+        return Err(unsafe_path(path, "mode is not 0666"));
+    }
+    let mut ancestor = path.parent();
+    while let Some(directory) = ancestor {
+        let metadata = fs::symlink_metadata(directory)
+            .map_err(|_| unsafe_path(directory, "cannot be inspected"))?;
+        if !metadata.file_type().is_dir() {
+            return Err(unsafe_path(directory, "is not a directory"));
+        }
+        if metadata.uid() != 0 {
+            return Err(unsafe_path(directory, "is not owned by root"));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(unsafe_path(directory, "is group- or world-writable"));
+        }
+        ancestor = directory.parent();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use super::*;
+
+    #[test]
+    fn stream_socket_is_rejected() {
+        let socket = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate(socket.as_fd(), Path::new("/run/x.sock")),
+            Err(ListenerError::NotSeqpacket)
+        ));
+    }
+
+    #[test]
+    fn unbound_non_listening_seqpacket_is_rejected() {
+        let socket = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate(socket.as_fd(), Path::new("/run/x.sock")),
+            Err(ListenerError::NotListening)
+        ));
+    }
+
+    #[test]
+    fn listener_bound_elsewhere_is_rejected_before_custody() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("helper.sock");
+        let socket = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let address = rustix::net::SocketAddrUnix::new(&path).unwrap();
+        rustix::net::bind(&socket, &address).unwrap();
+        rustix::net::listen(&socket, 1).unwrap();
+        assert!(matches!(
+            validate(socket.as_fd(), Path::new("/run/other.sock")),
+            Err(ListenerError::WrongPath { .. })
+        ));
+        assert_eq!(bound_path(socket.as_fd()).unwrap(), path);
+    }
+
+    #[test]
+    fn relative_path_custody_is_rejected() {
+        assert!(matches!(
+            validate_custody(Path::new("relative.sock")),
+            Err(ListenerError::UnsafeCustody {
+                reason: "not absolute",
+                ..
+            })
+        ));
+    }
+
+    fn listening_seqpacket(directory: &Path) -> OwnedFd {
+        let socket = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let address = rustix::net::SocketAddrUnix::new(directory.join("helper.sock")).unwrap();
+        rustix::net::bind(&socket, &address).unwrap();
+        rustix::net::listen(&socket, 1).unwrap();
+        socket
+    }
+
+    #[test]
+    fn default_listener_options_fail_readback() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = listening_seqpacket(directory.path());
+        // Kernel defaults: SO_PASSPIDFD off, SO_PASSRIGHTS on.
+        assert!(matches!(
+            require_option(socket.as_fd(), abi::SO_PASSPIDFD, "SO_PASSPIDFD", 1),
+            Err(ListenerError::WrongOption {
+                option: "SO_PASSPIDFD",
+                actual: 0,
+                required: 1
+            })
+        ));
+        assert!(matches!(
+            require_option(socket.as_fd(), abi::SO_PASSRIGHTS, "SO_PASSRIGHTS", 0),
+            Err(ListenerError::WrongOption {
+                option: "SO_PASSRIGHTS",
+                required: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn configured_listener_options_pass_readback() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = listening_seqpacket(directory.path());
+        sys::test_set_int(socket.as_fd(), abi::SO_PASSPIDFD, 1);
+        sys::test_set_int(socket.as_fd(), abi::SO_PASSRIGHTS, 0);
+        require_option(socket.as_fd(), abi::SO_PASSPIDFD, "SO_PASSPIDFD", 1).unwrap();
+        require_option(socket.as_fd(), abi::SO_PASSRIGHTS, "SO_PASSRIGHTS", 0).unwrap();
+        require_option(socket.as_fd(), abi::SO_PASSCRED, "SO_PASSCRED", 0).unwrap();
+        require_option(socket.as_fd(), abi::SO_PASSSEC, "SO_PASSSEC", 0).unwrap();
+        sys::test_set_int(socket.as_fd(), abi::SO_PASSCRED, 1);
+        assert!(matches!(
+            require_option(socket.as_fd(), abi::SO_PASSCRED, "SO_PASSCRED", 0),
+            Err(ListenerError::WrongOption {
+                option: "SO_PASSCRED",
+                ..
+            })
+        ));
+    }
+
+    const OWN: OwnProcess = OwnProcess {
+        pid: 4242,
+        pidfs_inode: 777,
+    };
+
+    fn activation(pid: &str, pidfdid: Option<&str>, fds: &str, names: &str) -> Activation {
+        Activation {
+            listen_pid: Some(pid.into()),
+            listen_pidfdid: pidfdid.map(Into::into),
+            listen_fds: Some(fds.into()),
+            listen_fdnames: Some(names.into()),
+        }
+    }
+
+    #[test]
+    fn activation_for_this_process_is_accepted() {
+        check_activation(
+            &activation("4242", Some("777"), "1", "workspace-helper"),
+            OWN,
+            "workspace-helper",
+        )
+        .unwrap();
+        check_activation(
+            &activation("4242", None, "1", "workspace-helper"),
+            OWN,
+            "workspace-helper",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn activation_mismatches_are_rejected() {
+        let name = "workspace-helper";
+        assert!(matches!(
+            check_activation(&activation("4243", None, "1", name), OWN, name),
+            Err(ListenerError::WrongProcess { .. })
+        ));
+        assert!(matches!(
+            check_activation(&activation("4242", Some("778"), "1", name), OWN, name),
+            Err(ListenerError::WrongProcessIdentity { expected: 777, .. })
+        ));
+        assert!(matches!(
+            check_activation(&activation("4242", None, "2", name), OWN, name),
+            Err(ListenerError::DescriptorCount(_))
+        ));
+        assert!(matches!(
+            check_activation(&activation("4242", None, "1", "other"), OWN, name),
+            Err(ListenerError::WrongName { .. })
+        ));
+        assert!(matches!(
+            check_activation(&Activation::default(), OWN, name),
+            Err(ListenerError::MissingVariable("LISTEN_PID"))
+        ));
+    }
+
+    #[test]
+    fn own_pidfs_inode_matches_peer_capture() {
+        let (server, peer_guard) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let captured = super::super::credentials::capture(server.as_fd()).unwrap();
+        drop(peer_guard);
+        assert_eq!(own_pidfs_inode().unwrap(), captured.pidfs_inode());
+    }
+}

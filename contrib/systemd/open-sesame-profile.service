@@ -8,23 +8,22 @@ StartLimitIntervalSec=300
 [Service]
 Type=notify-reload
 NotifyAccess=main
-ExecStart=/usr/bin/daemon-profile
+ExecStart=/usr/bin/sesame-daemon-profile
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5
-WatchdogSec=30
+WatchdogSec=3min
 NoNewPrivileges=yes
 
-# Security hardening
-ProtectHome=read-only
-ProtectSystem=strict
-# Unix-domain sockets of the native ABI only, and no session D-Bus bus (it
-# reaches the user's service manager); the in-process seccomp filter and
-# Landlock enforce the same, Landlock from Linux 7.1 (ResolveUnix); below it,
-# InaccessiblePaths is the one layer that hides the bus.
+# No mount or network namespace setting (ProtectSystem=, ProtectHome=,
+# ReadWritePaths=, InaccessiblePaths=, PrivateNetwork=, ...): a user's
+# service manager applies one in a user namespace the user owns, where any
+# process of the user attaches to the daemon (ptrace(2)). The daemon
+# confines itself in-process (Landlock, seccomp, the io_uring restriction),
+# and reports what is in effect (`sesame status`).
+# Unix-domain sockets of the native ABI only.
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
-InaccessiblePaths=-%t/bus
 
 # Owner-only, as the daemons keep them; systemd's default (0755) differs
 # from an existing directory's 0700 and is logged on every start.
@@ -34,8 +33,6 @@ CacheDirectory=open-sesame
 CacheDirectoryMode=0700
 RuntimeDirectory=pds
 RuntimeDirectoryMode=0700
-ReadWritePaths=%E/pds
-ReadWritePaths=%C/open-sesame
 
 # Resource limits
 LimitNOFILE=4096

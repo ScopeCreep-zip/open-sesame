@@ -1,0 +1,17 @@
+{
+  "request_id": "fixture-status",
+  "result": {
+    "Status": {
+      "status": {
+        "operation_id": "0190a5d8-0000-7000-8000-000000000002",
+        "state": {
+          "PendingAuthorization": {
+            "action_id": "action-02"
+          }
+        },
+        "pending_interruption": "Reboot",
+        "authorization": "Destructive"
+      }
+    }
+  }
+}

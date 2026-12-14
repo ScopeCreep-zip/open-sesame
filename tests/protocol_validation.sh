@@ -27,10 +27,19 @@
 #     (doctor `platform.kernel`, whose value names the enforcement), and
 #     L-04 expects every daemon's announced confinement (`sesame status
 #     --output json`) to be the one it declares: sandboxed under that
-#     enforcement, daemon-launcher unit-only.
-#   - For desktop mode, a Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
-#     `wayland-*` socket in `/run/user/$UID`): daemon-wm and daemon-clipboard
-#     connect to the compositor.
+#     enforcement, the launcher unit-only.
+#   - Any user service manager, whatever user namespaces the host grants:
+#     the units ask it for no namespace. L-12 expects this session, a
+#     process of the daemons' user, to be refused each daemon's namespace
+#     link, each daemon to report itself untraceable
+#     (`process.process_unenforced` empty), and each to report the
+#     namespace protections it runs without (`process.unit_unenforced`).
+#     No `[global.sandbox]` floor is configured.
+#   - For desktop mode, a Wayland session of the same user: the socket
+#     `$WAYLAND_DISPLAY` names, or, where it names none, the one `wayland-*`
+#     socket in `/run/user/$UID`. The window manager and the clipboard
+#     daemon connect to the compositor. In auto mode a compositor that is
+#     found selects desktop mode, and none selects headless.
 #   - `journalctl -k` readable by the user (the `systemd-journal` or `adm`
 #     group): a seccomp kill is read from the kernel's audit record.
 #   - `jq`: the doctor's report is JSON.
@@ -39,16 +48,18 @@
 #     sandboxing.
 #
 # How it isolates:
-#   - Every location the layout derives (`core_layout::Environment`) is set
-#     beneath a temporary root; the runtime directory is
+#   - Every location the layout derives (`sesame_layout::v1::Environment`) is set
+#     beneath a temporary root inside the account's home directory (the
+#     passwd entry's, not `$HOME`): custody judges owners from that home
+#     down, and in a unit's user namespace a root-owned directory above it,
+#     such as `/tmp`, is unmapped and refused. The runtime directory is
 #     `/run/user/$UID/pds-lifecycle-<pid>`, short enough for a socket path
 #     (108 bytes) and apart from the user's `pds/`.
 #   - `sesame init` starts the daemons with `systemctl --user`: a stand-in
 #     `systemctl` first on `PATH` answers exactly those calls, and fails on
 #     any other. It starts each daemon as a transient user service
 #     (`systemd-run --user`) under the `[Service]` settings of its unit in
-#     `contrib/systemd`, the units the packages ship: `ProtectSystem`,
-#     `ProtectHome`, `ReadWritePaths`, `InaccessiblePaths`, the address
+#     `contrib/systemd`, the units the packages ship: the address
 #     families, limits, `Type=notify` readiness, and the rest, with `%t`,
 #     `%E`, `%C`, and `%h` as the isolated runtime, configuration, cache,
 #     and home directories (any other specifier fails). Left out are
@@ -56,13 +67,12 @@
 #     crash fails the check rather than restarting). The `*Directory=`
 #     settings would resolve to the user's own XDG directories; the
 #     stand-in creates their isolated equivalents as systemd would (with
-#     the unit's `*DirectoryMode=`, 0755 without one) and grants them
-#     writable in the service's namespace (`ReadWritePaths`), as systemd
-#     does. systemd returns from a start once the daemon has sent
+#     the unit's `*DirectoryMode=`, 0755 without one) and passes no
+#     setting for them. systemd returns from a start once the daemon has sent
 #     `READY=1`; a daemon that exits first fails the start. Its output
 #     goes to the journal.
 #   - Passwords are piped: every `sesame` prompt reads piped stdin.
-#   - daemon-clipboard connects to the session's compositor and records
+#   - The clipboard daemon connects to the session's compositor and records
 #     the selection current at its start into the isolated history, which
 #     is removed with the root.
 #
@@ -141,11 +151,18 @@ auto | headless | desktop) ;;
 esac
 
 UNITS=$(realpath -- "$SCRIPT_DIR/../contrib/systemd")
+# Each daemon's name (its executable, and its name in `sesame status`) is
+# `sesame-daemon-<x>`, its unit `open-sesame-<x>.service` (sesame_types
+# Daemon::name, Daemon::unit).
+LAUNCHER=sesame-daemon-launcher
+PROFILE_DAEMON=sesame-daemon-profile
+SECRETS_DAEMON=sesame-daemon-secrets
+INPUT_DAEMON=sesame-daemon-input
 # Target membership comes from the units exercised by this harness.
 # Reject ambiguous membership rather than silently skipping a shipped daemon.
 for unit in "$UNITS"/open-sesame-*.service; do
     daemon=$(basename "$unit" .service)
-    daemon=daemon-${daemon#open-sesame-}
+    daemon=sesame-daemon-${daemon#open-sesame-}
     target=$(sed -n 's/^WantedBy=//p' "$unit")
     case "$target" in
     open-sesame-headless.target) DAEMONS_HEADLESS+=("$daemon") ;;
@@ -159,25 +176,38 @@ command -v jq >/dev/null || require "jq is not on PATH"
 
 HOST_RUNTIME=/run/user/$(id -u)
 [[ -d "$HOST_RUNTIME" ]] || require "no session runtime directory $HOST_RUNTIME"
+# The compositor's socket: the one `$WAYLAND_DISPLAY` names where it is a
+# socket, else the one `wayland-*` socket of the session's runtime
+# directory. A shell can carry the `$WAYLAND_DISPLAY` of a nested compositor
+# that has since ended (a terminal multiplexer's): the session's own socket
+# is then found beside it, and the line below says so. Several sockets and
+# none named are ambiguous, and no one of them is picked.
 WAYLAND_SOCKET=""
 if [[ $MODE != headless ]]; then
+    named=""
     case "${WAYLAND_DISPLAY:-}" in
-    /*) WAYLAND_SOCKET=$WAYLAND_DISPLAY ;;
-    "")
+    "") ;;
+    /*) named=$WAYLAND_DISPLAY ;;
+    *) named=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
+    esac
+    if [[ -n $named && -S $named ]]; then
+        WAYLAND_SOCKET=$named
+    else
         sockets=()
         for socket in "$HOST_RUNTIME"/wayland-*; do
             [[ -S $socket ]] && sockets+=("$socket")
         done
-        ((${#sockets[@]} <= 1)) || require "multiple compositor sockets; set WAYLAND_DISPLAY"
+        ((${#sockets[@]} <= 1)) \
+            || require "several compositor sockets and \$WAYLAND_DISPLAY names none of them (${sockets[*]}); set WAYLAND_DISPLAY to one"
         WAYLAND_SOCKET=${sockets[0]:-}
-        ;;
-    *) WAYLAND_SOCKET=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
-    esac
+        if [[ -n $named ]]; then
+            echo "Wayland: \$WAYLAND_DISPLAY names no socket ($named); found: ${WAYLAND_SOCKET:-none}"
+        fi
+    fi
     if [[ -n $WAYLAND_SOCKET ]]; then
-        [[ -S $WAYLAND_SOCKET ]] || require "Wayland socket is unavailable: $WAYLAND_SOCKET"
         MODE=desktop
     elif [[ $MODE == desktop ]]; then
-        require "desktop mode requires a Wayland compositor"
+        require "desktop mode requires a Wayland compositor: \$WAYLAND_DISPLAY names no socket (${named:-unset}) and $HOST_RUNTIME holds no wayland-* socket"
     else
         MODE=headless
     fi
@@ -189,7 +219,7 @@ fi
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     # The launcher uses the session bus; other selected daemons install
     # an in-process sandbox.
-    [[ $daemon == daemon-launcher ]] || SANDBOXED+=("$daemon")
+    [[ $daemon == "$LAUNCHER" ]] || SANDBOXED+=("$daemon")
 done
 if ((! CHECK_SESSION)); then
     for binary in sesame "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
@@ -222,14 +252,19 @@ fi
 
 # -- Recorded environment -----------------------------------------------------
 
-# The user namespace and capabilities process $1 runs with: a unit's
+# Namespace $2 (user, mnt, net) of process $1, as the kernel names it; `?`
+# where the link is not readable.
+namespace_of() { readlink "/proc/$1/ns/$2" 2>/dev/null || echo '?'; }
+export -f namespace_of
+
+# The namespaces and capabilities process $1 runs with: a unit's
 # sandboxing in a user manager sets up a user namespace (implied
 # PrivateUsers=), and what the unit may apply (a CapabilityBoundingSet=, a
 # mount namespace) depends on the capabilities it holds in it.
 caps_of() {
     local pid=$1
-    printf 'userns=%s uid_map=[%s] CapBnd=%s CapEff=%s NoNewPrivs=%s' \
-        "$(readlink "/proc/$pid/ns/user" 2>/dev/null || echo '?')" \
+    printf 'userns=%s mntns=%s netns=%s uid_map=[%s] CapBnd=%s CapEff=%s NoNewPrivs=%s' \
+        "$(namespace_of "$pid" user)" "$(namespace_of "$pid" mnt)" "$(namespace_of "$pid" net)" \
         "$(tr -s ' ' <"/proc/$pid/uid_map" 2>/dev/null | sed 's/^ //' | paste -sd';' -)" \
         "$(awk '/^CapBnd:/ {print $2}' "/proc/$pid/status" 2>/dev/null)" \
         "$(awk '/^CapEff:/ {print $2}' "/proc/$pid/status" 2>/dev/null)" \
@@ -250,19 +285,24 @@ MANAGER_PID=$(host "$HOST_SYSTEMCTL" show "user@$(id -u).service" --property=Mai
 
 # -- Isolated root ------------------------------------------------------------
 
-ROOT=$(mktemp -d "${TMPDIR:-/tmp}/sesame-lifecycle.XXXXXX")
+# Everything the harness creates is the user's alone, whatever umask it
+# was started under: custody refuses a directory group or others can write
+# in. A path created with an explicit mode keeps that mode.
+umask 077
+ACCOUNT_HOME=$(host getent passwd "$(id -u)" | cut -d: -f6)
+[[ -d "$ACCOUNT_HOME" ]] || require "the account's home directory '$ACCOUNT_HOME' does not exist"
+ROOT=$(mktemp -d "$ACCOUNT_HOME/.sesame-lifecycle.XXXXXX")
 RUNTIME=$HOST_RUNTIME/pds-lifecycle-$$
 mkdir -p "$ROOT"/{home,config,cache,data,log,pids,units,caps,bin} "$RUNTIME"
-chmod 700 "$RUNTIME"
 STARTED=$(date '+%Y-%m-%d %H:%M:%S')
 
 # Stop the daemons in systemd's order: the bus clients (After=
-# open-sesame-profile.service) first, then daemon-profile once they have
+# open-sesame-profile.service) first, then the profile daemon once they have
 # exited, so no client loses the bus while stopping.
 stop_daemons() {
     local pidfile pid clients=()
     for pidfile in "$ROOT"/pids/*; do
-        [[ -e "$pidfile" && "$(basename "$pidfile")" != daemon-profile ]] || continue
+        [[ -e "$pidfile" && "$(basename "$pidfile")" != "$PROFILE_DAEMON" ]] || continue
         pid=$(<"$pidfile")
         kill -TERM "$pid" 2>/dev/null && clients+=("$pid")
     done
@@ -275,7 +315,7 @@ stop_daemons() {
         ((alive)) || break
         sleep 0.5
     done
-    [[ -e "$ROOT/pids/daemon-profile" ]] && kill -TERM "$(<"$ROOT/pids/daemon-profile")" 2>/dev/null || true
+    [[ -e "$ROOT/pids/$PROFILE_DAEMON" ]] && kill -TERM "$(<"$ROOT/pids/$PROFILE_DAEMON")" 2>/dev/null || true
 }
 
 cleanup() {
@@ -351,7 +391,7 @@ active() {
 # without one), and granted writable inside the service's namespace, as
 # systemd grants them.
 properties() {
-  local unit=$LIFECYCLE_UNITS/open-sesame-${1#daemon-}.service line key value mode section=""
+  local unit=$LIFECYCLE_UNITS/open-sesame-${1#sesame-daemon-}.service line key value mode section=""
   [[ -f "$unit" ]] || fail "no unit $unit"
   while IFS= read -r line || [[ -n "$line" ]]; do
     case $line in
@@ -378,7 +418,7 @@ properties() {
     ConfigurationDirectory | CacheDirectory | RuntimeDirectory)
       mode=$(sed -n "s/^${key}Mode=//p" "$unit" | tail -n 1)
       install -d -m "${mode:-0755}" "$value"
-      key=ReadWritePaths
+      continue
       ;;
     esac
     printf -- '--property=%s=%s\n' "$key" "$value"
@@ -431,25 +471,28 @@ case "$*" in
         [[ -f "$LIFECYCLE_ROOT/units/$daemon" ]] || continue
         unit=$(tail -n 1 "$LIFECYCLE_ROOT/units/$daemon")
         state=$(host "$HOST_SYSTEMCTL" --user show "$unit" -pActiveState --value)
-        jq -cn --arg unit "open-sesame-${daemon#daemon-}.service" --arg active "$state" \
+        jq -cn --arg unit "open-sesame-${daemon#sesame-daemon-}.service" --arg active "$state" \
           '{unit:$unit,active:$active}'
       done
     } | jq -s . ;;
   "--user show open-sesame-"*)
-    daemon=daemon-${3#open-sesame-}
+    daemon=sesame-daemon-${3#open-sesame-}
     daemon=${daemon%.service}
     [[ -f "$LIFECYCLE_ROOT/units/$daemon" ]] || fail "no transient unit for $daemon"
     unit=$(tail -n 1 "$LIFECYCLE_ROOT/units/$daemon")
     host "$HOST_SYSTEMCTL" --user show "$unit" "${@:4}" ;;
   "--user is-active --quiet open-sesame-headless.target") active "${HEADLESS[@]}" ;;
+  "--user is-active --quiet open-sesame-profile.service") running sesame-daemon-profile ;;
   "--user daemon-reload") exit 0 ;;
   "--user list-unit-files open-sesame-desktop.target --no-pager --no-legend")
     if ((${#DESKTOP[@]})); then echo "open-sesame-desktop.target static"; fi ;;
   "--user reset-failed "*) exit 0 ;;
-  "--user start open-sesame-headless.target")
-    # The other daemons are After=open-sesame-profile.service: they start
-    # once daemon-profile, which issues their keys, is ready.
-    start daemon-profile
+  "--user start open-sesame-headless.target open-sesame-profile.service")
+    # The start `sesame init` asks for: the target, and the profile
+    # daemon's unit by name, whose start job is the wait for the bus. The
+    # other daemons are After=open-sesame-profile.service: they start once
+    # the profile daemon, which issues their keys, is ready.
+    start sesame-daemon-profile
     start "${HEADLESS[@]}" ;;
   "--user start open-sesame-desktop.target")
     ((${#DESKTOP[@]})) || fail "desktop target is not installed in headless mode"
@@ -459,6 +502,18 @@ case "$*" in
 esac
 STANDIN
 chmod 755 "$ROOT/bin/systemctl"
+
+# `sesame audit verify` and `sesame audit recover` read the journal's
+# witness with the host's journalctl, which loads the host's libraries:
+# first on PATH, it runs without a development shell's library path, as
+# every host tool of this harness does.
+HOST_JOURNALCTL=$(command -v journalctl) || require "journalctl is not on PATH"
+export HOST_JOURNALCTL
+cat >"$ROOT/bin/journalctl" <<'STANDIN'
+#!/usr/bin/env bash
+exec env -u LD_LIBRARY_PATH "$HOST_JOURNALCTL" "$@"
+STANDIN
+chmod 755 "$ROOT/bin/journalctl"
 
 # Short-lived fixtures write only below this run's root. Absolute executable
 # paths keep the user manager's PATH independent of the harness's stand-in.
@@ -615,6 +670,7 @@ echo " kernel:   $(uname -r)"
 echo " systemd:  $(host "$HOST_SYSTEMCTL" --version | head -n 1)"
 echo " userns:   $(userns_policy)"
 echo " manager:  pid $MANAGER_PID $(caps_of "$MANAGER_PID")"
+echo " session:  pid $$ $(caps_of "$$")"
 echo "========================================"
 
 sesame_run status --doctor platform --output json
@@ -623,7 +679,7 @@ OUT=$kernel
 expect_match "L-01: the doctor reports the kernel's Landlock coverage (platform.kernel)" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
 ENFORCEMENT=${kernel##*, Landlock }
 
-systemctl --user start open-sesame-headless.target
+systemctl --user start open-sesame-headless.target open-sesame-profile.service
 if [[ $MODE == desktop ]]; then
     systemctl --user start open-sesame-desktop.target
 fi
@@ -651,11 +707,51 @@ done
 
 sesame_run status --output json
 STATUS_JSON=$OUT
+
+# L-12: no process of this user attaches to a daemon, and each daemon
+# reports so. This harness is such a process: the kernel gates
+# `/proc/<pid>/ns/*` by the check it gates a ptrace attach by, so a
+# daemon's namespace link that this session reads is a daemon this session
+# attaches to (one that is dumpable, or runs in a user namespace this user
+# owns). Under Yama's scope 3 the link is no evidence: the scope refuses
+# the attach alone. Each daemon reports the namespace protections that are
+# not in effect; its unit asks for none, so on every host those are the
+# system, the home and the network. The session bus of the isolated
+# runtime directory does not exist, so that protection is in effect.
+PTRACE_SCOPE=$(cat /proc/sys/kernel/yama/ptrace_scope 2>&1 || true)
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    alive "$daemon" || continue
+    pid=$(<"$ROOT/pids/$daemon")
+    link=$(namespace_of "$pid" mnt)
+    if [[ $link == '?' || $PTRACE_SCOPE == 3 ]]; then
+        observed=""
+    else
+        observed=untraceable
+    fi
+    process=$(jq -r --arg daemon "$daemon" \
+        '.daemons[] | select(.daemon == $daemon) | .process.process_unenforced | join(",")' \
+        <<<"$STATUS_JSON" 2>&1 || true)
+    unit=$(jq -r --arg daemon "$daemon" \
+        '.daemons[] | select(.daemon == $daemon) | .process.unit_unenforced | join(",")' \
+        <<<"$STATUS_JSON" 2>&1 || true)
+    if [[ -z $observed && -z $process ]]; then
+        pass "L-12: $daemon is attached to by no process of its user, and reports so"
+    else
+        fail "L-12: $daemon is attached to by no process of its user, and reports so" \
+            "this session reads /proc/$pid/ns/mnt as ${link}; ptrace_scope ${PTRACE_SCOPE}; reported without: ${process:-none}; $(cat "$ROOT/caps/$daemon" 2>&1 || true)"
+    fi
+    if [[ $unit == system,home,network ]]; then
+        pass "L-12: $daemon reports the namespace protections its unit does not ask for"
+    else
+        fail "L-12: $daemon reports the namespace protections its unit does not ask for" \
+            "reported not in effect: ${unit:-none}; expected system,home,network"
+    fi
+done
 for daemon in "${SANDBOXED[@]}"; do
     if jq -e --arg daemon "$daemon" --arg enforcement "$ENFORCEMENT" \
         '.daemons[] | select(.daemon == $daemon)
          | .confinement == "sandboxed"
-           and .sandbox.landlock.enforcement == $enforcement
+           and .sandbox.kernel.landlock == $enforcement
            and .sandbox.architecture != null
            and (.sandbox.allowed_calls | length) > 0' \
         <<<"$STATUS_JSON" >/dev/null; then
@@ -665,29 +761,30 @@ for daemon in "${SANDBOXED[@]}"; do
             "$(jq -c --arg daemon "$daemon" '.daemons[] | select(.daemon == $daemon)' <<<"$STATUS_JSON" 2>&1) $(log_tail "$daemon")"
     fi
 done
-if [[ " ${DAEMONS_HEADLESS[*]} " == *" daemon-launcher "* ]]; then
-    OUT=$(jq -r '.daemons[] | select(.daemon == "daemon-launcher") | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
-    expect_match "L-04: daemon-launcher announces its unit-only confinement" '^unit-only$'
+if [[ " ${DAEMONS_HEADLESS[*]} " == *" $LAUNCHER "* ]]; then
+    OUT=$(jq -r --arg daemon "$LAUNCHER" '.daemons[] | select(.daemon == $daemon) | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
+    expect_match "L-04: $LAUNCHER announces its unit-only confinement" '^unit-only$'
 fi
 # The posture every daemon announced, as `sesame status` shows it.
 sesame_run status
 echo "INFO: sesame status"
 printf '%s\n' "$OUT" | sed 's/\x1b\[[0-9;]*m//g'
 
-# A keyboard the harness user can read must be one daemon-input captures:
-# without it the window switcher cannot see Alt held, and every activation
-# is a tap. udev names keyboards `*-event-kbd` under /dev/input/by-path.
-if [[ $MODE == desktop ]]; then
-    kbd=""
-    for device in /dev/input/by-path/*-event-kbd; do
-        [[ -r "$device" ]] && kbd=$device && break
-    done
-    if [[ -z "$kbd" ]]; then
-        echo "INFO: L-09 skipped: no keyboard device readable by $(id -un)"
-    elif grep -q "opening keyboard device for event capture" <<<"$(log_of daemon-input)"; then
-        pass "L-09: daemon-input captures the attached keyboard ($kbd)"
+# The input daemon opens no input device while no configuration claims one,
+# and none does (sesame_daemon_input::v1): no descriptor of it names
+# /dev/input. Its descriptors are read through /proc, which the user's
+# own service lets the user read unless its namespace forbids it.
+if [[ $MODE == desktop ]] && alive "$INPUT_DAEMON"; then
+    input_pid=$(<"$ROOT/pids/$INPUT_DAEMON")
+    if descriptors=$(find "/proc/$input_pid/fd" -mindepth 1 -maxdepth 1 -printf '%l\n' 2>/dev/null); then
+        devices=$(grep '^/dev/input/' <<<"$descriptors" || true)
+        if [[ -z "$devices" ]]; then
+            pass "L-09: $INPUT_DAEMON holds no input device"
+        else
+            fail "L-09: $INPUT_DAEMON holds no input device" "$devices"
+        fi
     else
-        fail "L-09: daemon-input captures the attached keyboard ($kbd)" "$(log_tail daemon-input)"
+        echo "INFO: L-09 skipped: /proc/$input_pid/fd is not readable by $(id -un)"
     fi
 fi
 
@@ -695,21 +792,59 @@ sesame_run status
 expect_match "L-05: the vault is unlocked after init" "$PROFILE +unlocked"
 
 sesame_with "lifecycle-value" secret set -p "$PROFILE" lifecycle-key
-expect_match "L-06: daemon-secrets stores a secret" "stored"
+expect_match "L-06: the secrets daemon stores a secret" "stored"
 sesame_run secret get -p "$PROFILE" lifecycle-key
-expect_match "L-06: daemon-secrets returns it" "^lifecycle-value$"
+expect_match "L-06: the secrets daemon returns it" "^lifecycle-value$"
+
+# The audit log's custody on this host. With the storage helper installed
+# the helper holds the checkpoints; without it the account keeps them, and
+# the system journal witnesses each one where it keeps persistent storage.
+# The doctor reports which, the log is verified against the retained
+# checkpoint, and a witnessed log is read back from the journal itself.
+sesame_run status --doctor audit --output json
+CUSTODY=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
+OUT=$CUSTODY
+expect_match "A-01: the doctor reports who holds the audit checkpoints, the witness, and the floor" \
+    '^(pass holder=helper|warn holder=account) witness=(journal|none) floor=prefer \(the default\)$'
+sesame_run audit verify
+expect_match "A-02: the audit log verifies against the checkpoint its custody retains" \
+    'OK: [1-9][0-9]* entries verified against the retained checkpoint'
+if [[ $CUSTODY == *witness=journal* ]]; then
+    # The journal files an entry after the commit it witnesses returns.
+    wait_for 'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+' 10 audit verify
+    expect_match "A-03: the system journal holds the checkpoints the profile daemon witnessed" \
+        'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+'
+fi
+if [[ $CUSTODY == *holder=account* ]]; then
+    # A floor above what holds the checkpoints fails the doctor, naming the
+    # file that set it and what meets it. Any layer raises a floor.
+    FLOOR=$XDG_CONFIG_HOME/pds/config.d/lifecycle-floor.toml
+    mkdir -p "$(dirname "$FLOOR")"
+    printf '[global.audit]\ncustody = "require"\n' >"$FLOOR"
+    sesame_run status --doctor audit --output json
+    OUT=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value) \(.description)"' <<<"$OUT" 2>&1 || true)
+    expect_match "A-04: a floor the custody does not meet fails, naming its file and the remedy" \
+        "^fail holder=account .*floor=require \\(set by $FLOOR\\).*sesame audit adopt-helper"
+    rm "$FLOOR"
+    expect_convergence "A-04: removing the floor restores consumer convergence"
+    # The profile daemon holds the account's custody while it runs: the
+    # recovery command changes nothing beside it.
+    sesame_run audit recover
+    expect_match "A-05: the recovery command does not run beside the profile daemon" \
+        'checkpoint custody lock' 1
+fi
 
 if [[ $MODE == desktop ]]; then
     sesame_run wm list
     # A headless compositor can legitimately have no application windows.
-    expect_match "L-07: daemon-wm lists the compositor's windows" 'ID|^No windows tracked\.$'
+    expect_match "L-07: the window manager lists the compositor's windows" 'ID|^No windows tracked\.$'
     # The compiled bindings assign keys that launch (f, g, e, ...): the
     # picker's `?` rows are never empty.
     sesame_run wm hints
-    expect_match "L-07: daemon-wm lists every assigned hint" 'Keys .*App .*Title'
+    expect_match "L-07: the window manager lists every assigned hint" 'Keys .*App .*Title'
 fi
 sesame_run launch search a
-expect_match "L-07: daemon-launcher searches desktop entries" "Name|No "
+expect_match "L-07: the launcher searches desktop entries" "Name|No "
 wait_for "$FIXTURE_ID" 10 launch search "$FIXTURE_ID"
 expect_match "L-10: the isolated launch fixture is catalogued" "$FIXTURE_ID"
 for mode in main action; do
@@ -756,7 +891,7 @@ done
 # application), then forgotten.
 UNKNOWN_APP=sesame-lifecycle-none-$$
 sesame_run launch usage
-expect_match "L-11: daemon-launcher reports the launches as usage" "$FIXTURE_ID .*1\\.00"
+expect_match "L-11: the launcher reports the launches as usage" "$FIXTURE_ID .*1\\.00"
 sesame_run launch search "$FIXTURE_ID" --window "$FIXTURE_ID" --window "$UNKNOWN_APP"
 expect_match "L-11: a window app id stands as the application it resolves to" "$FIXTURE_ID .*0\\.00 .*1\\.00"
 expect_match "L-11: a window app id resolving to no application has no standing" "$UNKNOWN_APP .*no one application"
@@ -770,12 +905,12 @@ sesame_run launch usage
 expect_match "L-11: forgotten usage is gone" "No usage recorded in $PROFILE"
 if [[ $MODE == desktop ]]; then
     sesame_run clipboard history -p "$PROFILE"
-    expect_match "L-07: daemon-clipboard answers history" "."
+    expect_match "L-07: the clipboard daemon answers history" "."
     sesame_run input status
-    expect_match "L-07: daemon-input answers status" "Active layer"
+    expect_match "L-07: the input daemon answers status" "Active layer"
 fi
 sesame_run snippet list -p "$PROFILE"
-expect_match "L-07: daemon-snippets answers list" "."
+expect_match "L-07: the snippets daemon answers list" "."
 
 if ((CLIPBOARD)); then
     # The text selection replaced, restored below; empty when there is none.
@@ -783,7 +918,7 @@ if ((CLIPBOARD)); then
     token="lifecycle-clipboard-$RANDOM$RANDOM"
     host wl-copy -- "$token"
     wait_for "$token" 10 clipboard history -p "$PROFILE"
-    expect_match "L-08: daemon-clipboard captures a copied selection" "$token"
+    expect_match "L-08: the clipboard daemon captures a copied selection" "$token"
     entry=""
     [[ $(grep -F -- "$token" <<<"$OUT" || true) =~ (clip-[0-9a-f-]{36}) ]] && entry=${BASH_REMATCH[1]}
     if [[ -n "$entry" ]]; then
@@ -857,9 +992,14 @@ expect_match "C-07: recovered policy permits activation" "activated"
 sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "C-08: recovery preserves vault contents" "^lifecycle-value$"
 
-alive daemon-secrets && kill -TERM "$(<"$ROOT/pids/daemon-secrets")"
-wait_for "daemon-secrets did not answer" 40 status
-expect_match "V-009: with daemon-secrets gone, status reports unknown inventory" "daemon-secrets did not answer"
+alive "$SECRETS_DAEMON" && kill -TERM "$(<"$ROOT/pids/$SECRETS_DAEMON")"
+# The hub keeps the secrets daemon's last account while it stands (90 s)
+# and says that it is not renewed: neither locked nor as it last was is
+# guessed, and the status is answered at once, not after a wait for a
+# daemon that holds no session.
+wait_for "not renewed: " 10 status
+expect_match "V-009: with the secrets daemon gone, status reports the account it holds and that it is not renewed" \
+    "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub"
 
 # -- Containment and shutdown -------------------------------------------------
 
@@ -877,6 +1017,34 @@ if ((running)); then
     fail "S-01: every daemon stops on SIGTERM within 10 s" "$(for p in "$ROOT"/pids/*; do kill -0 "$(cat "$p")" 2>/dev/null && basename "$p"; done)"
 else
     pass "S-01: every daemon stops on SIGTERM within 10 s"
+fi
+
+# Each daemon logs, as it ends, the secure memory it holds and the most it
+# held over the run: the locked memory this lifecycle needed of it, printed
+# as measured.
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    usage=$(grep -E 'secure-memory-usage.* peak_locked_bytes=[0-9]+' <<<"$(log_of "$daemon")" || true)
+    if [[ -n "$usage" ]]; then
+        pass "M-01: $daemon reports the secure memory it held at most"
+        echo "INFO: $daemon $(grep -Eo '(allocations|locked_bytes|peak_locked_bytes|key_locked_bytes|lock_accounting)=[^ ]+' <<<"$usage" | paste -sd' ' -)"
+    else
+        fail "M-01: $daemon reports the secure memory it held at most" "$(log_tail "$daemon")"
+    fi
+done
+
+# With the profile daemon stopped, the recovery command holds the history
+# to its witness, opens the account's custody, and leaves a log that ends
+# at its checkpoint as it is.
+if [[ $CUSTODY == *holder=account* ]]; then
+    before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+    sesame_run audit recover
+    expect_match "A-06: the recovery command recovers the account's log once the daemon has stopped" \
+        'the audit log ends at its retained checkpoint, sequence [1-9][0-9]*'
+    if [[ $(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl") == "$before" ]]; then
+        pass "A-06: a log that ends at its checkpoint is unchanged by recovery"
+    else
+        fail "A-06: a log that ends at its checkpoint is unchanged by recovery"
+    fi
 fi
 
 # The audit record names the executable the kernel ran: the binaries'

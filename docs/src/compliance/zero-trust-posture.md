@@ -80,14 +80,20 @@ All daemon services apply:
 | Directive | Effect |
 | --- | --- |
 | `NoNewPrivileges=yes` | Prevents privilege escalation via setuid/setgid binaries |
-| `ProtectSystem=strict` | Root filesystem mounted read-only |
-| `ProtectHome=read-only` | Home directory read-only except explicit `ReadWritePaths` |
+| `RestrictAddressFamilies=AF_UNIX` | Unix-domain sockets alone |
+| `SystemCallArchitectures=native` | Only the native system call ABI |
 | `LimitCORE=0` | Core dumps disabled |
 | `LimitMEMLOCK=64M` | Locked memory budget for `memfd_secret` and `mlock` |
 | `MemoryMax` | Per-daemon memory ceiling |
 
-The secrets daemon additionally uses `PrivateNetwork=yes`, which creates a network namespace
-with only a loopback interface. The secrets daemon has no path to any network socket.
+The units state no mount or network namespace setting: a user's service manager applies one in a
+user namespace the user owns, where any other process of the user attaches to the daemon. File,
+socket and network confinement is the daemon's own (Landlock, the `io_uring` restriction,
+seccomp), and each daemon reports which controls are in effect
+([Sandbox Model](../architecture/sandbox-model.md#threat-model-and-controls)). Where the storage
+helper is installed, the system's service manager runs each daemon under its user with the mount
+and network namespaces its service states, in the initial user namespace
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
 
 #### Capability-Based Authorization
 
@@ -111,7 +117,7 @@ Trust is not established once and cached. Multiple mechanisms provide ongoing ve
 
 #### Watchdog
 
-All daemons report health to systemd via `WatchdogSec=30`. If a daemon fails to report
+All daemons report health to systemd via `WatchdogSec=3min`. If a daemon fails to report
 within 30 seconds, systemd restarts it. This detects hung processes and ensures daemon
 liveness.
 

@@ -75,6 +75,44 @@ profile" singleton -- the system supports simultaneous active profiles
 with independent vaults. The `active_profiles` set in daemon-profile is
 a `HashSet<TrustProfileName>`.
 
+## Profile Transitions
+
+An activation or deactivation is a transition: an intent with its own
+operation id, which the hub (sesame-daemon-profile) records in the audit
+log and the secrets daemon executes
+(`crates/sesame-daemon-secrets/src/v1/lifecycle.rs`). The secrets daemon
+keeps a durable record of each one in `~/.config/pds/operations/lifecycle.db`
+(`sesame_secrets::v1::lifecycle::LifecycleStore`):
+
+1. The intent is admitted: recorded before anything is changed. A profile
+   has one admission without a completion at a time.
+2. The vault state is changed.
+3. The execution is recorded: `Applied` or `Rejected`, with the profile's
+   availability as it then is.
+
+An intent asked again is answered from the record and is not executed a
+second time. What the record holds of an operation is one of:
+
+| Status | Meaning |
+| --- | --- |
+| `Unknown` | The operation was never admitted. |
+| `Interrupted` | Admitted, with no execution recorded: the daemon stopped, or the change failed, between steps 1 and 3. |
+| `Executed` | The execution, `Applied` or `Rejected`. |
+
+Two rules keep a revocation possible:
+
+- An activation is granted under the applied configuration. With none
+  applied (a rejected configuration), it is refused as `Unauthorized`
+  before step 1, so the refusal leaves no admission behind. A deactivation
+  needs no applied configuration and no configured profile.
+- An admission left `Interrupted` is closed before the profile's next
+  transition is admitted. Transitions are executed one at a time, so no
+  execution will complete it. It is recorded with the profile's
+  availability as it is at that moment: `Applied` when that is the state
+  it desired, `Rejected` otherwise. After a restart no profile is active,
+  so an interrupted activation closes as `Rejected` and an interrupted
+  deactivation as `Applied`.
+
 ## Context-Driven Activation
 
 The `ContextEngine` in `core-profile/src/context.rs` evaluates system
