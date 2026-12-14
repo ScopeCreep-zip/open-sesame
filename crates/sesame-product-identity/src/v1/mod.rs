@@ -41,6 +41,7 @@ pub const PACKAGE_SUFFIX: &str = "pkg";
 pub const RIGHT_ADMIN_SUFFIX: &str = "workspace.admin";
 pub const RIGHT_DESTROY_SUFFIX: &str = "workspace.destroy";
 pub const RIGHT_AUDIT_ENROLL_SUFFIX: &str = "audit.enroll";
+pub const RIGHT_SERVICE_RUN_SUFFIX: &str = "service.run";
 
 /// Linux helper socket filename inside the derived runtime directory.
 pub const LINUX_HELPER_SOCKET_FILENAME: &str = "workspace-helper.sock";
@@ -324,6 +325,7 @@ pub struct DerivedIdentity {
     pub auth_right_workspace_admin: String,
     pub auth_right_workspace_destroy: String,
     pub auth_right_audit_enroll: String,
+    pub auth_right_service_run: String,
     pub macos_helper_state_dir: String,
     pub macos_helper_install_path: String,
     pub macos_mounter_install_path: String,
@@ -473,6 +475,7 @@ pub fn derive(inputs: &IdentityInputs) -> Result<DerivedIdentity, IdentityError>
         auth_right_workspace_admin: derive_one(&inputs.domain, RIGHT_ADMIN_SUFFIX)?,
         auth_right_workspace_destroy: derive_one(&inputs.domain, RIGHT_DESTROY_SUFFIX)?,
         auth_right_audit_enroll: derive_one(&inputs.domain, RIGHT_AUDIT_ENROLL_SUFFIX)?,
+        auth_right_service_run: derive_one(&inputs.domain, RIGHT_SERVICE_RUN_SUFFIX)?,
         macos_helper_state_dir: format!("{MACOS_STATE_ROOT}{domain}"),
         linux_helper_state_dir: format!("{LINUX_STATE_ROOT}{domain}"),
         linux_helper_runtime_dir: linux_runtime_dir,
@@ -524,7 +527,7 @@ impl DerivedIdentity {
     /// Reverse-DNS identifiers: Team ID, domain, and every name derived
     /// by appending a suffix to the domain.
     #[must_use]
-    pub fn reverse_dns_fields(&self) -> [(&'static str, &str); 12] {
+    pub fn reverse_dns_fields(&self) -> [(&'static str, &str); 13] {
         [
             ("APPLE_TEAM_ID", &self.team_id),
             ("PRODUCT_DOMAIN", &self.domain),
@@ -544,6 +547,7 @@ impl DerivedIdentity {
                 &self.auth_right_workspace_destroy,
             ),
             ("AUTH_RIGHT_AUDIT_ENROLL", &self.auth_right_audit_enroll),
+            ("AUTH_RIGHT_SERVICE_RUN", &self.auth_right_service_run),
         ]
     }
 
@@ -584,7 +588,7 @@ impl DerivedIdentity {
 /// Identity manifest schema version. The manifest is encoded
 /// structurally by `build.rs` with keys `schema_version`, `development`,
 /// and every name in [`DerivedIdentity::string_fields`].
-pub const MANIFEST_SCHEMA_VERSION: u32 = 5;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 6;
 
 #[cfg(test)]
 mod tests {
@@ -802,21 +806,16 @@ mod tests {
         }
         assert_ne!(derived.cli_signing_id, derived.helper_signing_id);
         assert_ne!(derived.helper_signing_id, derived.mounter_signing_id);
-        for (one, other) in [
-            (
-                &derived.auth_right_workspace_admin,
-                &derived.auth_right_workspace_destroy,
-            ),
-            (
-                &derived.auth_right_workspace_admin,
-                &derived.auth_right_audit_enroll,
-            ),
-            (
-                &derived.auth_right_workspace_destroy,
-                &derived.auth_right_audit_enroll,
-            ),
-        ] {
-            assert_ne!(one, other);
+        let rights = [
+            &derived.auth_right_workspace_admin,
+            &derived.auth_right_workspace_destroy,
+            &derived.auth_right_audit_enroll,
+            &derived.auth_right_service_run,
+        ];
+        for (index, one) in rights.iter().enumerate() {
+            for other in &rights[index + 1..] {
+                assert_ne!(one, other);
+            }
         }
         assert_eq!(derived.helper_mach_service, derived.helper_signing_id);
     }

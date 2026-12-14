@@ -14,8 +14,8 @@ use sesame_storage_protocol::v1::session::{
     AttachRequest, AttachResponse, MAX_ATTACH_MESSAGE_SIZE,
 };
 use sesame_storage_protocol::v1::{
-    self as helper, CallError, ClientHello, HelperCall, HelperCapability, HelperErrorCode,
-    Incompatible,
+    self as helper, CallError, HelperCall, HelperCapability, HelperErrorCode, Incompatible,
+    NegotiationError,
 };
 use sesame_storage_types::v1::ids::BootId;
 use sesame_types::v1::{LINUX_HELPER_SOCKET_PATH, STAGE_EXCHANGE_TIMEOUT};
@@ -103,12 +103,16 @@ impl LinuxConnection {
             connection,
             boot_id,
         };
-        connection
-            .call(
-                "stage-negotiate",
-                ClientHello::current(env!("CARGO_PKG_VERSION")),
-            )?
-            .serves(&[HelperCapability::Attach])?;
+        helper::negotiate(
+            |record| connection.connection.exchange(record),
+            "stage-negotiate",
+            env!("CARGO_PKG_VERSION"),
+            &[HelperCapability::Attach],
+        )
+        .map_err(|error| match error {
+            NegotiationError::Call(call) => ConnectionError::from(call),
+            NegotiationError::Incompatible(incompatible) => ConnectionError::from(incompatible),
+        })?;
         Ok(connection)
     }
 

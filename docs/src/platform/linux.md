@@ -285,12 +285,30 @@ systemd every notification is a no-op.
 ## Sandbox and Process Hardening: `sandbox`, `security`
 
 `security::harden_process()` sets `PR_SET_DUMPABLE(0)` and `RLIMIT_CORE` 0, logging a failure and
-continuing. `security::apply_resource_limits` sets `RLIMIT_NOFILE` and `RLIMIT_MEMLOCK` from a
-`ResourceLimits`: a limit the kernel refuses is capped at the hard limit the process holds and
-logged. A locked-memory limit that is then below `memlock_floor_bytes` is the error
+continuing. `security::untraceable` reads whether the kernel refuses another process of the user an
+attach to this one: under Yama's scope 3, or for a process that is not dumpable in the initial user
+namespace. `hold_process_to_floor`'s error `ProcessBelowFloor` names each protection of
+`[global.sandbox] require_process` that is not in effect. `security::apply_resource_limits` sets
+`RLIMIT_NOFILE` and `RLIMIT_MEMLOCK` from a `ResourceLimits`: a limit the kernel refuses is capped
+at the hard limit the process holds and logged. A locked-memory limit that is then below
+`memlock_floor_bytes` is the error
 `LockedMemoryBelowFloor`, naming what is held, the hard limit and the floor. Every daemon calls it
 through `sesame_daemon::v1::prepare_resources`, which takes both values from `[global.memory]` and
 then initializes secure memory under the limit.
+
+`unit` reads what a service manager's namespaces give a process, as the process observes it:
+`in_effect` of a `sesame_types::v1::UnitProtection` at the `Places` its effect is read (the root,
+the home directory, the session bus socket, the process's interface list), `unenforced` of a list
+of them, and `hold_to_floor`, whose error `BelowFloor` names each protection of
+`[global.sandbox] require_unit` that is not in effect. A daemon calls it once, before its sandbox,
+through `sesame_daemon::v1::confine`.
+
+`systemd::SystemManager::start_account_service` has the system's service manager start a transient
+service under an account from an `AccountService`: the uid and gid, the executable, the settings
+and protections of `sesame_types::v1::Daemon`, in `user-<uid>.slice` and bound to the account's
+runtime directory. `service_end` waits for the unit to end and reads its result. The storage
+helper is the caller
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
 
 `sandbox` holds the one Landlock ruleset definition (every access right and scope of ABI 10,
 best-effort, so the kernel enforces the part it supports; `kernel_gaps()` names each

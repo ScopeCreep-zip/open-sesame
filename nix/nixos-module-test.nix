@@ -3,8 +3,13 @@
 #
 # Machines:
 #   - baseline: the kernel's defaults, the storage helper.
-#   - noUserNamespaces: user.max_user_namespaces = 0.
+#   - noUserNamespaces: user.max_user_namespaces = 0. Neither the user
+#     units nor the services the system's manager runs ask for a user
+#     namespace, so every daemon starts and reports what baseline reports.
 #   - noIoUring: kernel.io_uring_disabled = 2.
+#   - floored: a system policy whose floors name the `system` and `home`
+#     unit protections and `untraceable`, which the services the system's
+#     manager runs meet together.
 #   - helperless: no storage helper. The account keeps its own audit
 #     checkpoints and the system journal witnesses them.
 #   - keyring: gnome-keyring in the user's session, its login keyring
@@ -13,11 +18,16 @@
 #     the host's, `platform.credential_store` passes, and the platform
 #     keyring factor is enrolled and reported ready.
 #   - restricted: the storage helper, and a polkit rule of the host's that
-#     requires an administrator for the audit enrollment action.
+#     requires an administrator for the audit enrollment action and for
+#     the service action. The helper runs no daemon: the user's manager
+#     does.
 #   - helperlessRequire: no storage helper, and a system policy whose audit
 #     custody floor is `require`.
+#   - unitFloor: no storage helper, and a system policy whose unit floor
+#     names `system`, which no unit of a user's service manager has. No
+#     daemon starts.
 #
-# On every machine:
+# On every machine but unitFloor:
 #   - The helper's socket listens where the helper is enabled, and is not
 #     bound where it is not.
 #   - The user manager of the lingering user starts the target and every
@@ -31,10 +41,23 @@
 #     mode 0700.
 #   - `sesame status --output json`, run in the user's manager, reports every
 #     service's daemon in session with the process posture the machine sets:
-#     the user namespace, the transport's I/O, and the custody home.
-#   - `sesame status --doctor sandbox,platform --output json` reports the
-#     process checks and `platform.user_namespaces` with the verdicts the
-#     machine sets.
+#     the initial user namespace, the transport's I/O, the custody home,
+#     no process protection missing (no process of the user attaches to a
+#     daemon), and the namespace protections not in effect: every one
+#     where the user's manager runs the daemon (no unit asks it for one),
+#     and only those its service does not state where the storage helper
+#     has the system's manager run it.
+#   - Where the helper serves it, each daemon is a service of the system's
+#     service manager as the user, in the user's slice, in a mount
+#     namespace of its own, whose namespace links the user's other
+#     processes cannot read, and which stops with the user's unit that
+#     stands for it.
+#   - No unit of the package states a setting for which a user's service
+#     manager makes a user namespace.
+#   - `sesame status --doctor sandbox,platform --output json` passes
+#     `platform.user_namespaces`, and each process check warns exactly
+#     where the daemon's kernel sandbox leaves open what a namespace would
+#     close.
 #   - `sesame status --doctor audit --output json` reports `audit.custody`
 #     with the holder, the witness and the floor the machine sets.
 #   - `sesame status --doctor --output json`, every category, is printed to
@@ -58,8 +81,12 @@
 # the helper's place.
 #
 # On helperlessRequire, the policy is root's regular file, every daemon reads
-# it from inside its user namespace, `sesame init` refuses at the audit step
-# naming the policy file, and no audit trust is recorded.
+# it, `sesame init` refuses at the audit step naming the policy file, and no
+# audit trust is recorded.
+#
+# On unitFloor, no daemon's root is a read-only mount: the profile daemon
+# refuses to start, naming the protection, the setting that gives it and
+# the policy file, and no service of the package becomes active.
 {
   lib,
   testers,
@@ -133,13 +160,32 @@ testers.runNixOSTest {
       imports = [ helperless ];
       services.open-sesame.policy.global.audit.custody = "require";
     };
-    # The helper asks polkit for every enrollment, so a rule of the host's
-    # decides it before the package's default does.
+    unitFloor = {
+      imports = [ helperless ];
+      services.open-sesame.policy.global.sandbox.require_unit = [ "system" ];
+    };
+    # The floors only a service of the system's service manager meets.
+    floored = {
+      imports = [ common ];
+      services.open-sesame.policy.global.sandbox = {
+        require_unit = [
+          "system"
+          "home"
+        ];
+        require_process = [ "untraceable" ];
+      };
+    };
+    # The helper asks polkit for every enrollment and for every service, so
+    # a rule of the host's decides each before the package's default does.
     restricted = {
       imports = [ common ];
       security.polkit.extraConfig = ''
         polkit.addRule(function(action, subject) {
-          if (action.id == "${headlessPkg.passthru.auditEnrollmentAction}") {
+          if (${
+            lib.concatMapStringsSep " || " (
+              action: "action.id == \"${action}\""
+            ) headlessPkg.passthru.grantedActions
+          }) {
             return polkit.Result.AUTH_ADMIN;
           }
         });
@@ -161,13 +207,50 @@ testers.runNixOSTest {
     helper_socket = "${headlessPkg.passthru.helperSocketUnit}"
     policy_file = "${policyFile}"
 
-    private = {"Private": {"mapped": 1}}
+    # Settings for which a user's service manager makes a user namespace:
+    # no shipped user unit states one.
+    namespace_settings = [
+        "ProtectSystem", "ProtectHome", "ReadWritePaths", "ReadOnlyPaths",
+        "InaccessiblePaths", "PrivateNetwork", "PrivateTmp", "PrivateDevices",
+        "PrivateUsers", "ProtectKernelTunables", "ProtectControlGroups",
+    ]
+    every_protection = ["system", "home", "session-bus", "network"]
+
+    # The namespace protections each daemon's service does not state where
+    # the system's service manager runs it (Daemon::unit_protections).
+    not_stated = {
+        "sesame-daemon-profile": ["network"],
+        "sesame-daemon-secrets": [],
+        "sesame-daemon-launcher": ["session-bus", "network"],
+        "sesame-daemon-snippets": ["network"],
+    }
+
+    domain = helper_socket.removesuffix(".workspace-helper.socket")
+
+    def account_unit(daemon):
+        return f"{domain}.{daemon}.${toString uid}.service"
+
+    # The namespace protections that are a daemon's one control of a risk
+    # (the doctor's sole_controls): what its kernel sandbox leaves open.
+    def sole_controls(daemon):
+        sandbox = daemon["sandbox"]
+        if sandbox is None:
+            return {"system", "home", "network"}
+        open_in_kernel = set(sandbox["kernel"]["unenforced"])
+        sole = set()
+        if "filesystem" in open_in_kernel:
+            sole |= {"system", "home"}
+        if "pathname-sockets" in open_in_kernel:
+            sole.add("session-bus")
+        if "io-uring-operations" in open_in_kernel and daemon["process"]["transport_io"] == "Ring":
+            sole.add("network")
+        return sole
+
     defaults = {
-        "user_namespace": private,
         "transport_io": "Ring",
-        "process_check": "pass",
-        "user_namespaces_check": "pass",
         "helper": True,
+        # The system's service manager runs each daemon.
+        "service": True,
         "floor": "prefer (the default)",
         "credential_store": ("warn", "none reachable"),
     }
@@ -175,21 +258,20 @@ testers.runNixOSTest {
     # The posture each machine sets, and the doctor's verdicts on it.
     expected = {
         baseline: defaults,
-        noUserNamespaces: defaults | {
-            "user_namespace": "Initial",
-            "process_check": "warn",
-            "user_namespaces_check": "warn",
-        },
+        noUserNamespaces: defaults,
         noIoUring: defaults | {"transport_io": "Blocking"},
-        helperless: defaults | {"helper": False},
+        floored: defaults,
+        helperless: defaults | {"helper": False, "service": False},
         keyring: defaults | {
             "credential_store": ("pass", "freedesktop Secret Service (oo7) (credentials last until-delete)"),
         },
         helperlessRequire: defaults | {
             "helper": False,
+            "service": False,
             "floor": f"require (set by {policy_file})",
         },
-        restricted: defaults,
+        # The host's rule refuses the service: the user's manager runs it.
+        restricted: defaults | {"service": False},
     }
 
     def as_user(command):
@@ -281,20 +363,75 @@ testers.runNixOSTest {
             for daemon in connected:
                 process = daemon["process"]
                 name = daemon["daemon"]
-                assert process["user_namespace"] == posture["user_namespace"], f"{name}: {process}"
+                assert process["user_namespace"] == "Initial", f"{name}: {process}"
+                assert process["process_unenforced"] == [], f"{name}: {process}"
                 io = process["transport_io"]
                 kind = io if isinstance(io, str) else next(iter(io))
                 assert kind == posture["transport_io"], f"{name}: {process}"
                 assert process["custody_home"] == f"/home/{user}", f"{name}: {process}"
+                # The user's session bus is at %t/bus on every machine. No
+                # user unit asks for a namespace; the service the system's
+                # manager runs has those its daemon states.
+                unenforced = not_stated[name] if posture["service"] else every_protection
+                assert process["unit_unenforced"] == unenforced, f"{name}: {process}"
+                unit = name.replace("sesame-daemon-", "open-sesame-") + ".service"
+                lines = machine.succeed(f"cat ${headlessPkg}/lib/systemd/user/{unit}").splitlines()
+                stated = [line for line in lines if line.split("=")[0] in namespace_settings]
+                assert not stated, f"{unit} states {stated}"
+
+        # Where the storage helper serves it, each daemon is a service of the
+        # system's service manager, as the user and in the user's slice,
+        # which holds the limit its unit states and lasts as long as the
+        # user's unit that stands for it.
+        with subtest(f"{machine.name}: the system's service manager runs each daemon where the helper serves it"):
+            for daemon in connected:
+                unit = account_unit(daemon["daemon"])
+                if not posture["service"]:
+                    machine.fail(f"systemctl is-active {unit}")
+                    continue
+                machine.succeed(f"systemctl is-active {unit}")
+                owner = machine.succeed(f"systemctl show -P User {unit}").strip()
+                assert owner == "${toString uid}", f"{unit} runs as {owner}"
+                unit_slice = machine.succeed(f"systemctl show -P Slice {unit}").strip()
+                assert unit_slice == "user-${toString uid}.slice", f"{unit} is in {unit_slice}"
+                pid = machine.succeed(f"systemctl show -P MainPID {unit}").strip()
+                stated = machine.succeed(f"systemctl show -P LimitMEMLOCK {unit}").strip()
+                held = machine.succeed(f"prlimit --memlock --noheadings --output HARD --pid {pid}").strip()
+                assert held == stated == "67108864", f"{unit} holds {held}, its unit states {stated}"
+                # The daemon's mount namespace is its own, and the user's
+                # other processes read none of its namespace links.
+                machine.fail(f"test \"$(readlink /proc/{pid}/ns/mnt)\" = \"$(readlink /proc/1/ns/mnt)\"")
+                machine.fail(f"runuser -u {user} -- readlink /proc/{pid}/ns/mnt")
+            if posture["service"]:
+                stopped = "sesame-daemon-snippets"
+                machine.succeed(as_user("stop open-sesame-snippets.service"))
+                machine.wait_until_fails(f"systemctl is-active {account_unit(stopped)}", timeout=30)
+                machine.succeed(as_user("start open-sesame-snippets.service"))
+                machine.succeed(f"systemctl is-active {account_unit(stopped)}")
+                # A reload of the user's unit is the service's reload: the
+                # process that stands for it says so once the helper's
+                # reload job is done, and the service runs on.
+                reloaded = account_unit("sesame-daemon-profile")
+                machine.succeed(as_user("reload open-sesame-profile.service"))
+                machine.wait_until_succeeds(
+                    "journalctl --no-pager --quiet _UID=${toString uid} | grep -F 'service reloaded'",
+                    timeout=30,
+                )
+                machine.succeed(f"systemctl is-active {reloaded}")
+                machine.succeed(as_user("is-active open-sesame-profile.service"))
 
         with subtest(f"{machine.name}: the doctor's verdicts match the machine's posture"):
             doctor = sesame(machine, "status --doctor sandbox,platform --output json", "/tmp/doctor.json")
             verdicts = {check["id"]: check["status"] for check in doctor["checks"]}
-            assert verdicts["platform.user_namespaces"] == posture["user_namespaces_check"], verdicts
+            assert verdicts["platform.user_namespaces"] == "pass", verdicts
+            assert verdicts["platform.ptrace_scope"] == "pass", verdicts
             processes = {i: s for i, s in verdicts.items() if i.startswith("sandbox.") and i.endswith(".process")}
             assert len(processes) == len(services), processes
-            for check, verdict in processes.items():
-                assert verdict == posture["process_check"], f"{check}: {verdict}"
+            for daemon in connected:
+                short = daemon["daemon"].replace("sesame-daemon-", "")
+                open_risk = bool(sole_controls(daemon) & set(daemon["process"]["unit_unenforced"]))
+                verdict = processes[f"sandbox.{short}.process"]
+                assert verdict == ("warn" if open_risk else "pass"), f"{short}: {verdict}, {daemon}"
             store = [c for c in doctor["checks"] if c["id"] == "platform.credential_store"]
             assert [(c["status"], c["value"]) for c in store] == [posture["credential_store"]], store
 
@@ -319,6 +456,25 @@ testers.runNixOSTest {
 
         if machine not in kept:
             machine.shutdown()
+
+    machine = unitFloor
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("user@${toString uid}.service")
+
+    # The profile daemon reads its posture and the floor before its sandbox
+    # and refuses; every other service requires it.
+    with subtest("unitFloor: below the unit floor no daemon starts, naming the protection and the policy"):
+        machine.wait_until_succeeds(
+            "journalctl --no-pager --quiet _UID=${toString uid} | grep -F 'require_unit'",
+            timeout=120,
+        )
+        said = machine.succeed("journalctl --no-pager --quiet _UID=${toString uid}")
+        print(f"unitFloor: the user's journal\n{said}")
+        assert f"the floor is set by {policy_file}" in said, said
+        assert "ProtectSystem=strict" in said, said
+        for service in services:
+            machine.fail(as_user(f"is-active {service}"))
+    machine.shutdown()
 
     machine = helperless
     password_file(machine)

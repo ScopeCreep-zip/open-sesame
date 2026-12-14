@@ -35,8 +35,35 @@ launcher_key = "alt+space"
 # sandboxed daemon refuses to start and the doctor fails. Protections, with
 # the first Linux release that enforces each: filesystem (5.13),
 # reparenting (5.19), truncation (6.2), tcp (6.7), device-ioctl (6.10),
-# scopes (6.12), pathname-sockets (7.1), udp (7.2).
+# scopes (6.12), io-uring-operations (7.0), pathname-sockets (7.1), udp (7.2).
 # require = ["filesystem", "scopes", "pathname-sockets"]
+#
+# Each daemon reads whether another process of its user attaches to it
+# (ptrace(2)) and reports it (`sesame status`). The kernel refuses the
+# attach to a daemon that is not dumpable in the initial user namespace, and
+# to any daemon under kernel.yama.ptrace_scope = 3. A unit of a user's
+# service manager that states a mount or network namespace setting runs in a
+# user namespace the user owns, where the attach is allowed; the shipped
+# units state none. Listed here, the protection is a floor: a daemon without
+# it refuses to start, and the doctor fails.
+# require_process = ["untraceable"]
+#
+# Each daemon reads what a service manager's namespaces give it: system (a
+# read-only root, ProtectSystem=strict), home (ProtectHome=read-only),
+# session-bus (InaccessiblePaths= on the session bus socket), network
+# (PrivateNetwork=yes). The system's service manager gives them; a user's
+# gives them only at the price above, so a daemon the shipped user unit runs
+# has none. Where the storage helper is installed, the system's service
+# manager runs each daemon with those its service states: system and home
+# for every daemon, session-bus for every daemon but the launcher, network
+# for the secrets daemon. The doctor warns of one that is not in effect only
+# where the kernel sandbox leaves the same risk open (`sesame status --doctor
+# sandbox`). Each protection listed here is a floor: a daemon without it
+# refuses to start.
+# require_unit = ["system", "home", "session-bus", "network"]
+#
+# Each floor holds every protection any layer names; /etc/pds/policy.toml
+# is the layer no user file overrides.
 
 [global.audit]
 # Who may hold the audit log's checkpoints, a floor (`sesame status --doctor

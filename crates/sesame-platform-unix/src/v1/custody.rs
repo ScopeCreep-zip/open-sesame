@@ -44,11 +44,12 @@
 //! OpenSSH's `safe_path` does (`misc.c`). Above the home directory the
 //! directories are the system's, opened without following a link and
 //! refused when writable by others without the sticky bit, their owner not
-//! judged. A process in a user namespace that maps only its own uid, as a
-//! per-user service manager runs a hardened unit (systemd `exec-invoke.c`
-//! `setup_private_users`, `PRIVATE_USERS_SELF`), sees those directories
-//! owned by the kernel's overflow uid. A root policy judges every directory
-//! from `/`, as OpenSSH's `safely_chroot` does (`session.c`).
+//! judged. A process in a user namespace that does not map root (a build
+//! sandbox's, a rootless container's, the one a per-user service manager
+//! makes for a unit with a mount or network namespace setting) sees those
+//! directories owned by the kernel's overflow uid. A root policy judges
+//! every directory from `/`, as OpenSSH's `safely_chroot` does
+//! (`session.c`).
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
@@ -218,10 +219,11 @@ impl CustodyPolicy {
 /// itself calls this first.
 ///
 /// A user namespace that maps root reports root's files under the uid it
-/// maps root to. One that does not (a per-user service manager's, which
-/// maps the user alone) reports them under the kernel's overflow uid, as
-/// it reports every owner it does not map (`from_kuid_munged`,
-/// `kernel/user_namespace.c`): there a file of root's and a file of
+/// maps root to. One that does not (a build sandbox's or a rootless
+/// container's, which map the user alone) reports them under the kernel's
+/// overflow uid, as it reports every owner it does not map
+/// (`from_kuid_munged`, `kernel/user_namespace.c`): there a file of root's
+/// and a file of
 /// another unmapped user's read alike, and what the owner check proves is
 /// that the owner is not this user. Where the map or the overflow uid is
 /// not read, the answer is 0, which no unmapped owner reads as.

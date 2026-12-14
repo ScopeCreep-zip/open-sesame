@@ -1,13 +1,16 @@
 //! Daemon lifecycle shared by every PDS daemon.
 //!
-//! - [`startup`]: the process layout, its directories, and the loaded
-//!   configuration.
+//! - [`startup`]: the daemon's process started (as a service where the
+//!   helper runs it, hardened otherwise), the process layout, its
+//!   directories, and the loaded configuration.
 //! - [`prepare_resources`]: the open-file limit and the locked-memory
 //!   limit the configuration states, with its floor, and secure memory
 //!   initialized under them.
 //! - [`init_logging`]: the tracing subscriber for a [`LogFormat`];
 //!   [`init_cli_logging`] for the `sesame` CLI.
-//! - [`Shutdown`]: SIGINT and SIGTERM.
+//! - [`service`]: the daemon as a service of the system's service manager
+//!   where the storage helper runs it.
+//! - [`Shutdown`]: SIGINT and SIGTERM; [`reload_signal`]: SIGHUP.
 //! - [`watch_config`]: configuration hot-reload with a coalescing reload
 //!   channel.
 //! - [`EventLoop`]: the loop every daemon in session with the hub waits in
@@ -33,6 +36,7 @@ mod posture;
 mod reload;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+pub mod service;
 mod signals;
 
 pub use bus::{
@@ -43,6 +47,8 @@ pub use event_loop::{EventLoop, Wake, Watchdog};
 pub use logging::{LogFormat, init_cli_logging, init_logging};
 pub use posture::process_posture;
 pub use reload::{ConfigApplicationState, Reload};
+#[cfg(unix)]
+pub use signals::reload_signal;
 pub use signals::{Shutdown, ShutdownSignal};
 
 use anyhow::Context;
@@ -95,10 +101,17 @@ pub enum Build {
 /// the uid map and the account database are reachable. The result and the
 /// posture are what the daemon announces ([`announce_started`]).
 ///
+/// The namespace and process protections that are not in effect are part
+/// of the posture, logged with it. One a floor names (`[global.sandbox]
+/// require_unit`, `require_process`) is an error naming the layers that
+/// set the floor. A process another process of its user attaches to is
+/// logged as a warning where no floor names it.
+///
 /// # Errors
 ///
-/// When the process's posture cannot be read or the sandbox cannot be
-/// applied: the daemon does not run.
+/// When the process's posture cannot be read, a protection a floor names
+/// is not in effect, or the sandbox cannot be applied: the daemon does not
+/// run.
 pub fn confine(
     layout: &Layout,
     config: &sesame_config::v1::Config,
@@ -109,6 +122,36 @@ pub fn confine(
     tracing::info!(%daemon, %process, "process posture");
     #[cfg(target_os = "linux")]
     {
+        use sesame_config::v1::FloorOrigins;
+        let sandbox = &config.global.sandbox;
+        sesame_platform_linux::v1::security::hold_process_to_floor(
+            &sandbox.require_process,
+            &process.process_unenforced,
+        )
+        .with_context(|| {
+            format!(
+                "{daemon} does not start: the floor is {}",
+                FloorOrigins::describe(&config.floors.sandbox_require_process)
+            )
+        })?;
+        sesame_platform_linux::v1::unit::hold_to_floor(
+            &sandbox.require_unit,
+            &process.unit_unenforced,
+        )
+        .with_context(|| {
+            format!(
+                "{daemon} does not start: the floor is {}",
+                FloorOrigins::describe(&config.floors.sandbox_require_unit)
+            )
+        })?;
+        if !process.process_unenforced.is_empty() {
+            tracing::warn!(
+                %daemon,
+                unenforced = %sesame_types::v1::ProcessProtection::describe(&process.process_unenforced),
+                "the process runs without a process protection: [global.sandbox] \
+                 require_process makes it a floor"
+            );
+        }
         sandbox::apply(layout, config, daemon, build)
     }
     #[cfg(not(target_os = "linux"))]
@@ -160,14 +203,25 @@ pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> any
     Ok(())
 }
 
-/// The process layout with its configuration, cache, and runtime
-/// directories created, and the configuration loaded from it.
+/// Start `daemon`'s process, once its logging is initialized and before
+/// anything else it does, on its only thread and outside any async
+/// runtime: where the storage helper has the system's service manager run
+/// the daemon, this process stands for that service and the call does not
+/// return ([`service::enter`]). Otherwise the process is hardened, and the
+/// call returns the process layout with its configuration, cache, and
+/// runtime directories created, and the configuration loaded from it.
 ///
 /// # Errors
 ///
-/// When a directory cannot be placed or created, or the configuration
-/// cannot be loaded.
-pub fn startup() -> anyhow::Result<(Layout, sesame_config::v1::Config)> {
+/// When the service could not be entered, a directory cannot be placed or
+/// created, or the configuration cannot be loaded.
+pub fn startup(
+    daemon: sesame_types::v1::Daemon,
+) -> anyhow::Result<(Layout, sesame_config::v1::Config)> {
+    tracing::info!(%daemon, "starting");
+    service::enter(daemon).with_context(|| format!("{daemon} is not started as a service"))?;
+    #[cfg(target_os = "linux")]
+    sesame_platform_linux::v1::security::harden_process();
     let layout = Layout::from_process();
     layout
         .bootstrap()

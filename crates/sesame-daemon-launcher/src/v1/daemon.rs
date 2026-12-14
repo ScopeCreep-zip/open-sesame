@@ -908,23 +908,25 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
     if let Some(Mode::Exec { report }) = &cli.mode {
         return Ok(std::process::ExitCode::from(spawn::run_helper(report)));
     }
+    sesame_daemon::v1::init_logging(cli.log_format)?;
+    // Outside the runtime: where the storage helper runs the launcher,
+    // this process stands for that service and does not return.
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to build the runtime")?;
     // The requests' tasks run on this thread, beside the event loop.
-    tokio::task::LocalSet::new().block_on(&runtime, run(cli))?;
+    tokio::task::LocalSet::new().block_on(&runtime, run(cli, layout, config))?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
-    sesame_daemon::v1::init_logging(cli.log_format)?;
-    tracing::info!(daemon = %IDENTITY.daemon, "starting");
-
-    sesame_platform_linux::v1::security::harden_process();
-
+async fn run(
+    cli: Cli,
+    layout: sesame_layout::v1::Layout,
+    config: sesame_config::v1::Config,
+) -> anyhow::Result<()> {
     let shutdown = Shutdown::register()?;
-    let (layout, config) = sesame_daemon::v1::startup()?;
     sesame_daemon::v1::prepare_resources(&config, NOFILE)?;
     // The launcher declares no in-process sandbox: its unit's hardening.
     let confinement = sesame_daemon::v1::confine(

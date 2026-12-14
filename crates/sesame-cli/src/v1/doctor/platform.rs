@@ -29,7 +29,7 @@ fn landlock_verdict(
     require: &[sesame_types::v1::SandboxProtection],
 ) -> (Status, String) {
     use sesame_types::v1::SandboxProtection;
-    let below = sesame_platform_linux::v1::sandbox::unmet(require, gaps);
+    let below = sesame_types::v1::below_floor(require, gaps);
     if !below.is_empty() {
         let floor = require
             .iter()
@@ -53,8 +53,8 @@ fn landlock_verdict(
         Some(SandboxProtection::Filesystem) => (
             Status::Warn,
             format!(
-                "the kernel has no Landlock: the daemons run confined by seccomp and their \
-                 units, without {}; [global.sandbox] require makes a protection a floor",
+                "the kernel has no Landlock: the daemons run confined by seccomp alone, \
+                 without {}; [global.sandbox] require makes a protection a floor",
                 SandboxProtection::describe(gaps)
             ),
         ),
@@ -109,30 +109,35 @@ fn kernel_check(layout: &Layout) -> anyhow::Result<Check> {
 }
 
 fn ptrace_check(layout: &Layout) -> anyhow::Result<Check> {
-    let description = "Yama LSM restricts ptrace attach to protect secret memory";
-    let Some(raw) = probe::proc_file(layout, "sys/kernel/yama/ptrace_scope")? else {
-        return Ok(Check::new(
-            "platform.ptrace_scope",
-            CATEGORY,
-            Status::Warn,
-            "Yama LSM not enabled",
-            description,
-        ));
-    };
-    let (status, value) = match raw.trim() {
-        "0" => (
-            Status::Warn,
-            "0 (classic: any same-user process can attach)",
-        ),
-        "1" => (Status::Pass, "1 (restricted: parent only)"),
-        "2" => (Status::Pass, "2 (admin only)"),
-        "3" => (Status::Pass, "3 (no attach)"),
-        other => anyhow::bail!("unknown ptrace_scope value '{other}'"),
-    };
+    // Scope 3 alone refuses an attach whatever the daemon's user
+    // namespace. Under any other, and without Yama, the kernel's own
+    // check decides for each daemon (not dumpable, in the initial user
+    // namespace), which sandbox.<daemon>.process reports: the scope is a
+    // condition of the host, and no value of it is a finding by itself.
+    let below = "an attach to a daemon is refused by the kernel's own check where the daemon is \
+                 not dumpable and runs in the initial user namespace; sandbox.<daemon>.process \
+                 reports each daemon";
+    let (value, description) =
+        match probe::proc_file(layout, "sys/kernel/yama/ptrace_scope")?.as_deref() {
+            None => ("Yama LSM not enabled", below),
+            Some(raw) => match raw.trim() {
+                "0" => ("0 (a process attaches to others of its user)", below),
+                "1" => (
+                    "1 (a process attaches to its descendants, or with CAP_SYS_PTRACE)",
+                    below,
+                ),
+                "2" => ("2 (a process attaches with CAP_SYS_PTRACE)", below),
+                "3" => (
+                    "3 (no attach)",
+                    "no process attaches to another, whatever a daemon's user namespace",
+                ),
+                other => anyhow::bail!("unknown ptrace_scope value '{other}'"),
+            },
+        };
     Ok(Check::new(
         "platform.ptrace_scope",
         CATEGORY,
-        status,
+        Status::Pass,
         value,
         description,
     ))
@@ -152,36 +157,31 @@ fn user_namespaces_verdict(max: Option<u64>, apparmor: Option<bool>) -> (Status,
         max.map_or_else(|| "absent".to_owned(), |max| max.to_string()),
         apparmor.map_or("absent", |restricted| if restricted { "1" } else { "0" }),
     );
-    let consequence = "a per-user unit's ProtectSystem=, ProtectHome=, PrivateNetwork= and \
-                       InaccessiblePaths= take no effect";
-    match (max, apparmor) {
-        (None, _) => (
-            Status::Warn,
-            value,
-            format!("the kernel has no user namespaces: {consequence}"),
+    // No state of these controls is a finding: the shipped units ask a
+    // user's service manager for no namespace, and the system's needs no
+    // user namespace to build one. What a unit that does ask gets is each
+    // daemon's own report.
+    let granted = match (max, apparmor) {
+        (None, _) => "the kernel has no user namespaces",
+        (Some(0), _) => "the kernel grants no user namespace",
+        (Some(_), Some(true)) => {
+            "AppArmor moves an unprivileged process's new user namespace into its \
+             unprivileged_userns profile, which denies every capability"
+        }
+        (Some(_), Some(false) | None) => {
+            "the kernel grants an unprivileged process a user namespace"
+        }
+    };
+    (
+        Status::Pass,
+        value,
+        format!(
+            "{granted}; a unit of a user's service manager that states a mount or network \
+             namespace setting runs in a user namespace that user owns, where any process of \
+             the user attaches to it, and without the setting where none is granted; \
+             sandbox.<daemon>.process reports each daemon"
         ),
-        (Some(0), _) => (
-            Status::Warn,
-            value,
-            format!(
-                "the kernel grants no user namespace: {consequence}; \
-                 user.max_user_namespaces above 0 grants them"
-            ),
-        ),
-        (Some(_), Some(true)) => (
-            Status::Pass,
-            value,
-            "AppArmor holds an unprivileged process's new user namespace to its \
-             unprivileged_userns profile; sandbox.<daemon>.process reports what each daemon \
-             runs in"
-                .to_owned(),
-        ),
-        (Some(_), Some(false) | None) => (
-            Status::Pass,
-            value,
-            "the kernel grants an unprivileged process a user namespace".to_owned(),
-        ),
-    }
+    )
 }
 
 /// `platform.user_namespaces`: the host's user-namespace controls, read from
@@ -415,30 +415,47 @@ mod tests {
         assert_eq!(landlock_verdict(&[], &[Filesystem, Udp]).0, Status::Pass);
     }
 
-    /// No namespaces, or none granted, warns with the consequence; any
-    /// grant passes, naming the `AppArmor` hold where the control is set.
+    /// The controls are reported with their values and what each means;
+    /// no state of them is a finding, and each names the daemons' own
+    /// report.
     #[cfg(target_os = "linux")]
     #[test]
     fn user_namespace_controls_are_reported_with_their_values() {
-        let (status, value, description) = user_namespaces_verdict(Some(0), None);
-        assert_eq!(status, Status::Warn);
-        assert_eq!(
-            value,
-            "max_user_namespaces=0 apparmor_restrict_unprivileged_userns=absent"
-        );
-        assert!(description.contains("ProtectHome="), "{description}");
-        assert_eq!(user_namespaces_verdict(None, None).0, Status::Warn);
-        let (status, value, description) = user_namespaces_verdict(Some(63_419), Some(true));
-        assert_eq!(status, Status::Pass);
-        assert_eq!(
-            value,
-            "max_user_namespaces=63419 apparmor_restrict_unprivileged_userns=1"
-        );
-        assert!(description.contains("unprivileged_userns"), "{description}");
-        assert_eq!(
-            user_namespaces_verdict(Some(1), Some(false)).0,
-            Status::Pass
-        );
+        for (max, apparmor, value, said) in [
+            (
+                Some(0),
+                None,
+                "max_user_namespaces=0 apparmor_restrict_unprivileged_userns=absent",
+                "grants no user namespace",
+            ),
+            (
+                None,
+                None,
+                "max_user_namespaces=absent apparmor_restrict_unprivileged_userns=absent",
+                "has no user namespaces",
+            ),
+            (
+                Some(63_419),
+                Some(true),
+                "max_user_namespaces=63419 apparmor_restrict_unprivileged_userns=1",
+                "unprivileged_userns",
+            ),
+            (
+                Some(1),
+                Some(false),
+                "max_user_namespaces=1 apparmor_restrict_unprivileged_userns=0",
+                "grants an unprivileged process a user namespace",
+            ),
+        ] {
+            let (status, reported, description) = user_namespaces_verdict(max, apparmor);
+            assert_eq!(status, Status::Pass, "{value}");
+            assert_eq!(reported, value);
+            assert!(description.contains(said), "{said}: {description}");
+            assert!(
+                description.contains("sandbox.<daemon>.process"),
+                "{description}"
+            );
+        }
     }
 
     /// The controls are read from the process filesystem the layout names;
@@ -456,7 +473,7 @@ mod tests {
         assert_eq!(
             (check.status, check.value.as_str()),
             (
-                Status::Warn,
+                Status::Pass,
                 "max_user_namespaces=0 apparmor_restrict_unprivileged_userns=absent"
             )
         );

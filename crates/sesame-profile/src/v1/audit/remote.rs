@@ -5,7 +5,7 @@
 
 use sesame_layout::v1::Layout;
 use sesame_storage_protocol::v1::{
-    self as helper, AuditCustodyRequest, CallError, ClientHello, CustodyOperation, CustodyResult,
+    self as helper, AuditCustodyRequest, CallError, CustodyOperation, CustodyResult,
     HelperCapability, HelperError, HelperErrorCode, MAX_MESSAGE_SIZE,
 };
 use sesame_types::v1::{AuditCheckpoint, AuditGenesis, CustodyAcknowledgement, Error, Result};
@@ -355,13 +355,13 @@ fn negotiate(connection: &mut Connection) -> Result<()> {
             "the storage helper does not serve audit custody to this build: {error}"
         ))
     };
-    helper::call(
+    helper::negotiate(
         |record| exchange(connection, record),
         &request_id,
-        ClientHello::current(env!("CARGO_PKG_VERSION")),
+        env!("CARGO_PKG_VERSION"),
+        &[HelperCapability::AuditCustody],
     )
-    .map_err(|error| failed(&error))?
-    .serves(&[HelperCapability::AuditCustody])
+    .map(drop)
     .map_err(|error| failed(&error))
 }
 

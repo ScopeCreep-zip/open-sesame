@@ -519,12 +519,7 @@ fn serve(
 pub(crate) fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     sesame_daemon::v1::init_logging(cli.log_format)?;
-    tracing::info!(daemon = %IDENTITY.daemon, "starting");
-
-    #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::security::harden_process();
-
-    let (layout, config) = sesame_daemon::v1::startup()?;
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
     sesame_daemon::v1::prepare_resources(&config, 4096)?;
     let db = init_db(&layout.clipboard_db()?)?;
 

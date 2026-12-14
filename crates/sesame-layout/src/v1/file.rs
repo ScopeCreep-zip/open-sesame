@@ -52,10 +52,10 @@ fn with_path(path: &Path, what: &str, e: &std::io::Error) -> std::io::Error {
 /// restrict `dir` itself to its owner when it already exists with another
 /// mode and only its owner could have written in it.
 ///
-/// A directory already owner-only is not written to: a daemon's unit
-/// mounts the directories it does not write read-only
-/// (`ProtectHome=read-only`), where a mode change fails with `EROFS` even
-/// when it would change nothing.
+/// A directory already owner-only is not written to: on a read-only mount
+/// (a unit of the system's service manager under `ProtectHome=read-only`,
+/// an immutable image) a mode change fails with `EROFS` even when it would
+/// change nothing.
 ///
 /// An existing directory is restricted only when it is this user's and
 /// neither its group nor others can write in it (0755, the mode releases
@@ -734,9 +734,9 @@ mod tests {
         assert!(create_private_dir(&file).is_err());
     }
 
-    /// A directory already owner-only is not written to: under a unit's
-    /// `ProtectHome=read-only` a mode change fails with `EROFS` even when
-    /// it would change nothing. Every `chmod` updates the inode's change
+    /// A directory already owner-only is not written to: on a read-only
+    /// mount a mode change fails with `EROFS` even when it would change
+    /// nothing. Every `chmod` updates the inode's change
     /// time, so an unchanged ctime shows that none was made.
     #[cfg(unix)]
     #[test]

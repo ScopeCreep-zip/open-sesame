@@ -256,13 +256,9 @@
                   });
                 };
 
-                # The units' ReadWritePaths (%t/pds, %E/pds, %C/open-sesame)
-                # bind-mount into each service's namespace and must exist on the
-                # real filesystem first: the daemons that do not declare the
-                # matching *Directory= (secrets, snippets, wm, clipboard, input)
-                # fail with 226/NAMESPACE until the profile daemon has created
-                # them. Created owner-only, as the daemons keep them; fontconfig's
-                # cache (optional in open-sesame-wm.service) so the window
+                # The daemons' runtime, configuration and cache directories,
+                # owner-only, as the daemons keep them, present before the
+                # first daemon starts; fontconfig's cache so the window
                 # manager caches fonts.
                 systemd.user.tmpfiles.rules = [
                   "d %t/pds 0700 - - -"
@@ -341,14 +337,21 @@
                 {
                   global.audit.custody = "require";
                   global.sandbox.require = [ "filesystem" "scopes" ];
+                  global.sandbox.require_process = [ "untraceable" ];
                   global.memory.require_locked = "64M";
                 }
               '';
               description = ''
                 The system policy, `/etc/pds/policy.toml`: configuration no
                 user file overrides. A floor it sets (`global.audit.custody`,
-                `global.sandbox.require`, `global.memory.require_locked`) is
-                one no user file lowers.
+                `global.sandbox.require`, `global.sandbox.require_unit`,
+                `global.sandbox.require_process`,
+                `global.memory.require_locked`) is one no user file lowers. A
+                daemon that runs below a floor refuses to start. The user
+                units ask for no namespace, so a `require_unit` floor is met
+                only where the storage helper has the system's service
+                manager run the daemons (`storageHelper.enable`), and only
+                for the protections each daemon's service states.
               '';
             };
 
@@ -396,8 +399,8 @@
                 ${shipped.target} = enabledFor [ "default.target" ];
               }
               // lib.genAttrs shipped.services (_: enabledFor [ shipped.target ]);
-              # The user units bind-mount these directories with ReadWritePaths.
-              # A service whose directory is missing fails with 226/NAMESPACE.
+              # The daemons' directories, owner-only, present before the first
+              # daemon starts.
               # The units name the configuration directory %E. tmpfiles.d has
               # no such specifier. %h/.config equals %E while XDG_CONFIG_HOME
               # is unset in the user manager.

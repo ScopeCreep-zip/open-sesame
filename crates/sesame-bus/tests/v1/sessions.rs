@@ -1356,6 +1356,8 @@ async fn a_daemon_is_announced_again_under_its_rotated_key_with_what_it_announce
             transport_io: sesame_types::v1::TransportIo::Ring,
             user_namespace: sesame_types::v1::UserNamespace::Private { mapped: 1 },
             custody_home: Some("/home/alice".into()),
+            unit_unenforced: vec![],
+            process_unenforced: vec![],
         },
     };
     snippets

@@ -173,5 +173,4 @@ thread during initialization. A daemon's sandbox is the capabilities it declares
 are in `core-daemon/src/sandbox/`. The capability probes (`core-daemon/tests/sandbox_probes.rs`,
 `daemon-wm/tests/sandbox_probes.rs`) run each capability's work in a child confined under the
 runtime's and its calls, and prove each table entry by removing it: the child must be killed
-without it. Daemons that do not need network access (e.g., `daemon-secrets`) additionally set
-`PrivateNetwork=true` at the systemd level.
+without it.

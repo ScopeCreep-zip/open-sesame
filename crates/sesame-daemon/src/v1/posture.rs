@@ -1,12 +1,13 @@
 //! What a daemon's process runs under beside its confinement
 //! ([`ProcessPosture`]): the I/O its bus sessions run on, the user
-//! namespace it runs in, and the home directory custody's user policy is
-//! bounded at. Read once, by [`crate::v1::confine`], before the sandbox
-//! applies: a confined daemon is granted neither its uid map nor the
-//! account database.
+//! namespace it runs in, the home directory custody's user policy is
+//! bounded at, and the namespace and process protections that are not in
+//! effect. Read once, by [`crate::v1::confine`], after the process is
+//! hardened and before the sandbox applies: a confined daemon is granted
+//! neither its uid map nor the account database.
 
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{ProcessPosture, UserNamespace};
+use sesame_types::v1::{ProcessPosture, ProcessProtection, UnitProtection, UserNamespace};
 
 /// This process's posture, fixed by [`fix`].
 static PROCESS: std::sync::OnceLock<ProcessPosture> = std::sync::OnceLock::new();
@@ -23,12 +24,45 @@ pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessPosture> {
     if let Some(fixed) = PROCESS.get() {
         return Ok(fixed);
     }
+    let custody_home = custody_home();
+    let user_namespace = user_namespace(layout)?;
     let read = ProcessPosture {
         transport_io: sesame_bus::v1::io::transport_io(),
-        user_namespace: user_namespace(layout)?,
-        custody_home: custody_home(),
+        user_namespace,
+        unit_unenforced: unit_unenforced(layout, custody_home.as_deref()),
+        process_unenforced: process_unenforced(layout, user_namespace),
+        custody_home,
     };
     Ok(PROCESS.get_or_init(|| read))
+}
+
+/// The process protections that are not in effect in this process
+/// (`sesame_platform_linux::v1::security::untraceable`), in the order of
+/// [`ProcessProtection::ALL`]. A platform with no read of them reports
+/// each not in effect.
+fn process_unenforced(layout: &Layout, namespace: UserNamespace) -> Vec<ProcessProtection> {
+    #[cfg(target_os = "linux")]
+    {
+        let initial = match namespace {
+            UserNamespace::Initial => Some(true),
+            UserNamespace::Private { .. } => Some(false),
+            UserNamespace::Unread | UserNamespace::Unsupported => None,
+        };
+        let scope = layout
+            .proc_root()
+            .map(|proc| proc.join("sys/kernel/yama/ptrace_scope"))
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        if sesame_platform_linux::v1::security::untraceable(initial, scope.as_deref()) {
+            Vec::new()
+        } else {
+            ProcessProtection::ALL.to_vec()
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (layout, namespace);
+        ProcessProtection::ALL.to_vec()
+    }
 }
 
 /// This process's posture, as [`crate::v1::confine`] fixed it.
@@ -146,6 +180,37 @@ fn is_initial_map(uid_map: &str) -> bool {
     fields == ["0", "0", "4294967295"]
 }
 
+/// The root of the file system hierarchy (hier(7)).
+#[cfg(target_os = "linux")]
+const ROOT: &str = "/";
+
+/// The namespace protections that are not in effect in this process
+/// (`sesame_platform_linux::v1::unit`), whatever its unit states, in the
+/// order of [`UnitProtection::ALL`]. `home` is the account's home
+/// directory.
+fn unit_unenforced(layout: &Layout, home: Option<&std::path::Path>) -> Vec<UnitProtection> {
+    #[cfg(target_os = "linux")]
+    {
+        use sesame_platform_linux::v1::unit::{Places, unenforced};
+        let session_bus = layout.session_bus_socket().ok();
+        let interfaces = layout.proc_root().map(|proc| proc.join("self/net/dev"));
+        unenforced(
+            &UnitProtection::ALL,
+            &Places {
+                root: std::path::Path::new(ROOT),
+                home,
+                session_bus: session_bus.as_deref(),
+                interfaces: interfaces.as_deref(),
+            },
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (layout, home);
+        UnitProtection::ALL.to_vec()
+    }
+}
+
 /// The home directory custody's user policy is bounded at.
 fn custody_home() -> Option<std::path::PathBuf> {
     #[cfg(unix)]
@@ -242,6 +307,67 @@ mod tests {
     #[test]
     fn without_the_link_a_malformed_map_is_an_error() {
         assert!(without_the_namespace_link(Some("0 0\n")).is_err());
+    }
+
+    /// The namespace protections are read at the places the layout names:
+    /// the session bus in the runtime directory, the interfaces in the
+    /// process file system, the home the account names. The root is the
+    /// host's own and is not judged here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_namespace_protections_are_read_at_the_layouts_places() {
+        use UnitProtection::{Home, Network, SessionBus, System};
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::under(root.path());
+        let without_the_root = |home: Option<&std::path::Path>| -> Vec<UnitProtection> {
+            unit_unenforced(&layout, home)
+                .into_iter()
+                .filter(|protection| *protection != System)
+                .collect()
+        };
+        // No home named, no bus at its path, no interface list.
+        assert_eq!(without_the_root(None), [Home, Network]);
+
+        let runtime = layout.session_runtime_dir().unwrap().to_path_buf();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let bus = runtime.join("bus");
+        std::fs::write(&bus, b"").unwrap();
+        std::fs::set_permissions(&bus, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let net = layout.proc_root().unwrap().join("self/net");
+        std::fs::create_dir_all(&net).unwrap();
+        let headings = "Inter-|   Receive\n face |bytes\n";
+        std::fs::write(net.join("dev"), format!("{headings}    lo: 0\n")).unwrap();
+        // A writable home, a reachable bus, the loopback alone.
+        assert_eq!(without_the_root(Some(root.path())), [Home, SessionBus]);
+    }
+
+    /// A process in a namespace that is not the initial one, or not read,
+    /// is traceable under any Yama scope but the one that refuses every
+    /// attach.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_outside_the_initial_namespace_is_traceable_unless_yama_refuses_every_attach() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::under(root.path());
+        let yama = layout.proc_root().unwrap().join("sys/kernel/yama");
+        std::fs::create_dir_all(&yama).unwrap();
+        for namespace in [UserNamespace::Private { mapped: 1 }, UserNamespace::Unread] {
+            assert_eq!(
+                process_unenforced(&layout, namespace),
+                [ProcessProtection::Untraceable],
+                "no Yama"
+            );
+            std::fs::write(yama.join("ptrace_scope"), "1\n").unwrap();
+            assert_eq!(
+                process_unenforced(&layout, namespace),
+                [ProcessProtection::Untraceable],
+                "scope 1"
+            );
+            std::fs::write(yama.join("ptrace_scope"), "3\n").unwrap();
+            assert!(process_unenforced(&layout, namespace).is_empty(), "scope 3");
+            std::fs::remove_file(yama.join("ptrace_scope")).unwrap();
+        }
     }
 
     #[test]

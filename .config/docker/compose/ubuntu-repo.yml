@@ -18,6 +18,8 @@ services:
     stop_signal: SIGRTMIN+3
     stop_grace_period: 15s
     privileged: true
+    # The default bridge: the service looks up no other service.
+    network_mode: bridge
     environment:
       container: docker
     volumes:

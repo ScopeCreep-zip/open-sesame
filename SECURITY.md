@@ -20,7 +20,8 @@ All secret-carrying types (`SecureBytes`, `SecureVec`, `SensitiveBytes`) are bac
 - **User data right-aligned** within data pages so overflows immediately hit the trailing guard page
 - **Volatile zeroize** of entire data region before munmap via the `zeroize` crate with compiler fence
 - **`memfd_secret(2)`** on Linux 5.14+ with `CONFIG_SECRETMEM=y` -- secret pages are removed from the kernel direct
-  map and invisible to `/proc/pid/mem`, kernel modules, DMA, and ptrace even as root
+  map and are not read through `/proc/pid/mem`, `process_vm_readv` or a ptrace peek, by root either. A process that
+  attaches to a daemon still directs it, so secret memory is depth behind the kernel's refusal of the attach
 - **Fallback** to `mmap(MAP_ANONYMOUS)` with `mlock(2)` + `MADV_DONTDUMP` on older kernels, logged at ERROR with
   compliance impact statement
 - **Zero-copy secret lifecycle** -- derived keys go directly from stack arrays into ProtectedAlloc; SecureBytes
@@ -29,14 +30,26 @@ All secret-carrying types (`SecureBytes`, `SecureVec`, `SensitiveBytes`) are bac
 
 ### Process Isolation
 
-Each daemon runs in its own systemd user service with tailored restrictions:
+Each daemon runs in its own systemd user service and confines itself in-process:
 
-- **Landlock filesystem sandboxing** -- per-daemon path-based access control, partially enforced Landlock is a fatal
-  error
-- **seccomp-bpf syscall filtering** -- per-daemon allowlists, unallowed syscalls kill the offending thread
-  (`SECCOMP_RET_KILL_THREAD`) with SIGSYS handler for visibility
-- **systemd hardening** -- `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateNetwork`
-  (secrets daemon), `LimitCORE=0`, `LimitMEMLOCK=64M`, memory limits, empty capability bounding set
+- **Landlock** -- per-daemon access control of files, sockets and scopes, every protection the running kernel
+  enforces; one it does not is reported, and one named in `[global.sandbox] require` is a floor the daemon refuses to
+  start below
+- **seccomp-bpf syscall filtering** -- per-daemon allowlists; a call outside the allowlist ends the process
+  (`SECCOMP_RET_KILL_PROCESS`), and the kernel's audit record names it
+- **No attach by the user's other processes** -- each daemon is not dumpable and runs in the initial user namespace,
+  where the kernel refuses a ptrace attach by another process of the user. The units state no mount or network
+  namespace setting, because a user's service manager applies one in a user namespace the user owns, where the
+  attach is allowed. Each daemon reads the result and reports it (`sesame status`); `[global.sandbox]
+  require_process` makes it a floor
+- **Namespaces from the system's service manager** -- where the storage helper is installed, it has the system's
+  service manager run each daemon under its user with a read-only root and home, no session bus socket and, for
+  the secrets daemon, no network, in the initial user namespace. A request names a daemon and nothing else, and
+  polkit is asked on every run; `[global.sandbox] require_unit` makes the protections a floor
+- **systemd settings** -- `NoNewPrivileges`, `RestrictAddressFamilies=AF_UNIX`, `SystemCallArchitectures=native`,
+  `LimitCORE=0`, `LimitMEMLOCK=64M`, memory limits
+
+The threat model and which control closes which risk are in `docs/src/architecture/sandbox-model.md`.
 
 ### Cryptographic Design
 

@@ -528,6 +528,8 @@ fn parse_layer(contents: &str) -> Result<(toml::Table, Config), String> {
 #[derive(Default)]
 struct Floors {
     sandbox: Vec<sesame_types::v1::SandboxProtection>,
+    unit: Vec<sesame_types::v1::UnitProtection>,
+    process: Vec<sesame_types::v1::ProcessProtection>,
     custody: sesame_types::v1::AuditCustodyFloor,
     locked: crate::v1::schema::ByteSize,
     origins: crate::v1::schema::FloorOrigins,
@@ -536,14 +538,17 @@ struct Floors {
 impl Floors {
     /// Raise each floor to what the layer at `path` states.
     fn raise(&mut self, path: &Path, stated: &Config) {
-        let require = &stated.global.sandbox.require;
-        if !require.is_empty() {
+        let sandbox = &stated.global.sandbox;
+        if named(&mut self.sandbox, &sandbox.require) {
             self.origins.sandbox_require.push(path.to_path_buf());
-            for protection in require {
-                if !self.sandbox.contains(protection) {
-                    self.sandbox.push(*protection);
-                }
-            }
+        }
+        if named(&mut self.unit, &sandbox.require_unit) {
+            self.origins.sandbox_require_unit.push(path.to_path_buf());
+        }
+        if named(&mut self.process, &sandbox.require_process) {
+            self.origins
+                .sandbox_require_process
+                .push(path.to_path_buf());
         }
         let custody = stated.global.audit.custody;
         if custody > sesame_types::v1::AuditCustodyFloor::default() {
@@ -557,15 +562,31 @@ impl Floors {
         }
     }
 
-    /// Set `config`'s floors to the raised ones, the sandbox's in the
-    /// order of the releases that introduced them.
+    /// Set `config`'s floors to the raised ones: the sandbox's in the
+    /// order of the releases that introduced them, the unit's and the
+    /// process's in the order of their `ALL`.
     fn apply(mut self, config: &mut Config) {
         self.sandbox.sort();
+        self.unit.sort();
+        self.process.sort();
         config.global.sandbox.require = self.sandbox;
+        config.global.sandbox.require_unit = self.unit;
+        config.global.sandbox.require_process = self.process;
         config.global.audit.custody = self.custody;
         config.global.memory.require_locked = self.locked;
         config.floors = self.origins;
     }
+}
+
+/// Add each protection a layer names (`stated`) to the `floor` that lacks
+/// it. Whether the layer names any.
+fn named<P: Copy + PartialEq>(floor: &mut Vec<P>, stated: &[P]) -> bool {
+    for protection in stated {
+        if !floor.contains(protection) {
+            floor.push(*protection);
+        }
+    }
+    !stated.is_empty()
 }
 
 /// Merge a higher-priority `layer` into `merged`: tables merge key by key
@@ -753,6 +774,59 @@ mod tests {
             crate::v1::schema::FloorOrigins::describe(&defaults.floors.audit_custody),
             "the default"
         );
+    }
+
+    /// The unit floor is every protection any layer names, in either
+    /// order and in the order of `UnitProtection::ALL`, names the layers
+    /// that name one, and is apart from the kernel's floor.
+    #[test]
+    fn the_unit_floor_is_every_protection_any_layer_names() {
+        use sesame_types::v1::UnitProtection::{Home, Network, System};
+        let one = "[global.sandbox]\nrequire_unit = [\"network\", \"system\"]\n";
+        let other = "[global.sandbox]\nrequire_unit = [\"home\"]\nrequire = [\"scopes\"]\n";
+        for layers in [[one, other], [other, one]] {
+            let config = merged(&layers);
+            assert_eq!(config.global.sandbox.require_unit, [System, Home, Network]);
+            assert_eq!(
+                config.global.sandbox.require,
+                [sesame_types::v1::SandboxProtection::Scopes]
+            );
+        }
+        let config = merged(&[one, "[global]\ndefault_profile = \"work\"\n", other]);
+        assert_eq!(
+            config.floors.sandbox_require_unit,
+            [PathBuf::from("layer-0.toml"), PathBuf::from("layer-2.toml")]
+        );
+        assert_eq!(
+            config.floors.sandbox_require,
+            [PathBuf::from("layer-2.toml")]
+        );
+        let unset = merged(&[one, "[global.sandbox]\nrequire_unit = []\n"]);
+        assert_eq!(unset.global.sandbox.require_unit, [System, Network]);
+        assert_eq!(
+            unset.floors.sandbox_require_unit,
+            [PathBuf::from("layer-0.toml")]
+        );
+    }
+
+    /// The process floor is every protection any layer names, names the
+    /// layers that name one, and no later layer removes from it.
+    #[test]
+    fn the_process_floor_is_every_protection_any_layer_names() {
+        use sesame_types::v1::ProcessProtection::Untraceable;
+        let stated = "[global.sandbox]\nrequire_process = [\"untraceable\"]\n";
+        let empty = "[global.sandbox]\nrequire_process = []\n";
+        for layers in [[stated, empty], [empty, stated]] {
+            let config = merged(&layers);
+            assert_eq!(config.global.sandbox.require_process, [Untraceable]);
+            assert!(config.global.sandbox.require_unit.is_empty());
+            assert_eq!(config.floors.sandbox_require_process.len(), 1);
+        }
+        assert_eq!(
+            merged(&[empty, stated]).floors.sandbox_require_process,
+            [PathBuf::from("layer-1.toml")]
+        );
+        assert!(merged(&[empty]).floors.sandbox_require_process.is_empty());
     }
 
     /// What the system policy sets, no user layer overrides: it is the

@@ -67,6 +67,9 @@ impl RightDefinition {
             AuthorizationRight::AuditEnrollment => {
                 "Open Sesame: hold an installation's audit history in the storage helper's custody"
             }
+            AuthorizationRight::ServiceRun => {
+                "Open Sesame: run one of the account's daemons as a service of the system"
+            }
         };
         Self {
             class: "user",

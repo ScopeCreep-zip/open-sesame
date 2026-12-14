@@ -69,14 +69,18 @@ pub enum AuthorizationRight {
     Destructive,
     /// Enrolling an installation's audit history in the helper's custody.
     AuditEnrollment,
+    /// Running one of the asker's own daemons as a service of the system's
+    /// service manager, under the asker's uid.
+    ServiceRun,
 }
 
 impl AuthorizationRight {
     /// Every right, as the platform's policy installs them.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::Administrative,
         Self::Destructive,
         Self::AuditEnrollment,
+        Self::ServiceRun,
     ];
 
     /// The right's name: the Authorization Services right on macOS and the
@@ -87,12 +91,14 @@ impl AuthorizationRight {
             Self::Administrative => AUTH_RIGHT_WORKSPACE_ADMIN,
             Self::Destructive => AUTH_RIGHT_WORKSPACE_DESTROY,
             Self::AuditEnrollment => AUTH_RIGHT_AUDIT_ENROLL,
+            Self::ServiceRun => AUTH_RIGHT_SERVICE_RUN,
         }
     }
 
     /// The right a grant of `self` also grants: the destructive right
     /// implies the administrative one; nothing implies the destructive, and
-    /// the audit enrollment right neither implies nor is implied by another.
+    /// the audit enrollment right and the service right each neither imply
+    /// nor are implied by another.
     #[must_use]
     pub const fn implies(self, other: Self) -> bool {
         matches!(
@@ -100,6 +106,7 @@ impl AuthorizationRight {
             (Self::Administrative, Self::Administrative)
                 | (Self::Destructive, Self::Administrative | Self::Destructive)
                 | (Self::AuditEnrollment, Self::AuditEnrollment)
+                | (Self::ServiceRun, Self::ServiceRun)
         )
     }
 }
@@ -155,6 +162,7 @@ mod tests {
             AUTH_RIGHT_WORKSPACE_ADMIN,
             AUTH_RIGHT_WORKSPACE_DESTROY,
             AUTH_RIGHT_AUDIT_ENROLL,
+            AUTH_RIGHT_SERVICE_RUN,
         ] {
             validate_reverse_dns("generated", value, 3).unwrap();
             assert!(value.starts_with(PRODUCT_DOMAIN));
@@ -169,7 +177,8 @@ mod tests {
             [
                 AUTH_RIGHT_WORKSPACE_ADMIN,
                 AUTH_RIGHT_WORKSPACE_DESTROY,
-                AUTH_RIGHT_AUDIT_ENROLL
+                AUTH_RIGHT_AUDIT_ENROLL,
+                AUTH_RIGHT_SERVICE_RUN
             ]
         );
         for (index, name) in names.iter().enumerate() {
@@ -179,15 +188,19 @@ mod tests {
 
     #[test]
     fn the_destructive_right_implies_the_administrative_and_nothing_implies_the_destructive() {
-        use AuthorizationRight::{Administrative, AuditEnrollment, Destructive};
+        use AuthorizationRight::{Administrative, AuditEnrollment, Destructive, ServiceRun};
         assert!(Destructive.implies(Administrative));
         assert!(Destructive.implies(Destructive));
         assert!(Administrative.implies(Administrative));
         assert!(!Administrative.implies(Destructive));
-        assert!(AuditEnrollment.implies(AuditEnrollment));
-        for workspace in [Administrative, Destructive] {
-            assert!(!AuditEnrollment.implies(workspace));
-            assert!(!workspace.implies(AuditEnrollment));
+        for own in [AuditEnrollment, ServiceRun] {
+            assert!(own.implies(own));
+            for other in AuthorizationRight::ALL {
+                if other != own {
+                    assert!(!own.implies(other), "{own:?} implies {other:?}");
+                    assert!(!other.implies(own), "{other:?} implies {own:?}");
+                }
+            }
         }
     }
 
@@ -225,7 +238,7 @@ mod tests {
         }
     }
 
-    fn generated_fields() -> [(&'static str, &'static str); 23] {
+    fn generated_fields() -> [(&'static str, &'static str); 24] {
         [
             ("APPLE_TEAM_ID", APPLE_TEAM_ID),
             ("PRODUCT_DOMAIN", PRODUCT_DOMAIN),
@@ -239,6 +252,7 @@ mod tests {
             ("AUTH_RIGHT_WORKSPACE_ADMIN", AUTH_RIGHT_WORKSPACE_ADMIN),
             ("AUTH_RIGHT_WORKSPACE_DESTROY", AUTH_RIGHT_WORKSPACE_DESTROY),
             ("AUTH_RIGHT_AUDIT_ENROLL", AUTH_RIGHT_AUDIT_ENROLL),
+            ("AUTH_RIGHT_SERVICE_RUN", AUTH_RIGHT_SERVICE_RUN),
             ("MACOS_HELPER_STATE_DIR", MACOS_HELPER_STATE_DIR),
             ("MACOS_HELPER_INSTALL_PATH", MACOS_HELPER_INSTALL_PATH),
             ("MACOS_MOUNTER_INSTALL_PATH", MACOS_MOUNTER_INSTALL_PATH),

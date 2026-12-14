@@ -11,6 +11,10 @@ pub mod install;
 pub mod leases;
 #[cfg(target_os = "linux")]
 pub mod packaging;
+// An account's daemon as a service of the system's service manager:
+// systemd's, on Linux alone.
+#[cfg(target_os = "linux")]
+pub mod services;
 pub mod session;
 #[cfg(test)]
 mod testing;

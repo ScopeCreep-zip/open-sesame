@@ -16,7 +16,7 @@
 //! The kernel reports that uid as the reading process's user namespace
 //! maps it (`sk_getsockopt` `SO_PEERCRED`, `cred_to_ucred`,
 //! `from_kuid_munged`): a process in a namespace that maps its own user
-//! alone, as a per-user service manager runs a hardened unit, reads a
+//! alone, as a build sandbox or a rootless container runs one, reads a
 //! listener of root's as the overflow uid and never as 0. A client of a
 //! root service connects with [`connect_to_root`], which holds the
 //! listener to root as this process reads it.

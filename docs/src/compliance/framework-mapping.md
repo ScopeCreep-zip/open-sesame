@@ -12,10 +12,10 @@ crate or configuration. Controls that depend on design-intent features are marke
 | --- | --- | --- | --- |
 | AC-3 | Access Enforcement | `SecurityLevel` clearance hierarchy (`core-types/src/security.rs`): `Open < Internal < ProfileScoped < SecretsOnly`. Each daemon registers at a clearance level; messages are routed only to peers at sufficient clearance. `CapabilitySet` enforces per-agent authorization. | Implemented |
 | AC-4 | Information Flow Enforcement | IPC bus enforces sender clearance: a daemon cannot emit messages above its own `SecurityLevel`. Recipient filtering ensures low-clearance daemons never receive high-clearance messages (`core-ipc/src/server.rs`). | Implemented |
-| AC-6 | Least Privilege | Per-daemon Landlock filesystem sandboxing, seccomp-bpf syscall allowlists, systemd `NoNewPrivileges=yes`, empty capability bounding set, `ProtectSystem=strict`. | Implemented |
+| AC-6 | Least Privilege | Per-daemon Landlock filesystem sandboxing, seccomp-bpf syscall allowlists, systemd `NoNewPrivileges=yes`. | Implemented |
 | AC-6(1) | Authorize Access to Security Functions | `Capability::Admin`, `Capability::Unlock`, `Capability::Lock` restricted to agents with explicit grants. Delegation narrows scope via `CapabilitySet.intersection()`. | Implemented |
 | AC-6(9) | Log Use of Privileged Functions | BLAKE3 hash-chained audit log records all vault operations (`core-profile`). | Implemented |
-| AC-17 | Remote Access | Noise IK mutual authentication for all IPC. SSH agent forwarding for remote vault unlock. `PrivateNetwork=yes` on secrets daemon. | Implemented |
+| AC-17 | Remote Access | Noise IK mutual authentication for all IPC. SSH agent forwarding for remote vault unlock. Unix-domain sockets alone in every sandboxed daemon (seccomp). | Implemented |
 
 ### AU -- Audit and Accountability
 
@@ -46,7 +46,7 @@ crate or configuration. Controls that depend on design-intent features are marke
 | SC-13 | Cryptographic Protection | `CryptoConfig` (`core-types/src/crypto.rs`) with configurable algorithm selection. `GovernanceCompatible` profile uses NIST-approved algorithms (PBKDF2-SHA256, HKDF-SHA256, AES-GCM, SHA-256). | Implemented |
 | SC-28 | Protection of Information at Rest | SQLCipher: AES-256-CBC + HMAC-SHA512 per page. Per-profile encryption keys. | Implemented |
 | SC-28(1) | Cryptographic Protection (at Rest) | Vault files are encrypted at rest with keys derived from Argon2id KDF output through BLAKE3 domain-separated derivation. | Implemented |
-| SC-39 | Process Isolation | Per-daemon systemd services with Landlock, seccomp-bpf, `NoNewPrivileges`, `ProtectSystem=strict`. Secrets daemon: `PrivateNetwork=yes`. | Implemented |
+| SC-39 | Process Isolation | Per-daemon systemd services with Landlock, seccomp-bpf, `NoNewPrivileges`; each daemon not dumpable in the initial user namespace, where the kernel refuses a ptrace attach by the user's other processes, reported by `sesame status`. | Implemented |
 
 ### SI -- System and Information Integrity
 
@@ -108,7 +108,7 @@ crate or configuration. Controls that depend on design-intent features are marke
 | CC6.1 | Logical and Physical Access Controls | `SecurityLevel` hierarchy, `CapabilitySet`, Noise IK authentication, per-daemon sandbox |
 | CC6.2 | Prior to Issuing System Credentials | `sesame init` with factor enrollment. `AgentIdentity` creation with attestation. |
 | CC6.3 | Based on Authorization | `CapabilitySet` intersection for delegation. Policy-based approval gates (Design Intent). |
-| CC6.6 | Restrict Access | Landlock, seccomp-bpf, `PrivateNetwork=yes` (secrets daemon), `ProtectHome=read-only` |
+| CC6.6 | Restrict Access | Landlock, seccomp-bpf (Unix-domain sockets alone), the `io_uring` restriction |
 | CC6.7 | Restrict Transmission | Noise IK encryption for all IPC. No plaintext secret transmission. |
 | CC6.8 | Prevent or Detect Unauthorized Software | WASM extensions identified by `manifest_hash`. `OciReference` with provenance. GPG-signed packages. |
 | CC7.1 | Monitor Infrastructure | systemd watchdog (`WatchdogSec=3min`), structured logging, `sesame status` |

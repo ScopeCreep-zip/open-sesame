@@ -145,15 +145,10 @@ pub(crate) fn main() -> anyhow::Result<()> {
 
     sesame_daemon::v1::init_logging(cli.log_format)?;
 
-    tracing::info!("{} starting", Daemon::Profile);
-
-    #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::security::harden_process();
-
     // An invalid configuration fails startup here, before the bus is
     // bound. The configuration used at runtime is read again once
     // installation.toml exists: `sesame init` writes config.toml with it.
-    let (layout, startup_config) = sesame_daemon::v1::startup()?;
+    let (layout, startup_config) = sesame_daemon::v1::startup(Daemon::Profile)?;
     sesame_daemon::v1::prepare_resources(&startup_config, 4096)?;
 
     // The sandbox is applied on the only thread; the runtime's threads
@@ -170,21 +165,6 @@ pub(crate) fn main() -> anyhow::Result<()> {
         .build()
         .context("failed to start the async runtime")?
         .block_on(run(layout, startup_config, confinement))
-}
-
-/// Register the SIGHUP handler `Type=notify-reload` requires.
-///
-/// systemd verifies that a SIGHUP handler is installed before the first
-/// `READY=1`; without it the unit fails with `SERVICE_FAILURE_PROTOCOL`.
-/// The event loop reloads the configuration on each SIGHUP
-/// (`systemctl reload`).
-///
-/// # Errors
-///
-/// When the handler cannot be registered.
-fn register_sighup() -> std::io::Result<tokio::signal::unix::Signal> {
-    use tokio::signal::unix::{SignalKind, signal};
-    signal(SignalKind::hangup())
 }
 
 /// The hub opened under the configured Noise suite: a key issued to every
@@ -281,12 +261,15 @@ struct Installed {
 /// `sesame init` writes `installation.toml` and its next request can
 /// arrive first. With the installation found, full mode answers that
 /// request; without it, the request is refused at once with why. A
-/// refusal the hub made is logged: no audit log exists yet.
+/// refusal the hub made is logged: no audit log exists yet. A reload the
+/// service manager asks (`sighup`) reads the configuration the same way
+/// and is answered: with the installation found, by full mode's readiness.
 async fn await_installation(
     config_watch: &mut ConfigWatch,
     hub: &Hub,
     bus: &mut BusService,
     shutdown: &mut Shutdown,
+    sighup: &mut tokio::signal::unix::Signal,
     default_profile: &TrustProfileName,
     postures: &mut Postures,
 ) -> anyhow::Result<Option<Installed>> {
@@ -348,6 +331,26 @@ async fn await_installation(
                     what = ?refused.what,
                     "the bus refused what an end may not send (before installation: no audit log holds it)"
                 );
+            }
+            Some(()) = sighup.recv() => {
+                // Type=notify-reload: RELOADING=1, the work, READY=1. With
+                // the installation found, full mode reports ready once its
+                // audit log is opened.
+                tracing::info!("SIGHUP received before installation, reading the configuration");
+                #[cfg(target_os = "linux")]
+                sesame_platform_linux::v1::systemd::notify_reloading();
+                match configuration_now(config_watch).await {
+                    Ok(reload) if reload.snapshot.installation.is_some() => {
+                        tracing::info!("installation.toml found on a reload, transitioning to full mode");
+                        return Ok(Some(Installed { reload, pending: None }));
+                    }
+                    Ok(reload) => {
+                        let _ = reload.applied_event(own);
+                    }
+                    Err(error) => tracing::warn!(%error, "explicit reload rejected; retaining the applied configuration"),
+                }
+                #[cfg(target_os = "linux")]
+                sesame_platform_linux::v1::systemd::notify_ready();
             }
             signal = shutdown.wait() => {
                 tracing::info!(signal = ?signal?, "shutting down while waiting for installation.toml");
@@ -504,11 +507,8 @@ impl Orchestrator {
                     tracing::info!("SIGHUP received, reloading the configuration");
                     #[cfg(target_os = "linux")]
                     sesame_platform_linux::v1::systemd::notify_reloading();
-                    match sources.config_watch.reconcile().await {
-                        Ok(()) => match sources.config_watch.candidate() {
-                            Ok(reload) => self.reload(reload)?,
-                            Err(error) => tracing::warn!(%error, "configuration candidate unavailable"),
-                        },
+                    match configuration_now(&mut sources.config_watch).await {
+                        Ok(reload) => self.reload(reload)?,
                         Err(error) => tracing::warn!(%error, "explicit reload rejected; retaining the applied configuration"),
                     }
                     #[cfg(target_os = "linux")]
@@ -533,14 +533,16 @@ async fn run(
     let shutdown = Shutdown::register()?;
     let hub = Arc::new(open_bus(&layout, &startup_config).await?);
     let mut bus = BusService::spawn(Arc::clone(&hub));
-    let outcome = orchestrate(
+    // The loop's whole state is this future's: on the heap, not in the
+    // future of every caller up to the runtime's entry.
+    let outcome = Box::pin(orchestrate(
         &layout,
         startup_config,
         own_confinement,
         &hub,
         &mut bus,
         shutdown,
-    )
+    ))
     .await;
     // Admission stops before the listener is joined.
     hub.stop();
@@ -601,7 +603,8 @@ async fn orchestrate(
 
     // Registered before the first READY=1: systemd checks for a SIGHUP
     // handler then under Type=notify-reload.
-    let sighup = register_sighup().context("failed to register the SIGHUP handler")?;
+    let mut sighup =
+        sesame_daemon::v1::reload_signal().context("failed to register the SIGHUP handler")?;
 
     let Some(Installed {
         reload: initial,
@@ -611,6 +614,7 @@ async fn orchestrate(
         hub,
         bus,
         &mut shutdown,
+        &mut sighup,
         &default_profile,
         &mut postures,
     )
@@ -731,6 +735,7 @@ mod tests {
         bus: BusService,
         config_watch: ConfigWatch,
         shutdown: Shutdown,
+        sighup: tokio::signal::unix::Signal,
         default_profile: TrustProfileName,
         postures: Postures,
     }
@@ -760,6 +765,7 @@ mod tests {
                 bus,
                 config_watch,
                 shutdown: Shutdown::register().unwrap(),
+                sighup: sesame_daemon::v1::reload_signal().unwrap(),
                 default_profile: TrustProfileName::try_from("default").unwrap(),
                 postures: Postures::new(DaemonPosture {
                     confinement: Confinement::Unsupported,
@@ -767,6 +773,8 @@ mod tests {
                         transport_io: sesame_types::v1::TransportIo::Ring,
                         user_namespace: sesame_types::v1::UserNamespace::Unsupported,
                         custody_home: None,
+                        unit_unenforced: vec![],
+                        process_unenforced: vec![],
                     },
                 }),
             }
@@ -801,6 +809,7 @@ mod tests {
                 &pre.hub,
                 &mut pre.bus,
                 &mut pre.shutdown,
+                &mut pre.sighup,
                 &pre.default_profile,
                 &mut pre.postures,
             ) => panic!(
@@ -851,6 +860,7 @@ mod tests {
                 &pre.hub,
                 &mut pre.bus,
                 &mut pre.shutdown,
+                &mut pre.sighup,
                 &pre.default_profile,
                 &mut pre.postures,
             ),

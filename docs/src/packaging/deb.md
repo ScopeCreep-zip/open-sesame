@@ -163,11 +163,16 @@ The units in `contrib/systemd/` share these settings:
 
 The profile daemon hosts the IPC bus. Its unit also sets:
 
-- `ProtectHome=read-only` and `ProtectSystem=strict`.
-- `RestrictAddressFamilies=AF_UNIX`.
-- `InaccessiblePaths=-%t/bus`, so the session D-Bus bus is hidden.
-- Owner-only (`0700`) configuration, cache and runtime directories, with
-  `ReadWritePaths=%E/pds %C/open-sesame`.
+- `RestrictAddressFamilies=AF_UNIX` and `SystemCallArchitectures=native`.
+- Owner-only (`0700`) configuration, cache and runtime directories
+  (`ConfigurationDirectory=`, `CacheDirectory=`, `RuntimeDirectory=`).
+
+No unit states a mount or network namespace setting: a user's service manager applies one in a
+user namespace the user owns, where any process of the user attaches to the daemon
+([Sandbox Model](../architecture/sandbox-model.md#systemd-unit-hardening)). With the storage
+helper installed, the process each unit starts has the system's service manager run the daemon
+with its namespaces in the initial user namespace
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
 
 ## Maintainer Scripts
 

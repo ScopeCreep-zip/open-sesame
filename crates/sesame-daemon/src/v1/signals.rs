@@ -9,6 +9,19 @@ pub enum ShutdownSignal {
     Terminate,
 }
 
+/// The SIGHUP listener a `Type=notify-reload` unit requires: the service
+/// manager asks a reload with the signal (`systemctl reload`). systemd
+/// verifies that a handler is installed before the first `READY=1`;
+/// without it the unit fails with `SERVICE_FAILURE_PROTOCOL`.
+///
+/// # Errors
+///
+/// When the handler cannot be registered.
+#[cfg(unix)]
+pub fn reload_signal() -> std::io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+}
+
 /// SIGINT and SIGTERM, registered once at startup.
 pub struct Shutdown {
     #[cfg(unix)]

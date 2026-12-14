@@ -140,9 +140,10 @@ its history without capturing.
 
 ## Lifecycle
 
-1. **Startup**: process hardening; `core_daemon::startup()` (layout, directory bootstrap,
+1. **Startup**: `sesame_daemon::v1::startup` (the service of the system's service manager where
+   the storage helper runs the daemon, process hardening, layout, directory bootstrap,
    configuration load); the database; the sandbox; the installation identity; the configuration
-   watch; capture; the bus connection (`core_daemon::connect_bus`); the default profile
+   watch; capture; the bus connection (`sesame_daemon::v1::connect_bus`); the default profile
    (`StatusRequest`).
 2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
    `["clipboard", "history"]` and the confinement `core_daemon::confine` applied.

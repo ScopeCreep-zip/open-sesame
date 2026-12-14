@@ -27,6 +27,7 @@
     )
 )]
 
+pub mod service;
 pub mod session;
 
 use std::fmt;
@@ -90,11 +91,14 @@ pub enum HelperCapability {
     AuditCustody,
     /// Issuing and listing leases.
     Lease,
+    /// Running and reloading the asker's daemons as services of the
+    /// system's service manager.
+    Service,
 }
 
 impl HelperCapability {
     /// Every capability, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Inspect,
         Self::Plan,
         Self::Apply,
@@ -105,6 +109,7 @@ impl HelperCapability {
         Self::Attach,
         Self::AuditCustody,
         Self::Lease,
+        Self::Service,
     ];
 }
 
@@ -156,6 +161,11 @@ pub enum HelperOperation {
     IssueLease(session::IssueLeaseRequest),
     /// List the asker's leases, or every lease for the administrator.
     ListLeases(session::ListLeasesRequest),
+    /// Run one of the asker's daemons as a service of the system's
+    /// service manager; its reply carries the descriptor that holds it.
+    RunService(service::RunServiceRequest),
+    /// Have the asker's running service of a daemon reload.
+    ReloadService(service::ReloadServiceRequest),
 }
 
 impl HelperOperation {
@@ -175,6 +185,7 @@ impl HelperOperation {
             Self::Attach(_) => Some(HelperCapability::Attach),
             Self::AuditCustody(_) => Some(HelperCapability::AuditCustody),
             Self::IssueLease(_) | Self::ListLeases(_) => Some(HelperCapability::Lease),
+            Self::RunService(_) | Self::ReloadService(_) => Some(HelperCapability::Service),
         }
     }
 }
@@ -318,6 +329,8 @@ pub enum HelperResult {
     AuditCustody(CustodyResult),
     LeaseIssued(session::IssueLeaseResponse),
     Leases(session::ListLeasesResponse),
+    ServiceRunning(service::RunServiceResponse),
+    ServiceReloaded(service::ReloadServiceResponse),
     Error(HelperError),
 }
 
@@ -571,6 +584,8 @@ impl HelperResult {
             Self::AuditCustody(_) => "AuditCustody",
             Self::LeaseIssued(_) => "LeaseIssued",
             Self::Leases(_) => "Leases",
+            Self::ServiceRunning(_) => "ServiceRunning",
+            Self::ServiceReloaded(_) => "ServiceReloaded",
             Self::Error(_) => "Error",
         }
     }
@@ -657,6 +672,18 @@ helper_call!(
     ListLeases,
     session::ListLeasesResponse,
     Leases
+);
+helper_call!(
+    service::RunServiceRequest,
+    RunService,
+    service::RunServiceResponse,
+    ServiceRunning
+);
+helper_call!(
+    service::ReloadServiceRequest,
+    ReloadService,
+    service::ReloadServiceResponse,
+    ServiceReloaded
 );
 
 // ============================================================================
@@ -804,6 +831,50 @@ pub fn call<R: HelperCall, E>(
         HelperResult::Error(error) => Err(CallError::Helper(error)),
         result => R::from_result(result).map_err(CallError::Unexpected),
     }
+}
+
+/// Why a negotiation did not end with a helper that serves its client.
+#[derive(Debug)]
+pub enum NegotiationError<E> {
+    /// The hello had no answer of its type.
+    Call(CallError<E>),
+    /// The helper answered, and does not serve this client.
+    Incompatible(Incompatible),
+}
+
+impl<E: fmt::Display> fmt::Display for NegotiationError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call(error) => write!(f, "{error}"),
+            Self::Incompatible(incompatible) => write!(f, "{incompatible}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for NegotiationError<E> {}
+
+/// Negotiate on a connection no request was sent on: this build's hello
+/// ([`ClientHello::current`]) under `request_id`, through [`call`], and the
+/// helper's hello held to this build's protocol and to `required`
+/// ([`HelperHello::serves`]). The one negotiation of every client of the
+/// helper; each states only what it requires.
+///
+/// # Errors
+///
+/// [`NegotiationError`]: the call's failure, or a helper of another
+/// protocol or without a capability of `required`.
+pub fn negotiate<E>(
+    exchange: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+    request_id: &str,
+    client_version: &str,
+    required: &[HelperCapability],
+) -> Result<HelperHello, NegotiationError<E>> {
+    let hello = call(exchange, request_id, ClientHello::current(client_version))
+        .map_err(NegotiationError::Call)?;
+    hello
+        .serves(required)
+        .map_err(NegotiationError::Incompatible)?;
+    Ok(hello)
 }
 
 // ============================================================================
@@ -1014,6 +1085,8 @@ mod tests {
             AuditCustodyRequest::from_result(status()).map(|_| ()),
             session::IssueLeaseRequest::from_result(status()).map(|_| ()),
             session::ListLeasesRequest::from_result(status()).map(|_| ()),
+            service::RunServiceRequest::from_result(status()).map(|_| ()),
+            service::ReloadServiceRequest::from_result(status()).map(|_| ()),
         ] {
             assert_eq!(
                 mismatch.unwrap_err().received,
@@ -1108,6 +1181,8 @@ mod tests {
             custody_acknowledged(),
             lease_issued(),
             HelperResult::Leases(session::ListLeasesResponse { leases: Vec::new() }),
+            HelperResult::ServiceRunning(service::RunServiceResponse { unit: "u".into() }),
+            HelperResult::ServiceReloaded(service::ReloadServiceResponse { unit: "u".into() }),
             HelperResult::Error(HelperError::new(HelperErrorCode::Internal, "x")),
         ]
     }
@@ -1169,7 +1244,7 @@ mod tests {
     }
 
     /// Pairing outcome of every request type against every result.
-    fn pairing_row(result: &HelperResult) -> [bool; 12] {
+    fn pairing_row(result: &HelperResult) -> [bool; 14] {
         [
             ClientHello::from_result(result.clone()).is_ok(),
             InspectRequest::from_result(result.clone()).is_ok(),
@@ -1183,6 +1258,8 @@ mod tests {
             AuditCustodyRequest::from_result(result.clone()).is_ok(),
             session::IssueLeaseRequest::from_result(result.clone()).is_ok(),
             session::ListLeasesRequest::from_result(result.clone()).is_ok(),
+            service::RunServiceRequest::from_result(result.clone()).is_ok(),
+            service::ReloadServiceRequest::from_result(result.clone()).is_ok(),
         ]
     }
 
@@ -1191,7 +1268,7 @@ mod tests {
         let results = every_result();
         assert_eq!(
             results.len(),
-            13,
+            15,
             "a new result variant needs a pairing row"
         );
         for (index, result) in results.iter().enumerate() {
@@ -1319,6 +1396,68 @@ mod tests {
                 received: "Cancelled",
                 ..
             }))
+        ));
+    }
+
+    /// A negotiation returns the hello of a helper of this protocol that
+    /// offers what the client requires, and names which of the two it is
+    /// when it does not: the call's failure, or the helper's hello.
+    #[test]
+    fn a_negotiation_ends_with_a_helper_that_serves_the_client_or_says_why_not() {
+        let offering = |capabilities: &[HelperCapability]| {
+            answering(
+                HelperResult::Negotiated(hello(PROTOCOL_VERSION, capabilities)),
+                None,
+            )
+        };
+        let served = negotiate(
+            offering(&[HelperCapability::Service]),
+            "one",
+            "t",
+            &[HelperCapability::Service],
+        )
+        .expect("served");
+        assert_eq!(served.capabilities, [HelperCapability::Service]);
+        assert!(matches!(
+            negotiate(
+                offering(&[HelperCapability::Inspect]),
+                "one",
+                "t",
+                &[HelperCapability::Service]
+            ),
+            Err(NegotiationError::Incompatible(Incompatible::Missing(
+                HelperCapability::Service
+            )))
+        ));
+        let another = answering(
+            HelperResult::Negotiated(hello(PROTOCOL_VERSION + 1, &HelperCapability::ALL)),
+            None,
+        );
+        assert!(matches!(
+            negotiate(another, "one", "t", &[]),
+            Err(NegotiationError::Incompatible(Incompatible::Version { .. }))
+        ));
+        assert!(matches!(
+            negotiate(|_| Err("gone"), "one", "t", &[]),
+            Err(NegotiationError::Call(CallError::Exchange("gone")))
+        ));
+        // The hello sent is this build's, under the version given.
+        let sent = negotiate(
+            |record| {
+                let asked: HelperRequest = serde_json::from_slice(record).expect("a request");
+                let HelperOperation::Negotiate(sent) = asked.operation else {
+                    panic!("a negotiation sent another operation");
+                };
+                assert_eq!(sent, ClientHello::current("build"));
+                Err::<Vec<u8>, _>("read")
+            },
+            "one",
+            "build",
+            &[],
+        );
+        assert!(matches!(
+            sent,
+            Err(NegotiationError::Call(CallError::Exchange("read")))
         ));
     }
 

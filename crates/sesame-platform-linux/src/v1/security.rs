@@ -6,8 +6,10 @@ use rustix::process::{DumpableBehavior, Resource, Rlimit};
 
 /// Disable core dumps and mark the process as non-dumpable.
 ///
-/// - `PR_SET_DUMPABLE(0)`: Prevents ptrace-attach by non-root processes.
-///   Also prevents core dumps from containing process memory.
+/// - `PR_SET_DUMPABLE(0)`: refuses a ptrace attach to a process that holds
+///   no `CAP_SYS_PTRACE` over this one's user namespace ([`untraceable`]
+///   reads whether another process of the user holds it). Also prevents
+///   core dumps from containing process memory.
 /// - `RLIMIT_CORE(0,0)`: Belt-and-suspenders with `PR_SET_DUMPABLE`.
 ///   Prevents core files even if dumpable is re-enabled by setuid.
 ///
@@ -27,6 +29,83 @@ pub fn harden_process() {
         );
     }
     tracing::debug!("process hardening applied: non-dumpable, no core dumps");
+}
+
+/// Yama's scope under which no process attaches to another
+/// (`security/yama/yama_lsm.c`, `YAMA_SCOPE_NO_ATTACH`).
+const YAMA_SCOPE_NO_ATTACH: &str = "3";
+
+/// Whether the kernel refuses another process of this process's user an
+/// attach to it (ptrace(2)).
+///
+/// It does where Yama refuses every attach, and otherwise where the
+/// process is not dumpable and runs in the initial user namespace. In a
+/// user namespace its user owns, every process of that user holds
+/// `CAP_SYS_PTRACE` over it (`security/commoncap.c`, `cap_capable`), which
+/// waives the refusal of a process that is not dumpable (`kernel/ptrace.c`,
+/// `__ptrace_may_access`) and Yama's scopes 1 and 2.
+///
+/// `initial_user_namespace` is `None` where the namespace is not read, and
+/// `ptrace_scope` is the text of `/proc/sys/kernel/yama/ptrace_scope`,
+/// `None` where the kernel has no Yama. What is not read protects nothing.
+#[must_use]
+pub fn untraceable(initial_user_namespace: Option<bool>, ptrace_scope: Option<&str>) -> bool {
+    let dumpable = rustix::process::dumpable_behavior();
+    if let Err(error) = &dumpable {
+        tracing::warn!(%error, "prctl(PR_GET_DUMPABLE) failed: the process is reported traceable");
+    }
+    refuses_attach(dumpable.ok(), initial_user_namespace, ptrace_scope)
+}
+
+/// [`untraceable`] of a process whose dumpable flag is `dumpable`.
+fn refuses_attach(
+    dumpable: Option<DumpableBehavior>,
+    initial_user_namespace: Option<bool>,
+    ptrace_scope: Option<&str>,
+) -> bool {
+    ptrace_scope.map(str::trim) == Some(YAMA_SCOPE_NO_ATTACH)
+        || (dumpable == Some(DumpableBehavior::NotDumpable) && initial_user_namespace == Some(true))
+}
+
+/// The process runs without process protections its floor names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessBelowFloor {
+    /// The protections of the floor that are not in effect, in the
+    /// protections' own order.
+    pub unmet: Vec<sesame_types::v1::ProcessProtection>,
+}
+
+impl std::fmt::Display for ProcessBelowFloor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the process runs without process protections the floor names \
+             ([global.sandbox] require_process): {}; a unit of a user's service manager that \
+             states a mount or network namespace setting runs in a user namespace that user \
+             owns (systemd.exec(5), PrivateUsers=), and kernel.yama.ptrace_scope = 3 refuses \
+             every attach on the host",
+            sesame_types::v1::ProcessProtection::describe(&self.unmet)
+        )
+    }
+}
+
+impl std::error::Error for ProcessBelowFloor {}
+
+/// Hold a process running without `unenforced` to `floor`.
+///
+/// # Errors
+///
+/// [`ProcessBelowFloor`] when `floor` names a protection of `unenforced`.
+pub fn hold_process_to_floor(
+    floor: &[sesame_types::v1::ProcessProtection],
+    unenforced: &[sesame_types::v1::ProcessProtection],
+) -> Result<(), ProcessBelowFloor> {
+    let unmet = sesame_types::v1::below_floor(floor, unenforced);
+    if unmet.is_empty() {
+        Ok(())
+    } else {
+        Err(ProcessBelowFloor { unmet })
+    }
 }
 
 /// A limit whose soft and hard values are both `value`.
@@ -171,9 +250,43 @@ pub fn apply_resource_limits(limits: &ResourceLimits) -> Result<(), LockedMemory
 mod tests {
     use super::*;
 
-    // SECURITY INVARIANT: After harden_process(), the process must not be
-    // dumpable. PR_GET_DUMPABLE == 0 prevents ptrace-attach by non-root
-    // and prevents core dumps from containing process memory.
+    // SECURITY INVARIANT: an attach by another process of the user is
+    // refused under Yama's scope 3, or for a process that is not dumpable
+    // in the initial user namespace, and in no other case.
+    #[test]
+    fn an_attach_is_refused_by_yama_or_by_the_flag_in_the_initial_namespace() {
+        use DumpableBehavior::{Dumpable, NotDumpable};
+        let no = Some(NotDumpable);
+        assert!(refuses_attach(no, Some(true), Some("0\n")));
+        assert!(refuses_attach(no, Some(true), None));
+        // A namespace the user owns waives the flag and scopes 1 and 2.
+        for scope in ["0\n", "1\n", "2\n"] {
+            assert!(!refuses_attach(no, Some(false), Some(scope)), "{scope}");
+        }
+        // A namespace that is not read protects nothing.
+        assert!(!refuses_attach(no, None, Some("1\n")));
+        assert!(!refuses_attach(Some(Dumpable), Some(true), Some("2\n")));
+        assert!(!refuses_attach(None, Some(true), Some("0\n")));
+        // Scope 3 refuses every attach.
+        assert!(refuses_attach(Some(Dumpable), Some(false), Some("3\n")));
+        assert!(refuses_attach(None, None, Some("3")));
+    }
+
+    #[test]
+    fn the_process_floor_is_met_or_refused_naming_what_is_not_in_effect() {
+        use sesame_types::v1::ProcessProtection::Untraceable;
+        assert_eq!(hold_process_to_floor(&[], &[Untraceable]), Ok(()));
+        assert_eq!(hold_process_to_floor(&[Untraceable], &[]), Ok(()));
+        let refused = hold_process_to_floor(&[Untraceable], &[Untraceable]).unwrap_err();
+        assert_eq!(refused.unmet, [Untraceable]);
+        let said = refused.to_string();
+        for named in ["require_process", "untraceable", "ptrace_scope = 3"] {
+            assert!(said.contains(named), "{named}: {said}");
+        }
+    }
+
+    // SECURITY INVARIANT: after harden_process() the process is not
+    // dumpable: no core dump holds its memory.
     #[test]
     fn harden_process_disables_dumpable() {
         harden_process();

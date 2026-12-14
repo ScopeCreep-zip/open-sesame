@@ -47,6 +47,7 @@ custody = "require"
 
 [global.sandbox]
 require = ["filesystem", "scopes"]
+require_process = ["untraceable"]
 
 [global.memory]
 require_locked = "64M"
@@ -56,12 +57,24 @@ The file is read only as root's regular `0644` file in root's `0755` directory, 
 directory above it root's as well. A policy file that is a symbolic link, or that another
 account can write, is an error and the configuration does not load.
 
-`[global.audit] custody`, `[global.sandbox] require` and `[global.memory] require_locked` are
-floors: the configuration holds the strictest value any layer sets, so a user layer can raise
-a floor and cannot lower one. `sesame status --doctor audit` reports the audit custody floor
-and `sesame status --doctor memory` the locked-memory floor, each with the file that set it. A
-daemon whose locked-memory limit is below `require_locked` refuses to start, so the limit of
-each user's manager (`LimitMEMLOCK=` of the system's `user@.service`) is raised to it first.
+`[global.audit] custody`, `[global.sandbox] require`, `require_process` and `require_unit`, and
+`[global.memory] require_locked` are floors: the configuration holds the strictest value any
+layer sets, so a user layer can raise a floor and cannot lower one. `sesame status --doctor
+audit` reports the audit custody floor, `sesame status --doctor memory` the locked-memory floor
+and `sesame status --doctor sandbox` the process and unit floors, each with the file that set
+it. A daemon whose locked-memory limit is below `require_locked` refuses to start, so the limit
+of each user's manager (`LimitMEMLOCK=` of the system's `user@.service`) is raised to it first.
+A daemon that another process of its user attaches to refuses to start under
+`require_process = ["untraceable"]`; the shipped units meet it on every host. `require_unit`
+names what a service manager's mount and network namespaces give (`system`, `home`,
+`session-bus`, `network`): the shipped user units ask for none, since a user's service manager
+gives them only in a user namespace the user owns, so a daemon that manager runs is refused by
+that floor. Where the storage helper is installed, the system's service manager runs each daemon
+with the protections its service states (`system` and `home` for every daemon, `session-bus` for
+every daemon but the launcher, `network` for sesame-daemon-secrets), and a floor of those is met
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
+The kernel floor `require` (`pathname-sockets`, `io-uring-operations`) closes the same risks
+in-process on Linux 7.1 and 7.0.
 A floor in a user's own file is one that user can edit away; the floor an administrator
 relies on is the system policy's.
 

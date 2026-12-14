@@ -8,7 +8,9 @@ build tasks can use it.
 `service_start` integration tests, the ignored application activation tests against the session bus,
 and `test:lifecycle`. It requires a user service manager. The lifecycle selects desktop coverage
 when a Wayland socket exists and headless coverage otherwise, and prints the selected mode and
-daemon counts. An explicitly configured but unavailable Wayland socket is an error.
+daemon counts. The compositor's socket is the one `$WAYLAND_DISPLAY` names; where that names no
+socket (a shell that outlived a nested compositor), the one `wayland-*` socket of the session's
+runtime directory is used and the harness says so. Several sockets with none named is an error.
 
 `mise run test:headless` forces server coverage even on a desktop workstation.
 `mise run test:desktop` requires desktop coverage and fails without Wayland.
@@ -36,10 +38,14 @@ fixture's usage (L-11): `sesame launch usage` reports it, `sesame launch search 
 standing of the fixture's window app ID and none for an app ID no application answers to, and
 `sesame launch forget` deletes exactly the two launches, after which no usage is reported.
 
-Each daemon runs in the namespaces its shipped unit asks for (L-12): a mount namespace of its own
-where the unit states `ProtectSystem`, `ProtectHome`, `ReadWritePaths` or `InaccessiblePaths`, and a
-network namespace of its own where it states `PrivateNetwork=yes`, each compared with the harness's
-own. A user service manager starts a service without a namespace it cannot build.
+No process of the daemons' user attaches to a daemon, and each daemon reports so (L-12). The harness
+is such a process. The kernel gates `/proc/<pid>/ns/*` by the check it gates a ptrace attach by, so
+the check fails where the harness reads a daemon's namespace link (a daemon that is dumpable, or
+runs in a user namespace this user owns), and where a daemon reports itself traceable
+(`process.process_unenforced` of `sesame status --output json`). Under
+`kernel.yama.ptrace_scope = 3` the link is no evidence and the report alone is held. Each daemon
+also reports the namespace protections it runs without (`process.unit_unenforced`): its unit asks
+a user's service manager for none, so they are `system`, `home` and `network` on every host.
 
 After shutdown every daemon's journal holds the secure memory it held at most over the run (M-01,
 `event_type = "secure-memory-usage"`). The harness prints each daemon's allocations, locked bytes

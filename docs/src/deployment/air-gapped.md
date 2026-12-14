@@ -7,10 +7,9 @@
 
 ## Offline-First Architecture
 
-Open Sesame's core functionality requires no network access. The secrets daemon
-(`daemon-secrets`) runs with `PrivateNetwork=yes` in its systemd unit, enforcing network
-isolation at the kernel level. All inter-daemon communication occurs over a local Unix domain
-socket via the Noise IK protocol.
+Open Sesame's core functionality requires no network access. Every sandboxed daemon's seccomp
+filter admits Unix-domain sockets alone, enforced by the kernel. All inter-daemon communication
+occurs over a local Unix domain socket via the Noise IK protocol.
 
 Operations that work fully offline:
 

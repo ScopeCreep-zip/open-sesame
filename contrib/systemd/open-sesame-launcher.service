@@ -25,33 +25,24 @@ NoNewPrivileges=yes
 # Without a user manager of systemd 250 or later on the session bus it
 # starts no applications and answers each launch with the reason.
 
-# Security hardening
-ProtectHome=read-only
-ProtectSystem=strict
+# No mount or network namespace setting (ProtectSystem=, ProtectHome=,
+# ReadWritePaths=, ProtectKernelTunables=, ProtectControlGroups=, ...): a
+# user's service manager applies one in a user namespace the user owns,
+# where any process of the user attaches to the daemon (ptrace(2)).
 # Unix-domain sockets of the native ABI only. The session D-Bus bus stays
 # reachable: the launcher asks the user's service manager on it to start
 # applications, activates D-Bus-activatable ones, and reads the platform
-# keyring. It applies no Landlock or seccomp filter in-process.
+# keyring. It applies no Landlock or seccomp filter in-process, and reports
+# so (`sesame status`).
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
 LockPersonality=yes
 RestrictSUIDSGID=yes
-# Nothing that drops the capability bounding set: CapabilityBoundingSet=,
-# ProtectClock= (CAP_SYS_TIME, CAP_WAKE_ALARM), ProtectKernelModules=
-# (CAP_SYS_MODULE), ProtectKernelLogs= (CAP_SYSLOG). A user manager drops
-# them only with CAP_SETPCAP in the service's user namespace, which a
-# kernel.apparmor_restrict_unprivileged_userns=1 host (Ubuntu 24.04's
-# default) denies, failing the start with 218/CAPABILITIES. The service
-# holds no capability in the initial user namespace to drop.
 
 # Owner-only, as the secrets daemon keeps it (see open-sesame-profile.service):
 # the per-profile frecency databases are under it (pds/launcher).
 ConfigurationDirectory=pds
 ConfigurationDirectoryMode=0700
-ReadWritePaths=%t/pds
-ReadWritePaths=%E/pds
 
 # Resource limits
 LimitNOFILE=4096

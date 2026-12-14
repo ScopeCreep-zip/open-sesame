@@ -1,6 +1,7 @@
 //! systemd integration: service notification (`sd_notify`), transient
-//! application units on the user's service manager, and transient scopes
-//! around an existing process on the system's.
+//! application units on the user's service manager, and on the system's
+//! transient scopes around an existing process and transient services it
+//! forks as an account.
 //!
 //! `sd_notify::notify` leaves `NOTIFY_SOCKET` set, so watchdog keepalives
 //! and status updates keep working after `READY=1`. Outside systemd (no
@@ -14,6 +15,7 @@
 //! ([`CGROUP_EXIT_VERSION`]).
 
 use sd_notify::NotifyState;
+use sesame_types::v1::UnitProtection;
 use zbus::{OwnedObjectPath, Variant};
 
 /// Notify systemd that the daemon is ready (Type=notify).
@@ -89,6 +91,7 @@ trait Manager {
     ) -> zbus::Result<OwnedObjectPath>;
 
     fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
+    fn reload_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
     fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
     fn unref_unit(&self, name: &str) -> zbus::Result<()>;
 
@@ -124,6 +127,24 @@ trait Service {
     /// connection that subscribed to it or references the unit.
     #[zbus(property)]
     fn result(&self) -> zbus::Result<String>;
+
+    /// The exit status of the main process once it has exited
+    /// (`si_status`); 0 before.
+    #[zbus(property)]
+    fn exec_main_status(&self) -> zbus::Result<i32>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Unit",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait Unit {
+    /// `active`, `reloading`, `inactive`, `failed`, `activating` or
+    /// `deactivating`. The manager announces each change
+    /// (`PropertiesChanged`, `src/core/dbus-unit.c`) to a connection that
+    /// subscribed to it or references the unit.
+    #[zbus(property)]
+    fn active_state(&self) -> zbus::Result<String>;
 }
 
 /// A failure of a systemd service manager, the user's or the system's.
@@ -267,14 +288,7 @@ impl UserManager {
     ///
     /// The manager cannot release the reference. A missing unit has no reference.
     pub async fn release_service(&self, name: &str) -> Result<(), UnitError> {
-        match self.manager.unref_unit(name).await {
-            Err(zbus::Error::MethodError(error, ..))
-                if error.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
-            {
-                Ok(())
-            }
-            result => result.map_err(Into::into),
-        }
+        released(&self.manager, name).await
     }
 
     /// Stop unit `name` and every process of it, cancelling a start job
@@ -288,15 +302,7 @@ impl UserManager {
     /// The [`UnitError`]s: the manager refused, or the stop job did not
     /// complete with `done`.
     pub async fn stop_unit(&self, name: &str) -> Result<(), UnitError> {
-        let stopped = finished(&self.manager, name, self.manager.stop_unit(name, "replace")).await;
-        match stopped {
-            Err(UnitError::Bus(zbus::Error::MethodError(error, ..)))
-                if error.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
-            {
-                Ok(())
-            }
-            stopped => stopped,
-        }
+        stopped(&self.manager, name).await
     }
 
     /// Start transient unit `name` and wait for its start job to finish.
@@ -365,6 +371,237 @@ impl SystemManager {
                 .start_transient_unit(unit.name, "fail", &properties, &[]),
         )
         .await
+    }
+
+    /// Start `unit` as a transient service the manager forks itself as the
+    /// account (`User=`, `Group=`, as `systemd-run --uid`,
+    /// `src/run/run.c` `transient_service_set_properties`), retained with
+    /// `AddRef`, and return once its start job finished: the service
+    /// reported ready (`Type=notify`). The manager is the system's, so the
+    /// mount and network namespaces the protections ask for are built
+    /// without a user namespace (`src/core/exec-invoke.c`,
+    /// `exec_needs_cap_sys_admin`), and a namespace that cannot be built
+    /// fails the start. The unit is bound to the account's runtime
+    /// directory (`user-runtime-dir@<uid>.service`), which logind stops
+    /// when the account's last session ends. The call has no deadline of
+    /// its own; the caller releases the reference with
+    /// [`release`](Self::release).
+    ///
+    /// # Errors
+    /// The [`UnitError`]s: the manager refused the unit, or its start job
+    /// did not complete with `done`.
+    pub async fn start_account_service(&self, unit: &AccountService<'_>) -> Result<(), UnitError> {
+        let runtime_directory = format!("user-runtime-dir@{}.service", unit.uid);
+        let exec_start = vec![(unit.executable, vec![unit.executable.to_owned()], false)];
+        let mut properties = vec![
+            ("Description", Variant::from(unit.description)),
+            ("Slice", Variant::from(format!("user-{}.slice", unit.uid))),
+            ("BindsTo", Variant::from(vec![runtime_directory.clone()])),
+            ("After", Variant::from(vec![runtime_directory])),
+            ("CollectMode", Variant::from("inactive-or-failed")),
+            ("AddRef", Variant::from(true)),
+            ("User", Variant::from(unit.uid.to_string())),
+            ("Group", Variant::from(unit.gid.to_string())),
+            ("Type", Variant::from(unit.unit_type)),
+            ("NotifyAccess", Variant::from("main")),
+            ("ExecStart", Variant::from(exec_start)),
+            ("SyslogIdentifier", Variant::from(unit.syslog_identifier)),
+            ("Environment", Variant::from(unit.environment.to_vec())),
+            (
+                "TimeoutStopUSec",
+                Variant::from(microseconds(unit.stop_within)),
+            ),
+            ("WatchdogUSec", Variant::from(microseconds(unit.watchdog))),
+            ("NoNewPrivileges", Variant::from(true)),
+            (
+                "RestrictAddressFamilies",
+                Variant::from((true, vec!["AF_UNIX"])),
+            ),
+            ("SystemCallArchitectures", Variant::from(vec!["native"])),
+            ("LimitNOFILE", Variant::from(unit.open_files)),
+            ("LimitCORE", Variant::from(0_u64)),
+            ("LimitMEMLOCK", Variant::from(unit.locked_memory)),
+        ];
+        if let Some(memory_max) = unit.memory_max {
+            properties.push(("MemoryMax", Variant::from(memory_max)));
+        }
+        if unit.locks_personality {
+            properties.push(("LockPersonality", Variant::from(true)));
+            properties.push(("RestrictSUIDSGID", Variant::from(true)));
+        }
+        for protection in unit.protections {
+            properties.push(match protection {
+                UnitProtection::System => ("ProtectSystem", Variant::from("strict")),
+                UnitProtection::Home => ("ProtectHome", Variant::from("read-only")),
+                // `-`: a session without a bus has no socket to hide.
+                UnitProtection::SessionBus => (
+                    "InaccessiblePaths",
+                    Variant::from(vec![format!("-{}", unit.session_bus)]),
+                ),
+                UnitProtection::Network => ("PrivateNetwork", Variant::from(true)),
+            });
+        }
+        if !unit.writable.is_empty() {
+            properties.push(("ReadWritePaths", Variant::from(unit.writable.to_vec())));
+        }
+        finished(
+            &self.manager,
+            unit.name,
+            self.manager
+                .start_transient_unit(unit.name, "fail", &properties, &[]),
+        )
+        .await
+    }
+
+    /// Have unit `name` reload (`ReloadUnit`, mode `fail`) and return once
+    /// the reload job finished: a `Type=notify-reload` service announced
+    /// `READY=1` again.
+    ///
+    /// # Errors
+    /// The [`UnitError`]s: no such unit, the manager refused, or the job
+    /// did not complete with `done`.
+    pub async fn reload_unit(&self, name: &str) -> Result<(), UnitError> {
+        finished(&self.manager, name, self.manager.reload_unit(name, "fail")).await
+    }
+
+    /// As [`UserManager::stop_unit`].
+    ///
+    /// # Errors
+    /// The [`UnitError`]s: the manager refused, or the stop job did not
+    /// complete with `done`.
+    pub async fn stop_unit(&self, name: &str) -> Result<(), UnitError> {
+        stopped(&self.manager, name).await
+    }
+
+    /// Release the reference `start_account_service`'s `AddRef` acquired.
+    ///
+    /// # Errors
+    /// The manager cannot release the reference. A missing unit has none.
+    pub async fn release(&self, name: &str) -> Result<(), UnitError> {
+        released(&self.manager, name).await
+    }
+
+    /// Completes once the retained service `name` is `inactive` or
+    /// `failed`, with how it ended: at once when it is so now, else when
+    /// the manager announces it (`PropertiesChanged`, never a poll, as
+    /// `src/run/run.c` `run_context_update`). The announcements are
+    /// subscribed to before the state is first read. The call has no
+    /// deadline of its own.
+    ///
+    /// # Errors
+    /// The unit is unavailable, the manager cannot answer, or its
+    /// announcements ended (the system bus connection closed).
+    pub async fn service_end(&self, name: &str) -> Result<ServiceEnded, UnitError> {
+        use futures_util::StreamExt;
+        let path = self.manager.get_unit(name).await?;
+        let connection = self.manager.inner().connection();
+        let unit = UnitProxy::builder(connection)
+            .path(path.clone())
+            .cache_properties(zbus::proxy::CacheProperties::Yes)
+            .build()
+            .await?;
+        // The current state first, then each one announced.
+        let mut states = unit.receive_active_state_changed().await;
+        while let Some(changed) = states.next().await {
+            let state = changed.get().await?;
+            if matches!(state.as_str(), "inactive" | "failed") {
+                let service = ServiceProxy::builder(connection).path(path).build().await?;
+                return Ok(ServiceEnded {
+                    result: service.result().await?,
+                    exit_status: service.exec_main_status().await?,
+                });
+            }
+        }
+        Err(UnitError::Bus(zbus::Error::Failure(format!(
+            "the announcements of unit {name}'s state ended"
+        ))))
+    }
+}
+
+/// A transient service the system's manager forks as an account, with the
+/// namespace protections only that manager builds outside a user
+/// namespace.
+pub struct AccountService<'a> {
+    pub name: &'a str,
+    /// What `systemctl status` shows.
+    pub description: &'a str,
+    /// The account's uid and gid (`User=`, `Group=`, by number).
+    pub uid: u32,
+    pub gid: u32,
+    /// The absolute path of the program, which takes no argument.
+    pub executable: &'a str,
+    /// `notify` or `notify-reload`.
+    pub unit_type: &'a str,
+    /// The journal's name of the unit's output.
+    pub syslog_identifier: &'a str,
+    /// `NAME=value` each.
+    pub environment: &'a [String],
+    pub stop_within: std::time::Duration,
+    pub watchdog: std::time::Duration,
+    pub open_files: u64,
+    /// Bytes (`LimitMEMLOCK=`).
+    pub locked_memory: u64,
+    /// Bytes (`MemoryMax=`).
+    pub memory_max: Option<u64>,
+    /// `LockPersonality=yes` and `RestrictSUIDSGID=yes`.
+    pub locks_personality: bool,
+    /// The namespace protections the unit states.
+    pub protections: &'a [UnitProtection],
+    /// The session bus socket [`UnitProtection::SessionBus`] hides.
+    pub session_bus: &'a str,
+    /// The paths kept writable (`ReadWritePaths=`); a leading `-` for one
+    /// that need not exist.
+    pub writable: &'a [String],
+}
+
+/// How a service ended: its unit's `Result` and its main process's exit
+/// status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceEnded {
+    /// `success`, `exit-code`, `signal`, `watchdog`, `timeout`, ...
+    pub result: String,
+    pub exit_status: i32,
+}
+
+/// `span` in microseconds, the unit of the manager's `*USec` properties;
+/// the greatest value for a span beyond it.
+fn microseconds(span: std::time::Duration) -> u64 {
+    u64::try_from(span.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Stop unit `name` through `manager` and wait for the stop job; a unit
+/// that does not exist is stopped.
+async fn stopped(manager: &ManagerProxy<'_>, name: &str) -> Result<(), UnitError> {
+    match finished(manager, name, manager.stop_unit(name, "replace")).await {
+        Err(UnitError::Bus(zbus::Error::MethodError(error, ..)))
+            if error.as_str() == NO_SUCH_UNIT =>
+        {
+            Ok(())
+        }
+        stopped => stopped,
+    }
+}
+
+/// Release this connection's reference on unit `name`; a unit that does
+/// not exist has none.
+async fn released(manager: &ManagerProxy<'_>, name: &str) -> Result<(), UnitError> {
+    match manager.unref_unit(name).await {
+        Err(zbus::Error::MethodError(error, ..)) if error.as_str() == NO_SUCH_UNIT => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+/// The manager's error for a unit it does not hold.
+const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
+
+impl UnitError {
+    /// Whether the manager holds no unit of the name asked.
+    #[must_use]
+    pub fn is_no_such_unit(&self) -> bool {
+        matches!(
+            self,
+            Self::Bus(zbus::Error::MethodError(error, ..)) if error.as_str() == NO_SUCH_UNIT
+        )
     }
 }
 

@@ -29,7 +29,8 @@
 //! `membership`, `boot` (the running boot's identity), `process` (a
 //! process's tie to the process that started it), `polkit_agent`
 //! (polkit's text authentication agent, run for a command line),
-//! `journal` (an entry sent to the system journal).
+//! `journal` (an entry sent to the system journal), `unit` (a service
+//! unit's protections as its own process observes them).
 
 // -- Always available (headless-safe) --
 #[cfg(target_os = "linux")]
@@ -80,6 +81,8 @@ pub mod switcheroo;
 pub mod systemd;
 #[cfg(all(test, target_os = "linux"))]
 mod test_support;
+#[cfg(target_os = "linux")]
+pub mod unit;
 
 // -- Desktop-only (requires `desktop` or `cosmic` feature) --
 #[cfg(all(target_os = "linux", feature = "cosmic"))]

@@ -89,7 +89,10 @@ creates an anonymous file whose pages are:
 
 - **Removed from the kernel direct map**: not addressable by any kernel code path, including
   `/proc/pid/mem` reads, `process_vm_readv(2)`, kernel modules, and DMA engines.
-- **Invisible to ptrace**: even `CAP_SYS_PTRACE` cannot read the page contents.
+- **Not read by a ptrace peek**: the kernel refuses to pin a secret mapping for another process
+  (`mm/gup.c`, `check_vma_flags`), with `CAP_SYS_PTRACE` too. A tracer that attaches still
+  directs the process, so this is depth behind the kernel's refusal of the attach
+  ([Sandbox Model](sandbox-model.md#threat-model-and-controls)).
 - **Never swapped**: the mapping is unevictable. No explicit `mlock(2)` is needed.
 
 To check whether a running kernel has it enabled:

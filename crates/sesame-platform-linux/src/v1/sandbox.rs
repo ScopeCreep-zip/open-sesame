@@ -18,8 +18,8 @@
 //! (Linux 7.1) Landlock does not mediate `connect(2)` to pathname Unix
 //! sockets: a sandboxed process reaches every such socket on the system,
 //! the session D-Bus bus (and through it systemd's `StartTransientUnit`)
-//! among them, where the unit's `InaccessiblePaths=-%t/bus` does not hide
-//! it.
+//! among them, where no mount namespace hides it
+//! (`sesame_types::v1::UnitProtection::SessionBus`).
 //! `io_uring`: a seccomp filter sees `io_uring_enter`, never the operations a
 //! ring runs, and an operation creates a socket of any family through the
 //! kernel's own path (`IORING_OP_SOCKET`, `io_uring/net.c` `io_socket`).
@@ -129,16 +129,6 @@ pub fn kernel_gaps() -> Vec<SandboxProtection> {
         .collect()
 }
 
-/// The protections of `required` among `gaps`: a configured floor the
-/// kernel does not meet.
-#[must_use]
-pub fn unmet(required: &[SandboxProtection], gaps: &[SandboxProtection]) -> Vec<SandboxProtection> {
-    SandboxProtection::ALL
-        .into_iter()
-        .filter(|p| required.contains(p) && gaps.contains(p))
-        .collect()
-}
-
 /// The enforcement [`apply_landlock`] reports on a kernel with `gaps`,
 /// which the gaps that are not Landlock's do not change.
 #[must_use]
@@ -207,7 +197,7 @@ pub fn apply_landlock(
 ) -> sesame_types::v1::Result<KernelPosture> {
     let abi = SANDBOX_ABI;
     let gaps = kernel_gaps();
-    let below = unmet(required, &gaps);
+    let below = sesame_types::v1::below_floor(required, &gaps);
     if !below.is_empty() {
         return Err(sesame_types::v1::Error::Platform(format!(
             "the kernel does not enforce the sandbox protections the configuration requires \
@@ -1342,7 +1332,7 @@ mod tests {
             .into_iter()
             .filter(|p| !gaps.contains(p))
             .collect();
-        assert!(unmet(&met, &gaps).is_empty());
+        assert!(sesame_types::v1::below_floor(&met, &gaps).is_empty());
         let floor = met.iter().try_fold(
             Ruleset::default().set_compatibility(CompatLevel::HardRequirement),
             |ruleset, protection| handle(ruleset, *protection),
@@ -1386,17 +1376,8 @@ mod tests {
     }
 
     #[test]
-    fn unmet_is_the_floor_the_gaps_cover() {
-        use SandboxProtection::{Filesystem, PathnameSockets, Scopes, Udp};
-        assert_eq!(
-            unmet(
-                &[Udp, PathnameSockets, Filesystem],
-                &[Scopes, PathnameSockets, Udp]
-            ),
-            [PathnameSockets, Udp]
-        );
-        assert!(unmet(&[Filesystem], &[Udp]).is_empty());
-        assert!(unmet(&[], &SandboxProtection::ALL).is_empty());
+    fn the_enforcement_is_what_the_landlock_gaps_leave() {
+        use SandboxProtection::Udp;
         assert_eq!(
             landlock_enforcement(&[]),
             LandlockEnforcement::FullyEnforced

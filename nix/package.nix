@@ -36,6 +36,19 @@ let
   # action.
   auditEnrollmentAction = "${domain}.audit.enroll";
 
+  # The polkit action the helper asks to run one of an account's daemons
+  # as a service of the system's service manager, as
+  # sesame-product-identity derives it from RIGHT_SERVICE_RUN_SUFFIX.
+  # Shipped as the enrollment action is: granted by default, with no rule.
+  serviceRunAction = "${domain}.service.run";
+
+  # The actions the package grants without an administrator: each acts
+  # within the account that asks.
+  grantedActions = [
+    auditEnrollmentAction
+    serviceRunAction
+  ];
+
   # The headless package: the command line, the headless daemons and the
   # storage helper, built without the desktop feature.
   binaryCrates = [
@@ -149,10 +162,12 @@ common.rustPlatform.buildRustPackage {
       echo "the helper rendered no ${helperSocketUnit}: $(ls "$helperDir")" >&2
       exit 1
     fi
-    if ! grep -qF '<action id="${auditEnrollmentAction}">' $out/share/polkit-1/actions/*.policy; then
-      echo "the helper rendered no polkit action ${auditEnrollmentAction}" >&2
-      exit 1
-    fi
+    for action in ${lib.concatStringsSep " " grantedActions}; do
+      if ! grep -qF "<action id=\"$action\">" $out/share/polkit-1/actions/*.policy; then
+        echo "the helper rendered no polkit action $action" >&2
+        exit 1
+      fi
+    done
 
     # Every unit's ExecStart names the FHS /usr/bin/; the store's is $out/bin.
     for unit in $out/lib/systemd/user/*.service $out/lib/systemd/system/*.service; do
@@ -178,6 +193,8 @@ common.rustPlatform.buildRustPackage {
     inherit
       helperSocketUnit
       auditEnrollmentAction
+      serviceRunAction
+      grantedActions
       userUnits
       userPreset
       ;

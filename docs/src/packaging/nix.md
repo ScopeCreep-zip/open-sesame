@@ -195,9 +195,9 @@ same units that:
 - `tests/protocol_validation.sh` runs every daemon under;
 - CI installs in its systemd containers.
 
-Every sandboxing directive is the unit's own; the module writes none. That covers `ProtectSystem`,
-`ProtectHome`, `ReadWritePaths`, `RestrictAddressFamilies`, `InaccessiblePaths`, the
-`*Directory=` settings, the limits and `Type`.
+Every directive is the unit's own; the module writes none. That covers `NoNewPrivileges`,
+`RestrictAddressFamilies`, `SystemCallArchitectures`, the `*Directory=` settings, the limits and
+`Type`.
 
 The unit files are linked into `~/.config/systemd/user`, where Home Manager links the units it
 generates. Next to them go the links `systemctl enable` would create from their `[Install]`
@@ -227,11 +227,9 @@ through `homeManagerConfiguration`, in both desktop and headless mode. It runs u
 
 ### tmpfiles.d Rules
 
-The units' `ReadWritePaths` are bind-mounted into each service's mount namespace, so each source
-directory must already exist on the real filesystem. The profile daemon's unit declares
-`ConfigurationDirectory=pds`, `CacheDirectory=open-sesame` and `RuntimeDirectory=pds`. The other
-daemons' units do not, and they fail with `226/NAMESPACE` until those directories exist. The module
-creates them owner-only, as the daemons keep them:
+The profile daemon's unit declares `ConfigurationDirectory=pds`, `CacheDirectory=open-sesame` and
+`RuntimeDirectory=pds`. The module creates the three directories owner-only, as the daemons keep
+them, so they are there before the first daemon starts:
 
 ```text
 d %t/pds 0700 - - -
@@ -239,8 +237,7 @@ d ${config.xdg.configHome}/pds 0700 - - -
 d ${config.xdg.cacheHome}/open-sesame 0700 - - -
 ```
 
-In desktop mode, one more rule creates fontconfig's cache, which `open-sesame-wm.service` grants
-as optional (`ReadWritePaths=-%C/fontconfig`):
+In desktop mode, one more rule creates fontconfig's cache, so the window manager caches fonts:
 
 ```text
 d ${config.xdg.cacheHome}/fontconfig 0755 - - -
@@ -322,6 +319,17 @@ consults before the action's default:
 
 The action's id is the package's `passthru.auditEnrollmentAction`.
 
+With the helper installed and `userDaemons.enable` set, each headless daemon is a service of the
+system's service manager under its user: the process a user's unit starts asks the helper for it
+([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)).
+The helper asks polkit for the service action, `<domain>.service.run`
+(`passthru.serviceRunAction`), on every run, and the package ships it granted as it ships the
+enrollment action: the service is one of the package's own daemons under the uid that asks. A rule
+of the host's that refuses it leaves the daemons with the user's service manager.
+`passthru.grantedActions` names the two actions granted without an administrator. The helper runs
+the executables beside its own, so the desktop daemons of a Home Manager installation, which are
+another store path, run under the user's service manager.
+
 With `storageHelper.enable = false` the helper's socket is never bound, `sesame init` records each
 account's own custody of its audit checkpoints, and `sesame status --doctor audit` warns
 ([Audit Chain](../observability/audit-chain.md)). A policy of `global.audit.custody = "require"`
@@ -335,7 +343,7 @@ When `userDaemons.enable` is set, the module enables them there:
   directive is the unit's own. A `systemd.user.services` entry is not used because it writes `PATH`,
   `LOCALE_ARCHIVE` and `TZDIR` into that drop-in.
 - `systemd.user.tmpfiles.rules` creates `%t/pds`, `%h/.config/pds` and `%C/open-sesame` at `0700`
-  for each user. The units bind-mount these directories with `ReadWritePaths`. tmpfiles.d has no
+  for each user. tmpfiles.d has no
   specifier for the configuration directory, so `%h/.config` stands for the units' `%E`. The two
   are equal while `XDG_CONFIG_HOME` is unset in the user manager.
 - `systemd.services."user@".serviceConfig.LimitMEMLOCK = "64M"` raises the locked-memory limit of
@@ -372,16 +380,19 @@ A build step then checks the package and the generated `/etc/systemd/user`:
 - the socket unit is a file of the package;
 - the package ships exactly one system service, and its `ExecStart` is the package's
   `bin/sesame-storage-helper` in the store, not `/usr`;
-- the tmpfiles configuration and polkit actions exist, the audit enrollment action is granted for
-  every session class, and no other action of the package is granted without an administrator;
+- the tmpfiles configuration and polkit actions exist, the audit enrollment action and the service
+  action are granted for every session class, and no other action of the package is granted
+  without an administrator;
 - each user unit is the package's file, its drop-in from the module is empty, and it is wanted by
   exactly the targets its `[Install]` section names;
 - the enabled user units are the units `90-open-sesame.preset` enables.
 
 `checks.<system>.nixos-module-vm` (`nix/nixos-module-test.nix`) boots NixOS virtual machines with a
-lingering user: the kernel's defaults, no user namespaces, no `io_uring`, no storage helper, a
-Secret Service in the session, and no storage helper under a policy that requires one. On each it
-checks the running system:
+lingering user: the kernel's defaults, no user namespaces, no `io_uring`, floors on the unit and
+process protections that the services of the system's service manager meet, no storage helper, a
+Secret Service in the session, a host rule that refuses the package's granted actions, no storage
+helper under a policy that requires one, and no storage helper under a unit floor, which no user
+unit meets and under which no daemon starts. On each of the others it checks the running system:
 
 - the helper's socket listens where the helper is enabled and is not bound where it is not;
 - the user manager starts the target and every service;

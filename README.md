@@ -771,8 +771,8 @@ ones key by key at every depth:
 /etc/pds/policy.toml                       # System policy: root's 0644 file, which no user layer overrides
 ```
 
-The floors (`[global.sandbox] require`, `[global.audit] custody`, `[global.memory] require_locked`) only tighten: each
-holds the strictest value any layer sets.
+The floors (`[global.sandbox] require`, `require_unit` and `require_process`, `[global.audit] custody`,
+`[global.memory] require_locked`) only tighten: each holds the strictest value any layer sets.
 
 Alongside them:
 
@@ -1230,8 +1230,9 @@ All-mode (both factors required):
   `SensitiveBytes`) backed by `ProtectedAlloc`: guard pages (PROT_NONE) on both sides of every allocation, 16-byte
   random canary with constant-time verification on drop, user data right-aligned so overflows hit the trailing guard
   page (SIGSEGV), volatile zeroize before munmap. On Linux 5.14+ with `CONFIG_SECRETMEM=y`, allocations use
-  `memfd_secret(2)` -- pages are removed from the kernel direct map and invisible to `/proc/pid/mem`, kernel modules,
-  DMA, and ptrace even as root. Older kernels fall back to `mmap(MAP_ANONYMOUS)` with `mlock(2)` + `MADV_DONTDUMP`,
+  `memfd_secret(2)` -- pages are removed from the kernel direct map and are not read through `/proc/pid/mem`,
+  `process_vm_readv` or a ptrace peek, by root either. Older kernels fall back to `mmap(MAP_ANONYMOUS)` with
+  `mlock(2)` + `MADV_DONTDUMP`,
   logged at ERROR with compliance impact statement
 - **Zero-copy secret lifecycle** -- Derived keys go directly from stack arrays into ProtectedAlloc via `from_slice()`.
   SecureBytes transfers to SensitiveBytes via `into_protected_alloc()` with zero heap intermediaries. Custom serde
@@ -1247,8 +1248,18 @@ All-mode (both factors required):
   `sesame audit verify` detects modifications, deletions, reorderings, and truncation, and holds the history to the
   system journal's witness where the account keeps its own checkpoints
 - **Rate limiting** -- Vault unlock attempts throttled via governor token bucket
-- **systemd hardening** -- `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateNetwork`
-  (secrets daemon), `LimitCORE=0`, memory limits, capability bounding
+- **No attach by the user's other processes** -- Each daemon is not dumpable and runs in the initial user namespace,
+  where the kernel refuses a ptrace attach by another process of the user. The shipped units state no mount or
+  network namespace setting: a user's service manager applies one in a user namespace the user owns, where the
+  attach is allowed. Each daemon reads whether it is traceable and which namespace protections it has, `sesame
+  status` and the doctor report them by the risk each leaves open, and `[global.sandbox] require_process` and
+  `require_unit` make them floors a daemon refuses to start below
+- **Namespaces from the system's service manager** -- Where the storage helper is installed, it has the system's
+  service manager run each daemon under its user with a read-only root and home, no session bus socket and, for
+  the secrets daemon, no network, in the initial user namespace. A request names a daemon and nothing else, and
+  polkit is asked on every run
+- **systemd settings** -- `NoNewPrivileges`, `RestrictAddressFamilies=AF_UNIX`, `SystemCallArchitectures=native`,
+  `LimitCORE=0`, memory limits
 - **Environment injection denylist** -- Blocks `LD_PRELOAD`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONSTARTUP`,
   `JAVA_TOOL_OPTIONS`, and 30+ other injection vectors across all major runtimes
 - **Explicit security posture** -- A control that fails to apply is fatal. What the host does not offer is stated,

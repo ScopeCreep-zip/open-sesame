@@ -126,6 +126,53 @@ pub struct Environment {
 }
 
 impl Environment {
+    /// The variables of a session that [`from_process`](Self::from_process)
+    /// reads beside the base directories and the notification socket: what
+    /// a process started outside the session is handed to read the session
+    /// as one started inside it does ([`session`](Self::session)). The
+    /// base directories (`$HOME`, `$XDG_*_HOME`, `$XDG_RUNTIME_DIR`) are
+    /// the account's own ([`Layout::of_account`]), and `$NOTIFY_SOCKET` is
+    /// each process's own.
+    pub const SESSION_VARIABLES: [&'static str; 15] = [
+        "WAYLAND_DISPLAY",
+        "SSH_AUTH_SOCK",
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        "SESAME_WORKSPACE_ROOT",
+        "SHELL",
+        "XDG_SESSION_TYPE",
+        "XDG_DATA_DIRS",
+        "XDG_CONFIG_DIRS",
+        "XDG_CURRENT_DESKTOP",
+        "SESAME_CONFIG_READ_ROOTS",
+        "PATH",
+        "LANGUAGE",
+        "LC_ALL",
+        "LC_MESSAGES",
+        "LANG",
+    ];
+
+    /// The variables [`from_process`](Self::from_process) reads that are no
+    /// session variable: each process has its own.
+    const PROCESS_VARIABLES: [&'static str; 2] = ["XDG_RUNTIME_DIR", "NOTIFY_SOCKET"];
+
+    /// Each of [`SESSION_VARIABLES`](Self::SESSION_VARIABLES) this process
+    /// has set, with its value.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the single owner of location-bearing process inputs"
+    )]
+    pub fn session() -> Vec<(&'static str, OsString)> {
+        Self::SESSION_VARIABLES
+            .into_iter()
+            .filter_map(|name| {
+                std::env::var_os(name)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (name, value))
+            })
+            .collect()
+    }
+
     /// Read the location-bearing inputs of this process.
     ///
     /// The only reader of these environment variables and platform
@@ -136,7 +183,13 @@ impl Environment {
         reason = "the single owner of location-bearing process inputs"
     )]
     pub fn from_process() -> Self {
-        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        let var = |name: &str| {
+            debug_assert!(
+                Self::SESSION_VARIABLES.contains(&name) || Self::PROCESS_VARIABLES.contains(&name),
+                "{name} is read and is in neither list of variables"
+            );
+            std::env::var_os(name).filter(|value| !value.is_empty())
+        };
         Self {
             config_home: dirs::config_dir(),
             cache_home: dirs::cache_dir(),
@@ -584,6 +637,27 @@ impl Layout {
         }
     }
 
+    /// The layout of an account's session whose base directories are the
+    /// defaults: `home` from the account database, the XDG Base Directory
+    /// Specification's defaults beneath it (`.config`, `.cache`,
+    /// `.local/share`), and the runtime directory logind makes for `uid`
+    /// (`/run/user/<uid>`, `pam_systemd(8)`). It names no session variable.
+    /// What a system service names an account's locations by, and what a
+    /// process holds its own layout against to know that its session
+    /// overrides none of them.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn of_account(home: &Path, uid: u32) -> Self {
+        Self::new(Environment {
+            config_home: Some(home.join(".config")),
+            cache_home: Some(home.join(".cache")),
+            data_home: Some(home.join(".local/share")),
+            home: Some(home.to_path_buf()),
+            runtime_dir: Some(PathBuf::from(format!("/run/user/{uid}"))),
+            ..Environment::default()
+        })
+    }
+
     /// A layout with every input set beneath `root`: `root/config`,
     /// `root/cache`, `root/data`, `root/home`, `root/runtime`, system policy
     /// `root/etc/pds/policy.toml`, machine identity `root/etc/machine-id`,
@@ -1010,12 +1084,27 @@ impl Layout {
     ///
     /// [`Error::Missing`] when neither `$XDG_CACHE_HOME` nor `$HOME` is set.
     pub fn cache_dir(&self) -> Result<PathBuf> {
-        Ok(Self::required(
+        Ok(self.user_cache_base()?.join(CACHE_APP))
+    }
+
+    /// The user cache base (`$XDG_CACHE_HOME`).
+    fn user_cache_base(&self) -> Result<&Path> {
+        Self::required(
             self.env.cache_home.as_ref(),
             "user cache directory",
             "$XDG_CACHE_HOME or $HOME",
-        )?
-        .join(CACHE_APP))
+        )
+    }
+
+    /// fontconfig's cache directory (`<user cache base>/fontconfig`), which
+    /// the window manager's text shaping writes. Whether it exists is the
+    /// reader's concern.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] when neither `$XDG_CACHE_HOME` nor `$HOME` is set.
+    pub fn font_cache_dir(&self) -> Result<PathBuf> {
+        Ok(self.user_cache_base()?.join("fontconfig"))
     }
 
     /// The clipboard history database (`<cache dir>/clipboard.db`).
@@ -1062,6 +1151,27 @@ impl Layout {
     /// [`Error::Missing`] when `$XDG_RUNTIME_DIR` is not set.
     pub fn runtime_dir(&self) -> Result<PathBuf> {
         Ok(self.session_runtime_dir()?.join(PDS))
+    }
+
+    /// The session D-Bus socket (`$XDG_RUNTIME_DIR/bus`), where the user's
+    /// service manager binds it (`dbus.socket`, systemd.special(7)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] when `$XDG_RUNTIME_DIR` is not set.
+    pub fn session_bus_socket(&self) -> Result<PathBuf> {
+        Ok(self.session_runtime_dir()?.join("bus"))
+    }
+
+    /// The session variables handed to `daemon` where the system's service
+    /// manager runs it (`<runtime dir>/<daemon>.session`): written by the
+    /// process the user's service manager started, read by the service.
+    ///
+    /// # Errors
+    ///
+    /// The [`runtime_dir`](Self::runtime_dir) errors.
+    pub fn service_session_file(&self, daemon: sesame_types::v1::Daemon) -> Result<PathBuf> {
+        Ok(self.runtime_dir()?.join(format!("{daemon}.session")))
     }
 
     /// The directory of every bus principal's keypair directory
@@ -1696,6 +1806,71 @@ mod tests {
                 platform.input_sysfs_dirs(),
                 ["/sys/class/input", "/sys/devices"].map(PathBuf::from)
             );
+        }
+    }
+
+    /// An account's layout is the specification's defaults beneath its
+    /// home and logind's runtime directory, and names no session variable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_accounts_layout_is_the_default_bases_beneath_its_home() {
+        let layout = Layout::of_account(Path::new("/home/alice"), 1000);
+        assert_eq!(
+            layout.config_dir().unwrap(),
+            Path::new("/home/alice/.config/pds")
+        );
+        assert_eq!(
+            layout.cache_dir().unwrap(),
+            Path::new("/home/alice/.cache/open-sesame")
+        );
+        assert_eq!(
+            layout.font_cache_dir().unwrap(),
+            Path::new("/home/alice/.cache/fontconfig")
+        );
+        assert_eq!(
+            layout.runtime_dir().unwrap(),
+            Path::new("/run/user/1000/pds")
+        );
+        assert_eq!(
+            layout.session_bus_socket().unwrap(),
+            Path::new("/run/user/1000/bus")
+        );
+        assert_eq!(
+            layout
+                .service_session_file(sesame_types::v1::Daemon::Secrets)
+                .unwrap(),
+            Path::new("/run/user/1000/pds/sesame-daemon-secrets.session")
+        );
+        assert!(layout.wayland_socket().is_err());
+        assert_eq!(
+            layout.environment(),
+            &Environment {
+                config_home: Some("/home/alice/.config".into()),
+                cache_home: Some("/home/alice/.cache".into()),
+                data_home: Some("/home/alice/.local/share".into()),
+                home: Some("/home/alice".into()),
+                runtime_dir: Some("/run/user/1000".into()),
+                ..Environment::default()
+            }
+        );
+    }
+
+    /// Every variable the process environment is read for is a session
+    /// variable or a process's own, and none is both: reading the process
+    /// asserts the first.
+    #[test]
+    fn every_variable_read_is_a_session_variable_or_a_processs_own() {
+        let _ = Environment::from_process();
+        for name in Environment::SESSION_VARIABLES {
+            assert!(!Environment::PROCESS_VARIABLES.contains(&name), "{name}");
+        }
+        let mut names = Environment::SESSION_VARIABLES.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Environment::SESSION_VARIABLES.len());
+        for (name, value) in Environment::session() {
+            assert!(Environment::SESSION_VARIABLES.contains(&name));
+            assert!(!value.is_empty(), "{name}");
         }
     }
 

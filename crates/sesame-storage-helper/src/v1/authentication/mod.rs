@@ -25,7 +25,7 @@ use sesame_storage_types::v1::authorization::{
     AuthorizationEvidence, AuthorizationExternalFormBytes,
 };
 use sesame_storage_types::v1::plan::AuthorizationRequirement;
-use sesame_types::v1::AuthorizationRight;
+use sesame_types::v1::{AuthorizationRight, Daemon};
 use uuid::Uuid;
 
 use context::AuthenticatedClient;
@@ -181,13 +181,17 @@ pub trait AuthorizationProofValidator: Send + Sync {
 
 /// What the helper asks its authority about: the right and the subject the
 /// administrator is shown with it. A workspace requirement names the
-/// canonical workspace; an audit enrollment names its installation.
+/// canonical workspace; an audit enrollment names its installation; a
+/// service names its daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationAsk {
     /// A plan's requirement on the workspace storage.
     Workspace(AuthorizationRequirement),
     /// Enrolling `installation`'s audit history in custody.
     AuditEnrollment { installation: Uuid },
+    /// Running `daemon` as a service of the system's service manager under
+    /// the asker's uid.
+    ServiceRun { daemon: Daemon },
 }
 
 impl AuthorizationAsk {
@@ -197,6 +201,7 @@ impl AuthorizationAsk {
         match self {
             Self::Workspace(requirement) => requirement.right(),
             Self::AuditEnrollment { .. } => Some(AuthorizationRight::AuditEnrollment),
+            Self::ServiceRun { .. } => Some(AuthorizationRight::ServiceRun),
         }
     }
 
@@ -212,9 +217,13 @@ impl AuthorizationAsk {
             Self::AuditEnrollment { installation } => {
                 (INSTALLATION_DETAIL, installation.to_string())
             }
+            Self::ServiceRun { daemon } => (DAEMON_DETAIL, daemon.name().to_owned()),
         }
     }
 }
+
+/// The detail key the service right's message names the daemon by.
+pub const DAEMON_DETAIL: &str = "daemon";
 
 /// The detail key a workspace right's message names the workspace by.
 pub const WORKSPACE_DETAIL: &str = "workspace";

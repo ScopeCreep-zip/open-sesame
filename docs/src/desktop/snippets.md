@@ -63,10 +63,11 @@ applied, startup fails ("daemon-snippets refuses to start"); the daemon never ru
 
 ## Lifecycle
 
-1. **Startup**: process hardening; `core_daemon::startup()` (layout, directory bootstrap,
-   configuration load); the sandbox (`core_daemon::confine`, on the only thread); the configuration
-   watch; the bus connection (`core_daemon::connect_bus`, up to 5 attempts 500 ms apart); the empty
-   snippet map.
+1. **Startup**: `sesame_daemon::v1::startup` (the service of the system's service manager where
+   the storage helper runs the daemon, process hardening, layout, directory bootstrap,
+   configuration load); the sandbox (`sesame_daemon::v1::confine`, on the only thread); the
+   configuration watch; the bus connection (`sesame_daemon::v1::connect_bus`, up to 5 attempts
+   500 ms apart); the empty snippet map.
 2. **Announcement**: `DaemonStarted` with its `DaemonAnnouncement`: bus capabilities
    `["snippets", "expansion"]` and the confinement `core_daemon::confine` applied.
 3. **Readiness**: `READY=1` (`platform_linux::systemd::notify_ready()`).

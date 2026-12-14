@@ -54,7 +54,9 @@ fi
 echo "=== Version: ${VERSION} ==="
 
 # ── Install base deps ───────────────────────────────────────────────────────
-pacman -Sy --noconfirm --needed base-devel zstd >/dev/null 2>&1
+# A full upgrade with the sync: Arch supports no partial upgrade, and a
+# package's dependency can replace a file an older installed package owns.
+pacman -Syu --noconfirm --needed base-devel zstd
 
 # ── Create build user (makepkg refuses to run as root) ───────────────────────
 useradd -m builder 2>/dev/null || true

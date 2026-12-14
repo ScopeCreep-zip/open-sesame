@@ -11,6 +11,7 @@ use sesame_types::v1::{
 
 use super::cli::StatusFormat;
 use super::doctor::Status;
+use super::doctor::sandbox::PostureFloors;
 use super::helpers::unexpected;
 use super::ipc::{Bus, rpc};
 
@@ -29,7 +30,23 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
     };
     match format {
         StatusFormat::Text => {
-            print_text(&vaults, &default_profile, &posture);
+            // The status is the hub's, and is shown whatever the
+            // configuration on disk: one that does not load states no
+            // floor to this command, which says so beside the verdicts.
+            let (floor, unread) = match PostureFloors::of(bus.layout()) {
+                Ok(floor) => (floor, None),
+                Err(error) => (PostureFloors::none("not read"), Some(format!("{error:#}"))),
+            };
+            print_text(&vaults, &default_profile, &posture, &floor);
+            if let Some(why) = unread {
+                println!(
+                    "  {}",
+                    format!(
+                        "the sandbox floors are not read, and no line above is held to one: {why}"
+                    )
+                    .yellow()
+                );
+            }
             Ok(())
         }
         StatusFormat::Json => {
@@ -52,6 +69,7 @@ fn print_text(
     vaults: &VaultsObserved,
     default_profile: &TrustProfileName,
     posture: &[(Daemon, DaemonPosture)],
+    floor: &PostureFloors,
 ) {
     let active_profiles: &[TrustProfileName] = match vaults {
         VaultsObserved::Unknown { reason } => {
@@ -105,7 +123,7 @@ fn print_text(
         .unwrap_or_default();
     for daemon in Daemon::ALL {
         let reported = posture_of(posture, daemon);
-        let (status, line) = sandbox_line(daemon, reported);
+        let (status, line) = sandbox_line(daemon, reported, floor);
         println!(
             "  {} {:width$}  {}",
             status.mark(),
@@ -124,14 +142,18 @@ fn print_text(
 
 /// `daemon`'s sandbox line and its severity: the worse of the doctor's
 /// verdicts on its confinement (`sandbox.<daemon>.confinement`) and its
-/// process (`sandbox.<daemon>.process`), so the two never disagree. The
-/// line is the confinement, or `not-connected`.
-fn sandbox_line(daemon: Daemon, reported: Option<&DaemonPosture>) -> (Status, String) {
+/// process (`sandbox.<daemon>.process`) under `floor`, so the two never
+/// disagree. The line is the confinement, or `not-connected`.
+fn sandbox_line(
+    daemon: Daemon,
+    reported: Option<&DaemonPosture>,
+    floor: &PostureFloors,
+) -> (Status, String) {
     use super::doctor::sandbox::{confinement_verdict, process_verdict};
     let (confinement, ..) =
         confinement_verdict(daemon, reported.map(|posture| &posture.confinement));
     let status = reported.map_or(confinement, |posture| {
-        confinement.max(process_verdict(&posture.process).0)
+        confinement.max(process_verdict(posture, floor).0)
     });
     let line = reported.map_or_else(
         || "not-connected".to_owned(),
@@ -230,14 +252,17 @@ pub(crate) async fn cmd_rotate_keys(bus: &mut Bus) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// A posture with a user namespace and custody's home bound.
+    /// A posture in the initial user namespace with custody's home bound
+    /// and every protection in effect.
     fn reported(confinement: Confinement) -> DaemonPosture {
         DaemonPosture {
             confinement,
             process: sesame_types::v1::ProcessPosture {
                 transport_io: sesame_types::v1::TransportIo::Ring,
-                user_namespace: sesame_types::v1::UserNamespace::Private { mapped: 1 },
+                user_namespace: sesame_types::v1::UserNamespace::Initial,
                 custody_home: Some("/home/alice".into()),
+                unit_unenforced: vec![],
+                process_unenforced: vec![],
             },
         }
     }
@@ -246,27 +271,83 @@ mod tests {
     /// the confinement and the process, carried by a mark as well as a
     /// color: the launcher's unit-only confinement warns, a daemon not
     /// connected fails, a sandboxed daemon reporting unit-only fails, and a
-    /// process without a user namespace warns.
+    /// process another process of its user attaches to warns. A process
+    /// below a floor fails.
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_lines_carry_the_doctors_verdict() {
+        use sesame_types::v1::ProcessProtection::Untraceable;
+        use sesame_types::v1::UnitProtection::Home;
+        let floors = |unit: &[_], process: &[_]| PostureFloors {
+            unit: unit.to_vec(),
+            unit_origin: "set by /etc/pds/policy.toml".into(),
+            process: process.to_vec(),
+            process_origin: "set by /etc/pds/policy.toml".into(),
+        };
+        let none = floors(&[], &[]);
+        let sandboxed = || {
+            Confinement::Sandboxed(sesame_types::v1::SandboxPosture {
+                architecture: std::env::consts::ARCH.into(),
+                capabilities: vec!["BusClient".into()],
+                kernel: sesame_types::v1::KernelPosture {
+                    landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
+                    unenforced: vec![],
+                },
+                required: vec![],
+                allowed_calls: vec!["read".into()],
+            })
+        };
         assert_eq!(
-            sandbox_line(Daemon::Launcher, Some(&reported(Confinement::UnitOnly))),
+            sandbox_line(Daemon::Secrets, Some(&reported(sandboxed())), &none).0,
+            Status::Pass
+        );
+        let mut traceable = reported(sandboxed());
+        traceable.process.process_unenforced = vec![Untraceable];
+        assert_eq!(
+            sandbox_line(Daemon::Secrets, Some(&traceable), &none).0,
+            Status::Warn
+        );
+        assert_eq!(
+            sandbox_line(
+                Daemon::Secrets,
+                Some(&traceable),
+                &floors(&[], &[Untraceable])
+            )
+            .0,
+            Status::Fail
+        );
+        assert_eq!(
+            sandbox_line(
+                Daemon::Launcher,
+                Some(&reported(Confinement::UnitOnly)),
+                &none
+            ),
             (Status::Warn, "unit-only".to_owned())
         );
         assert_eq!(
-            sandbox_line(Daemon::Secrets, None),
+            sandbox_line(Daemon::Secrets, None, &none),
             (Status::Fail, "not-connected".to_owned())
         );
         assert_eq!(
-            sandbox_line(Daemon::Secrets, Some(&reported(Confinement::UnitOnly))).0,
+            sandbox_line(
+                Daemon::Secrets,
+                Some(&reported(Confinement::UnitOnly)),
+                &none
+            )
+            .0,
             Status::Fail
         );
-        let mut initial = reported(Confinement::UnitOnly);
-        initial.process.user_namespace = sesame_types::v1::UserNamespace::Initial;
+        // A writable home is no finding where Landlock controls file
+        // access, and fails below a floor that names it.
+        let mut writable_home = reported(sandboxed());
+        writable_home.process.unit_unenforced = vec![Home];
         assert_eq!(
-            sandbox_line(Daemon::Launcher, Some(&initial)).0,
-            Status::Warn
+            sandbox_line(Daemon::Secrets, Some(&writable_home), &none).0,
+            Status::Pass
+        );
+        assert_eq!(
+            sandbox_line(Daemon::Secrets, Some(&writable_home), &floors(&[Home], &[])).0,
+            Status::Fail
         );
         for status in [Status::Pass, Status::Warn, Status::Fail] {
             let mark = status.mark();

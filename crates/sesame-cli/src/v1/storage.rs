@@ -31,8 +31,8 @@ use std::collections::HashMap;
 
 use sesame_storage_protocol::v1::{
     self as protocol, ApplyRequest, AuditCustodyRequest, AuthorizeRecoveryRequest, CallError,
-    CancelRequest, ClientHello, CustodyOperation, CustodyResult, HelperCall, HelperCapability,
-    InspectRequest, PrepareRequest, StatusRequest, VerifyRequest,
+    CancelRequest, CustodyOperation, CustodyResult, HelperCall, HelperCapability, InspectRequest,
+    NegotiationError, PrepareRequest, StatusRequest, VerifyRequest,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::error::{TransportErrorKind, WorkspaceStorageError};
@@ -407,13 +407,25 @@ pub(crate) fn transport_error(kind: TransportErrorKind, detail: &str) -> Workspa
     }
 }
 
-/// Negotiate this build's protocol and require [`REQUIRED`].
+/// Negotiate this build's protocol and require [`REQUIRED`]
+/// (`protocol::negotiate`).
 fn negotiate<T: HelperTransport>(transport: &mut T) -> Result<(), WorkspaceStorageError> {
-    call_helper(transport, ClientHello::current(env!("CARGO_PKG_VERSION")))?
-        .serves(&REQUIRED)
-        .map_err(|incompatible| WorkspaceStorageError::ProtocolIncompatible {
-            detail: incompatible.to_string(),
-        })
+    let request_id = uuid::Uuid::now_v7().to_string();
+    protocol::negotiate(
+        |record| transport.exchange(record),
+        &request_id,
+        env!("CARGO_PKG_VERSION"),
+        &REQUIRED,
+    )
+    .map(drop)
+    .map_err(|error| match error {
+        NegotiationError::Call(call) => call_failure(call),
+        NegotiationError::Incompatible(incompatible) => {
+            WorkspaceStorageError::ProtocolIncompatible {
+                detail: incompatible.to_string(),
+            }
+        }
+    })
 }
 
 /// One call of the helper on `transport` (`protocol::call`), its failures
@@ -423,18 +435,21 @@ fn call_helper<T: HelperTransport, R: HelperCall>(
     request: R,
 ) -> Result<R::Response, WorkspaceStorageError> {
     let request_id = uuid::Uuid::now_v7().to_string();
-    protocol::call(|record| transport.exchange(record), &request_id, request).map_err(|error| {
-        match error {
-            CallError::Exchange(transport) => transport,
-            CallError::Helper(refusal) => WorkspaceStorageError::from(refusal),
-            CallError::Uncorrelated | CallError::Unexpected(_) => {
-                transport_error(TransportErrorKind::Mismatch, &error.to_string())
-            }
-            CallError::Framing(_) | CallError::RequestTooLarge | CallError::ResponseTooLarge => {
-                transport_error(TransportErrorKind::Framing, &error.to_string())
-            }
+    protocol::call(|record| transport.exchange(record), &request_id, request).map_err(call_failure)
+}
+
+/// A call's failure as the storage client's.
+fn call_failure(error: CallError<WorkspaceStorageError>) -> WorkspaceStorageError {
+    match error {
+        CallError::Exchange(transport) => transport,
+        CallError::Helper(refusal) => WorkspaceStorageError::from(refusal),
+        CallError::Uncorrelated | CallError::Unexpected(_) => {
+            transport_error(TransportErrorKind::Mismatch, &error.to_string())
         }
-    })
+        CallError::Framing(_) | CallError::RequestTooLarge | CallError::ResponseTooLarge => {
+            transport_error(TransportErrorKind::Framing, &error.to_string())
+        }
+    }
 }
 
 // ============================================================================

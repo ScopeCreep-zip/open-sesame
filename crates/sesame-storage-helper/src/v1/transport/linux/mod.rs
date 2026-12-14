@@ -67,7 +67,9 @@ use sesame_platform_linux::v1::membership::{self, MembershipError};
 use sesame_platform_linux::v1::systemd::{SystemManager, UnitError};
 
 mod attachment;
+mod services;
 use crate::v1::session::{Session, WorkspaceHelperService};
+use services::LinuxServices;
 use sesame_layout::v1::Layout;
 use sesame_platform_linux::v1::{dbus, polkit};
 use sesame_storage_engine::v1::coordinator::{Coordinator, CoordinatorError};
@@ -233,18 +235,32 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
         }
     }
     let service: Arc<dyn WorkspaceHelperService> = coordinator;
-    let audit = Arc::new(AuditCustodian::installed(authorizer)?);
+    let audit = Arc::new(AuditCustodian::installed(Arc::clone(&authorizer))?);
     let boot =
         BootId::new(uuid::Uuid::from_bytes(boot::boot_id()?)).map_err(|_| ServiceError::NilBoot)?;
     let cgroupfs = membership::open_cgroupfs().map_err(ServiceError::Cgroupfs)?;
-    let leases = Keeper::start(Arc::new(open_leases(boot)?), cgroupfs.as_fd())?;
-    let units = Arc::new(Units {
-        manager,
-        runtime: runtime.handle().clone(),
-        cgroupfs,
-        boot,
-    });
-    serve(&listener, &service, &audit, &leases, &units)
+    let keeper = Keeper::start(Arc::new(open_leases(boot)?), cgroupfs.as_fd())?;
+    let native = Native {
+        keeper,
+        units: Arc::new(Units {
+            manager,
+            runtime: runtime.handle().clone(),
+            cgroupfs,
+            boot,
+        }),
+        authorizer,
+    };
+    serve(&listener, &service, &audit, &native)
+}
+
+/// What a connection's native services are built on: the lease keeper,
+/// the system's service manager with the runtime its calls run on, and
+/// the helper's one authority.
+#[derive(Clone)]
+struct Native {
+    keeper: Arc<Keeper>,
+    units: Arc<Units>,
+    authorizer: Arc<dyn OperationAuthorizer>,
 }
 
 /// Lease custody: records under the helper's state, holds under its
@@ -310,8 +326,7 @@ fn serve(
     listener: &OwnedFd,
     service: &Arc<dyn WorkspaceHelperService>,
     audit: &Arc<AuditCustodian>,
-    leases: &Arc<Keeper>,
-    units: &Arc<Units>,
+    native: &Native,
 ) -> Result<(), ServiceError> {
     let active = Arc::new(AtomicUsize::new(0));
     loop {
@@ -346,15 +361,12 @@ fn serve(
         };
         let service = Arc::clone(service);
         let audit = Arc::clone(audit);
-        let leases = Arc::clone(leases);
-        let units = Arc::clone(units);
+        let native = native.clone();
         let spawned = std::thread::Builder::new()
             .name("workspace-connection".to_owned())
             .spawn(move || {
                 let _slot = slot;
-                if let Err(error) =
-                    serve_connection(&stream, service, Some(audit), Some((leases, units)))
-                {
+                if let Err(error) = serve_connection(&stream, service, Some(audit), Some(native)) {
                     tracing::warn!(%error, "connection closed");
                 }
             });
@@ -404,7 +416,7 @@ fn serve_connection(
     stream: &OwnedFd,
     service: Arc<dyn WorkspaceHelperService>,
     audit: Option<Arc<AuditCustodian>>,
-    leases: Option<(Arc<Keeper>, Arc<Units>)>,
+    native: Option<Native>,
 ) -> Result<(), ConnectionError> {
     // Identity is captured before any byte is read.
     let identity = credentials::capture(stream.as_fd())?;
@@ -429,11 +441,19 @@ fn serve_connection(
     if let Some(audit) = audit {
         session = session.with_audit_custody(audit);
     }
-    if let Some((keeper, units)) = leases {
-        let attachment = LinuxAttachment::new(identity.clone(), Arc::clone(&keeper), units);
+    if let Some(Native {
+        keeper,
+        units,
+        authorizer,
+    }) = native
+    {
+        let attachment =
+            LinuxAttachment::new(identity.clone(), Arc::clone(&keeper), Arc::clone(&units));
+        let services = LinuxServices::new(identity.clone(), units, authorizer);
         session = session
             .with_leases(keeper)
-            .with_attachment(Arc::new(attachment));
+            .with_attachment(Arc::new(attachment))
+            .with_services(Arc::new(services));
     }
     let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
     loop {

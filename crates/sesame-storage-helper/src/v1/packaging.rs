@@ -35,7 +35,7 @@ use sesame_types::v1::{
     LINUX_HELPER_SOCKET_UNIT, LINUX_HELPER_STATE_DIR, PRODUCT_DOMAIN,
 };
 
-use super::authentication::{INSTALLATION_DETAIL, WORKSPACE_DETAIL};
+use super::authentication::{DAEMON_DETAIL, INSTALLATION_DETAIL, WORKSPACE_DETAIL};
 
 /// One rendered artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,12 +150,16 @@ pub fn tmpfiles() -> String {
 /// by default and implies nothing: an enrollment acts on the history of
 /// the uid that asks, which custody stores under that uid and bounds per
 /// account. The helper asks polkit for it on every enrollment, so a
-/// host's rule restricts or refuses it.
+/// host's rule restricts or refuses it. The service right is granted by
+/// default and implies nothing on the same ground: a service is one of the
+/// product's own daemons under the uid that asks, one per daemon and uid,
+/// and polkit is asked on every run.
 #[must_use]
 pub fn polkit_actions() -> String {
-    let administrative = AuthorizationRight::Administrative.name();
-    let destructive = AuthorizationRight::Destructive.name();
-    let enrollment = AuthorizationRight::AuditEnrollment.name();
+    let actions: String = AuthorizationRight::ALL
+        .into_iter()
+        .map(polkit_action)
+        .collect();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE policyconfig PUBLIC \"-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN\"\n\
@@ -163,38 +167,74 @@ pub fn polkit_actions() -> String {
          <policyconfig>\n\
          \x20 <vendor>Open Sesame</vendor>\n\
          \x20 <vendor_url>https://github.com/ScopeCreep-zip/open-sesame</vendor_url>\n\
-         \n\
-         \x20 <action id=\"{administrative}\">\n\
-         \x20   <description>Configure the managed workspace storage</description>\n\
-         \x20   <message>Authentication is required to create or repair the workspace storage at $({WORKSPACE_DETAIL}).</message>\n\
-         \x20   <defaults>\n\
-         \x20     <allow_any>auth_admin</allow_any>\n\
-         \x20     <allow_inactive>auth_admin</allow_inactive>\n\
-         \x20     <allow_active>auth_admin_keep</allow_active>\n\
-         \x20   </defaults>\n\
-         \x20 </action>\n\
-         \n\
-         \x20 <action id=\"{destructive}\">\n\
-         \x20   <description>Destroy the managed workspace storage</description>\n\
-         \x20   <message>Authentication is required to destroy the workspace storage at $({WORKSPACE_DETAIL}) and everything in it.</message>\n\
-         \x20   <defaults>\n\
-         \x20     <allow_any>auth_admin</allow_any>\n\
-         \x20     <allow_inactive>auth_admin</allow_inactive>\n\
-         \x20     <allow_active>auth_admin</allow_active>\n\
-         \x20   </defaults>\n\
-         \x20   <annotate key=\"org.freedesktop.policykit.imply\">{administrative}</annotate>\n\
-         \x20 </action>\n\
-         \n\
-         \x20 <action id=\"{enrollment}\">\n\
-         \x20   <description>Enroll an audit history in the storage helper's custody</description>\n\
-         \x20   <message>Authentication is required to hold the audit history of installation $({INSTALLATION_DETAIL}) in the storage helper's custody.</message>\n\
-         \x20   <defaults>\n\
-         \x20     <allow_any>yes</allow_any>\n\
-         \x20     <allow_inactive>yes</allow_inactive>\n\
-         \x20     <allow_active>yes</allow_active>\n\
-         \x20   </defaults>\n\
-         \x20 </action>\n\
+         {actions}\
          </policyconfig>\n"
+    )
+}
+
+/// The action of `right`: its description, its message naming the detail
+/// the authorizer sends, its default for a subject of any session, of an
+/// inactive one and of an active one, and the right it implies.
+fn polkit_action(right: AuthorizationRight) -> String {
+    const ADMINISTRATOR: &str = "auth_admin";
+    const GRANTED: [&str; 3] = ["yes"; 3];
+    let (description, message, [any, inactive, active], implied) = match right {
+        AuthorizationRight::Administrative => (
+            "Configure the managed workspace storage",
+            format!(
+                "Authentication is required to create or repair the workspace storage at \
+                 $({WORKSPACE_DETAIL})."
+            ),
+            [ADMINISTRATOR, ADMINISTRATOR, "auth_admin_keep"],
+            None,
+        ),
+        AuthorizationRight::Destructive => (
+            "Destroy the managed workspace storage",
+            format!(
+                "Authentication is required to destroy the workspace storage at \
+                 $({WORKSPACE_DETAIL}) and everything in it."
+            ),
+            [ADMINISTRATOR; 3],
+            Some(AuthorizationRight::Administrative),
+        ),
+        AuthorizationRight::AuditEnrollment => (
+            "Enroll an audit history in the storage helper's custody",
+            format!(
+                "Authentication is required to hold the audit history of installation \
+                 $({INSTALLATION_DETAIL}) in the storage helper's custody."
+            ),
+            GRANTED,
+            None,
+        ),
+        AuthorizationRight::ServiceRun => (
+            "Run an Open Sesame daemon of your account as a service of the system",
+            format!(
+                "Authentication is required to run $({DAEMON_DETAIL}) as a service of the \
+                 system under your account."
+            ),
+            GRANTED,
+            None,
+        ),
+    };
+    let implied = implied.map_or_else(String::new, |implied| {
+        format!(
+            "\x20   <annotate key=\"org.freedesktop.policykit.imply\">{}</annotate>\n",
+            implied.name()
+        )
+    });
+    format!(
+        "\n\
+         \x20 <action id=\"{id}\">\n\
+         \x20   <description>{description}</description>\n\
+         \x20   <message>{message}</message>\n\
+         \x20   <defaults>\n\
+         \x20     <allow_any>{any}</allow_any>\n\
+         \x20     <allow_inactive>{inactive}</allow_inactive>\n\
+         \x20     <allow_active>{active}</allow_active>\n\
+         \x20   </defaults>\n\
+         {implied}\
+         \x20 </action>\n",
+        id = right.name()
     )
 }
 
@@ -325,20 +365,32 @@ mod tests {
         for message in [&admin, &destroy] {
             assert!(message.contains(&format!("$({WORKSPACE_DETAIL})")));
         }
-        let enroll = action(AuthorizationRight::AuditEnrollment.name());
-        for class in ["allow_any", "allow_inactive", "allow_active"] {
-            assert!(
-                enroll.contains(&format!("<{class}>yes</{class}>")),
-                "{class}"
-            );
-            for workspace in [&admin, &destroy] {
-                assert!(!workspace.contains(&format!("<{class}>yes</{class}>")));
+        // The rights whose effect stays with the uid that asks, each with
+        // the one detail its message names.
+        let own = [
+            (AuthorizationRight::AuditEnrollment, INSTALLATION_DETAIL),
+            (AuthorizationRight::ServiceRun, DAEMON_DETAIL),
+        ];
+        for (right, detail) in own {
+            let granted = action(right.name());
+            for class in ["allow_any", "allow_inactive", "allow_active"] {
+                assert!(
+                    granted.contains(&format!("<{class}>yes</{class}>")),
+                    "{right:?} {class}"
+                );
+                for workspace in [&admin, &destroy] {
+                    assert!(!workspace.contains(&format!("<{class}>yes</{class}>")));
+                }
             }
+            assert!(!granted.contains("auth_admin"), "{right:?}");
+            assert!(!granted.contains("imply"), "{right:?}");
+            assert_eq!(
+                granted.matches("$(").count(),
+                1,
+                "{right:?} names one detail"
+            );
+            assert!(granted.contains(&format!("$({detail})")), "{right:?}");
         }
-        assert!(!enroll.contains("auth_admin"));
-        assert!(!enroll.contains("imply"));
-        assert!(enroll.contains(&format!("$({INSTALLATION_DETAIL})")));
-        assert!(!enroll.contains(&format!("$({WORKSPACE_DETAIL})")));
         assert_eq!(
             actions.matches("<action id=").count(),
             AuthorizationRight::ALL.len(),
@@ -346,8 +398,8 @@ mod tests {
         );
         assert_eq!(
             actions.matches("<allow_any>yes</allow_any>").count(),
-            1,
-            "the audit enrollment alone is granted by default"
+            own.len(),
+            "no workspace right is granted by default"
         );
     }
 

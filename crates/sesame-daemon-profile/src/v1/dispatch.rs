@@ -1073,6 +1073,8 @@ mod tests {
             transport_io: TransportIo::Ring,
             user_namespace: UserNamespace::Private { mapped },
             custody_home: None,
+            unit_unenforced: vec![],
+            process_unenforced: vec![],
         };
         let posture = |confinement, mapped| DaemonPosture {
             confinement,

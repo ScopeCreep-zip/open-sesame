@@ -1,12 +1,14 @@
 //! Sandbox checks — every daemon's confinement as it announced it, against
 //! the confinement it declares; its process's posture (the I/O of its bus
-//! sessions, its user namespace, custody's home bound); and the seccomp
-//! filter mode and `no_new_privs` of every running daemon.
+//! sessions, its user namespace, custody's home bound, the namespace and
+//! process protections that are not in effect, each judged by the risk it
+//! leaves open and under the configured floors); and the seccomp filter
+//! mode and `no_new_privs` of every running daemon.
 
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
     Confinement, Daemon, DaemonPosture, HubRequest, KernelPosture, LandlockEnforcement,
-    ProcessPosture, Reply, SecurityLevel, TransportIo, UserNamespace,
+    ProcessProtection, Reply, SecurityLevel, TransportIo, UnitProtection, UserNamespace,
 };
 
 use super::probe;
@@ -95,40 +97,156 @@ fn kernel_verdict(kernel: &KernelPosture) -> (Status, String) {
     }
 }
 
-/// The verdict on a daemon's process posture: the worst of its layers,
-/// the value as one line of fields, and each layer that is not a pass,
-/// with what it leaves open. A layer the platform lacks is no finding: user
-/// namespaces exist on Linux only, custody on Unix only.
-pub(crate) fn process_verdict(process: &ProcessPosture) -> (Status, String, String) {
+/// The floors a process's posture is held to (`[global.sandbox]
+/// require_unit`, `require_process`), each with the layers that set it,
+/// as `FloorOrigins::describe` states them.
+pub(crate) struct PostureFloors {
+    pub(crate) unit: Vec<UnitProtection>,
+    pub(crate) unit_origin: String,
+    pub(crate) process: Vec<ProcessProtection>,
+    pub(crate) process_origin: String,
+}
+
+impl PostureFloors {
+    /// No floor, stated as `origin`: what a verdict is held to where the
+    /// configuration that states the floors is not read.
+    pub(crate) fn none(origin: &str) -> Self {
+        Self {
+            unit: Vec::new(),
+            unit_origin: origin.to_owned(),
+            process: Vec::new(),
+            process_origin: origin.to_owned(),
+        }
+    }
+
+    /// The floors of `layout`'s configuration as it is now.
+    ///
+    /// # Errors
+    ///
+    /// The configuration is not loaded.
+    pub(crate) fn of(layout: &Layout) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use sesame_config::v1::FloorOrigins;
+        let config = sesame_config::v1::load_config(layout)
+            .context("the configuration that states the posture's floors is not loaded")?;
+        Ok(Self {
+            unit_origin: FloorOrigins::describe(&config.floors.sandbox_require_unit),
+            unit: config.global.sandbox.require_unit,
+            process_origin: FloorOrigins::describe(&config.floors.sandbox_require_process),
+            process: config.global.sandbox.require_process,
+        })
+    }
+}
+
+/// The namespace protections whose absence leaves something open in a
+/// daemon of `posture`: each is the one control of a risk only where the
+/// kernel sandbox does not close it.
+///
+/// - `session-bus`: where Landlock does not mediate pathname sockets. The
+///   launcher's work is on the bus, which `confinement_verdict` states.
+/// - `network`: where the kernel gives the process rings and a ring runs
+///   every operation. A process whose kernel refuses it rings
+///   (`io=blocking`) has none to create a socket through.
+/// - `system`, `home`: where Landlock controls no file access.
+///
+/// A daemon with no in-process sandbox has no seccomp filter and no
+/// Landlock: its files and its network are held by namespaces alone.
+fn sole_controls(posture: &DaemonPosture) -> Vec<UnitProtection> {
+    use sesame_types::v1::SandboxProtection::{Filesystem, IoUringOperations, PathnameSockets};
+    let Confinement::Sandboxed(sandbox) = &posture.confinement else {
+        return vec![
+            UnitProtection::System,
+            UnitProtection::Home,
+            UnitProtection::Network,
+        ];
+    };
+    let open = |protection| sandbox.kernel.unenforced.contains(&protection);
+    let mut sole = Vec::new();
+    if open(Filesystem) {
+        sole.extend([UnitProtection::System, UnitProtection::Home]);
+    }
+    if open(PathnameSockets) {
+        sole.push(UnitProtection::SessionBus);
+    }
+    if open(IoUringOperations) && posture.process.transport_io == TransportIo::Ring {
+        sole.push(UnitProtection::Network);
+    }
+    sole
+}
+
+/// The verdict on a daemon's process posture: the worst of its findings,
+/// the value as one line of fields, and each finding with what it leaves
+/// open.
+///
+/// - A process another process of its user attaches to warns: no other
+///   control closes that.
+/// - A namespace protection that is not in effect warns where it is the
+///   one control of its risk ([`sole_controls`]), and is no finding where
+///   the kernel sandbox closes the same risk.
+/// - A protection a floor names fails, naming the layers that set it.
+/// - A layer the platform lacks is no finding: custody is Unix's.
+pub(crate) fn process_verdict(
+    posture: &DaemonPosture,
+    floors: &PostureFloors,
+) -> (Status, String, String) {
+    use sesame_types::v1::below_floor;
+    let process = &posture.process;
     let mut status = Status::Pass;
     let mut notes = Vec::new();
     if let TransportIo::Blocking { cause } = &process.transport_io {
         notes.push(format!("bus sessions on blocking I/O: {cause}"));
     }
-    match process.user_namespace {
-        UserNamespace::Initial => {
-            status = Status::Warn;
-            notes.push(
-                "no user namespace: a per-user unit's ProtectSystem=, ProtectHome=, \
-                 PrivateNetwork= and InaccessiblePaths= take no effect without one; \
-                 platform.user_namespaces reports the host's controls"
-                    .to_owned(),
-            );
-        }
-        UserNamespace::Unread => {
-            status = Status::Warn;
-            notes.push(
-                "the user namespace is not read: the kernel or a security module refused the \
-                 daemon /proc/self/ns/user and its uid map decides nothing, so whether the \
-                 unit's filesystem namespacing took effect is not known; the daemon's journal \
-                 names the refusal"
-                    .to_owned(),
-            );
-        }
-        UserNamespace::Private { .. } | UserNamespace::Unsupported => {}
+    let below = below_floor(&floors.process, &process.process_unenforced);
+    if !below.is_empty() {
+        status = Status::Fail;
+        notes.push(format!(
+            "below the process floor ([global.sandbox] require_process, {}), under which the \
+             daemon refuses to start: {}",
+            floors.process_origin,
+            ProcessProtection::describe(&below)
+        ));
+    } else if !process.process_unenforced.is_empty() {
+        status = Status::Warn;
+        let why = match process.user_namespace {
+            UserNamespace::Private { .. } => {
+                "it runs in a user namespace its user owns, which a user's service manager \
+                 makes for a unit that states a mount or network namespace setting"
+            }
+            UserNamespace::Unread => {
+                "its user namespace is not read (the daemon's journal names the refusal)"
+            }
+            UserNamespace::Initial | UserNamespace::Unsupported => {
+                "it is dumpable, or the platform has no read of it"
+            }
+        };
+        notes.push(format!(
+            "{}: {why}; platform.ptrace_scope reports the host's control; [global.sandbox] \
+             require_process makes it a floor",
+            ProcessProtection::describe(&process.process_unenforced)
+        ));
+    }
+    let below = below_floor(&floors.unit, &process.unit_unenforced);
+    if !below.is_empty() {
+        status = Status::Fail;
+        notes.push(format!(
+            "below the unit floor ([global.sandbox] require_unit, {}), under which the daemon \
+             refuses to start: {}",
+            floors.unit_origin,
+            UnitProtection::describe(&below)
+        ));
+    }
+    let sole = below_floor(&sole_controls(posture), &process.unit_unenforced);
+    if !sole.is_empty() {
+        status = status.max(Status::Warn);
+        notes.push(format!(
+            "neither the kernel sandbox nor a namespace closes: {}; the system's service \
+             manager builds the namespace, and platform.kernel names the release that closes \
+             each in the sandbox",
+            UnitProtection::describe(&sole)
+        ));
     }
     if cfg!(unix) && process.custody_home.is_none() {
-        status = Status::Warn;
+        status = status.max(Status::Warn);
         notes.push(
             "custody has no home bound: it judges every directory from /, and refuses / where \
              a user namespace hides root; the account database names no usable home directory"
@@ -140,11 +258,15 @@ pub(crate) fn process_verdict(process: &ProcessPosture) -> (Status, String, Stri
 
 /// A `sandbox.<daemon>.confinement` and a `sandbox.<daemon>.process` check
 /// per expected daemon, from the posture the hub reports
-/// (`Reply::Status`).
-async fn confinement_checks(bus: &mut Bus) -> Vec<Check> {
+/// (`Reply::Status`), the process judged under the configured floor.
+async fn confinement_checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
     let daemons = match probe::expected_daemons() {
         Ok(daemons) => daemons,
         Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, &error)],
+    };
+    let floor = match PostureFloors::of(layout) {
+        Ok(floor) => floor,
+        Err(error) => return vec![Check::probe_failed("sandbox.floor", CATEGORY, &error)],
     };
     let client = match bus.joined().await {
         Ok(client) => client,
@@ -180,7 +302,7 @@ async fn confinement_checks(bus: &mut Bus) -> Vec<Check> {
                 description,
             );
             let process = reported.map(|posture| {
-                let (status, value, description) = process_verdict(&posture.process);
+                let (status, value, description) = process_verdict(posture, &floor);
                 Check::new(
                     format!("sandbox.{}.process", daemon.short_name()),
                     CATEGORY,
@@ -267,7 +389,7 @@ fn property_check(layout: &Layout, pids: &[(&'static str, u32)], property: &Prop
 }
 
 pub async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
-    let mut checks = confinement_checks(bus).await;
+    let mut checks = confinement_checks(bus, layout).await;
     checks.extend(PROPERTIES.iter().map(|property| {
         match probe::inspectable_daemons(property.id, CATEGORY) {
             Err(check) => check,
@@ -363,36 +485,191 @@ mod tests {
         assert!(description.contains("StartTransientUnit"), "{description}");
     }
 
-    /// A process posture passes with a user namespace and custody's home
-    /// bound, on rings or on blocking I/O; it warns without a namespace or
-    /// without the bound, naming each.
-    #[test]
-    fn a_process_posture_warns_of_each_layer_it_lacks() {
-        let process = |user_namespace, custody_home: Option<&str>| ProcessPosture {
-            transport_io: TransportIo::Blocking {
-                cause: "io_uring_setup returned ENOSYS".into(),
+    const POLICY: &str = "set by /etc/pds/policy.toml";
+
+    /// Floors of `unit` and `process`, each set by [`POLICY`].
+    fn floors(unit: &[UnitProtection], process: &[ProcessProtection]) -> PostureFloors {
+        PostureFloors {
+            unit: unit.to_vec(),
+            unit_origin: POLICY.to_owned(),
+            process: process.to_vec(),
+            process_origin: POLICY.to_owned(),
+        }
+    }
+
+    /// A sandboxed daemon whose kernel does not enforce `unenforced`,
+    /// running in `user_namespace` without `unit` and `process`.
+    fn posture(
+        unenforced: &[sesame_types::v1::SandboxProtection],
+        user_namespace: UserNamespace,
+        unit: &[UnitProtection],
+        process: &[ProcessProtection],
+    ) -> DaemonPosture {
+        DaemonPosture {
+            confinement: Confinement::Sandboxed(sesame_types::v1::SandboxPosture {
+                architecture: std::env::consts::ARCH.into(),
+                capabilities: vec!["BusClient".into()],
+                kernel: sesame_types::v1::KernelPosture {
+                    landlock: LandlockEnforcement::PartiallyEnforced,
+                    unenforced: unenforced.to_vec(),
+                },
+                required: vec![],
+                allowed_calls: vec!["read".into()],
+            }),
+            process: sesame_types::v1::ProcessPosture {
+                transport_io: TransportIo::Blocking {
+                    cause: "io_uring_setup returned ENOSYS".into(),
+                },
+                user_namespace,
+                custody_home: Some("/home/alice".into()),
+                unit_unenforced: unit.to_vec(),
+                process_unenforced: process.to_vec(),
             },
-            user_namespace,
-            custody_home: custody_home.map(Into::into),
-        };
-        let (status, value, description) = process_verdict(&process(
-            UserNamespace::Private { mapped: 1 },
-            Some("/home/alice"),
-        ));
-        assert_eq!(status, Status::Pass);
+        }
+    }
+
+    /// The form a user's service manager gives on a kernel that enforces
+    /// the whole sandbox: the initial user namespace, no namespace
+    /// protection, untraceable. It passes: every risk a namespace would
+    /// close, the sandbox closes. Without custody's home bound it warns.
+    #[test]
+    fn a_process_the_sandbox_closes_every_risk_of_passes_without_a_namespace() {
+        let whole = posture(&[], UserNamespace::Initial, &UnitProtection::ALL, &[]);
+        let (status, value, description) = process_verdict(&whole, &floors(&[], &[]));
+        assert_eq!(status, Status::Pass, "{description}");
         assert_eq!(
             value,
-            "io=blocking namespace=private:1 custody-home=/home/alice"
+            "io=blocking namespace=initial custody-home=/home/alice \
+             unit-unenforced=system,home,session-bus,network process-unenforced=none"
         );
         assert!(description.contains("ENOSYS"), "{description}");
-        let (status, _, description) =
-            process_verdict(&process(UserNamespace::Initial, Some("/home/alice")));
-        assert_eq!(status, Status::Warn);
-        assert!(description.contains("no user namespace"), "{description}");
-        let (status, _, description) =
-            process_verdict(&process(UserNamespace::Private { mapped: 1 }, None));
+        let mut unbounded = whole;
+        unbounded.process.custody_home = None;
+        let (status, _, description) = process_verdict(&unbounded, &floors(&[], &[]));
         assert_eq!(status, Status::Warn);
         assert!(description.contains("no home bound"), "{description}");
+    }
+
+    /// A process another process of its user attaches to warns, saying
+    /// why by its namespace, whatever else is in effect; under a floor
+    /// that names the protection it fails, naming the layers.
+    #[test]
+    fn a_traceable_process_warns_and_fails_below_the_process_floor() {
+        use ProcessProtection::Untraceable;
+        let owned = posture(
+            &[],
+            UserNamespace::Private { mapped: 1 },
+            &[],
+            &[Untraceable],
+        );
+        let (status, value, description) = process_verdict(&owned, &floors(&[], &[]));
+        assert_eq!(status, Status::Warn);
+        assert!(value.ends_with("process-unenforced=untraceable"), "{value}");
+        for named in [
+            "a user namespace its user owns",
+            "platform.ptrace_scope",
+            "require_process",
+        ] {
+            assert!(description.contains(named), "{named}: {description}");
+        }
+        let unread = posture(&[], UserNamespace::Unread, &[], &[Untraceable]);
+        let (status, _, description) = process_verdict(&unread, &floors(&[], &[]));
+        assert_eq!(status, Status::Warn);
+        assert!(description.contains("is not read"), "{description}");
+
+        let (status, _, description) = process_verdict(&owned, &floors(&[], &[Untraceable]));
+        assert_eq!(status, Status::Fail);
+        assert!(
+            description.contains("below the process floor") && description.contains(POLICY),
+            "{description}"
+        );
+    }
+
+    /// A namespace protection that is not in effect warns only where the
+    /// kernel sandbox leaves its risk open, naming it and the setting; one
+    /// the floor names fails whatever the kernel enforces.
+    #[test]
+    fn a_namespace_protection_warns_where_it_is_the_one_control_and_fails_below_the_floor() {
+        use UnitProtection::{Home, Network, SessionBus, System};
+        use sesame_types::v1::SandboxProtection::{
+            Filesystem, IoUringOperations, PathnameSockets, Udp,
+        };
+        let on = |kernel: &[_], transport_io| {
+            let mut reported = posture(kernel, UserNamespace::Initial, &UnitProtection::ALL, &[]);
+            reported.process.transport_io = transport_io;
+            process_verdict(&reported, &floors(&[], &[]))
+        };
+        let without = |kernel: &[_]| on(kernel, TransportIo::Ring);
+        // A process the kernel refuses rings has none to open a socket by.
+        let blocking = TransportIo::Blocking {
+            cause: "io_uring_setup returned EPERM".into(),
+        };
+        assert_eq!(on(&[IoUringOperations], blocking).0, Status::Pass);
+        // A gap no namespace protection stands in for.
+        assert_eq!(without(&[Udp]).0, Status::Pass);
+        for (kernel, named, others) in [
+            (
+                PathnameSockets,
+                "InaccessiblePaths=",
+                ["PrivateNetwork=yes", "ProtectSystem=strict"],
+            ),
+            (
+                IoUringOperations,
+                "PrivateNetwork=yes",
+                ["InaccessiblePaths=", "ProtectSystem=strict"],
+            ),
+            (
+                Filesystem,
+                "ProtectHome=read-only",
+                ["InaccessiblePaths=", "PrivateNetwork=yes"],
+            ),
+        ] {
+            let (status, _, description) = without(&[kernel]);
+            assert_eq!(status, Status::Warn, "{kernel}");
+            assert!(description.contains(named), "{kernel}: {description}");
+            for other in others {
+                assert!(!description.contains(other), "{kernel}: {description}");
+            }
+        }
+        // In effect, the same kernel gap is no finding.
+        let hidden = posture(
+            &[PathnameSockets],
+            UserNamespace::Initial,
+            &[System, Home, Network],
+            &[],
+        );
+        assert_eq!(process_verdict(&hidden, &floors(&[], &[])).0, Status::Pass);
+
+        let whole = posture(&[], UserNamespace::Initial, &[System, Home, Network], &[]);
+        let (status, _, description) = process_verdict(&whole, &floors(&[SessionBus], &[]));
+        assert_eq!(status, Status::Pass, "{description}");
+        let (status, _, description) =
+            process_verdict(&whole, &floors(&[SessionBus, Network], &[]));
+        assert_eq!(status, Status::Fail);
+        assert!(
+            description.contains("below the unit floor")
+                && description.contains(POLICY)
+                && description.contains("PrivateNetwork=yes")
+                && !description.contains("InaccessiblePaths="),
+            "{description}"
+        );
+    }
+
+    /// The launcher declares no sandbox: every namespace protection but
+    /// the session bus, which is its work, is the one control of its
+    /// risk.
+    #[test]
+    fn the_unsandboxed_launcher_is_held_by_its_namespaces_alone() {
+        let mut launcher = posture(&[], UserNamespace::Initial, &UnitProtection::ALL, &[]);
+        launcher.confinement = Confinement::UnitOnly;
+        let (status, _, description) = process_verdict(&launcher, &floors(&[], &[]));
+        assert_eq!(status, Status::Warn);
+        assert!(
+            description.contains("ProtectSystem=strict")
+                && description.contains("PrivateNetwork=yes")
+                && !description.contains("InaccessiblePaths="),
+            "{description}"
+        );
     }
 
     /// A kernel whose Landlock is whole and that takes no `io_uring`

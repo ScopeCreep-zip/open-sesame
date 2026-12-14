@@ -60,6 +60,12 @@ pub struct Config {
 pub struct FloorOrigins {
     /// The layers that name a protection in `[global.sandbox] require`.
     pub sandbox_require: Vec<PathBuf>,
+    /// The layers that name a protection in `[global.sandbox]
+    /// require_unit`.
+    pub sandbox_require_unit: Vec<PathBuf>,
+    /// The layers that name a protection in `[global.sandbox]
+    /// require_process`.
+    pub sandbox_require_process: Vec<PathBuf>,
     /// The layers that set `[global.audit] custody` above `prefer`.
     pub audit_custody: Vec<PathBuf>,
     /// The layers that set `[global.memory] require_locked` above zero.
@@ -323,21 +329,38 @@ pub struct AuditCustodyConfig {
     pub custody: sesame_types::v1::AuditCustodyFloor,
 }
 
-/// The daemons' kernel sandbox (`[global.sandbox]`).
+/// The daemons' sandbox (`[global.sandbox]`).
 ///
-/// Every daemon runs under every protection the kernel enforces; one it
-/// does not is a warning (`sesame status --doctor`). The protections of
-/// `require` are a floor: on a kernel that does not enforce one, every
-/// sandboxed daemon refuses to start and the doctor fails, naming it. The
-/// floor applies when a daemon starts. The floor of the configuration is
-/// every protection any layer names: a layer adds to it and none removes
-/// from it.
+/// Every daemon runs under every protection its kernel, its service
+/// manager and its process give it, reads each by its effect and reports
+/// it (`sesame status`); what a missing one leaves open is a warning
+/// (`sesame status --doctor`). Each of the three has a floor: a daemon
+/// that runs without a protection its floor names refuses to start and
+/// the doctor fails, naming the protection and the layers that require
+/// it.
+///
+/// - `require`: the kernel's sandbox. On a kernel that does not enforce
+///   one, every sandboxed daemon refuses to start.
+/// - `require_unit`: what a service manager's mount or network namespace
+///   gives. The system's service manager gives them; a user's gives them
+///   only at the price of `untraceable`, so the shipped user units state
+///   none.
+/// - `require_process`: what the kernel gives the process against the
+///   user's other processes.
+///
+/// Each floor applies when a daemon starts, and is every protection any
+/// layer names: a layer adds to it and none removes from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxConfig {
     /// The protections the kernel must enforce (`pathname-sockets`,
     /// `scopes`, ...).
     pub require: Vec<sesame_types::v1::SandboxProtection>,
+    /// The namespace protections that must be in effect (`system`,
+    /// `home`, `session-bus`, `network`).
+    pub require_unit: Vec<sesame_types::v1::UnitProtection>,
+    /// The process protections that must be in effect (`untraceable`).
+    pub require_process: Vec<sesame_types::v1::ProcessProtection>,
 }
 
 /// IPC bus configuration.
@@ -506,6 +529,45 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(unknown.contains("pathname-sockets"), "{unknown}");
+    }
+
+    #[test]
+    fn the_unit_floor_is_read_and_defaults_to_none() {
+        use sesame_types::v1::UnitProtection::{Network, SessionBus};
+        assert!(Config::default().global.sandbox.require_unit.is_empty());
+        let config: Config =
+            toml::from_str("[global.sandbox]\nrequire_unit = [\"session-bus\", \"network\"]\n")
+                .unwrap();
+        assert_eq!(config.global.sandbox.require_unit, [SessionBus, Network]);
+        assert!(config.global.sandbox.require.is_empty());
+        let unknown = toml::from_str::<Config>("[global.sandbox]\nrequire_unit = [\"bus\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("session-bus"), "{unknown}");
+        // A kernel protection is no unit protection, and the reverse.
+        assert!(
+            toml::from_str::<Config>("[global.sandbox]\nrequire_unit = [\"scopes\"]\n").is_err()
+        );
+        assert!(toml::from_str::<Config>("[global.sandbox]\nrequire = [\"network\"]\n").is_err());
+    }
+
+    #[test]
+    fn the_process_floor_is_read_and_defaults_to_none() {
+        use sesame_types::v1::ProcessProtection::Untraceable;
+        assert!(Config::default().global.sandbox.require_process.is_empty());
+        let config: Config =
+            toml::from_str("[global.sandbox]\nrequire_process = [\"untraceable\"]\n").unwrap();
+        assert_eq!(config.global.sandbox.require_process, [Untraceable]);
+        assert!(config.global.sandbox.require_unit.is_empty());
+        let unknown =
+            toml::from_str::<Config>("[global.sandbox]\nrequire_process = [\"ptrace\"]\n")
+                .unwrap_err()
+                .to_string();
+        assert!(unknown.contains("untraceable"), "{unknown}");
+        assert!(
+            toml::from_str::<Config>("[global.sandbox]\nrequire_unit = [\"untraceable\"]\n")
+                .is_err()
+        );
     }
 
     /// A size written as its largest exact suffix writes it is read and

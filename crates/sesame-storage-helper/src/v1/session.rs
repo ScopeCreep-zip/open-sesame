@@ -30,6 +30,11 @@ use super::audit_custody::{AuditCustodian, CustodyServiceError};
 use super::leases::keeper::Keeper;
 #[cfg(target_os = "linux")]
 use super::leases::{LeaseCustodyError, Watch, Watched};
+#[cfg(target_os = "linux")]
+use super::services::ServiceError;
+use sesame_storage_protocol::v1::service::{
+    ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse,
+};
 use sesame_storage_protocol::v1::session::{AttachRequest, AttachResponse};
 #[cfg(target_os = "linux")]
 use sesame_storage_protocol::v1::session::{IssueLeaseResponse, ListLeasesResponse};
@@ -75,6 +80,30 @@ pub trait AttachmentService: Send + Sync {
         client: &AuthenticatedClient,
         request: AttachRequest,
     ) -> Result<AttachResponse, HelperError>;
+}
+
+/// Transport-installed runner of the asker's daemons as services of the
+/// system's service manager, retaining this connection's native peer
+/// evidence. A run's reply carries the hold: the descriptor whose other end
+/// the runner keeps for the service's life.
+pub trait ServiceRunner: Send + Sync {
+    /// # Errors
+    /// Rejects authorization, an account or installation the runner does
+    /// not serve, or a service that did not start.
+    fn run(
+        &self,
+        client: &AuthenticatedClient,
+        request: RunServiceRequest,
+    ) -> Result<(RunServiceResponse, OwnedFd), HelperError>;
+
+    /// # Errors
+    /// Rejects authorization, or a service that does not run or did not
+    /// reload.
+    fn reload(
+        &self,
+        client: &AuthenticatedClient,
+        request: ReloadServiceRequest,
+    ) -> Result<ReloadServiceResponse, HelperError>;
 }
 
 /// Typed operations a session dispatches. Every call receives the
@@ -239,6 +268,7 @@ pub struct Session {
     negotiation: Negotiation,
     helper_version: &'static str,
     attachment: Option<Arc<dyn AttachmentService>>,
+    services: Option<Arc<dyn ServiceRunner>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     audit_custody: Option<Arc<AuditCustodian>>,
     #[cfg(target_os = "linux")]
@@ -264,6 +294,7 @@ impl Session {
             negotiation: Negotiation::Pending,
             helper_version: env!("CARGO_PKG_VERSION"),
             attachment: None,
+            services: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             audit_custody: None,
             #[cfg(target_os = "linux")]
@@ -296,6 +327,14 @@ impl Session {
         self
     }
 
+    /// Install the transport-owned runner of this native peer's daemons:
+    /// the session then offers `Service`.
+    #[must_use]
+    pub fn with_services(mut self, runner: Arc<dyn ServiceRunner>) -> Self {
+        self.services = Some(runner);
+        self
+    }
+
     /// Install independently owned checkpoint custody on this admitted
     /// session: the session then offers `AuditCustody`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -309,6 +348,9 @@ impl Session {
         let mut capabilities = RECONCILIATION_CAPABILITIES.to_vec();
         if self.attachment.is_some() {
             capabilities.push(HelperCapability::Attach);
+        }
+        if self.services.is_some() {
+            capabilities.push(HelperCapability::Service);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.audit_custody.is_some() {
@@ -450,6 +492,30 @@ impl Session {
                 return (result, None);
             }
             HelperOperation::AuditCustody(request) => return (self.audit_custody(*request), None),
+            HelperOperation::RunService(request) => {
+                let run = self
+                    .services
+                    .as_deref()
+                    .map(|runner| runner.run(client, request));
+                return match run {
+                    Some(Ok((running, hold))) => {
+                        (HelperResult::ServiceRunning(running), Some(hold))
+                    }
+                    Some(Err(error)) => (HelperResult::Error(error), None),
+                    None => (services_unavailable(), None),
+                };
+            }
+            HelperOperation::ReloadService(request) => {
+                let result = self
+                    .services
+                    .as_deref()
+                    .map_or_else(services_unavailable, |runner| {
+                        runner
+                            .reload(client, request)
+                            .map_or_else(HelperResult::Error, HelperResult::ServiceReloaded)
+                    });
+                return (result, None);
+            }
             HelperOperation::Inspect(request) => service
                 .inspect(client, request)
                 .map(HelperResult::Inspected),
@@ -598,6 +664,13 @@ fn lease_unavailable() -> HelperResult {
     HelperResult::Error(HelperError::new(
         HelperErrorCode::CapabilityUnavailable,
         "leases are unavailable",
+    ))
+}
+
+fn services_unavailable() -> HelperResult {
+    HelperResult::Error(HelperError::new(
+        HelperErrorCode::CapabilityUnavailable,
+        "services are unavailable",
     ))
 }
 
@@ -819,6 +892,43 @@ pub fn lease_error(error: &LeaseCustodyError) -> HelperError {
         LeaseCustodyError::Authorization(_) => {
             "authorization did not establish the required authority".to_owned()
         }
+        other => other.to_string(),
+    };
+    HelperError::new(code, &message)
+}
+
+/// Map a service refusal or failure to its wire code: each class names
+/// what the asker does next. `CAPABILITY_UNAVAILABLE` and
+/// `PRECONDITION_UNMET` are the helper not serving this account or this
+/// daemon, which runs under the user's service manager then; every other
+/// code is a service the helper serves and did not run. The message names
+/// the class; native detail stays in the privileged log.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn service_error(error: &ServiceError) -> HelperError {
+    use HelperErrorCode as Code;
+    let code = match error {
+        ServiceError::Authorization(authorization) => refusal_code(authorization.refusal),
+        ServiceError::Peer(_) => Code::AuthenticationFailed,
+        ServiceError::Root
+        | ServiceError::NoAccount { .. }
+        | ServiceError::NotInstalled { .. }
+        | ServiceError::NotRunning { .. } => Code::PreconditionUnmet,
+        ServiceError::Account(_) | ServiceError::Executable(_) | ServiceError::Location { .. } => {
+            Code::Internal
+        }
+        ServiceError::Unit(_) | ServiceError::Hold(_) => Code::IoError,
+    };
+    let message = match error {
+        ServiceError::Authorization(_) => {
+            "authorization did not establish the service right".to_owned()
+        }
+        ServiceError::Unit(_) => {
+            "the system's service manager did not complete the service's job; its journal \
+             says why"
+                .to_owned()
+        }
+        ServiceError::Account(_) => "the account database was not read".to_owned(),
         other => other.to_string(),
     };
     HelperError::new(code, &message)

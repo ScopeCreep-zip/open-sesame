@@ -1,8 +1,11 @@
-//! The protections of the daemons' kernel sandbox: what the running kernel
-//! enforces of them is reported, and the configuration can require them
-//! (`[global.sandbox] require`). Each daemon's [`Confinement`], as it
-//! applied it, travels in its `DaemonStarted` announcement and is reported
-//! by `sesame status`.
+//! The conditions a daemon runs under: the protections of its kernel
+//! sandbox ([`SandboxProtection`]), of its service unit's namespaces
+//! ([`UnitProtection`]) and of its process ([`ProcessProtection`]). Each
+//! is read by its effect and reported, and the configuration can require
+//! any of them (`[global.sandbox] require`, `require_unit`,
+//! `require_process`). Each daemon's [`Confinement`], as it applied it,
+//! and its [`ProcessPosture`] travel in its `DaemonStarted` announcement
+//! and are reported by `sesame status`.
 
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +135,145 @@ impl std::fmt::Display for SandboxProtection {
     }
 }
 
+/// What a service manager's mount or network namespace gives a daemon's
+/// process, read by its effect. The system's service manager builds the
+/// namespaces of a unit that states the setting. A user's builds them in
+/// a user namespace that user owns (systemd `src/core/exec-invoke.c`,
+/// `exec_needs_cap_sys_admin`), which costs [`ProcessProtection::Untraceable`],
+/// and starts the unit without them where it cannot. The configuration
+/// names each in kebab case (`session-bus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnitProtection {
+    /// The mount of the file system's root read-only.
+    System,
+    /// The mount of the account's home directory read-only.
+    Home,
+    /// The session D-Bus socket out of reach.
+    SessionBus,
+    /// A network namespace holding the loopback interface alone.
+    Network,
+}
+
+impl UnitProtection {
+    /// Every protection.
+    pub const ALL: [Self; 4] = [Self::System, Self::Home, Self::SessionBus, Self::Network];
+
+    /// Its name in the configuration.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Home => "home",
+            Self::SessionBus => "session-bus",
+            Self::Network => "network",
+        }
+    }
+
+    /// The unit setting that gives it (systemd.exec(5)).
+    #[must_use]
+    pub const fn directive(self) -> &'static str {
+        match self {
+            Self::System => "ProtectSystem=strict",
+            Self::Home => "ProtectHome=read-only",
+            Self::SessionBus => "InaccessiblePaths= on the session bus socket",
+            Self::Network => "PrivateNetwork=yes",
+        }
+    }
+
+    /// What the daemon's process can do where it is not in effect.
+    #[must_use]
+    pub const fn unenforced(self) -> &'static str {
+        match self {
+            Self::System => {
+                "the file system is writable wherever the account may write and Landlock grants"
+            }
+            Self::Home => {
+                "the home directory is writable wherever the account may write and Landlock \
+                 grants"
+            }
+            Self::SessionBus => {
+                "the session D-Bus socket is reachable wherever Landlock does not mediate \
+                 pathname sockets (systemd StartTransientUnit runs commands outside the sandbox)"
+            }
+            Self::Network => "the host's network interfaces are in the daemon's namespace",
+        }
+    }
+
+    /// `protections` as one line: each one's name, consequence, and the
+    /// unit setting that gives it.
+    #[must_use]
+    pub fn describe(protections: &[Self]) -> String {
+        protections
+            .iter()
+            .map(|p| format!("{} ({}; {})", p.name(), p.unenforced(), p.directive()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+impl std::fmt::Display for UnitProtection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What the kernel gives a daemon's process against the user's other
+/// processes, read by its effect. The configuration names it in kebab
+/// case (`untraceable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProcessProtection {
+    /// No other process of the user attaches to the daemon (ptrace(2)):
+    /// the process is not dumpable, and its user namespace is the initial
+    /// one or Yama refuses every attach. In a user namespace the user
+    /// owns, any process of that user holds `CAP_SYS_PTRACE` over the
+    /// daemon (`security/commoncap.c`, `cap_capable`), which waives the
+    /// refusal of a process that is not dumpable (`kernel/ptrace.c`,
+    /// `__ptrace_may_access`) and Yama's first two scopes.
+    Untraceable,
+}
+
+impl ProcessProtection {
+    /// Every protection.
+    pub const ALL: [Self; 1] = [Self::Untraceable];
+
+    /// Its name in the configuration.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Untraceable => "untraceable",
+        }
+    }
+
+    /// What another process of the user can do where it is not in effect.
+    #[must_use]
+    pub const fn unenforced(self) -> &'static str {
+        match self {
+            Self::Untraceable => {
+                "any process of the user attaches to the daemon and reads its keys and the \
+                 factors it is given, with no audit entry"
+            }
+        }
+    }
+
+    /// `protections` as one line: each one's name and consequence.
+    #[must_use]
+    pub fn describe(protections: &[Self]) -> String {
+        protections
+            .iter()
+            .map(|p| format!("{} ({})", p.name(), p.unenforced()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+impl std::fmt::Display for ProcessProtection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// How much of a Landlock ruleset the kernel enforces, as
 /// `landlock_restrict_self(2)` reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,14 +375,13 @@ pub enum TransportIo {
 /// The user namespace a daemon's process runs in (`user_namespaces(7)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UserNamespace {
-    /// The initial namespace, by the inode of `/proc/self/ns/user`. A
-    /// unit's filesystem namespacing (`ProtectSystem=`, `ProtectHome=`,
-    /// `PrivateNetwork=`, `InaccessiblePaths=`) needs a user namespace in a
-    /// per-user service manager, and has none here.
+    /// The initial namespace, by the inode of `/proc/self/ns/user`: no
+    /// unprivileged process holds a capability over the daemon.
     Initial,
     /// Another namespace, mapping `mapped` uids (`/proc/self/uid_map`):
-    /// the one a per-user service manager makes for a hardened unit maps
-    /// one.
+    /// the one a per-user service manager makes for a unit with a mount
+    /// or network namespace setting maps one, and its owner's processes
+    /// hold every capability over the daemon.
     Private { mapped: u64 },
     /// The namespace is not read: the kernel or a security module refused
     /// the process `/proc/self/ns/user`, and its uid map is the initial
@@ -260,10 +401,32 @@ pub struct ProcessPosture {
     /// account database records it; `None`: custody judges every directory
     /// from `/`.
     pub custody_home: Option<std::path::PathBuf>,
+    /// The unit protections that are not in effect in the process, in the
+    /// order of [`UnitProtection::ALL`].
+    pub unit_unenforced: Vec<UnitProtection>,
+    /// The process protections that are not in effect, in the order of
+    /// [`ProcessProtection::ALL`].
+    pub process_unenforced: Vec<ProcessProtection>,
 }
 
-/// Space-separated `key=value` fields:
-/// `io=ring namespace=private:1 custody-home=/home/alice`.
+/// The protections of `floor` among `unenforced`, each once, in the
+/// protections' own order: what runs without what the configuration
+/// requires. The one comparison of every floor of `[global.sandbox]`.
+#[must_use]
+pub fn below_floor<P: Copy + Ord>(floor: &[P], unenforced: &[P]) -> Vec<P> {
+    let mut below: Vec<P> = floor
+        .iter()
+        .copied()
+        .filter(|protection| unenforced.contains(protection))
+        .collect();
+    below.sort_unstable();
+    below.dedup();
+    below
+}
+
+/// Space-separated `key=value` fields: `io=ring namespace=initial
+/// custody-home=/home/alice unit-unenforced=system,home
+/// process-unenforced=none`.
 impl std::fmt::Display for ProcessPosture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.transport_io {
@@ -277,9 +440,28 @@ impl std::fmt::Display for ProcessPosture {
             UserNamespace::Unsupported => f.write_str(" namespace=unsupported")?,
         }
         match &self.custody_home {
-            Some(home) => write!(f, " custody-home={}", home.display()),
-            None => f.write_str(" custody-home=none"),
+            Some(home) => write!(f, " custody-home={}", home.display())?,
+            None => f.write_str(" custody-home=none")?,
         }
+        write!(
+            f,
+            " unit-unenforced={} process-unenforced={}",
+            names(&self.unit_unenforced),
+            names(&self.process_unenforced)
+        )
+    }
+}
+
+/// `named` by name, comma-separated; `none` when empty.
+fn names<P: std::fmt::Display>(named: &[P]) -> String {
+    if named.is_empty() {
+        "none".to_owned()
+    } else {
+        named
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 }
 
@@ -289,19 +471,6 @@ impl std::fmt::Display for ProcessPosture {
 pub struct DaemonPosture {
     pub confinement: Confinement,
     pub process: ProcessPosture,
-}
-
-/// `protections` by name, comma-separated; `none` when empty.
-fn names(protections: &[SandboxProtection]) -> String {
-    if protections.is_empty() {
-        "none".to_owned()
-    } else {
-        protections
-            .iter()
-            .map(|p| p.name())
-            .collect::<Vec<_>>()
-            .join(",")
-    }
 }
 
 /// One line of space-separated `key=value` fields after the kind
@@ -385,19 +554,25 @@ mod tests {
             },
             user_namespace: UserNamespace::Private { mapped: 1 },
             custody_home: Some("/home/alice".into()),
+            unit_unenforced: vec![],
+            process_unenforced: vec![ProcessProtection::Untraceable],
         };
         assert_eq!(
             posture.to_string(),
-            "io=blocking namespace=private:1 custody-home=/home/alice"
+            "io=blocking namespace=private:1 custody-home=/home/alice unit-unenforced=none \
+             process-unenforced=untraceable"
         );
         let posture = ProcessPosture {
             transport_io: TransportIo::Ring,
             user_namespace: UserNamespace::Initial,
             custody_home: None,
+            unit_unenforced: vec![UnitProtection::System, UnitProtection::Network],
+            process_unenforced: vec![],
         };
         assert_eq!(
             posture.to_string(),
-            "io=ring namespace=initial custody-home=none"
+            "io=ring namespace=initial custody-home=none \
+             unit-unenforced=system,network process-unenforced=none"
         );
     }
 
@@ -406,5 +581,70 @@ mod tests {
         let mut sorted = SandboxProtection::ALL;
         sorted.sort();
         assert_eq!(sorted, SandboxProtection::ALL);
+    }
+
+    /// The unit's and the process's protections, as a configuration names
+    /// them.
+    #[derive(Debug, Deserialize)]
+    struct Stated {
+        unit: UnitProtection,
+        process: ProcessProtection,
+    }
+
+    #[test]
+    fn a_unit_or_process_protections_configuration_name_is_its_serde_name() {
+        let mut sorted = UnitProtection::ALL;
+        sorted.sort();
+        assert_eq!(sorted, UnitProtection::ALL);
+        for unit in UnitProtection::ALL {
+            for process in ProcessProtection::ALL {
+                let toml = format!("unit = \"{unit}\"\nprocess = \"{process}\"\n");
+                let stated: Stated = toml::from_str(&toml).unwrap();
+                assert_eq!((stated.unit, stated.process), (unit, process));
+                assert_eq!(unit.to_string(), unit.name());
+                assert_eq!(process.to_string(), process.name());
+            }
+        }
+        let unknown = toml::from_str::<Stated>("unit = \"bus\"\nprocess = \"untraceable\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("session-bus"), "{unknown}");
+        // A protection of one kind is no name of another's.
+        assert!(toml::from_str::<Stated>("unit = \"untraceable\"\nprocess = \"home\"\n").is_err());
+        let described = UnitProtection::describe(&[UnitProtection::System]);
+        assert!(described.contains("ProtectSystem=strict"), "{described}");
+        let described = ProcessProtection::describe(&ProcessProtection::ALL);
+        assert!(described.starts_with("untraceable ("), "{described}");
+    }
+
+    /// A process is below the floor by what the floor names among what is
+    /// not in effect, each once and in the protections' own order.
+    #[test]
+    fn a_process_is_below_the_floor_by_what_the_floor_names_and_it_lacks() {
+        use SandboxProtection::{Filesystem, PathnameSockets, Scopes, Udp};
+        use UnitProtection::{Home, Network, SessionBus, System};
+        assert!(below_floor(&[], &[System, Network]).is_empty());
+        assert!(below_floor(&[SessionBus], &[System, Network]).is_empty());
+        assert!(below_floor(&[System, Home], &[]).is_empty());
+        assert_eq!(
+            below_floor(&[Network, Home, System, Network], &[System, Network]),
+            [System, Network]
+        );
+        assert_eq!(
+            below_floor(
+                &[Udp, PathnameSockets, Filesystem],
+                &[Scopes, PathnameSockets, Udp]
+            ),
+            [PathnameSockets, Udp]
+        );
+        assert!(below_floor(&[Filesystem], &[Udp]).is_empty());
+        assert!(below_floor(&[], &SandboxProtection::ALL).is_empty());
+        assert_eq!(
+            below_floor(
+                &[ProcessProtection::Untraceable],
+                &[ProcessProtection::Untraceable]
+            ),
+            [ProcessProtection::Untraceable]
+        );
     }
 }

@@ -15,9 +15,9 @@
 #     applied.
 #   - The module writes no polkit rule for the package: a rule is the
 #     host's.
-#   - The package's polkit actions grant the audit enrollment action for
-#     every session class, and grant no other action of the package without
-#     an administrator.
+#   - The package's polkit actions grant the audit enrollment action and
+#     the service action for every session class, and grant no other action
+#     of the package without an administrator.
 #
 # The user-unit checks, against the generated /etc/systemd/user:
 #   - Each user unit is the package's file.
@@ -55,7 +55,8 @@ let
     }).config;
   evaluated = evaluate { policy.global.audit.custody = "require"; };
   helperless = evaluate { storageHelper.enable = false; };
-  enrollmentAction = headlessPkg.passthru.auditEnrollmentAction;
+  grantedActions = headlessPkg.passthru.grantedActions;
+  grantedCount = toString (lib.length grantedActions);
   # The helper's domain: its socket unit is `<domain>.workspace-helper.socket`.
   domain = lib.removeSuffix ".workspace-helper.socket" socket;
   policy = evaluated.environment.etc."pds/policy.toml";
@@ -106,13 +107,17 @@ runCommand "open-sesame-nixos-module-check" { } ''
     || fail "$service does not start the package's helper"
   ls ${headlessPkg}/lib/tmpfiles.d/*.conf >/dev/null || fail "no tmpfiles configuration"
   ls ${headlessPkg}/share/polkit-1/actions/*.policy >/dev/null || fail "no polkit actions"
-  enrollment=$(sed -n '/<action id="${enrollmentAction}">/,/<\/action>/p' ${headlessPkg}/share/polkit-1/actions/*.policy)
-  [ -n "$enrollment" ] || fail "the polkit actions hold no ${enrollmentAction}"
+  for action in ${lib.concatStringsSep " " grantedActions}; do
+    granted=$(sed -n "/<action id=\"$action\">/,/<\/action>/p" ${headlessPkg}/share/polkit-1/actions/*.policy)
+    [ -n "$granted" ] || fail "the polkit actions hold no $action"
+    for class in allow_any allow_inactive allow_active; do
+      grep -q "<$class>yes</$class>" <<<"$granted" \
+        || fail "$action is not granted for $class"
+    done
+  done
   for class in allow_any allow_inactive allow_active; do
-    grep -q "<$class>yes</$class>" <<<"$enrollment" \
-      || fail "${enrollmentAction} is not granted for $class"
-    [ "$(grep -c "<$class>yes</$class>" ${headlessPkg}/share/polkit-1/actions/*.policy)" -eq 1 ] \
-      || fail "an action other than ${enrollmentAction} is granted for $class without an administrator"
+    [ "$(grep -c "<$class>yes</$class>" ${headlessPkg}/share/polkit-1/actions/*.policy)" -eq ${grantedCount} ] \
+      || fail "an action other than ${lib.concatStringsSep ", " grantedActions} is granted for $class without an administrator"
   done
 
   generated=${userUnitsDir}

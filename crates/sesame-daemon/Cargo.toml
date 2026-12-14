@@ -29,6 +29,11 @@ tempfile = { workspace = true }
 # The probe child's parent and parent-death signal (Pid, Signal), as
 # sesame_platform_linux::v1::process::end_with_parent takes them.
 rustix = { workspace = true, features = ["process"] }
+# v1::service: the daemon's own process asks the storage helper to have the
+# system's service manager run it.
+sesame-storage-protocol = { workspace = true }
+sesame-storage-types = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # v1::posture: custody's home bound, read before the sandbox. The Custody

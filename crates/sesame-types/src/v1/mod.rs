@@ -595,6 +595,8 @@ mod tests {
                 transport_io: TransportIo::Ring,
                 user_namespace: UserNamespace::Private { mapped: 1 },
                 custody_home: Some("/home/alice".into()),
+                unit_unenforced: vec![],
+                process_unenforced: vec![],
             },
         };
         let event = Event::DaemonStarted {
@@ -1478,6 +1480,8 @@ mod tests {
             transport_io,
             user_namespace,
             custody_home: custody_home.map(Into::into),
+            unit_unenforced: vec![],
+            process_unenforced: vec![],
         };
         let reported = |confinement, process| DaemonPosture {
             confinement,

@@ -48,6 +48,8 @@ daemon in session that announced nothing is absent.
 | `process.transport_io` | `Ring`, or `Blocking { cause }` with the kernel's refusal of `io_uring` |
 | `process.user_namespace` | `Initial` (inode of `/proc/self/ns/user` is the initial namespace's), `Private { mapped }` (uids in `/proc/self/uid_map`), `Unread` (the daemon is refused `/proc/self/ns/user` and its uid map is the initial namespace's or is refused too; its journal names the refusal; a refused link with any other uid map is `Private`), `Unsupported` |
 | `process.custody_home` | Home directory from the account database that bounds custody's user policy; `None` |
+| `process.unit_unenforced` | The namespace protections that are not in effect in its process (`system`, `home`, `session-bus`, `network`), each read by its effect, whatever its unit states: every one under a user's service manager, whose units ask for no namespace, and those its service does not state where the storage helper has the system's service manager run the daemon ([Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager)) |
+| `process.process_unenforced` | The process protections that are not in effect (`untraceable`): empty where the kernel refuses another process of the user an attach to the daemon |
 
 The process posture is read once, before the sandbox applies.
 
@@ -61,9 +63,9 @@ Active profiles:
   - default (default)
 Sandbox:
   ✓ sesame-daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=… capabilities=…
-                             io=ring namespace=private:1 custody-home=/home/alice
+                             io=ring namespace=initial custody-home=/home/alice unit-unenforced=system,home,session-bus,network process-unenforced=none
   ⚠ sesame-daemon-launcher   unit-only
-                             io=ring namespace=private:1 custody-home=/home/alice
+                             io=ring namespace=initial custody-home=/home/alice unit-unenforced=system,home,session-bus,network process-unenforced=none
   ✗ sesame-daemon-wm         not-connected
 ```
 
@@ -79,14 +81,20 @@ posture.
 | `unit-only` (sesame-daemon-launcher): holds the session bus, which starts any command through `StartTransientUnit`; unit hardening only | warn | `sandbox.<daemon>.confinement` |
 | Confinement kind differs from the declared kind | fail | `sandbox.<daemon>.confinement` |
 | Not in session: `not-connected` | fail | `sandbox.<daemon>.confinement` |
-| `namespace=initial`: `ProtectSystem=`, `ProtectHome=`, `PrivateNetwork=`, `InaccessiblePaths=` without effect in a per-user unit; host controls in `platform.user_namespaces` | warn | `sandbox.<daemon>.process` |
-| `namespace=unread`: the daemon is refused its own namespace link and its uid map decides nothing, so whether the unit's filesystem namespacing took effect is not known | warn | `sandbox.<daemon>.process` |
+| `process-unenforced=untraceable`: another process of the user attaches to the daemon (`namespace=private:<n>`, a user namespace the user owns; `namespace=unread`; or a dumpable process); the description says which | warn | `sandbox.<daemon>.process` |
+| `unit-unenforced=` names a protection the kernel sandbox does not stand in for: `session-bus` without `pathname-sockets`, `network` without `io-uring-operations`, `system` or `home` without `filesystem`; for the unsandboxed launcher `system`, `home`, `network` | warn | `sandbox.<daemon>.process` |
+| `unit-unenforced=` names only protections whose risk the kernel sandbox closes | pass | `sandbox.<daemon>.process` |
+| A protection of the floor `[global.sandbox] require_process` or `require_unit` is not in effect; the description names the file that set the floor. A daemon started under that floor refuses to start | fail | `sandbox.<daemon>.process` |
 | `custody-home=none` on Unix: custody judges every directory from `/` | warn | `sandbox.<daemon>.process` |
 | `io=blocking`: cause in the description | pass | `sandbox.<daemon>.process` |
 
 `platform.user_namespaces` value: `max_user_namespaces=<n|absent>
-apparmor_restrict_unprivileged_userns=<0|1|absent>`. It warns when the kernel has no user
-namespaces or `user.max_user_namespaces` is 0.
+apparmor_restrict_unprivileged_userns=<0|1|absent>`. `platform.ptrace_scope` value:
+`kernel.yama.ptrace_scope` with what it admits, or `Yama LSM not enabled`. Both pass on every host:
+they are the host's conditions, and what they mean for a daemon is that daemon's
+`sandbox.<daemon>.process`. The shipped units ask a user's service manager for no namespace, so no
+user-namespace control changes how they run. Under `ptrace_scope` 3 no process attaches to another,
+whatever a daemon's user namespace.
 
 `platform.credential_store` connects to the session's credential store as `sesame keyring` does and
 reads nothing in it. It passes with the store's vendor and how long it keeps a credential

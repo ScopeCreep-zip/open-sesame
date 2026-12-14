@@ -2,6 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use sesame_storage_protocol::v1::HelperError;
+use sesame_storage_protocol::v1::service::{
+    ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse,
+};
 use sesame_storage_protocol::v1::{
     ApplyRequest, ApplyResponse, AuthorizeRecoveryRequest, CancelRequest, CancelResponse,
     ClientHello, HelperCapability, HelperErrorCode, HelperOperation, HelperRequest, HelperResponse,
@@ -9,11 +13,13 @@ use sesame_storage_protocol::v1::{
     PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse, StatusRequest, StatusResponse,
     VerifyRequest, VerifyResponse,
 };
+use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::plan::OperationId;
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 use sesame_storage_types::v1::state::StorageAvailability;
+use sesame_types::v1::Daemon;
 
-use super::{Session, WorkspaceHelperService, helper_error, refusal_code};
+use super::{ServiceRunner, Session, WorkspaceHelperService, helper_error, refusal_code};
 use crate::v1::authentication::context::AuthenticatedClient;
 use crate::v1::testing::state;
 use crate::v1::transport::frame::AuthenticatedFrame;
@@ -259,8 +265,7 @@ fn authorize_recovery_is_dispatched() {
         &frame(HelperOperation::AuthorizeRecovery(
             AuthorizeRecoveryRequest {
                 operation_id: OperationId::generate(),
-                authorization:
-                    sesame_storage_types::v1::authorization::AuthorizationEvidence::default(),
+                authorization: AuthorizationEvidence::default(),
             },
         )),
     );
@@ -424,4 +429,145 @@ fn unavailable_attachment_is_not_advertised_or_dispatched() {
         Some(HelperErrorCode::CapabilityUnavailable)
     );
     assert!(service.principals.lock().unwrap().is_empty());
+}
+
+/// A runner of the test: it runs what it is asked, records who asked, and
+/// gives a hold of its own.
+struct RecordingRunner {
+    asked: Mutex<Vec<(AuthenticatedClient, Daemon)>>,
+}
+
+impl ServiceRunner for RecordingRunner {
+    fn run(
+        &self,
+        client: &AuthenticatedClient,
+        request: RunServiceRequest,
+    ) -> Result<(RunServiceResponse, std::os::fd::OwnedFd), HelperError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((client.clone(), request.daemon));
+        let (_kept, given) = std::os::unix::net::UnixStream::pair().unwrap();
+        Ok((
+            RunServiceResponse {
+                unit: request.daemon.account_unit(1000),
+            },
+            given.into(),
+        ))
+    }
+
+    fn reload(
+        &self,
+        _: &AuthenticatedClient,
+        request: ReloadServiceRequest,
+    ) -> Result<ReloadServiceResponse, HelperError> {
+        Err(HelperError::new(
+            HelperErrorCode::PreconditionUnmet,
+            &format!("no service of {} runs for this account", request.daemon),
+        ))
+    }
+}
+
+fn run_frame() -> Vec<u8> {
+    frame(HelperOperation::RunService(RunServiceRequest {
+        daemon: Daemon::Secrets,
+        authorization: AuthorizationEvidence::default(),
+    }))
+}
+
+/// A session given no runner neither offers services nor dispatches one.
+#[test]
+fn unavailable_services_are_not_advertised_or_dispatched() {
+    let (service, mut session) = session();
+    let HelperResult::Negotiated(hello) = reply(&mut session, &negotiate_frame()).result else {
+        panic!("negotiation failed")
+    };
+    assert!(!hello.capabilities.contains(&HelperCapability::Service));
+    assert_eq!(
+        error_code(&reply(&mut session, &run_frame())),
+        Some(HelperErrorCode::CapabilityUnavailable)
+    );
+    assert!(service.principals.lock().unwrap().is_empty());
+}
+
+/// A session given a runner offers services; a run is asked of it with the
+/// session's principal, and its reply carries the hold the runner gave. A
+/// refusal of the runner's is the reply, with no hold.
+#[test]
+fn a_run_is_asked_of_the_runner_and_its_reply_carries_the_hold() {
+    let runner = Arc::new(RecordingRunner {
+        asked: Mutex::new(Vec::new()),
+    });
+    let (_, session) = session();
+    let mut session = session.with_services(Arc::clone(&runner) as Arc<_>);
+    let HelperResult::Negotiated(hello) = reply(&mut session, &negotiate_frame()).result else {
+        panic!("negotiation failed")
+    };
+    assert!(hello.capabilities.contains(&HelperCapability::Service));
+
+    let answered = session.handle(&authenticated(&run_frame()));
+    assert!(answered.hold.is_some(), "a run's reply carries its hold");
+    let response: HelperResponse = serde_json::from_slice(&answered.record).unwrap();
+    let HelperResult::ServiceRunning(running) = response.result else {
+        panic!("a run was answered {:?}", response.result)
+    };
+    assert_eq!(running.unit, Daemon::Secrets.account_unit(1000));
+    let asked = runner.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, *session.client());
+    assert_eq!(asked[0].1, Daemon::Secrets);
+    drop(asked);
+
+    let reload = frame(HelperOperation::ReloadService(ReloadServiceRequest {
+        daemon: Daemon::Profile,
+    }));
+    let refused = session.handle(&authenticated(&reload));
+    assert!(refused.hold.is_none());
+    let response: HelperResponse = serde_json::from_slice(&refused.record).unwrap();
+    assert_eq!(
+        error_code(&response),
+        Some(HelperErrorCode::PreconditionUnmet)
+    );
+}
+
+/// An account, an installation or a daemon the helper does not serve is
+/// answered `PRECONDITION_UNMET`, which leaves the daemon with the user's
+/// service manager; a service it serves and did not run is not.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_service_the_helper_does_not_serve_is_answered_precondition_unmet() {
+    use super::service_error;
+    use crate::v1::services::ServiceError;
+
+    for unserved in [
+        ServiceError::Root,
+        ServiceError::NoAccount { uid: 1000 },
+        ServiceError::NotInstalled {
+            daemon: Daemon::Wm,
+            directory: "/usr/bin".to_owned(),
+        },
+        ServiceError::NotRunning {
+            daemon: Daemon::Profile,
+        },
+    ] {
+        assert_eq!(
+            service_error(&unserved).code,
+            HelperErrorCode::PreconditionUnmet,
+            "{unserved}"
+        );
+    }
+    let io = || std::io::Error::from(std::io::ErrorKind::Other);
+    for (failed, code) in [
+        (ServiceError::Hold(io()), HelperErrorCode::IoError),
+        (ServiceError::Executable(io()), HelperErrorCode::Internal),
+        (
+            ServiceError::Location {
+                what: "runtime directory",
+                detail: "x".to_owned(),
+            },
+            HelperErrorCode::Internal,
+        ),
+    ] {
+        assert_eq!(service_error(&failed).code, code, "{failed}");
+    }
 }

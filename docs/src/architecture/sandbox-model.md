@@ -1,20 +1,57 @@
 # Sandbox Model
 
-Every daemon but sesame-daemon-launcher runs inside three layers of containment on Linux: Landlock
-(filesystem, sockets, scopes), seccomp-bpf (system calls and socket families), and systemd unit
-hardening; sesame-daemon-launcher runs under the unit hardening alone
-([sesame-daemon-launcher](#sesame-daemon-launcher)). Each daemon is granted what its work needs and nothing else.
-Every daemon runs under the strongest sandbox the running kernel enforces: Landlock's rights and
-scopes are requested best-effort, so a newer kernel tightens the sandbox and an older one runs with
-its own subset, reported at startup and by `sesame status --doctor`. seccomp and the unit hardening
-apply on every kernel, and a sandbox that cannot be built or applied (a rule that cannot be opened,
-a failed system call) is fatal.
+Every daemon but sesame-daemon-launcher confines itself in-process on Linux: Landlock (filesystem,
+sockets, scopes), the `io_uring` restriction, and seccomp-bpf (system calls and socket families);
+sesame-daemon-launcher applies none ([sesame-daemon-launcher](#sesame-daemon-launcher)). Each daemon
+is granted what its work needs and nothing else. Every daemon runs under the strongest sandbox the
+running kernel enforces: Landlock's rights and scopes are requested best-effort, so a newer kernel
+tightens the sandbox and an older one runs with its own subset, reported at startup and by `sesame
+status --doctor`. seccomp applies on every kernel, and a sandbox that cannot be built or applied (a
+rule that cannot be opened, a failed system call) is fatal.
+
+Which controls a deployment has depends on its kernel and on which service manager starts the
+daemons. Each daemon reads every one by its effect and reports it, the doctor judges each by the
+risk its absence leaves open, and `[global.sandbox]` makes any of them a floor below which a daemon
+refuses to start ([Threat Model and Controls](#threat-model-and-controls)).
+
+## Threat Model and Controls
+
+Adversaries: another process of the same user (A1); a daemon compromised through its inputs (A2);
+another unprivileged user (A3). Root and the kernel are outside it.
+
+A1 holds the user's own bus key, as the `sesame` command does, and reads the secrets of an unlocked
+profile through the hub, under the profile's access policy and the audit log. What a control still
+keeps from A1 is a daemon's memory (the master key, the factors as they are entered) and the audit
+log's account of every read.
+
+| Risk | Closed by | Where that is absent |
+| --- | --- | --- |
+| A1 attaches to a daemon (ptrace(2)) | the kernel, for a process that is not dumpable in the initial user namespace; `kernel.yama.ptrace_scope = 3` on any | nothing else closes it: reported `process-unenforced=untraceable` |
+| A2 reaches the session D-Bus bus and has the user's service manager run a command | Landlock `PathnameSockets` (Linux 7.1) | a mount namespace hiding the socket (`session-bus`) |
+| A2 creates a network socket through an `io_uring` ring | the `io_uring` restriction (Linux 7.0); a process on blocking I/O has no ring | a network namespace (`network`) |
+| A2 creates a network socket by `socket(2)` | seccomp, every kernel | — |
+| A2 reads or writes files outside its own | Landlock `Filesystem` (Linux 5.13) | read-only mounts (`system`, `home`) |
+| A2 signals, traces or gains privilege | seccomp, `no_new_privs`, Landlock `Scopes` (Linux 6.12) | — |
+| A3 reads state or connects | owner-only modes, custody | — |
+
+A mount or network namespace is built by a service manager. The system's builds it for a unit that
+states the setting. A user's builds it only in a user namespace that user owns (systemd
+`exec_needs_cap_sys_admin`), and the owner of a user namespace holds every capability over the
+processes in it: any process of the user then attaches to the daemon, whatever its dumpable flag and
+under Yama's scopes 0 to 2. The first risk is open to A1 at once and the others only after A2, so
+the units shipped for a user's service manager state no namespace setting
+([systemd Units](#systemd-unit-hardening)). Where the storage helper is installed, the system's
+service manager runs each daemon instead, with its namespaces and in the initial user namespace:
+every row of the table closed at once
+([A Daemon as a Service of the System's Service Manager](#a-daemon-as-a-service-of-the-systems-service-manager)).
 
 ## Process Hardening
 
 Before the sandbox, every daemon calls `sesame_platform_linux::v1::security::harden_process()`
-(`PR_SET_DUMPABLE(0)`: no `ptrace` attach by other processes of the user, no core dump content;
-`RLIMIT_CORE` 0), which logs a failure and continues; Landlock and seccomp are the boundary. Once
+(`PR_SET_DUMPABLE(0)`: no core dump content, and no `ptrace` attach by a process that holds no
+`CAP_SYS_PTRACE` over the daemon's user namespace; `RLIMIT_CORE` 0), which logs a failure and
+continues; Landlock and seccomp are the boundary. `confine` then reads whether the attach is
+refused (`security::untraceable`) and reports it. Once
 its configuration is loaded it calls `sesame_daemon::v1::prepare_resources` (`RLIMIT_NOFILE`, and
 `RLIMIT_MEMLOCK` as `[global.memory]` states it, then secure memory initialized under that limit):
 a daemon whose locked-memory limit is below the floor `require_locked` refuses to start
@@ -98,7 +135,7 @@ Each daemon's `DaemonAnnouncement` (in `DaemonStarted`, sent again after each ke
 | Field | Content |
 | --- | --- |
 | `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, floor, seccomp allowlist. `UnitOnly`: sesame-daemon-launcher. `Unsupported`: no in-process sandbox on the platform |
-| `process` | `ProcessPosture`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unread`, `Unsupported`), `custody_home` |
+| `process` | `ProcessPosture`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unread`, `Unsupported`), `custody_home`, `unit_unenforced` (the `UnitProtection`s not in effect, whatever its unit states), `process_unenforced` (the `ProcessProtection`s not in effect) |
 
 sesame-daemon-profile keeps each under the name the hub admitted the daemon by and reports a
 `DaemonPosture` per daemon in session (`sesame status`, `--output json`).
@@ -106,11 +143,17 @@ sesame-daemon-profile keeps each under the name the hub admitted the daemon by a
 | Doctor check | Fail | Warn |
 | --- | --- | --- |
 | `sandbox.<daemon>.confinement` | Not connected; confinement kind differs from the declared kind | Protections unenforced, named by `platform.kernel`; `UnitOnly` (session bus held, `StartTransientUnit` reachable) |
-| `sandbox.<daemon>.process` | — | `Initial` or `Unread` user namespace; no custody home on Unix |
-| `platform.user_namespaces` | — | Kernel without user namespaces; `user.max_user_namespaces=0` |
+| `sandbox.<daemon>.process` | A protection of the floor `require_process` or `require_unit` not in effect | `untraceable` not in effect; a namespace protection not in effect where the kernel sandbox leaves its risk open (the table above); no custody home on Unix |
+| `platform.user_namespaces`, `platform.ptrace_scope` | — | — (the host's values, each with what it means for a daemon) |
+
+A namespace protection that is not in effect is no finding where the kernel sandbox closes the same
+risk: on Linux 7.1 or later a sandboxed daemon under a user's service manager passes with
+`unit-unenforced=system,home,session-bus,network`.
 
 `tests/protocol_validation.sh` (L-04) requires every daemon's announced confinement to be the one it
-declares, under the enforcement the kernel reports.
+declares, under the enforcement the kernel reports, and (L-12) that the harness, a process of the
+daemons' user, is refused each daemon's namespace link, which the kernel gates as it gates an
+attach, and that each daemon reports itself untraceable.
 
 ### Floor: `[global.sandbox] require`
 
@@ -138,10 +181,12 @@ daemons that user starts and is that user's to remove; one in the system policy 
 `PathnameSockets` is the one whose absence opens a path out of the sandbox. Below ABI 9, Landlock
 does not mediate `connect(2)` or addressed `sendmsg(2)` to a pathname Unix socket, so a sandboxed
 process reaches every socket it can name: the session D-Bus bus among them, where
-`org.freedesktop.systemd1` (`StartTransientUnit`) runs any command outside the sandbox. Under
-systemd, `InaccessiblePaths=-%t/bus` removes the session bus socket from each sandboxed unit's mount
-namespace on every kernel (see [systemd Unit Hardening](#systemd-unit-hardening)); a daemon started
-outside its unit has only Landlock. With `ResolveUnix` handled, a socket is reachable only under a
+`org.freedesktop.systemd1` (`StartTransientUnit`) runs any command outside the sandbox. A mount
+namespace that hides the socket closes it on every kernel, and only the system's service manager
+builds one without making the daemon traceable (see
+[systemd Unit Hardening](#systemd-unit-hardening)); under a user's service manager a daemon has
+Landlock alone, reports `session-bus` not in effect, and the doctor warns of it below Linux 7.1. With
+`ResolveUnix` handled, a socket is reachable only under a
 rule granting it (`FsAccess::ReadWriteFile` on the socket, `FsAccess::ReadWrite` on its directory).
 
 ### Scopes
@@ -315,8 +360,8 @@ reachable, an abstract socket outside the domain is refused where `Scopes` is en
 `apply_landlock` returns is the one the kernel's gaps predict, and `socket(AF_INET)` kills the
 process while `AF_UNIX` is admitted. A table test checks that the protections name every requested
 right exactly once. `tests/protocol_validation.sh` runs every daemon of a build through its
-lifecycle under an isolated root, each as a transient user service under the `[Service]` sandboxing
-of its shipped unit (the read-only mounts included), checks that each reports the enforcement the
+lifecycle under an isolated root, each as a transient user service under the `[Service]` settings
+of its shipped unit, checks that each reports the enforcement the
 doctor predicts, and fails on any seccomp kill the kernel records for them. CI installs the built
 `.deb`, `.rpm`, and `.pkg.tar.zst` in their distributions' systemd containers
 (`scripts/docker/verify-install.sh`) and fails unless every headless daemon runs under its installed
@@ -332,35 +377,111 @@ Every daemon's unit also sets:
 
 | Directive | Effect |
 | --- | --- |
-| `ProtectSystem=strict`, `ProtectHome=read-only` | The file system is read-only except the unit's `ReadWritePaths` |
 | `RestrictAddressFamilies=AF_UNIX` | systemd's socket family filter, the same as the sandboxed daemons' in-process rule |
 | `SystemCallArchitectures=native` | Only the native system call ABI |
+| `ConfigurationDirectory=`, `CacheDirectory=`, `RuntimeDirectory=` with mode 0700 | The service manager creates the daemon's directories, owner-only |
 
-For a user service, the mount namespace options imply `PrivateUsers=` and require unprivileged user
-namespaces.
+No unit states a mount or network namespace setting (`ProtectSystem=`, `ProtectHome=`,
+`ReadWritePaths=`, `InaccessiblePaths=`, `PrivateNetwork=`, `PrivateTmp=`, `ProtectKernelTunables=`,
+`ProtectControlGroups=` and the rest of systemd's `exec_needs_cap_sys_admin`,
+`src/core/exec-invoke.c`). A user's service manager runs a unit that states one in a user namespace
+that user owns, where any process of the user attaches to the daemon; and where it cannot make the
+namespace (`user.max_user_namespaces=0`; `kernel.apparmor_restrict_unprivileged_userns=1`, Ubuntu
+24.04's default) it starts the unit without the setting and tells it nothing. A test holds every
+shipped unit to the settings that function does not read
+(`the_shipped_service_units_are_the_daemons`).
 
-The six sandboxed daemons set `InaccessiblePaths=-%t/bus`: the session D-Bus socket is absent from
-their mount namespace. sesame-daemon-secrets also sets `PrivateNetwork=yes`.
+### Namespace and Process Protections and Their Floors
 
-sesame-daemon-launcher keeps the session bus, and also sets `ProtectKernelTunables`,
-`ProtectControlGroups`, `LockPersonality`, and `RestrictSUIDSGID`. Its `ReadWritePaths` are the
-runtime directory and the configuration directory, where its frecency databases are. Its
-`TimeoutStopSec` is 10 seconds: stopping lets requests in progress finish, then stops the
-application units whose start was not confirmed. It sets nothing that drops the capability bounding
-set (`CapabilityBoundingSet`, `ProtectClock`, `ProtectKernelModules`, `ProtectKernelLogs`): a user
-manager drops it only with `CAP_SETPCAP` in the service's user namespace, which
-`kernel.apparmor_restrict_unprivileged_userns=1` (Ubuntu 24.04's default) denies, failing the start
-with `218/CAPABILITIES`, and an unprivileged user holds none of those capabilities in the initial
-user namespace.
+Each daemon reads, before its sandbox, what it has of each, whatever its unit states, as systemd's
+own test of a user manager's units reads them:
+
+| Protection | Given by | In effect when |
+| --- | --- | --- |
+| `untraceable` | the kernel | the process is not dumpable and runs in the initial user namespace, or `kernel.yama.ptrace_scope` is 3 |
+| `system` | `ProtectSystem=strict` | the mount of `/` is read-only (`ST_RDONLY`) |
+| `home` | `ProtectHome=read-only` | the mount of the account's home directory is read-only |
+| `session-bus` | `InaccessiblePaths=` on the session bus socket | `%t/bus` has mode 0, or is not there |
+| `network` | `PrivateNetwork=yes` | the process's interfaces are the loopback and the kernel's fallback tunnels alone |
+
+An effect that cannot be read is not in effect. `sesame status` prints what is not in effect
+(`unit-unenforced=system,home,session-bus,network process-unenforced=none` under a user's service
+manager; `unit-unenforced=none` for sesame-daemon-secrets as a service of the system's). A daemon
+without `untraceable` logs it at warning level and `sandbox.<daemon>.process` warns. A namespace
+protection that is not in effect warns only where the kernel sandbox leaves its risk open
+([Threat Model and Controls](#threat-model-and-controls)).
+
+Each is a floor where a configuration layer names it:
+
+```toml
+[global.sandbox]
+require_process = ["untraceable"]
+require_unit = ["system", "home", "session-bus", "network"]
+```
+
+A daemon that runs without a protection of a floor refuses to start, before its sandbox, naming the
+protection and the layers that set the floor, and `sandbox.<daemon>.process` fails. Each floor is
+every protection any configuration layer names, as `require` is, and is read when a daemon starts.
+A daemon the user's service manager runs meets no `require_unit` floor: it is the floor of a host
+where the storage helper has the system's service manager run the daemons.
+
+### A Daemon as a Service of the System's Service Manager
+
+Where the storage helper is installed, the process a user's unit starts does not run the daemon. It
+asks the helper to have the system's service manager run it (`HelperCapability::Service`,
+`sesame_daemon::v1::service`), and stands for that service in the user's manager, as `systemd-run`
+stands for a unit it started: ready when the service is, ended with the service's result, and a
+reload relayed. `systemctl --user`, `sesame init` and every package's scripts act on the user's
+units alone.
+
+The request names the daemon and nothing else. The helper builds the unit from its own state:
+
+| Of the unit | From |
+| --- | --- |
+| Name | `Daemon::account_unit`: `<domain>.<daemon>.<uid>.service`, one per daemon and account; a run stops the unit of that name first |
+| Account | the uid and gid the kernel recorded for the connection; `Slice=user-<uid>.slice`; bound to `user-runtime-dir@<uid>.service` |
+| Executable | `<the helper's own directory>/<daemon>`: the helper runs the daemons of its own installation alone |
+| Locations | the account database's home and the default directories beneath it (`Layout::of_account`) |
+| Namespace protections | `Daemon::unit_protections`: `system` and `home` for every daemon, `session-bus` for every daemon but the launcher, `network` for sesame-daemon-secrets |
+| Writable directories | `Daemon::writable`, of the daemon's runtime, configuration and cache directories |
+| Other settings | `Daemon::service`, the values the shipped user unit states, held to it by a test |
+
+The helper asks polkit for the service right (`<domain>.service.run`) about the asking process on
+every run. The package grants it by default: the service is one of the product's own daemons under
+the uid that asks. A rule of the host's restricts or refuses it, and a refused daemon runs under the
+user's service manager.
+
+The reply carries a descriptor, the hold. The service runs for as long as the asking process holds
+it: a stopped or killed user unit closes it and the helper stops the service. A service that ends
+first is told on the hold with its result, and the user's unit ends with it, so `Restart=` of the
+user's unit restarts the daemon.
+
+The session's variables (`sesame_layout::v1::Environment::SESSION_VARIABLES`: the compositor, the
+SSH agent, the search path, the locale and the rest) are no part of the request. The asking process
+writes them to `$XDG_RUNTIME_DIR/pds/<daemon>.session`, and the service's process takes them into
+its environment by executing itself once.
+
+The daemon runs under the user's service manager, and reports so, where no helper is installed, the
+helper is of another installation than the daemon (a Home Manager package beside a system one), the
+session's directories are not the account's defaults (`$XDG_CONFIG_HOME`, `$XDG_CACHE_HOME`,
+`$XDG_RUNTIME_DIR`), or the host's polkit rule refuses the right. A helper that serves the daemon
+and does not start it fails the user's unit.
+
+sesame-daemon-launcher keeps the session bus, and also sets `LockPersonality` and
+`RestrictSUIDSGID`. Its `TimeoutStopSec` is 10 seconds: stopping lets requests in progress finish,
+then stops the application units whose start was not confirmed.
 
 ## Daemon Matrix
 
-| Daemon | Landlock | seccomp | Session D-Bus | Network sockets | Unit mount namespace |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| sesame-daemon-profile | Y | Y | - | - | Y |
-| sesame-daemon-secrets | Y | Y | - | - (and `PrivateNetwork`) | Y |
-| sesame-daemon-wm | Y | Y | - | - | Y |
-| sesame-daemon-clipboard | Y | Y | - | - | Y |
-| sesame-daemon-input | Y | Y | - | - | Y |
-| sesame-daemon-snippets | Y | Y | - | - | Y |
-| sesame-daemon-launcher | - | - | Y (service manager, D-Bus activation, keyring broker) | - | Y |
+| Daemon | Landlock | seccomp | Session D-Bus | Network sockets |
+| --- | :---: | :---: | :---: | :---: |
+| sesame-daemon-profile | Y | Y | - | - |
+| sesame-daemon-secrets | Y | Y | - | - |
+| sesame-daemon-wm | Y | Y | - | - |
+| sesame-daemon-clipboard | Y | Y | - | - |
+| sesame-daemon-input | Y | Y | - | - |
+| sesame-daemon-snippets | Y | Y | - | - |
+| sesame-daemon-launcher | - | - | Y (service manager, D-Bus activation, keyring broker) | - |
+
+The Session D-Bus column of a sandboxed daemon holds from Linux 7.1 (`PathnameSockets`); below it
+the daemon reports `session-bus` not in effect and the doctor warns.

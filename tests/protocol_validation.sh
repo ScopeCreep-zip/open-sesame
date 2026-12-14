@@ -28,15 +28,18 @@
 #     L-04 expects every daemon's announced confinement (`sesame status
 #     --output json`) to be the one it declares: sandboxed under that
 #     enforcement, the launcher unit-only.
-#   - A user service manager that builds the namespaces a unit asks for:
-#     L-12 expects each daemon in a mount namespace of its own where its
-#     unit states `ProtectSystem`, `ProtectHome`, `ReadWritePaths` or
-#     `InaccessiblePaths`, and in a network namespace of its own where it
-#     states `PrivateNetwork=yes`. systemd starts a service without a
-#     namespace it could not build.
-#   - For desktop mode, a Wayland session of the same user (`$WAYLAND_DISPLAY`, or a
-#     `wayland-*` socket in `/run/user/$UID`): the window manager and the
-#     clipboard daemon connect to the compositor.
+#   - Any user service manager, whatever user namespaces the host grants:
+#     the units ask it for no namespace. L-12 expects this session, a
+#     process of the daemons' user, to be refused each daemon's namespace
+#     link, each daemon to report itself untraceable
+#     (`process.process_unenforced` empty), and each to report the
+#     namespace protections it runs without (`process.unit_unenforced`).
+#     No `[global.sandbox]` floor is configured.
+#   - For desktop mode, a Wayland session of the same user: the socket
+#     `$WAYLAND_DISPLAY` names, or, where it names none, the one `wayland-*`
+#     socket in `/run/user/$UID`. The window manager and the clipboard
+#     daemon connect to the compositor. In auto mode a compositor that is
+#     found selects desktop mode, and none selects headless.
 #   - `journalctl -k` readable by the user (the `systemd-journal` or `adm`
 #     group): a seccomp kill is read from the kernel's audit record.
 #   - `jq`: the doctor's report is JSON.
@@ -56,8 +59,7 @@
 #     `systemctl` first on `PATH` answers exactly those calls, and fails on
 #     any other. It starts each daemon as a transient user service
 #     (`systemd-run --user`) under the `[Service]` settings of its unit in
-#     `contrib/systemd`, the units the packages ship: `ProtectSystem`,
-#     `ProtectHome`, `ReadWritePaths`, `InaccessiblePaths`, the address
+#     `contrib/systemd`, the units the packages ship: the address
 #     families, limits, `Type=notify` readiness, and the rest, with `%t`,
 #     `%E`, `%C`, and `%h` as the isolated runtime, configuration, cache,
 #     and home directories (any other specifier fails). Left out are
@@ -65,9 +67,8 @@
 #     crash fails the check rather than restarting). The `*Directory=`
 #     settings would resolve to the user's own XDG directories; the
 #     stand-in creates their isolated equivalents as systemd would (with
-#     the unit's `*DirectoryMode=`, 0755 without one) and grants them
-#     writable in the service's namespace (`ReadWritePaths`), as systemd
-#     does. systemd returns from a start once the daemon has sent
+#     the unit's `*DirectoryMode=`, 0755 without one) and passes no
+#     setting for them. systemd returns from a start once the daemon has sent
 #     `READY=1`; a daemon that exits first fails the start. Its output
 #     goes to the journal.
 #   - Passwords are piped: every `sesame` prompt reads piped stdin.
@@ -175,25 +176,38 @@ command -v jq >/dev/null || require "jq is not on PATH"
 
 HOST_RUNTIME=/run/user/$(id -u)
 [[ -d "$HOST_RUNTIME" ]] || require "no session runtime directory $HOST_RUNTIME"
+# The compositor's socket: the one `$WAYLAND_DISPLAY` names where it is a
+# socket, else the one `wayland-*` socket of the session's runtime
+# directory. A shell can carry the `$WAYLAND_DISPLAY` of a nested compositor
+# that has since ended (a terminal multiplexer's): the session's own socket
+# is then found beside it, and the line below says so. Several sockets and
+# none named are ambiguous, and no one of them is picked.
 WAYLAND_SOCKET=""
 if [[ $MODE != headless ]]; then
+    named=""
     case "${WAYLAND_DISPLAY:-}" in
-    /*) WAYLAND_SOCKET=$WAYLAND_DISPLAY ;;
-    "")
+    "") ;;
+    /*) named=$WAYLAND_DISPLAY ;;
+    *) named=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
+    esac
+    if [[ -n $named && -S $named ]]; then
+        WAYLAND_SOCKET=$named
+    else
         sockets=()
         for socket in "$HOST_RUNTIME"/wayland-*; do
             [[ -S $socket ]] && sockets+=("$socket")
         done
-        ((${#sockets[@]} <= 1)) || require "multiple compositor sockets; set WAYLAND_DISPLAY"
+        ((${#sockets[@]} <= 1)) \
+            || require "several compositor sockets and \$WAYLAND_DISPLAY names none of them (${sockets[*]}); set WAYLAND_DISPLAY to one"
         WAYLAND_SOCKET=${sockets[0]:-}
-        ;;
-    *) WAYLAND_SOCKET=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
-    esac
+        if [[ -n $named ]]; then
+            echo "Wayland: \$WAYLAND_DISPLAY names no socket ($named); found: ${WAYLAND_SOCKET:-none}"
+        fi
+    fi
     if [[ -n $WAYLAND_SOCKET ]]; then
-        [[ -S $WAYLAND_SOCKET ]] || require "Wayland socket is unavailable: $WAYLAND_SOCKET"
         MODE=desktop
     elif [[ $MODE == desktop ]]; then
-        require "desktop mode requires a Wayland compositor"
+        require "desktop mode requires a Wayland compositor: \$WAYLAND_DISPLAY names no socket (${named:-unset}) and $HOST_RUNTIME holds no wayland-* socket"
     else
         MODE=headless
     fi
@@ -404,7 +418,7 @@ properties() {
     ConfigurationDirectory | CacheDirectory | RuntimeDirectory)
       mode=$(sed -n "s/^${key}Mode=//p" "$unit" | tail -n 1)
       install -d -m "${mode:-0755}" "$value"
-      key=ReadWritePaths
+      continue
       ;;
     esac
     printf -- '--property=%s=%s\n' "$key" "$value"
@@ -691,34 +705,48 @@ for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     fi
 done
 
-# L-12: each daemon holds the namespaces its shipped unit asks for. The
-# reference is this session's namespaces: the manager's links are readable
-# only with its capabilities, and a service started without a namespace
-# keeps the manager's.
-unit_asks() { grep -Eq "^($2)" "$UNITS/open-sesame-${1#sesame-daemon-}.service"; }
-held_apart() {
-    local daemon=$1 kind=$2 theirs ours
-    theirs=$(namespace_of "$(<"$ROOT/pids/$daemon")" "$kind")
-    ours=$(namespace_of "$$" "$kind")
-    if [[ $theirs != '?' && $ours != '?' && $theirs != "$ours" ]]; then
-        pass "L-12: $daemon runs in a $kind namespace of its own"
-    else
-        fail "L-12: $daemon runs in a $kind namespace of its own" \
-            "its unit asks for one; the daemon's is $theirs, this session's is $ours"
-    fi
-}
-for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
-    alive "$daemon" || continue
-    if unit_asks "$daemon" '(ProtectSystem|ProtectHome|ReadWritePaths|InaccessiblePaths)='; then
-        held_apart "$daemon" mnt
-    fi
-    if unit_asks "$daemon" 'PrivateNetwork=(yes|true|1|on)$'; then
-        held_apart "$daemon" net
-    fi
-done
-
 sesame_run status --output json
 STATUS_JSON=$OUT
+
+# L-12: no process of this user attaches to a daemon, and each daemon
+# reports so. This harness is such a process: the kernel gates
+# `/proc/<pid>/ns/*` by the check it gates a ptrace attach by, so a
+# daemon's namespace link that this session reads is a daemon this session
+# attaches to (one that is dumpable, or runs in a user namespace this user
+# owns). Under Yama's scope 3 the link is no evidence: the scope refuses
+# the attach alone. Each daemon reports the namespace protections that are
+# not in effect; its unit asks for none, so on every host those are the
+# system, the home and the network. The session bus of the isolated
+# runtime directory does not exist, so that protection is in effect.
+PTRACE_SCOPE=$(cat /proc/sys/kernel/yama/ptrace_scope 2>&1 || true)
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    alive "$daemon" || continue
+    pid=$(<"$ROOT/pids/$daemon")
+    link=$(namespace_of "$pid" mnt)
+    if [[ $link == '?' || $PTRACE_SCOPE == 3 ]]; then
+        observed=""
+    else
+        observed=untraceable
+    fi
+    process=$(jq -r --arg daemon "$daemon" \
+        '.daemons[] | select(.daemon == $daemon) | .process.process_unenforced | join(",")' \
+        <<<"$STATUS_JSON" 2>&1 || true)
+    unit=$(jq -r --arg daemon "$daemon" \
+        '.daemons[] | select(.daemon == $daemon) | .process.unit_unenforced | join(",")' \
+        <<<"$STATUS_JSON" 2>&1 || true)
+    if [[ -z $observed && -z $process ]]; then
+        pass "L-12: $daemon is attached to by no process of its user, and reports so"
+    else
+        fail "L-12: $daemon is attached to by no process of its user, and reports so" \
+            "this session reads /proc/$pid/ns/mnt as ${link}; ptrace_scope ${PTRACE_SCOPE}; reported without: ${process:-none}; $(cat "$ROOT/caps/$daemon" 2>&1 || true)"
+    fi
+    if [[ $unit == system,home,network ]]; then
+        pass "L-12: $daemon reports the namespace protections its unit does not ask for"
+    else
+        fail "L-12: $daemon reports the namespace protections its unit does not ask for" \
+            "reported not in effect: ${unit:-none}; expected system,home,network"
+    fi
+done
 for daemon in "${SANDBOXED[@]}"; do
     if jq -e --arg daemon "$daemon" --arg enforcement "$ENFORCEMENT" \
         '.daemons[] | select(.daemon == $daemon)

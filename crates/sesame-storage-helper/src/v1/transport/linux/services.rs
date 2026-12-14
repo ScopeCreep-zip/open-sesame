@@ -1,0 +1,512 @@
+//! An account's daemon as a service of the system's service manager.
+//!
+//! A user's service manager builds a unit's mount and network namespaces
+//! in a user namespace that user owns, where any process of the user
+//! attaches to the daemon (systemd `src/core/exec-invoke.c`,
+//! `exec_needs_cap_sys_admin`; `sesame_types::v1::ProcessProtection`). The
+//! system's builds them in the initial one. The daemon's own process, as
+//! the user's manager started it, asks here for that
+//! (`systemd-run`'s form, `src/run/run.c`), over the connection it was
+//! admitted on:
+//!
+//! ```text
+//! the service right asked of polkit about the asker's process
+//! → re-verify the asker's live credentials on its pidfd
+//! → the unit, from helper-owned state alone:
+//!     executable  <the helper's own directory>/<Daemon::name>
+//!     account     uid and gid of the admission, home of the account database
+//!     locations   Layout::of_account
+//!     settings    Daemon::service, Daemon::unit_protections, Daemon::writable
+//! → StopUnit(Daemon::account_unit)                   (one per daemon and uid)
+//! → StartTransientUnit(..), its start job awaited    (the daemon is ready)
+//! → the hold: one end in the reply, the other watched with the unit
+//! ```
+//!
+//! The service lasts as long as the asker holds its end: the end closing
+//! stops the unit. The unit ending first is written to the hold as one
+//! `ServiceEnd` record. A helper that ends leaves the unit running without
+//! a watcher; the asker reads its hold closed with no record, ends, and
+//! its next run stops that unit before starting its own.
+
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sesame_layout::v1::Layout;
+use sesame_platform_linux::v1::peer::credentials::PeerIdentity;
+use sesame_platform_linux::v1::systemd::{AccountService, ServiceEnded, SystemManager};
+use sesame_platform_unix::v1::account;
+use sesame_storage_protocol::v1::HelperError;
+use sesame_storage_protocol::v1::service::{
+    ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse, ServiceEnd,
+};
+use sesame_storage_types::v1::authorization::AuthorizationEvidence;
+use sesame_types::v1::{Daemon, WritableDirectory};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::attachment::Units;
+use crate::v1::authentication::context::AuthenticatedClient;
+use crate::v1::authentication::engine::classified;
+use crate::v1::authentication::{AuthorizationAsk, OperationAuthorization, OperationAuthorizer};
+use crate::v1::services::ServiceError;
+use crate::v1::session::{ServiceRunner, service_error};
+
+/// One connection's runner of its account's daemons.
+pub struct LinuxServices {
+    identity: PeerIdentity,
+    units: Arc<Units>,
+    authorizer: Arc<dyn OperationAuthorizer>,
+}
+
+impl LinuxServices {
+    #[must_use]
+    pub fn new(
+        identity: PeerIdentity,
+        units: Arc<Units>,
+        authorizer: Arc<dyn OperationAuthorizer>,
+    ) -> Self {
+        Self {
+            identity,
+            units,
+            authorizer,
+        }
+    }
+
+    /// The service right, asked of the helper's authority about `client`
+    /// and naming `daemon`; then the admission's evidence held again: the
+    /// same live process, the same credentials.
+    fn authorize(
+        &self,
+        client: &AuthenticatedClient,
+        daemon: Daemon,
+        evidence: &AuthorizationEvidence,
+    ) -> Result<(), ServiceError> {
+        self.authorizer
+            .authorize(OperationAuthorization {
+                principal: client,
+                asked: AuthorizationAsk::ServiceRun { daemon },
+                evidence,
+            })
+            .map_err(|error| ServiceError::Authorization(classified(error)))?;
+        self.identity.verify_live()?;
+        Ok(())
+    }
+
+    fn started(&self, daemon: Daemon) -> Result<(RunServiceResponse, OwnedFd), ServiceError> {
+        let uid = self.identity.effective_uid();
+        let plan = Plan::of(daemon, uid, &installation_directory()?)?;
+        let name = daemon.account_unit(uid);
+        let manager = &self.units.manager;
+        self.units.runtime.block_on(async {
+            manager.stop_unit(&name).await?;
+            manager
+                .start_account_service(&plan.unit(&name, self.identity.effective_gid()))
+                .await
+        })?;
+        let (kept, given) = match hold(&self.units.runtime) {
+            Ok(hold) => hold,
+            Err(error) => {
+                // No hold is no way for the asker to end the service.
+                let stopped = self.units.runtime.block_on(async {
+                    manager.stop_unit(&name).await?;
+                    manager.release(&name).await
+                });
+                if let Err(stopped) = stopped {
+                    tracing::error!(unit = %name, error = %stopped, "a service with no hold was not stopped");
+                }
+                return Err(ServiceError::Hold(error));
+            }
+        };
+        self.units
+            .runtime
+            .spawn(watch(manager.clone(), name.clone(), kept));
+        Ok((RunServiceResponse { unit: name }, given))
+    }
+}
+
+impl ServiceRunner for LinuxServices {
+    fn run(
+        &self,
+        client: &AuthenticatedClient,
+        request: RunServiceRequest,
+    ) -> Result<(RunServiceResponse, OwnedFd), HelperError> {
+        let RunServiceRequest {
+            daemon,
+            authorization,
+        } = request;
+        self.authorize(client, daemon, &authorization)
+            .and_then(|()| self.started(daemon))
+            .inspect(|(running, _)| {
+                tracing::info!(identity = %client.audit(), unit = %running.unit, "service running");
+            })
+            .map_err(|error| refused(client, daemon, &error))
+    }
+
+    fn reload(
+        &self,
+        client: &AuthenticatedClient,
+        request: ReloadServiceRequest,
+    ) -> Result<ReloadServiceResponse, HelperError> {
+        let daemon = request.daemon;
+        let name = daemon.account_unit(self.identity.effective_uid());
+        // A reload is asked of the authority as a run is, with no
+        // interaction: the running service was authorized with it.
+        self.authorize(client, daemon, &AuthorizationEvidence::default())
+            .and_then(|()| {
+                self.units
+                    .runtime
+                    .block_on(self.units.manager.reload_unit(&name))
+                    .map_err(|error| {
+                        if error.is_no_such_unit() {
+                            ServiceError::NotRunning { daemon }
+                        } else {
+                            ServiceError::Unit(error)
+                        }
+                    })
+            })
+            .map(|()| ReloadServiceResponse { unit: name })
+            .map_err(|error| refused(client, daemon, &error))
+    }
+}
+
+/// `error` logged with who asked, and as its wire answer. An account or a
+/// daemon the helper does not serve is its ordinary answer on an
+/// installation without them; every other outcome is read by an operator.
+fn refused(client: &AuthenticatedClient, daemon: Daemon, error: &ServiceError) -> HelperError {
+    match error {
+        ServiceError::Root
+        | ServiceError::NotInstalled { .. }
+        | ServiceError::NotRunning { .. } => {
+            tracing::info!(identity = %client.audit(), %daemon, %error, "service not served");
+        }
+        _ => {
+            tracing::warn!(identity = %client.audit(), %daemon, %error, "service request refused");
+        }
+    }
+    service_error(error)
+}
+
+/// The directory of the helper's own executable, where its installation's
+/// daemons are: `/usr/bin` of a distribution's package, the package's own
+/// `bin` in the Nix store.
+fn installation_directory() -> Result<PathBuf, ServiceError> {
+    let helper = std::env::current_exe().map_err(ServiceError::Executable)?;
+    helper.parent().map(Path::to_path_buf).ok_or_else(|| {
+        ServiceError::Executable(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} has no directory", helper.display()),
+        ))
+    })
+}
+
+/// What a daemon's unit is built from, every path as the unit names it.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    daemon: Daemon,
+    uid: u32,
+    executable: String,
+    environment: Vec<String>,
+    session_bus: String,
+    writable: Vec<String>,
+}
+
+impl Plan {
+    /// The unit of `daemon` for the account of `uid`, its executable in
+    /// `installation`.
+    fn of(daemon: Daemon, uid: u32, installation: &Path) -> Result<Self, ServiceError> {
+        if uid == 0 {
+            return Err(ServiceError::Root);
+        }
+        let home = account::home_for_uid(uid)?.ok_or(ServiceError::NoAccount { uid })?;
+        let executable = installation.join(daemon.name());
+        if !executable.is_file() {
+            return Err(ServiceError::NotInstalled {
+                daemon,
+                directory: installation.display().to_string(),
+            });
+        }
+        Self::at(daemon, uid, &executable, &Layout::of_account(&home, uid))
+    }
+
+    /// The unit of `daemon` for `uid`, running `executable`, with the
+    /// account's locations those of `layout`.
+    fn at(
+        daemon: Daemon,
+        uid: u32,
+        executable: &Path,
+        layout: &Layout,
+    ) -> Result<Self, ServiceError> {
+        let located = |what: &'static str, path: sesame_layout::v1::Result<PathBuf>| {
+            let path = path.map_err(|error| ServiceError::Location {
+                what,
+                detail: error.to_string(),
+            })?;
+            utf8(what, &path)
+        };
+        let runtime = located(
+            "session runtime directory",
+            layout.session_runtime_dir().map(Path::to_path_buf),
+        )?;
+        let session_bus = located("session bus socket", layout.session_bus_socket())?;
+        let writable = daemon
+            .writable()
+            .iter()
+            .map(|directory| match directory {
+                WritableDirectory::Runtime => located("runtime directory", layout.runtime_dir()),
+                WritableDirectory::Configuration => {
+                    located("configuration directory", layout.config_dir())
+                }
+                WritableDirectory::Cache => located("cache directory", layout.cache_dir()),
+                // `-`: fontconfig makes its cache when it first writes one.
+                WritableDirectory::FontCache => {
+                    located("font cache directory", layout.font_cache_dir())
+                        .map(|path| format!("-{path}"))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            daemon,
+            uid,
+            executable: utf8("executable", executable)?,
+            environment: vec![
+                format!("XDG_RUNTIME_DIR={runtime}"),
+                format!("DBUS_SESSION_BUS_ADDRESS=unix:path={session_bus}"),
+                format!("RUST_LOG={}", Daemon::LOG_FILTER),
+                format!(
+                    "{}={}",
+                    Daemon::ACCOUNT_UNIT_VARIABLE,
+                    daemon.account_unit(uid)
+                ),
+            ],
+            session_bus,
+            writable,
+        })
+    }
+
+    /// The unit `name` of this plan, for the account's `gid`.
+    fn unit<'a>(&'a self, name: &'a str, gid: u32) -> AccountService<'a> {
+        let service = self.daemon.service();
+        AccountService {
+            name,
+            description: "Open Sesame daemon of an account",
+            uid: self.uid,
+            gid,
+            executable: &self.executable,
+            unit_type: service.unit_type(),
+            syslog_identifier: self.daemon.name(),
+            environment: &self.environment,
+            stop_within: service.stop_within,
+            watchdog: Daemon::WATCHDOG_LIMIT,
+            open_files: service.open_files,
+            locked_memory: Daemon::LOCKED_MEMORY,
+            memory_max: service.memory_max,
+            locks_personality: service.locks_personality,
+            protections: self.daemon.unit_protections(),
+            session_bus: &self.session_bus,
+            writable: &self.writable,
+        }
+    }
+}
+
+/// `path` as a unit's setting holds it. The account database and the
+/// installation name it; a unit's settings are UTF-8.
+fn utf8(what: &'static str, path: &Path) -> Result<String, ServiceError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ServiceError::Location {
+            what,
+            detail: format!("{} is not UTF-8", path.display()),
+        })
+}
+
+/// The hold: a connected pair, the end kept registered with `runtime`, the
+/// other given to the asker.
+fn hold(runtime: &tokio::runtime::Handle) -> io::Result<(tokio::net::UnixStream, OwnedFd)> {
+    let (kept, given) = StdUnixStream::pair()?;
+    kept.set_nonblocking(true)?;
+    let _registered = runtime.enter();
+    Ok((tokio::net::UnixStream::from_std(kept)?, given.into()))
+}
+
+/// Watch unit `name` and its hold until one ends. The unit ending is
+/// written to the hold; the hold's other end closing stops the unit. Either
+/// way the reference the start took is released, and the unit collected.
+async fn watch(manager: SystemManager, name: String, mut hold: tokio::net::UnixStream) {
+    let mut from_asker = [0_u8; 1];
+    tokio::select! {
+        ended = manager.service_end(&name) => match ended {
+            Ok(ended) => {
+                tracing::info!(unit = %name, result = %ended.result, status = ended.exit_status, "service ended");
+                match serde_json::to_vec(&service_end(&ended)) {
+                    Ok(record) => {
+                        if let Err(error) = hold.write_all(&record).await {
+                            tracing::info!(unit = %name, %error, "the service's end was not told: its asker is gone");
+                        }
+                    }
+                    Err(error) => tracing::error!(unit = %name, %error, "the service's end does not encode"),
+                }
+            }
+            // Its state is not known: the asker reads the hold closed with
+            // no record, and its next run stops the unit.
+            Err(error) => tracing::error!(unit = %name, %error, "service not watched"),
+        },
+        // Closed, or written to: the asker holds it no longer as the
+        // protocol states.
+        read = hold.read(&mut from_asker) => {
+            tracing::info!(unit = %name, closed = matches!(read, Ok(0)), "the service's hold ended; stopping it");
+            if let Err(error) = manager.stop_unit(&name).await {
+                tracing::error!(unit = %name, %error, "service not stopped at its hold's end");
+            }
+        }
+    }
+    if let Err(error) = manager.release(&name).await {
+        tracing::warn!(unit = %name, %error, "service reference not released");
+    }
+}
+
+/// How a unit ended, as the protocol states it.
+fn service_end(ended: &ServiceEnded) -> ServiceEnd {
+    match (ended.result.as_str(), u8::try_from(ended.exit_status)) {
+        ("success", _) => ServiceEnd::Success,
+        ("exit-code", Ok(status)) if status != 0 => ServiceEnd::Exited { status },
+        _ => ServiceEnd::Failed {
+            result: ended.result.clone(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> Layout {
+        Layout::of_account(Path::new("/home/alice"), 1000)
+    }
+
+    fn plan(daemon: Daemon) -> Plan {
+        let executable = PathBuf::from("/usr/bin").join(daemon.name());
+        Plan::at(daemon, 1000, &executable, &layout()).unwrap()
+    }
+
+    /// A unit names the account's default locations, the daemon's own
+    /// executable and no variable of the asker's.
+    #[test]
+    fn a_unit_is_built_from_the_account_and_the_daemon_alone() {
+        let secrets = plan(Daemon::Secrets);
+        let name = Daemon::Secrets.account_unit(1000);
+        assert_eq!(secrets.executable, "/usr/bin/sesame-daemon-secrets");
+        assert_eq!(
+            secrets.environment,
+            [
+                "XDG_RUNTIME_DIR=/run/user/1000".to_owned(),
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus".to_owned(),
+                "RUST_LOG=info".to_owned(),
+                format!("SESAME_ACCOUNT_UNIT={name}"),
+            ]
+        );
+        assert_eq!(secrets.session_bus, "/run/user/1000/bus");
+        assert_eq!(
+            secrets.writable,
+            ["/run/user/1000/pds", "/home/alice/.config/pds"]
+        );
+        assert_eq!(
+            plan(Daemon::Wm).writable,
+            [
+                "/run/user/1000/pds",
+                "/home/alice/.cache/open-sesame",
+                "-/home/alice/.cache/fontconfig",
+            ]
+        );
+        let unit = secrets.unit(&name, 100);
+        assert_eq!((unit.uid, unit.gid), (1000, 100));
+        assert_eq!(unit.unit_type, "notify");
+        assert_eq!(unit.protections, Daemon::Secrets.unit_protections());
+        assert_eq!(
+            plan(Daemon::Profile).unit(&name, 100).unit_type,
+            "notify-reload"
+        );
+    }
+
+    /// Root is not an account whose daemons the helper runs, an account
+    /// the database does not name has no home to run one in, and a daemon
+    /// that is not beside the helper is another installation's.
+    #[test]
+    fn root_an_unknown_account_and_another_installations_daemon_are_not_served() {
+        let installation = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Plan::of(Daemon::Secrets, 0, installation.path()),
+            Err(ServiceError::Root)
+        ));
+        let uid = sesame_platform_unix::v1::process::effective_uid();
+        if uid != 0 && account::home_for_uid(uid).unwrap().is_some() {
+            assert!(matches!(
+                Plan::of(Daemon::Secrets, uid, installation.path()),
+                Err(ServiceError::NotInstalled {
+                    daemon: Daemon::Secrets,
+                    ..
+                })
+            ));
+            std::fs::write(installation.path().join(Daemon::Secrets.name()), b"").unwrap();
+            let served = Plan::of(Daemon::Secrets, uid, installation.path()).unwrap();
+            assert_eq!(
+                Path::new(&served.executable),
+                installation.path().join(Daemon::Secrets.name())
+            );
+        }
+    }
+
+    /// A unit's end is told as the manager states it: a success, an exit
+    /// status that is not zero, or the manager's own name for any other.
+    #[test]
+    fn a_units_end_is_told_as_the_manager_states_it() {
+        let ended = |result: &str, exit_status| ServiceEnded {
+            result: result.to_owned(),
+            exit_status,
+        };
+        assert_eq!(service_end(&ended("success", 0)), ServiceEnd::Success);
+        assert_eq!(
+            service_end(&ended("exit-code", 3)),
+            ServiceEnd::Exited { status: 3 }
+        );
+        for (result, status) in [
+            ("signal", 15),
+            ("watchdog", 6),
+            ("exit-code", 0),
+            ("exit-code", 256),
+        ] {
+            assert_eq!(
+                service_end(&ended(result, status)),
+                ServiceEnd::Failed {
+                    result: result.to_owned()
+                }
+            );
+        }
+    }
+
+    /// The end the helper keeps reads its asker's end closed, and what it
+    /// writes before it closes its own is read by the asker.
+    #[test]
+    fn a_hold_tells_each_end_of_the_others_closing() {
+        use std::io::Read;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let (mut kept, given) = hold(runtime.handle()).unwrap();
+        let mut asker = StdUnixStream::from(given);
+        runtime.block_on(async {
+            kept.write_all(b"end").await.unwrap();
+        });
+        drop(kept);
+        let mut told = Vec::new();
+        asker.read_to_end(&mut told).unwrap();
+        assert_eq!(told, b"end");
+
+        let (mut kept, given) = hold(runtime.handle()).unwrap();
+        drop(given);
+        let read = runtime.block_on(async { kept.read(&mut [0_u8; 1]).await });
+        assert_eq!(read.unwrap(), 0);
+    }
+}
