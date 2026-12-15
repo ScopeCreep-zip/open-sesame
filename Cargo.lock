@@ -1836,9 +1836,9 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.14"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f4c75492d92a9ef4d26223a3d35070a9a652e5ad0c8bec7af0fdea63797c344"
+checksum = "aa83ebf2cebe8c974e052e120d354ccfd167556e0530602579f1ade5c2fae4b9"
 dependencies = [
  "libc",
  "log",
@@ -5208,7 +5208,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-arch-tests"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "cargo_metadata",
  "proc-macro2",
@@ -5222,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-auth"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -5241,7 +5241,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-bus"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5261,7 +5261,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-cli"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -5303,7 +5303,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-config"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "notify 9.0.0",
@@ -5321,7 +5321,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-crypto"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5337,7 +5337,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-clipboard"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5384,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-input"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5399,7 +5399,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-launcher"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5426,7 +5426,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-profile"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5451,7 +5451,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-secrets"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-snippets"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5494,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-wm"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5521,15 +5521,15 @@ dependencies = [
 
 [[package]]
 name = "sesame-extension-host"
-version = "1.28.0"
+version = "1.29.0"
 
 [[package]]
 name = "sesame-extension-sdk"
-version = "1.28.0"
+version = "1.29.0"
 
 [[package]]
 name = "sesame-fuzzy"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "criterion",
  "frizbee",
@@ -5541,7 +5541,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-layout"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "dirs",
  "rustix 1.1.6",
@@ -5554,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-memory"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -5565,7 +5565,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-linux"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "ashpd",
  "cosmic-client-toolkit",
@@ -5600,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-macos"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "block2",
  "core-foundation",
@@ -5616,7 +5616,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-unix"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -5628,15 +5628,15 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-windows"
-version = "1.28.0"
+version = "1.29.0"
 
 [[package]]
 name = "sesame-product-identity"
-version = "1.28.0"
+version = "1.29.0"
 
 [[package]]
 name = "sesame-profile"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -5660,7 +5660,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-secrets"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -5677,7 +5677,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-backend"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5687,7 +5687,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-engine"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-enrollment"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "serde",
  "sesame-platform-unix",
@@ -5718,7 +5718,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-helper"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -5753,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-linux"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "rustix 1.1.6",
@@ -5767,7 +5767,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-macos"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "plist",
@@ -5785,7 +5785,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-mounter"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "sesame-storage-enrollment",
  "sesame-storage-macos",
@@ -5798,7 +5798,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-protocol"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "postcard",
  "serde",
@@ -5811,7 +5811,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-session-enter"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -5828,7 +5828,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-types"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5840,7 +5840,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-types"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -5859,7 +5859,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "crossbeam-channel",
  "dua-core 7.1.0",
@@ -5881,7 +5881,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace-types"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6637,9 +6637,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-serde"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+checksum = "9ce3ac3b993e76bff41d19cde2460435c03546dccdbf77255452bacf9e768bba"
 dependencies = [
  "serde",
  "tracing-core",
@@ -6977,9 +6977,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtimer"
-version = "0.4.5"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
+checksum = "40b1426e555d2fbdeabacce5725a6b7e0c2d9c95bd29ef166cd2c513a1539a57"
 dependencies = [
  "futures",
  "js-sys",
@@ -7516,7 +7516,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.28.0"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7760,9 +7760,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
