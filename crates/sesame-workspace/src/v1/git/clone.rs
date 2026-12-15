@@ -172,7 +172,7 @@ fn gix_clone(url: &str, target: &Path, depth: Option<u32>) -> Result<(), Workspa
         .fetch_then_checkout(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)
         .map_err(|e| WorkspaceError::CloneFailed {
             kind: classify_clone_failure(&e),
-            message: format!("{e:#}"),
+            message: causes(&e),
         })?;
 
     checkout
@@ -180,6 +180,41 @@ fn gix_clone(url: &str, target: &Path, depth: Option<u32>) -> Result<(), Workspa
         .map_err(|e| WorkspaceError::GitError(format!("{e}")))?;
 
     Ok(())
+}
+
+/// `error` and every cause beneath it as one line: each level's message,
+/// outermost first, joined by `: `. A level whose message the level above
+/// already ends with is left out, as a wrapper that forwards its cause's
+/// message and an I/O error that carries its cause both repeat it.
+///
+/// gix reports a transfer's failure as a tree of causes
+/// (`gix_error::Error`), and its alternate form (`{error:#}`) prints each
+/// level with `Debug`: `Message { message: "Transport handshake failed" }`,
+/// then `Io(Custom { .. })` under `Caused by:`. This is the form a person
+/// reads: `Transport handshake failed: [28] Timeout was reached`.
+pub(crate) fn causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut line = error.to_string();
+    let mut current = gix_cause(error);
+    while let Some(cause) = current {
+        let message = cause.to_string();
+        if !message.is_empty() && !line.ends_with(&message) {
+            line.push_str(": ");
+            line.push_str(&message);
+        }
+        current = gix_cause(cause);
+    }
+    line
+}
+
+/// The cause of `error`: the error an I/O error carries, which
+/// `std::io::Error::source` passes over, or else its source.
+fn gix_cause<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    match error.downcast_ref::<std::io::Error>() {
+        Some(io) => io.get_ref().map(|carried| carried as _),
+        None => error.source(),
+    }
 }
 
 /// Classify a fetch failure by walking its source chain for gix's typed
@@ -223,6 +258,39 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("fetch failed")]
     struct Wrapped(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+    /// Each level's message once, outermost first: a wrapper, the I/O
+    /// error it wraps, and the error that I/O error carries, whose message
+    /// the I/O error's own already is.
+    #[test]
+    fn causes_are_one_line_of_each_levels_message() {
+        let carried = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            std::io::Error::other("resolving timed out"),
+        );
+        let e = Wrapped(Box::new(carried));
+        assert_eq!(causes(&e), "fetch failed: resolving timed out");
+    }
+
+    /// A clone from a port nothing listens on fails in gix's transport
+    /// handshake. Its message is one line of what each level says: no
+    /// `Debug` form of an error (`Message { .. }`, `Custom { .. }`) and no
+    /// `Caused by:` report.
+    #[test]
+    fn a_failed_clone_is_reported_in_messages_not_debug_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let Err(WorkspaceError::CloneFailed { message, .. }) = gix_clone(
+            "http://127.0.0.1:9/no/such/repo.git",
+            &dir.path().join("target"),
+            None,
+        ) else {
+            panic!("a clone from a closed port fails in the fetch");
+        };
+        for debug_form in ["Message {", "Custom {", "Caused by", "\n"] {
+            assert!(!message.contains(debug_form), "{debug_form:?} in {message}");
+        }
+        assert!(!message.is_empty());
+    }
 
     #[test]
     fn rejected_credentials_io_source_is_authentication() {

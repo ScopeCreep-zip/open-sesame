@@ -144,7 +144,7 @@ fn probe_network(url: &str) -> Result<RemoteProbe, WorkspaceError> {
 
     let unavailable = |e: &(dyn std::error::Error + 'static)| RemoteProbe::Unavailable {
         kind: super::clone::classify_clone_failure(e),
-        message: e.to_string(),
+        message: super::clone::causes(e),
     };
     let connection = match remote.connect(gix::remote::Direction::Fetch) {
         Ok(connection) => connection,
@@ -245,12 +245,12 @@ pub fn upstream_drift(repo_dir: &Path) -> Result<UpstreamDrift, WorkspaceError> 
             let shown = crate::v1::net::redact_credentials(&url);
             let prepare = remote
                 .connect(gix::remote::Direction::Fetch)
-                .map_err(|e| git(&format!("connect {shown}"), &format!("{e:#}")))?
+                .map_err(|e| git(&format!("connect {shown}"), &super::clone::causes(&e)))?
                 .prepare_fetch(
                     gix::progress::Discard,
                     gix::remote::ref_map::Options::default(),
                 )
-                .map_err(|e| git(&format!("list refs of {shown}"), &format!("{e:#}")))?;
+                .map_err(|e| git(&format!("list refs of {shown}"), &super::clone::causes(&e)))?;
             prepare
                 .ref_map()
                 .remote_refs
