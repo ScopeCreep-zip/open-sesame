@@ -16,10 +16,9 @@ const CATEGORY: &str = "audit";
 /// custody is and leaves undetected is `AuditCustody`'s statement.
 ///
 /// The value is `key=value` fields: `holder`, `witness`, `floor`. A
-/// custody below the floor fails with the floor's own line
-/// (`AuditCustody::hold`): the profile daemon does not open the audit log
-/// there. One that leaves something undetected warns. The storage
-/// helper's passes.
+/// custody below the floor fails with the line `AuditCustody::hold`
+/// returns: the profile daemon does not open the audit log there. One that
+/// leaves something undetected warns. The storage helper's passes.
 fn verdict(
     holder: Option<CustodyHolder>,
     witnessed: bool,

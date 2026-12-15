@@ -1,9 +1,9 @@
 //! The conditions a daemon starts and runs under, on every platform.
 //!
-//! One contract, [`Condition`], for every kind: a name, what the host
-//! permits where it is not in effect, and what it requires. A platform
-//! lists its kinds and reads each member by its effect. Nothing here asks
-//! the operating system.
+//! One contract, [`Condition`], for every kind: a name, what it does where
+//! it is in effect, and what it requires of the host. A platform lists its
+//! kinds and reads each member by its effect. Nothing here asks the
+//! operating system.
 //!
 //! - [`SandboxProtection`]: the kernel sandbox.
 //! - [`UnitProtection`]: the service unit's namespaces.
@@ -11,15 +11,16 @@
 //! - [`HelperProtection`]: what the storage helper gives the host.
 //! - [`PeerAttestation`]: what the helper's transport uses of the kernel.
 //!
-//! The first four are [`Floored`]: the configuration names members to
-//! require them (`[global.sandbox] require`, `require_unit`,
-//! `require_process`, `require_helper`), and a [`Floor`] holds what is
-//! not in effect to them with one line of `key=value` fields. A setting
-//! ordered from least to most strict is a [`Level`], and its floor a
-//! [`Minimum`]. Both floors state a failure through one builder. Each
-//! daemon's
-//! [`Confinement`], as it applied it, and its [`ProcessPosture`] travel in
-//! its `DaemonStarted` announcement and are reported by `sesame status`.
+//! The first four are [`Floored`]. The configuration names members to
+//! require them, under the keys `require`, `require_unit`,
+//! `require_process` and `require_helper` of `[global.sandbox]`. A
+//! [`Floor`] holds what is not in effect to them and states a failure as
+//! one line: the policy key, the layers that set it, the measured cause,
+//! and each protection that is off. A setting ordered from least to most
+//! strict is a [`Level`], and its floor a [`Minimum`]. Both floors state a
+//! failure through one builder. Each daemon's [`Confinement`], as it
+//! applied it, and its [`ProcessPosture`] travel in its `DaemonStarted`
+//! announcement and are reported by `sesame status`.
 
 use serde::{Deserialize, Serialize};
 
@@ -442,7 +443,7 @@ impl Condition for ProcessProtection {
 }
 
 /// What the storage helper gives a host, read from the hello it answers.
-/// The configuration names each in kebab case (`descriptor-refusal`).
+/// The configuration names each in kebab case, as `descriptor-refusal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HelperProtection {
@@ -454,8 +455,8 @@ pub enum HelperProtection {
     /// every connection is made with them. Where it does not, the helper
     /// sets them on each connection before it admits it.
     ListenerOptions,
-    /// The kernel refuses a descriptor sent to the helper at its sender
-    /// ([`PeerAttestation::DescriptorRefusal`]).
+    /// The kernel refuses a descriptor sent to the helper at its sender,
+    /// where it has [`PeerAttestation::DescriptorRefusal`].
     DescriptorRefusal,
 }
 
@@ -792,7 +793,7 @@ impl<P: Floored> Floor<P> {
         &self.protections
     }
 
-    /// The layers that set it, as one phrase ([`set_by`]).
+    /// The layers that set it, as the one phrase [`set_by`] returns.
     #[must_use]
     pub fn origin(&self) -> String {
         set_by(&self.origins)
@@ -898,7 +899,7 @@ impl<L: Level> Minimum<L> {
         self.level
     }
 
-    /// The layers that set it, as one phrase ([`set_by`]).
+    /// The layers that set it, as the one phrase [`set_by`] returns.
     #[must_use]
     pub fn origin(&self) -> String {
         set_by(&self.origins)

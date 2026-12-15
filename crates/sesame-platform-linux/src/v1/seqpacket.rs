@@ -26,8 +26,8 @@
 //! and sends [`ADMITTED`]. [`connect`] returns a [`Connection`] only after
 //! it reads that record, so no request is ever sent to a socket its
 //! service has not held. The kernel decides what a record carries from the
-//! receiver's options when the record is sent (`net/unix/af_unix.c`,
-//! `unix_maybe_add_creds`), and a socket-activated listener is bound, and
+//! receiver's options when the record is sent, in `unix_maybe_add_creds`
+//! of `net/unix/af_unix.c`, and a socket-activated listener is bound, and
 //! connected to, before its service runs. The wait for admission has its
 //! own bound, [`Bounds::admission`]: a listener that is bound and admits
 //! nothing is [`ClientError::NotAdmitted`], told apart from an exchange
@@ -209,9 +209,9 @@ pub fn connect(
 }
 
 /// [`connect`] to the storage helper's listener at `path`: the listener
-/// must be root's, as this process reads root
-/// (`sesame_platform_unix::v1::custody::root_as_seen`), and the helper
-/// admits within `sesame_types::v1::HELPER_ADMISSION_TIMEOUT`. Each send
+/// must be root's, as `sesame_platform_unix::v1::custody::root_as_seen`
+/// reads root for this process, and the helper admits within
+/// `sesame_types::v1::HELPER_ADMISSION_TIMEOUT`. Each send
 /// and receive after it is bounded by `exchange`. The one way every client
 /// of the installed helper connects.
 ///

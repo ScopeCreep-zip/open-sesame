@@ -57,8 +57,9 @@ jobs:
           nix build .#packages.${{ matrix.system }}.open-sesame --accept-flake-config -L
           nix build .#packages.${{ matrix.system }}.open-sesame-desktop --accept-flake-config -L
 
-      # The toolchain every other job installs, and the shell a developer
-      # enters: built here, so the cache serves both.
+      # The `ci` package is the toolchain the setup-devshell action installs
+      # in every other job. This job pushes it and the devshell to the
+      # cache.
       - name: Build CI toolchain
         run: nix build .#packages.${{ matrix.system }}.ci --accept-flake-config --no-link -L
 

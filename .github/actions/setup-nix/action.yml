@@ -2,9 +2,9 @@ name: Setup Nix
 description: >
   Install Nix, enable GHA-level caching, and optionally configure Cachix
   binary cache push. The Cachix namespace derives from github.repository_owner
-  so any fork pushes to its own cache without hardcoded names. A job reads
-  the project's cache through the flake's own substituters
-  (`--accept-flake-config`), with or without a Cachix token.
+  so any fork pushes to its own cache without hardcoded names. A job that
+  passes `--accept-flake-config` to nix reads the project's cache through
+  the flake's substituters, with or without a Cachix token.
 
 inputs:
   # install-nix-action

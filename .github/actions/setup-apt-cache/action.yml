@@ -1,8 +1,9 @@
 name: Setup apt cache
 description: >
-  Cache apt package archives to speed up repeated apt-get install
-  calls across workflow runs. For what a job runs beside the build: the
-  flake's CI toolchain holds every tool a mise task calls.
+  Install packages of the runner's distribution with apt-get, with the
+  downloaded archives cached across workflow runs. It installs what a job
+  tests against, such as a Wayland compositor. A tool a mise task calls is
+  in the flake's `ci` package and is not installed here.
 
 inputs:
   key-suffix:

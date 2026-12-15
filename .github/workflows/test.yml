@@ -173,42 +173,14 @@ jobs:
       - uses: ./.github/actions/setup-devshell
 
       # The daemons run as transient services of the runner user's service
-      # manager, which lingering starts.
-      - name: Start the user service manager
-        run: |
-          sudo loginctl enable-linger "$USER"
-          uid=$(id -u)
-          for _ in $(seq 100); do
-            [ -S "/run/user/$uid/bus" ] && break
-            sleep 0.1
-          done
-          [ -S "/run/user/$uid/bus" ]
-          {
-            echo "XDG_RUNTIME_DIR=/run/user/$uid"
-            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
-          } >> "$GITHUB_ENV"
+      # manager.
+      - uses: ./.github/actions/setup-user-session
 
-      # The window manager and the clipboard daemon need a compositor: sway's headless
-      # backend offers the wlr toplevel and data-control protocols. The
-      # compositor is the session under test, not a tool a task calls, so it
-      # is the runner distribution's.
-      - name: Install a Wayland compositor
+      # The window manager and the clipboard daemon connect to a compositor.
+      - uses: ./.github/actions/setup-wayland-compositor
         if: matrix.mode == 'desktop'
-        uses: ./.github/actions/setup-apt-cache
         with:
           key-suffix: compositor
-          packages: sway
-
-      - name: Start a headless Wayland compositor
-        if: matrix.mode == 'desktop'
-        run: |
-          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
-            nohup sway --config /dev/null > "$RUNNER_TEMP/sway.log" 2>&1 &
-          for _ in $(seq 100); do
-            compgen -G "$XDG_RUNTIME_DIR/wayland-*" > /dev/null && break
-            sleep 0.1
-          done
-          compgen -G "$XDG_RUNTIME_DIR/wayland-*" || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
 
       - name: Run the session tests and the selected lifecycle
         run: mise run test:session
@@ -239,38 +211,17 @@ jobs:
 
       - uses: ./.github/actions/setup-devshell
 
-      - name: Start the user service manager
-        run: |
-          sudo loginctl enable-linger "$USER"
-          uid=$(id -u)
-          for _ in $(seq 100); do
-            [ -S "/run/user/$uid/bus" ] && break
-            sleep 0.1
-          done
-          [ -S "/run/user/$uid/bus" ]
-          {
-            echo "XDG_RUNTIME_DIR=/run/user/$uid"
-            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
-          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-user-session
 
-      # The compositor and the clipboard client of the session under test,
-      # and the libraries the .deb packages depend on: the packaged
-      # executables load the distribution's.
-      - name: Install a Wayland compositor and the packages' libraries
-        uses: ./.github/actions/setup-apt-cache
+      # wl-clipboard copies the token the clipboard check reads. The rest
+      # are the library and font packages the two .deb packages depend on:
+      # a packaged executable loads the distribution's libraries.
+      - uses: ./.github/actions/setup-wayland-compositor
         with:
           key-suffix: packaged-session
-          packages: sway wl-clipboard libwayland-client0 libxkbcommon0 libseccomp2 libfontconfig1 libssl3t64
-
-      - name: Start a headless Wayland compositor
-        run: |
-          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
-            nohup sway --config /dev/null > "$RUNNER_TEMP/sway.log" 2>&1 &
-          for _ in $(seq 100); do
-            compgen -G "$XDG_RUNTIME_DIR/wayland-*" > /dev/null && break
-            sleep 0.1
-          done
-          compgen -G "$XDG_RUNTIME_DIR/wayland-*" || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
+          extra-packages: >-
+            wl-clipboard libseccomp2 libssl3t64 libxkbcommon0
+            libwayland-client0 libfontconfig1 libfreetype6 fonts-dejavu-core
 
       - name: Build the release executables and run the desktop lifecycle
         run: |

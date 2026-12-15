@@ -93,8 +93,8 @@ pub struct ResourceLimits {
 }
 
 /// The process holds a locked-memory limit below its floor. It is printed
-/// as what the process holds, which the floor's owner states with the
-/// floor's own line (`sesame_types::v1::Minimum::unmet`).
+/// as what the process holds, which the floor's owner states with the line
+/// `sesame_types::v1::Minimum::unmet` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockedMemoryBelowFloor {
     /// The soft limit the process holds after asking, in bytes.

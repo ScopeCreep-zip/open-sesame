@@ -62,8 +62,8 @@ fn backend_check() -> Check {
 }
 
 /// The value of option `key` in kernel build configuration `config`:
-/// `Some("y")` for `KEY=y`, `None` when it is unset (`# KEY is not set`
-/// or absent).
+/// `Some("y")` for `KEY=y`. `None` when it is unset: the line reads
+/// `# KEY is not set`, or there is none.
 fn kernel_option<'c>(config: &'c str, key: &str) -> Option<&'c str> {
     config.lines().find_map(|line| {
         line.strip_prefix(key)
@@ -71,9 +71,9 @@ fn kernel_option<'c>(config: &'c str, key: &str) -> Option<&'c str> {
     })
 }
 
-/// The running kernel's build configuration: `/proc/config.gz`
-/// (`CONFIG_IKCONFIG_PROC`), else the distribution's
-/// `/boot/config-<release>`; `None` when neither exists.
+/// The running kernel's build configuration: `/proc/config.gz`, which a
+/// kernel built with `CONFIG_IKCONFIG_PROC` has, else the distribution's
+/// `/boot/config-<release>`. `None` when neither exists.
 fn kernel_config(layout: &Layout) -> anyhow::Result<Option<String>> {
     if let Some(compressed) = probe::proc_bytes(layout, "config.gz")? {
         let mut config = String::new();
@@ -172,10 +172,10 @@ fn core_limit_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Re
 /// The size of a key, the secure allocation the daemons make most.
 const KEY_BYTES: usize = 32;
 
-/// Each running daemon's soft locked-memory limit against what the
-/// configuration states (`[global.memory]`), read from the process
-/// filesystem. Linux 7.2 shows a daemon's secret pages in no process's
-/// status, so the limit is what is read from outside.
+/// Each running daemon's soft locked-memory limit against what
+/// `[global.memory]` states, read from the process filesystem. Linux 7.2
+/// shows a daemon's secret pages in no process's status, so the limit is
+/// what is read from outside.
 fn lock_limit_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Result<Check> {
     let config = sesame_config::v1::load_config(layout)
         .context("the configuration that states the locked memory is not loaded")?;
@@ -199,13 +199,13 @@ fn lock_limit_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Re
     Ok(lock_limit(&config.global.memory, &held))
 }
 
-/// The verdict on the soft locked-memory limits `held`, each daemon's
-/// (`None` is unlimited), under `memory`.
+/// The verdict on the soft locked-memory limits `held`, one for each
+/// daemon, under `memory`. A limit of `None` is unlimited.
 ///
 /// The value is `key=value` fields: `locked`, what the daemons ask for,
 /// `floor`, and `below`, each daemon under the lesser bound it misses with
-/// the bytes it holds. A daemon below the floor fails with the floor's own
-/// line (`Minimum::unmet`). One below what the daemons ask for warns. The
+/// the bytes it holds. A daemon below the floor fails with the line
+/// `Minimum::unmet` returns. One below what the daemons ask for warns. The
 /// description states the key-sized secure allocations each has room for.
 fn lock_limit(
     memory: &sesame_config::v1::MemoryConfig,

@@ -102,7 +102,9 @@ package_open-sesame() {
 package_open-sesame-desktop() {
     install=open-sesame-desktop.install
     pkgdesc="Vimium-style window switcher and clipboard manager for COSMIC/Wayland"
-    depends=("open-sesame=${pkgver}" 'glibc' 'gcc-libs' 'libseccomp' 'libxkbcommon' 'wayland' 'fontconfig' 'freetype2')
+    # openssl: libcrypto.so.3, which the clipboard daemon's SQLCipher store
+    # links.
+    depends=("open-sesame=${pkgver}" 'glibc' 'gcc-libs' 'libseccomp' 'openssl' 'libxkbcommon' 'wayland' 'fontconfig' 'freetype2')
     optdepends=(
         'xdg-utils: xdg-open integration'
         'ttf-dejavu: default UI font'

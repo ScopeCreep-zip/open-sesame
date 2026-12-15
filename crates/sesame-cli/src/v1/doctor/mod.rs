@@ -23,7 +23,7 @@ use crate::v1::ipc::Bus;
 /// Result of a single diagnostic check.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Check {
-    /// Unique identifier (e.g. "daemon.wm.running").
+    /// Unique identifier, such as `daemon.wm.running`.
     pub id: String,
     /// Category for grouping.
     pub category: &'static str,
@@ -135,7 +135,7 @@ fn expand(selection: &[DoctorCategory]) -> Vec<DoctorCategory> {
 
 /// Run the checks of `categories` and print them in `format`. With
 /// `exit_code`, the exit status is 1 when any check fails and 2 when any
-/// warns. A reported condition ([`Status::Info`]) changes neither.
+/// warns. A condition reported as [`Status::Info`] changes neither.
 ///
 /// # Errors
 ///
@@ -258,8 +258,8 @@ fn print_json(checks: &[Check], counts: Counts) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `time` as an RFC 3339 UTC timestamp with second precision
-/// (`2026-11-25T08:15:00Z`).
+/// `time` as an RFC 3339 UTC timestamp with second precision, such as
+/// `2026-11-25T08:15:00Z`.
 ///
 /// # Errors
 ///
@@ -279,8 +279,8 @@ fn rfc3339_utc(time: std::time::SystemTime) -> anyhow::Result<String> {
     ))
 }
 
-/// The proleptic Gregorian date `days` after 1970-01-01 (H. Hinnant's
-/// `civil_from_days`, restricted to non-negative day counts).
+/// The proleptic Gregorian date `days` after 1970-01-01: Howard Hinnant's
+/// `civil_from_days`, restricted to non-negative day counts.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;

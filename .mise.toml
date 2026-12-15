@@ -3,16 +3,16 @@
 # Help:  mise run help
 
 # mise runs tasks and installs nothing: this file has no [tools] table. Every
-# tool a task calls comes from the Nix flake (flake.nix), pinned by
-# flake.lock: the Rust toolchain rust-toolchain.toml names, the C compiler,
-# the packaging and repository tools, the QA tools, node and mise itself.
+# tool a task calls comes from flake.nix, pinned by flake.lock: the Rust
+# toolchain rust-toolchain.toml names, the C compiler, the packaging and
+# repository tools, the QA tools, node and mise itself.
 #
-# The flake gives that toolchain two ways, from one definition:
-#   - `devShells.default`, which `direnv allow` loads for a developer;
-#   - `packages.ci`, which a CI job installs into a profile (`nix profile
-#     install .#ci`, .github/actions/setup-devshell). Its mise carries the
-#     tools and the build environment, so `mise run <task>` is the whole
-#     command in CI and here alike.
+# flake.nix defines that toolchain once and gives it two ways:
+#   - `devShells.default`, which `direnv allow` loads for a developer.
+#   - `packages.ci`, which the setup-devshell action installs into a profile
+#     with `nix profile install .#ci`. Its mise carries the tools and the
+#     build environment.
+# A developer and a CI job both run a task as `mise run <task>`.
 
 [vars]
 bin = "sesame"
@@ -26,6 +26,11 @@ bins = "sesame sesame-storage-helper sesame-daemon-profile sesame-daemon-secrets
 # The glibc of the oldest distribution a package is published for: Ubuntu
 # 24.04. A packaged executable requires no newer symbol version.
 glibc_floor = "2.39"
+# The shared libraries a packaged executable links. Each is provided by a
+# dependency the deb, rpm and Arch packages declare: glibc, libseccomp,
+# OpenSSL 3 and libxkbcommon. The manifests set auto-req off, so a library
+# that is linked and not declared is found here and nowhere else.
+packaged_libraries = "libc.so.6 libm.so.6 ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 libseccomp.so.2 libcrypto.so.3 libxkbcommon.so.0"
 
 [env]
 RUST_BACKTRACE = "1"
@@ -119,10 +124,10 @@ run = "cargo deb -p sesame-daemon-wm --no-build --target ${TARGET}"
 [tasks."cargo:patchelf"]
 hide = true
 description = "Give the release executables the distribution's dynamic loader and no Nix library path: what a package installs runs on its distribution"
-# The flake's toolchain links an executable to the Nix store's loader and
-# library directories. One patchelf call per executable (patchelf#244:
-# aarch64 .dynstr corruption). TARGET names a triple; without it the
-# executables are target/release's.
+# An executable the flake's toolchain links names the Nix store's loader and
+# library directories. Each executable takes one patchelf call: a second
+# call corrupts .dynstr on aarch64, patchelf issue 244. TARGET names a
+# triple. Without it the executables are those of target/release.
 env.BINS = "{{vars.bins}}"
 run = """
 #!/usr/bin/env bash
@@ -154,9 +159,10 @@ echo "patchelf: ${patched} executables given ${INTERP}"
 
 [tasks."cargo:glibc-floor"]
 hide = true
-description = "Fail unless every release executable runs on the oldest distribution a package is published for: the distribution's loader, no Nix path, and no glibc symbol newer than the floor"
+description = "Fail unless every release executable runs on the oldest distribution a package is published for: the distribution's loader, no Nix path, no glibc symbol newer than the floor, and no linked library the packages do not declare"
 env.BINS = "{{vars.bins}}"
 env.GLIBC_FLOOR = "{{vars.glibc_floor}}"
+env.PACKAGED_LIBRARIES = "{{vars.packaged_libraries}}"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
@@ -177,6 +183,17 @@ for bin in ${BINS}; do
   needs=$(objdump -T "$path" | grep -o 'GLIBC_[0-9.]*' | sort -V -u | tail -n 1)
   needs=${needs#GLIBC_}
   newest=$(printf '%s\\n%s\\n' "$GLIBC_FLOOR" "$needs" | sort -V | tail -n 1)
+  undeclared=""
+  for library in $(patchelf --print-needed "$path"); do
+    case " ${PACKAGED_LIBRARIES} " in
+      *" ${library} "*) ;;
+      *) undeclared="${undeclared} ${library}" ;;
+    esac
+  done
+  if [ -n "$undeclared" ]; then
+    echo "ERROR: ${bin} links${undeclared}, which no package dependency provides. Add the providing package to depends in [package.metadata.deb], to [package.metadata.generate-rpm.requires] and to the PKGBUILDs under aur/, then add the library to packaged_libraries in .mise.toml." >&2
+    failed=1
+  fi
   if [[ "$interp" == /nix/store/* || "$rpath" == */nix/store/* ]]; then
     echo "ERROR: ${bin} names the Nix store (loader ${interp}, library path ${rpath:-none}). Run mise run cargo:patchelf." >&2
     failed=1
@@ -222,7 +239,7 @@ run = "cargo clean"
 
 [tasks.fmt]
 alias = ["f"]
-description = "Format code (Rust, TOML, shell)"
+description = "Format Rust, TOML and shell"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
@@ -832,6 +849,10 @@ run = "cargo deny --locked check"
 description = "List locked crates that have a newer release, and what a lockfile update would change; writes nothing"
 run = "cargo update --dry-run --verbose"
 
+[tasks."qa:deps:update"]
+description = "Update Cargo.lock to the newest releases the manifests allow; a git dependency whose revision changes needs its hash in nix/common.nix changed with it"
+run = "cargo update --verbose"
+
 [tasks."qa:deps:duplicates"]
 description = "List every crate present in two versions with the crates that depend on each: the evidence for a deny.toml skip entry"
 run = "cargo tree --workspace --all-features --target all --locked --duplicates --depth 1"
@@ -874,10 +895,10 @@ mise run docs:book
 """
 
 [tasks."ci:lifecycle:packaged"]
-description = "CI lifecycle of the release executables as the packages install them (the distribution's loader and libraries), desktop mode with clipboard capture; TARGET names the triple"
+description = "CI lifecycle of the release executables as the packages install them, with the distribution's loader and libraries, in desktop mode with clipboard capture; TARGET names the triple"
 # The harness hands its own LD_LIBRARY_PATH to the daemons it starts. A
-# packaged daemon finds its libraries through the distribution's loader, so
-# the harness runs without the build environment's library path.
+# packaged daemon loads the distribution's libraries, so the harness runs
+# with LD_LIBRARY_PATH unset.
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
@@ -889,16 +910,12 @@ bash tests/protocol_validation.sh --check-session
 env -u LD_LIBRARY_PATH bash tests/protocol_validation.sh --bin "target/${TARGET}/release" --mode desktop --clipboard
 """
 
-# The packages are built as `mise run build:deb` builds them here: the
-# flake's toolchain builds the executables, cargo:patchelf gives them the
-# distribution's dynamic loader, and cargo:glibc-floor fails the build unless
-# they run on the oldest distribution a package is published for. The
-# packaging tools read only the built files. TARGET names the triple. Each
-# package task takes SOURCE_DATE_EPOCH, the time every package's files carry,
-# from scripts/common/source-date-epoch.sh.
 [tasks."cargo:build:packaged"]
 hide = true
-description = "Build the release executables for TARGET against the glibc floor: cargo-zigbuild links them to that release's symbol versions, whatever glibc the toolchain itself runs on"
+description = "Build the release executables for TARGET against the glibc floor: cargo-zigbuild links them to that glibc release's symbol versions"
+# The toolchain runs on the flake's glibc, which is newer than the floor. An
+# executable linked against it requires symbol versions the floor's
+# distribution lacks.
 env.GLIBC_FLOOR = "{{vars.glibc_floor}}"
 run = """
 #!/usr/bin/env bash
@@ -907,6 +924,14 @@ set -euo pipefail
 cargo zigbuild --release --locked --target "${TARGET}.${GLIBC_FLOOR}"
 """
 
+# ci:build makes what every package task reads. cargo:build:packaged builds
+# the executables, cargo:package-inputs renders the files beside them,
+# cargo:patchelf gives the executables the distribution's dynamic loader,
+# and cargo:glibc-floor fails the build unless they run on the oldest
+# distribution a package is published for. TARGET names the triple. Each
+# package task takes SOURCE_DATE_EPOCH, the time every package's files
+# carry, from scripts/common/source-date-epoch.sh. build:deb, build:rpm and
+# build:arch run these same tasks.
 [tasks."ci:build"]
 description = "CI build the executables and the package inputs for TARGET, as the packages install them"
 run = """
@@ -920,7 +945,7 @@ mise run cargo:glibc-floor
 """
 
 [tasks."ci:release:build-info"]
-description = "CI write the build record of FORMAT's packages (deb, rpm or arch) for ARCH_LABEL at VERSION: their checksums, the build's time, and the versions of the tools that built and packaged them"
+description = "CI write the build record of the packages of FORMAT, one of deb, rpm or arch, for ARCH_LABEL at VERSION: their checksums, the build's time, and the versions of the tools that built and packaged them"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
@@ -1315,6 +1340,7 @@ QA (linting, formatting, validation):
   qa:actions              Lint GitHub Actions
   qa:deps                 Check dependency advisories, licenses, sources, bans, duplicate versions
   qa:deps:outdated        List locked crates with a newer release (writes nothing)
+  qa:deps:update          Update Cargo.lock to the newest releases the manifests allow
   qa:deps:duplicates      List crates present in two versions and what depends on each
 
 GIT HOOKS:

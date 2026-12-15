@@ -3,12 +3,12 @@
 # any distribution. Called by the ci:package:arch mise task after
 # build-tarball.sh.
 #
-# Environment:
-#   ARCH         — x86_64 or aarch64 (required)
-#   VERSION      — package version without v prefix (required)
-#   MAKEPKG_CONF — makepkg's configuration file. Only Arch has
-#                  /etc/makepkg.conf, so the flake's build environment names
-#                  the file its pacman package ships.
+# Environment, each required except where stated:
+#   ARCH         — x86_64 or aarch64
+#   VERSION      — package version without v prefix
+#   MAKEPKG_CONF — makepkg's configuration file. Optional on Arch, which
+#                  has /etc/makepkg.conf. The flake's build environment
+#                  names the file its pacman package ships.
 set -euo pipefail
 
 : "${ARCH:?ARCH must be set}"

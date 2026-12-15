@@ -23,7 +23,7 @@ Defined in `crates/sesame-cli/Cargo.toml` under `[package.metadata.generate-rpm]
 | --- | --- |
 | Package name | `open-sesame` |
 | Vendor | `scopecreep.zip` |
-| Requires | `glibc`, `libgcc`, `libseccomp`, `polkit` |
+| Requires | `glibc`, `libgcc`, `libseccomp`, `openssl-libs`, `polkit` |
 | Recommends | `openssh-clients` |
 | Suggests | `open-sesame-desktop` |
 
@@ -68,7 +68,7 @@ Defined in `crates/sesame-daemon-wm/Cargo.toml` under `[package.metadata.generat
 | --- | --- |
 | Package name | `open-sesame-desktop` |
 | Vendor | `scopecreep.zip` |
-| Requires | `open-sesame >= <version>`, `glibc`, `libgcc`, `libseccomp`, `libxkbcommon`, `libwayland-client`, `fontconfig`, `freetype` |
+| Requires | `open-sesame >= <version>`, `glibc`, `libgcc`, `libseccomp`, `openssl-libs`, `libxkbcommon`, `libwayland-client`, `fontconfig`, `freetype` |
 | Recommends | `xdg-utils`, `dejavu-sans-fonts` |
 
 `scripts/rpm/build-rpm.sh` replaces the manifest's `open-sesame = "*"` with

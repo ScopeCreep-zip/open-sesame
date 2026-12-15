@@ -119,8 +119,8 @@ impl AuditCustody {
     ///
     /// # Errors
     ///
-    /// The floor's own line (`Minimum::unmet`) for a custody that does not
-    /// meet it, with what holds the checkpoints.
+    /// The line `Minimum::unmet` returns for a custody that does not meet
+    /// the floor, with what holds the checkpoints.
     pub fn hold(self, floor: &super::Minimum<AuditCustodyFloor>) -> Result<(), String> {
         if self.meets(floor.level()) {
             Ok(())

@@ -133,12 +133,13 @@ const GDBUS_DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(25);
 pub const AUTHENTICATION_AGENT_REGISTRATION_TIMEOUT: Duration =
     GDBUS_DEFAULT_CALL_TIMEOUT.saturating_mul(5);
 
-/// How long an issued workspace lease waits for its stage to attach: the
-/// stage's admission ([`HELPER_ADMISSION_TIMEOUT`]), its two exchanges
-/// (negotiation, attachment), each [`STAGE_EXCHANGE_TIMEOUT`], and one
-/// minute for the stage's start. Past it the lease is expired, durably,
-/// and never attaches; the expiry is read on the wall clock, as a
-/// prepared plan's is, because the lease outlives the helper's process.
+/// How long an issued workspace lease waits for its stage to attach:
+/// [`HELPER_ADMISSION_TIMEOUT`] for the stage's admission,
+/// [`STAGE_EXCHANGE_TIMEOUT`] for each of its two exchanges, negotiation
+/// and attachment, and one minute for the stage's start. Past it the lease
+/// is expired, durably, and never attaches. The expiry is read on the wall
+/// clock, as a prepared plan's is, because the lease outlives the helper's
+/// process.
 pub const LEASE_ATTACH_DEADLINE: Duration = HELPER_ADMISSION_TIMEOUT
     .saturating_add(STAGE_EXCHANGE_TIMEOUT.saturating_mul(2))
     .saturating_add(Duration::from_mins(1));

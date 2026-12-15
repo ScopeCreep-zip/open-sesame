@@ -17,9 +17,10 @@ use crate::v1::ipc::Bus;
 
 const CATEGORY: &str = "sandbox";
 
-/// The kind of confinement `daemon` declares: `sandboxed` when it declares
-/// capabilities (`sesame_daemon::v1::sandbox::declared`), `unit-only` when it
-/// declares none, `unsupported` where no in-process sandbox exists.
+/// The kind of confinement `daemon` declares: `sandboxed` when
+/// `sesame_daemon::v1::sandbox::declared` returns its capabilities,
+/// `unit-only` when it declares none, `unsupported` where no in-process
+/// sandbox exists.
 fn declared_kind(daemon: Daemon) -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -36,9 +37,10 @@ fn declared_kind(daemon: Daemon) -> &'static str {
     }
 }
 
-/// The verdict on `daemon` reporting `reported` (`None`: not connected to
-/// the bus): the severity, the value, and the description. `sesame status`
-/// marks each daemon's line with the same severity.
+/// The verdict on `daemon` reporting `reported`: the severity, the value,
+/// and the description. `reported` is `None` for a daemon that is not
+/// connected to the bus. `sesame status` marks each daemon's line with the
+/// same severity.
 pub(crate) fn confinement_verdict(
     daemon: Daemon,
     reported: Option<&Confinement>,
@@ -101,8 +103,8 @@ fn kernel_verdict(kernel: &KernelPosture) -> (Status, String) {
     }
 }
 
-/// The floors of `layout`'s configuration as it is now (`[global.sandbox]`),
-/// which a process's posture is held to.
+/// The floors `[global.sandbox]` states in `layout`'s configuration as it
+/// is now, which a process's posture is held to.
 ///
 /// # Errors
 ///
@@ -115,12 +117,12 @@ pub(crate) fn floors(layout: &Layout) -> anyhow::Result<sesame_config::v1::Sandb
 }
 
 /// The unit protections that cover a kernel protection which is off for a
-/// daemon of `posture` (`Condition::covered_by`): where one of these is
-/// off too, neither layer is on.
+/// daemon of `posture`, as `Condition::covered_by` names them. Where one
+/// of these is off too, neither layer is on.
 ///
 /// - A sandboxed daemon: the covers of each protection its kernel does
 ///   not enforce. `io-uring-operations` counts only where the daemon runs
-///   rings (`io=ring`).
+///   rings, which its posture states as `io=ring`.
 /// - A daemon that declares no in-process sandbox: the covers of every
 ///   kernel protection but `pathname-sockets`, since the session bus is
 ///   the launcher's work, which `confinement_verdict` states.
@@ -154,10 +156,10 @@ fn covers(posture: &DaemonPosture) -> Vec<UnitProtection> {
 /// `sesame_types::v1::describe` states it, after the measured cause.
 ///
 /// - A process protection that is off warns.
-/// - A unit protection that is off warns where the kernel protection it
-///   covers is off too ([`covers`]), and is no finding otherwise.
-/// - A protection a floor names fails, with the floor's own line
-///   (`Floor::hold`).
+/// - A unit protection that is off warns where [`covers`] names it: the
+///   kernel protection it covers is off too. It is no finding otherwise.
+/// - A protection a floor names fails, with the line `Floor::hold`
+///   returns.
 /// - A helper protection that is off is no finding: the value states it,
 ///   and only its floor fails it.
 /// - A layer the platform lacks is no finding: custody is Unix's.
@@ -221,8 +223,8 @@ pub(crate) fn process_verdict(
 }
 
 /// A `sandbox.<daemon>.confinement` and a `sandbox.<daemon>.process` check
-/// per expected daemon, from the posture the hub reports
-/// (`Reply::Status`), the process judged under the configured floor.
+/// per expected daemon, from the posture the hub reports in
+/// `Reply::Status`, the process judged under the configured floor.
 async fn confinement_checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
     let daemons = match probe::expected_daemons() {
         Ok(daemons) => daemons,
@@ -703,8 +705,7 @@ mod tests {
     }
 
     /// A kernel whose Landlock is whole and that takes no `io_uring`
-    /// restriction (Linux 6.12 to 6.19 with every ABI it has) is a gap,
-    /// not a pass.
+    /// restriction warns. Linux 6.12 to 6.19 is such a kernel.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_kernel_without_the_io_uring_restriction_warns_whatever_its_landlock() {

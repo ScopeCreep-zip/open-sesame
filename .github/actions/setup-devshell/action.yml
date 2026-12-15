@@ -1,9 +1,9 @@
 name: Setup development shell
 description: >
-  Install Nix and the flake's CI toolchain (`packages.ci`) into a profile on
-  PATH: the Rust toolchain, the C compiler, the packaging, repository and QA
-  tools, node, and mise. The profile's mise carries the build environment, so
-  a job's steps run `mise run <task>` and nothing else. mise runs tasks and
+  Install Nix, then install the flake's `ci` package into a profile on PATH.
+  The package holds the Rust toolchain, the C compiler, the packaging,
+  repository and QA tools, node, and mise. Its mise carries the build
+  environment, so a job step is `mise run <task>`. mise runs tasks and
   installs nothing.
 
 inputs:

@@ -73,9 +73,9 @@ No tool is installed from a registry or from the runner's distribution at releas
    `prlimit`, which `ProtectedAlloc` needs. The task runs four steps:
    - `cargo:build:packaged` builds the executables with the flake's Rust toolchain through
      `cargo zigbuild --release --locked --target $TARGET.2.39`. zig links them against the symbol
-     versions of glibc 2.39, the floor, whatever glibc the toolchain itself runs on. Linked against
-     the flake's own glibc, the window manager daemon required `atan2f` and `acosf` at version
-     2.43 and did not start on Ubuntu 24.04.
+     versions of glibc 2.39, the floor. The toolchain itself runs on a newer glibc, and an
+     executable linked against that one requires symbol versions Ubuntu 24.04 lacks: glibc 2.43
+     gives `atan2f` and `acosf` a new version, which the window manager daemon calls.
    - `cargo:package-inputs` makes a host build of the storage helper and runs
      `cargo xtask package-inputs`. That renders the helper's system artifacts, the man pages, the
      completions, and the maintainer scripts and scriptlets.
@@ -84,7 +84,10 @@ No tool is installed from a registry or from the runner's distribution at releas
      path.
    - `cargo:glibc-floor` fails the build unless each executable names no Nix store path and
      requires no glibc symbol newer than 2.39. That is the glibc of Ubuntu 24.04, the oldest
-     distribution a package is published for.
+     distribution a package is published for. It also fails where an executable links a shared
+     library that `packaged_libraries` in `.mise.toml` does not list. The package manifests set
+     automatic dependency detection off, so each listed library stands for a dependency the deb,
+     rpm and Arch packages declare by hand: glibc, libseccomp, OpenSSL 3 and libxkbcommon.
 2. **Package**: `ci:package:deb` runs `cargo-deb`, `ci:package:rpm` runs `cargo-generate-rpm`, and
    `ci:package:arch` runs `makepkg`.
 

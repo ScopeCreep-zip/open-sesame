@@ -102,10 +102,10 @@ pub enum Build {
 /// posture are what the daemon announces ([`announce_started`]).
 ///
 /// The namespace, process and helper protections that are not in effect
-/// are part of the posture, logged with it. One a floor names
-/// (`[global.sandbox] require_process`, `require_unit`, `require_helper`)
-/// is an error that names the layers that set the floor. Every floor of
-/// the posture is held here and nowhere else.
+/// are part of the posture, logged with it. One that a floor of
+/// `[global.sandbox]` names, `require_process`, `require_unit` or
+/// `require_helper`, is an error that names the layers that set the floor.
+/// Every floor of the posture is held here and nowhere else.
 ///
 /// # Errors
 ///
@@ -169,9 +169,9 @@ pub fn confine(
 ///
 /// # Errors
 ///
-/// When the locked-memory limit the process then holds is below the
-/// configuration's floor (`require_locked`), with the floor's own line
-/// (`Minimum::unmet`): the daemon does not run below its floor.
+/// When the locked-memory limit the process then holds is below
+/// `require_locked`, the configuration's floor, with the line
+/// `Minimum::unmet` returns: the daemon does not run below its floor.
 pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {

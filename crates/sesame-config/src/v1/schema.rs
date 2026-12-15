@@ -224,7 +224,7 @@ impl<'de> Deserialize<'de> for ByteSize {
 /// (for a user unit, the `LimitMEMLOCK=` of the system's `user@.service`),
 /// so a daemon holds `locked` or its hard limit, whichever is less.
 ///
-/// `require_locked` is a floor (`sesame_types::v1::Minimum`): a daemon
+/// `require_locked` is a floor, a `sesame_types::v1::Minimum`: a daemon
 /// that holds less refuses to start, where without a floor it starts and
 /// refuses the secure allocation its limit has no room for. The floor of
 /// the configuration is the greatest any layer sets: a layer raises it and
@@ -281,8 +281,8 @@ impl Default for GlobalConfig {
 
 /// The audit log's checkpoint custody (`[global.audit]`).
 ///
-/// `custody` is a floor (`sesame_types::v1::Minimum` of
-/// `sesame_types::v1::AuditCustodyFloor`). Under `prefer` the storage
+/// `custody` is a floor, a `sesame_types::v1::Minimum` of
+/// `sesame_types::v1::AuditCustodyFloor`. Under `prefer` the storage
 /// helper holds the checkpoints where it is installed, and an installation
 /// without it keeps them itself, which `sesame status --doctor` reports as
 /// a warning. Under `witnessed` an installation that keeps its own
@@ -303,13 +303,13 @@ pub struct AuditCustodyConfig {
 /// The daemons' sandbox (`[global.sandbox]`).
 ///
 /// Every daemon runs under every protection its kernel, its service
-/// manager, its process and the storage helper give it, reads each by its
-/// effect and reports it (`sesame status`); what a missing one leaves open
-/// is a warning (`sesame status --doctor`). Each kind
-/// (`sesame_types::v1::Floored`) has a floor, a `sesame_types::v1::Floor`
+/// manager, its process and the storage helper give it, and reads each by
+/// its effect. `sesame status` reports each, and `sesame status --doctor`
+/// reports a missing one. Each kind that implements
+/// `sesame_types::v1::Floored` has a floor, a `sesame_types::v1::Floor`
 /// under the kind's own key: a daemon that runs without a protection its
 /// floor names refuses to start and the doctor fails, each with the one
-/// line `Floor::hold` states.
+/// line `Floor::hold` returns.
 ///
 /// - `require`: the kernel's sandbox. On a kernel that does not enforce
 ///   one, every sandboxed daemon refuses to start.
@@ -335,8 +335,8 @@ pub struct SandboxConfig {
     pub require_unit: Floor<sesame_types::v1::UnitProtection>,
     /// The process protections that must be in effect (`untraceable`).
     pub require_process: Floor<sesame_types::v1::ProcessProtection>,
-    /// What the storage helper must give (`serving`,
-    /// `descriptor-refusal`).
+    /// What the storage helper must give: `serving`, `listener-options`,
+    /// `descriptor-refusal`.
     pub require_helper: Floor<sesame_types::v1::HelperProtection>,
 }
 

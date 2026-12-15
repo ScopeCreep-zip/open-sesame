@@ -19,7 +19,7 @@ static PROCESS: std::sync::OnceLock<ProcessPosture> = std::sync::OnceLock::new()
 static HELPER: std::sync::OnceLock<Vec<HelperProtection>> = std::sync::OnceLock::new();
 
 /// State the helper protections that are not in effect for this process,
-/// as its start learned them (`crate::v1::service::enter`). The first
+/// as `crate::v1::service::enter` learned them at its start. The first
 /// statement stands.
 pub(crate) fn state_helper(unenforced: Vec<HelperProtection>) {
     HELPER.get_or_init(|| unenforced);

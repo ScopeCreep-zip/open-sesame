@@ -25,7 +25,7 @@
 //! → SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD, PIDFD_GET_INFO cross-check,
 //!   pidfs identity (platform_linux::peer::credentials)
 //! → immutable AuthenticatedClient
-//! → the admission record sent (platform_linux::seqpacket::ADMITTED): the
+//! → platform_linux::seqpacket::ADMITTED, the admission record, sent: the
 //!   connecting end sends nothing before it reads it, so every request is
 //!   sent to a socket that is already held
 //! → per record: exactly one SCM_PIDFD naming the admitted process

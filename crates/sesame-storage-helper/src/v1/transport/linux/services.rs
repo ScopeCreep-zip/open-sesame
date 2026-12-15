@@ -249,10 +249,10 @@ impl Plan {
 
     /// The unit of `daemon` for `uid`, running `executable`, with the
     /// account's locations those of `layout`. Its environment states the
-    /// helper protections that are not in effect, `unenforced`, by name
-    /// (`Daemon::HELPER_UNENFORCED_VARIABLE`, `none` for none): the service
-    /// holds them to its floor, and only the helper writes a unit's
-    /// environment.
+    /// helper protections that are not in effect, `unenforced`, by name in
+    /// `Daemon::HELPER_UNENFORCED_VARIABLE`, as `none` where there are
+    /// none. The service holds them to its floor, and only the helper
+    /// writes a unit's environment.
     fn at(
         daemon: Daemon,
         uid: u32,

@@ -8,12 +8,13 @@
 //! The expected name and path are parameters: product identity belongs
 //! to the caller, not to this platform crate.
 //!
-//! The record-passing options are the service's own to hold, through
-//! [`hold_options`]. A service manager states them where its version has
-//! the settings: `PassPIDFD=` and `AcceptFileDescriptors=` are systemd
-//! 258's. An older manager ignores both keys, and any manager ignores a
-//! failure to set an option, as `socket_apply_socket_options` of systemd's
-//! `src/core/socket.c` does. The service sets what its manager left.
+//! The service sets the record-passing options itself, with
+//! [`hold_options`]. systemd 258 introduced the unit settings that set
+//! them, `PassPIDFD=` and `AcceptFileDescriptors=`. An older service
+//! manager ignores both keys. Every version ignores a failure to set an
+//! option: `socket_apply_socket_options` in systemd's `src/core/socket.c`
+//! logs it and goes on. The listener the service is handed can therefore
+//! have the kernel's defaults.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -289,10 +290,11 @@ struct SocketOption {
 /// sender's pidfd, and no descriptor, credential or security label is
 /// passed.
 ///
-/// `SO_PASSRIGHTS` refuses a descriptor at its sender and is Linux 6.16's.
-/// Without it a descriptor reaches the receiver, where every record's
-/// control data is adopted and closed before the record is refused, so the
-/// service runs on an older kernel and states the difference.
+/// `SO_PASSRIGHTS`, which Linux 6.16 introduced, refuses a descriptor at
+/// its sender. On an older kernel a descriptor reaches the receiver, which
+/// adopts and closes every record's control data and then refuses the
+/// record. The service runs on such a kernel and reports the option in
+/// [`HeldOptions::unsupported`].
 const OPTIONS: [SocketOption; 4] = [
     SocketOption {
         option: abi::SO_PASSPIDFD,

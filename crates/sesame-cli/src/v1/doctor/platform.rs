@@ -10,7 +10,7 @@ use super::{Check, Status};
 
 const CATEGORY: &str = "platform";
 
-/// The running kernel's release (`uname(2)`).
+/// The running kernel's release, from `uname(2)`.
 pub(super) fn kernel_release() -> anyhow::Result<String> {
     rustix::system::uname()
         .release()
@@ -19,9 +19,9 @@ pub(super) fn kernel_release() -> anyhow::Result<String> {
         .context("Failed to read kernel release as UTF-8")
 }
 
-/// The verdict on a kernel that does not enforce `gaps`, under the floor
-/// `require` (`[global.sandbox] require`). Below the floor it fails with
-/// the floor's own line (`Floor::hold`). Otherwise a kernel that lacks a
+/// The verdict on a kernel that does not enforce `gaps`, under `require`,
+/// the floor of `[global.sandbox] require`. Below the floor it fails with
+/// the line `Floor::hold` returns. Otherwise a kernel that lacks a
 /// protection warns with what each requires, and one that lacks none
 /// passes.
 #[cfg(target_os = "linux")]
@@ -40,11 +40,11 @@ fn landlock_verdict(
     (Status::Warn, format!("{measured} {}", describe(gaps)))
 }
 
-/// The kernel release and the daemons' sandbox on it
-/// (`sesame_platform_linux::v1::sandbox::kernel_gaps`, asked of the kernel,
-/// not inferred from the release) under the configured floor: the value is
-/// the release and the Landlock enforcement every sandboxed daemon reports
-/// (`landlock_verdict` judges every gap). `memfd_secret` is the memory
+/// The kernel release and the daemons' sandbox on it, under the configured
+/// floor. `sesame_platform_linux::v1::sandbox::kernel_gaps` asks the kernel
+/// for each protection and infers none from the release. The value is the
+/// release and the Landlock enforcement every sandboxed daemon reports, and
+/// `landlock_verdict` judges every gap. `memfd_secret` is the memory
 /// category's check.
 fn kernel_check(layout: &Layout) -> anyhow::Result<Check> {
     let release = kernel_release()?;
@@ -332,8 +332,8 @@ pub(crate) enum StorageHelper {
     Serving(sesame_storage_protocol::v1::HelperHello),
 }
 
-/// The storage helper's condition on this host, under the floor `floor`
-/// (`[global.sandbox] require_helper`).
+/// The storage helper's condition on this host, under `floor`, the floor
+/// of `[global.sandbox] require_helper`.
 ///
 /// The value is `key=value` fields led by `state`: `serving`,
 /// `not-installed`, `unsupported` where the kernel lacks an interface the
@@ -485,10 +485,9 @@ fn measured_kernel() -> String {
 }
 
 /// What this host shows of the storage helper: whether one is installed,
-/// whether the kernel has what it serves with
-/// (`sesame_platform_linux::v1::peer::credentials::absent`, asked of the
-/// kernel and not inferred from its release), and its hello over its own
-/// connection.
+/// whether the kernel has what it serves with, and its hello over its own
+/// connection. `sesame_platform_linux::v1::peer::credentials::absent` asks
+/// the kernel for each interface and infers none from its release.
 #[cfg(target_os = "linux")]
 fn observed_storage_helper(layout: &Layout) -> StorageHelper {
     use sesame_profile::v1::audit::remote::helper_installed;
@@ -550,8 +549,9 @@ pub(crate) fn storage_helper_check(layout: &Layout) -> Check {
     }
 }
 
-/// The architecture: whose system call table the daemons' seccomp filters
-/// are built from (one table per architecture; another does not build).
+/// The architecture, whose system call table the daemons' seccomp filters
+/// are built from. Each architecture has its own table, and a filter built
+/// from another's does not build.
 fn architecture_check() -> Check {
     Check::new(
         "platform.architecture",

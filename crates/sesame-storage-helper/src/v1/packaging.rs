@@ -19,15 +19,16 @@
 //! policy (`systemctl preset`); the service starts on the first
 //! connection.
 //!
-//! Socket contract (`systemd.socket(5)`): one `SOCK_SEQPACKET` listener,
-//! `Accept=no`, `PassPIDFD=yes`, `AcceptFileDescriptors=no`,
-//! `PassCredentials=no`, `PassSecurity=no`, node `0666` root:root under a
-//! root-owned `0755` runtime directory. `PassPIDFD=` and
-//! `AcceptFileDescriptors=` are systemd 258's: an older service manager
-//! ignores both settings, and the helper sets each option on the listener
-//! it is handed. Both units state `ConditionKernelVersion=` for the first
-//! kernel with every option: on an older one the socket is not bound, and
-//! every client finds no helper.
+//! Socket contract, in the settings of `systemd.socket(5)`: one
+//! `SOCK_SEQPACKET` listener, `Accept=no`, `PassPIDFD=yes`,
+//! `AcceptFileDescriptors=no`, `PassCredentials=no`, `PassSecurity=no`,
+//! node `0666` root:root under a root-owned `0755` runtime directory.
+//! systemd 258 introduced `PassPIDFD=` and `AcceptFileDescriptors=`. An
+//! older service manager ignores both settings, and the helper sets each
+//! option on the listener it is handed. Both units state
+//! `ConditionKernelVersion=` for the first kernel with every option the
+//! helper requires. On an older kernel the socket is not bound, and every
+//! client finds no helper.
 //! Reachability is not authorization: the helper authenticates every
 //! connection from kernel credentials and asks polkit, about the
 //! connector's process, for the right each operation requires.

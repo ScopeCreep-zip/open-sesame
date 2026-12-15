@@ -132,7 +132,7 @@ pub fn kernel_gaps() -> Vec<SandboxProtection> {
         .collect()
 }
 
-/// The release of the running kernel (`uname(2)`), as the sentence a
+/// The release of the running kernel, from `uname(2)`, as the sentence a
 /// report states beside what the kernel lacks: `Host runs Linux 6.8.12.`
 /// The measured cause of every [`kernel_gaps`] member.
 #[must_use]
@@ -200,10 +200,10 @@ pub struct LandlockRule {
 ///
 /// # Errors
 ///
-/// When the kernel does not enforce a protection of `required`, as the
-/// floor states it (`Floor::hold`), before anything is restricted; when
-/// the ruleset cannot be built or applied (a rule's path cannot be opened
-/// or inspected, a Landlock system call fails). A kernel's other missing
+/// When the kernel does not enforce a protection of `required`, with the
+/// line `Floor::hold` returns, before anything is restricted. When the
+/// ruleset cannot be built or applied: a rule's path cannot be opened or
+/// inspected, or a Landlock system call fails. A kernel's other missing
 /// rights are not an error.
 pub fn apply_landlock(
     rules: &[LandlockRule],

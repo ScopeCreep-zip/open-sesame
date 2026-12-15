@@ -38,10 +38,10 @@ use sesame_types::v1::{Daemon, HelperProtection};
 
 /// Run `daemon` as this module states. Returns for the process that is to
 /// run the daemon itself, with the helper protections that are not in
-/// effect for it, which its floor is held to (`[global.sandbox]
-/// require_helper`): every one for a process the user's service manager
-/// runs, and for the service the helper started, those the helper stated
-/// to it. Does not return for the process that stands for a service.
+/// effect for it, which the floor `[global.sandbox] require_helper` is
+/// held to: every one for a process the user's service manager runs, and
+/// for the service the helper started, those the helper stated to it. Does
+/// not return for the process that stands for a service.
 ///
 /// # Errors
 ///

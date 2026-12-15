@@ -47,8 +47,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Current protocol version. A client and a helper of different versions
-/// do not serve each other ([`HelperHello::serves`]): a change to a
-/// message's shape raises it.
+/// do not serve each other, as [`HelperHello::serves`] decides. A change
+/// to a message's shape raises it.
 pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Maximum serialized message size in bytes, enforced before decode.

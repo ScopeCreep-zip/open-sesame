@@ -65,10 +65,9 @@
           # Build tools
           pkg-config
           patchelf
-          # The packaged executables link against the glibc of the oldest
-          # distribution a package is published for, not this flake's:
-          # cargo-zigbuild links with zig, which holds every glibc
-          # release's symbol versions.
+          # cargo:build:packaged builds the packaged executables with
+          # cargo-zigbuild. zig links them against the symbol versions of
+          # the glibc release .mise.toml names in glibc_floor.
           cargo-zigbuild
           zig
           cargo-deb
@@ -90,7 +89,7 @@
           mdbook
           lychee
 
-          # Node (semantic-release, commitlint)
+          # semantic-release and commitlint run on node.
           nodejs
 
           # Linting & formatting
@@ -100,14 +99,13 @@
           actionlint
           markdownlint-cli2
 
-          # Supply chain: advisories, licenses, sources, bans (deny.toml).
-          # cargo-deny fetches the advisory database with git; a host git
-          # run under the build environment's LD_LIBRARY_PATH loads its
-          # libraries and aborts.
+          # cargo-deny checks advisories, licenses, sources and bans against
+          # deny.toml. It fetches the advisory database with git, so git is
+          # this toolchain's own, linked for this flake's libraries.
           cargo-deny
           git
 
-          # tests/protocol_validation.sh and cargo:check:each: JSON
+          # tests/protocol_validation.sh and cargo:check:each parse JSON.
           jq
         ];
 
@@ -115,10 +113,11 @@
       # the .pc files of.
       buildLibraries =
         pkgs: with pkgs; [
-          # SQLCipher (rusqlite bundled-sqlcipher)
+          # rusqlite's bundled SQLCipher links libcrypto.
           openssl
 
-          # Wayland (the platform crate, the window manager's overlay)
+          # The platform crate and the window manager's overlay are Wayland
+          # clients.
           wayland
           wayland-protocols
           libxkbcommon
@@ -154,13 +153,13 @@
             LD_LIBRARY_PATH = lib.makeLibraryPath libraries;
           };
           settings = {
-            # makepkg reads /etc/makepkg.conf unless this names another
-            # file, and only Arch has that file: the package's own.
+            # makepkg reads this file. Its default, /etc/makepkg.conf,
+            # exists on Arch alone.
             MAKEPKG_CONF = "${pkgs.pacman}/etc/makepkg.conf";
-            # libsqlite3-sys's build script, for the bundled SQLCipher,
-            # states the OpenSSL it links by these two: a linker that
-            # reads no LIBRARY_PATH, as zig's, finds libcrypto by the
-            # search path the script then gives rustc.
+            # libsqlite3-sys's build script reads these two for the bundled
+            # SQLCipher and gives rustc the library directory as a link
+            # search path. zig's linker reads no LIBRARY_PATH and finds
+            # libcrypto through that search path.
             OPENSSL_LIB_DIR = "${lib.getLib pkgs.openssl}/lib";
             OPENSSL_INCLUDE_DIR = "${lib.getDev pkgs.openssl}/include";
           };
@@ -177,11 +176,17 @@
         let
           inherit (pkgs) lib;
           common = pkgs.callPackage ./nix/common.nix { };
-          # The devshell's stdenv puts its own coreutils, findutils, grep,
-          # sed, awk, tar, gzip and bash on PATH. A task here runs the same
-          # ones: a distribution's `sort` links libcrypto, and under this
-          # LD_LIBRARY_PATH it loads the flake's, built for another glibc.
-          tools = [ common.toolchain ] ++ ciTools pkgs ++ pkgs.stdenv.initialPath;
+          tools = [ common.toolchain ] ++ ciTools pkgs;
+          # stdenv.initialPath is coreutils, findutils, grep, sed, awk, tar,
+          # gzip and bash, the ones the devshell has on PATH. A task runs
+          # these and not the distribution's: LD_LIBRARY_PATH names
+          # libraries built for this flake's glibc, and a distribution's
+          # program that loads one of them aborts. They are on the PATH of
+          # a task alone. The package's own bin directory leaves them out,
+          # so a workflow step outside mise runs the runner's shell: this
+          # bash is built without the completion builtins, compgen among
+          # them.
+          taskPath = tools ++ pkgs.stdenv.initialPath;
           inherit (buildEnvironment pkgs) searchPaths settings;
           environment = lib.concatStringsSep " " (
             lib.mapAttrsToList (name: value: "--prefix ${name} : ${lib.escapeShellArg value}") searchPaths
@@ -193,7 +198,7 @@
             nativeBuildInputs = [ pkgs.makeWrapper ];
             postBuild = ''
               wrapProgram $out/bin/mise \
-                --prefix PATH : ${lib.makeBinPath tools} \
+                --prefix PATH : ${lib.makeBinPath taskPath} \
                 ${environment}
             '';
           };
@@ -591,10 +596,9 @@
           inherit (buildEnvironment pkgs) searchPaths settings;
         in
         {
-          # The CI toolchain (`packages.ci`) as a shell: the same tools, the
-          # same libraries, the same build environment. It differs in the
-          # Rust toolchain's editor components and the tools only a
-          # developer runs.
+          # The tools, libraries and build environment of `packages.ci`, as
+          # a shell. It adds the Rust toolchain's editor components and the
+          # tools only a developer runs.
           default = pkgs.mkShell (
             pkgs.lib.recursiveUpdate (pkgs.lib.recursiveUpdate searchPaths settings) {
               nativeBuildInputs = [
@@ -604,8 +608,8 @@
               ]
               ++ ciTools pkgs
               ++ (with pkgs; [
-                # Task runner (.mise.toml). It runs tasks and installs
-                # nothing: every tool a task calls is in this list.
+                # mise runs the tasks of .mise.toml and installs nothing.
+                # Every tool a task calls is in this list.
                 mise
 
                 # The arm64 build of a local `mise run build:arm64`.

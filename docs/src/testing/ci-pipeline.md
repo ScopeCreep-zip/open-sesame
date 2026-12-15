@@ -87,10 +87,10 @@ The `install` job builds each amd64 package as the release builds it: `ci:build`
 
 | Step | What it does |
 | --- | --- |
-| `cargo:build:packaged` | Builds the executables with the flake's Rust toolchain through `cargo zigbuild --target $TARGET.2.39`. zig links them against glibc 2.39's symbol versions, whatever glibc the toolchain itself runs on |
+| `cargo:build:packaged` | Builds the executables with the flake's Rust toolchain through `cargo zigbuild --target $TARGET.2.39`. zig links them against the symbol versions of glibc 2.39. The toolchain itself runs on a newer glibc |
 | `cargo:package-inputs` | Renders the storage helper's units, the man pages, the completions and the maintainer scripts |
 | `cargo:patchelf` | Gives each executable the distribution's dynamic loader and removes its Nix library path |
-| `cargo:glibc-floor` | Fails unless each executable names no Nix store path and requires no glibc symbol newer than 2.39, the glibc of Ubuntu 24.04, the oldest distribution a package is published for |
+| `cargo:glibc-floor` | Fails unless each executable names no Nix store path, requires no glibc symbol newer than 2.39, and links only the libraries `packaged_libraries` lists in `.mise.toml`. 2.39 is the glibc of Ubuntu 24.04, the oldest distribution a package is published for. Each listed library is provided by a dependency the packages declare |
 
 `mise run build:deb`, `build:rpm` and `build:arch` run the same steps on a developer's machine. Each
 package task sets `SOURCE_DATE_EPOCH` to the commit's time
@@ -122,20 +122,21 @@ writing: an emulated run is a failure, never a slow pass.
 
 The `lifecycle` job runs `mise run test:session` on `ubuntu-24.04`, once in headless mode and once
 in desktop mode: the tests that need a user service manager, then `tests/protocol_validation.sh`.
-Every daemon runs as a transient service of the runner user's service manager, which
-`loginctl enable-linger` starts, under the `[Service]` sandboxing of its shipped unit, on the
-runner's own kernel. The desktop mode runs against a headless sway (`WLR_BACKENDS=headless`). The
-compositor is the session under test, not a tool a task calls, so it is the runner distribution's
-package. A daemon that fails to start under its unit fails the job. The lefthook pre-push hook runs
+Every daemon runs as a transient service of the runner user's service manager, which the
+`setup-user-session` action starts, under the `[Service]` sandboxing of its shipped unit, on the
+runner's own kernel. The desktop mode runs against sway on its headless backend, which the
+`setup-wayland-compositor` action installs from the runner's distribution and starts: the daemons
+connect to it as they connect to a user's compositor. A daemon that fails to start under its unit
+fails the job. The lefthook pre-push hook runs
 the same task; it needs a Wayland session and the user's service manager, and exits 2 without them.
 
 ### Packaged Lifecycle Job
 
 The `lifecycle-packaged` job runs `mise run ci:lifecycle:packaged` on both architectures. It builds
 the release executables, runs `cargo:patchelf` and `cargo:glibc-floor` on them as `ci:build` does,
-and runs the desktop lifecycle with clipboard capture against them. The executables load the
-runner distribution's libraries, the ones the `.deb` packages depend on, and the lifecycle runs
-without the build environment's library path.
+and runs the desktop lifecycle with clipboard capture against them. The job installs the library
+and font packages the two `.deb` packages depend on. The executables load those, and the lifecycle
+runs without the build environment's library path.
 
 ## docs.yml
 
@@ -276,8 +277,10 @@ The actions in `.github/actions` set a job up. Each wraps its upstream actions a
 | Action | What it does |
 | --- | --- |
 | `setup-nix` | Installs Nix with flakes enabled and the GitHub Actions Nix cache. With `cachix-auth-token` it also configures Cachix for push, under the repository owner's name in lowercase, so a fork pushes to its own cache. Every input of the upstream actions is passed through |
-| `setup-devshell` | Runs `setup-nix`, then `nix profile install .#ci` into a profile under `$RUNNER_TEMP` and puts that profile's `bin` on `PATH`. It fails if `mise`, `cargo` or `node` is missing from it |
-| `setup-apt-cache` | Installs packages of the runner's distribution with a cached archive directory. The lifecycle jobs use it for the Wayland compositor of the session under test |
+| `setup-devshell` | Runs `setup-nix`, then `nix profile install .#ci` into a profile under `$RUNNER_TEMP` and puts that profile's `bin` on `PATH`. It fails if `mise`, `cargo` or `node` is missing from it. The profile holds no shell and no core utilities: a step outside mise runs the runner's own |
+| `setup-user-session` | Starts the runner user's systemd service manager and session bus with `loginctl enable-linger`, and exports `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` |
+| `setup-wayland-compositor` | Installs sway and any extra packages through `setup-apt-cache`, starts sway on its headless backend with Xwayland off, waits for its socket, and exports `WAYLAND_DISPLAY` |
+| `setup-apt-cache` | Installs packages of the runner's distribution with a cached archive directory |
 | `upload-artifact`, `download-artifact` | The upstream artifact actions at one pinned commit each |
 
 A job reads the project's binary cache through the flake's own substituters, which
