@@ -16,10 +16,22 @@ use std::sync::Arc;
 use crate::v1::cli::ProfileSpecs;
 use crate::v1::helpers::table;
 
-/// What a session without a reachable credential store lacks, for every
-/// command and check that reports one.
-pub(crate) const NO_STORE: &str = "no platform credential store is reachable: on Linux the \
-     Secret Service (gnome-keyring, KWallet, oo7-daemon, KeePassXC) must run in the session";
+/// What the platform keyring factor requires and the change that gives
+/// it, for every command and check that finds a session without a
+/// credential store.
+pub(crate) const NO_STORE: &str = "The platform keyring factor requires a credential store. \
+     Start a Secret Service provider in the session: gnome-keyring, KWallet, oo7-daemon or \
+     KeePassXC.";
+
+/// A credential store as fields, as the status and the doctor state it:
+/// `store=<vendor> persistence=<how long a credential is kept>`, or
+/// `store=none`.
+pub(crate) fn store_fields(store: Option<(&str, CredentialPersistence)>) -> String {
+    match store {
+        Some((vendor, kept)) => format!("store={vendor} persistence={}", persistence(kept)),
+        None => "store=none".to_owned(),
+    }
+}
 
 /// The connected platform credential store.
 ///
@@ -221,12 +233,12 @@ pub(crate) async fn cmd_keyring_status(
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    match &report.store {
-        Some(s) => println!(
-            "Credential store: {} (credentials last {})",
-            s.vendor, s.persistence
-        ),
-        None => println!("{}", "Credential store: none reachable".yellow()),
+    let fields = store_fields(store.as_deref().map(|s| (s.vendor(), s.persistence())));
+    if store.is_some() {
+        println!("Credential store: {fields}");
+    } else {
+        println!("{}", format!("Credential store: {fields}").yellow());
+        println!("  {NO_STORE}");
     }
     let yes_no = |b: bool| if b { "yes" } else { "no" }.to_string();
     let mut out = table(&[

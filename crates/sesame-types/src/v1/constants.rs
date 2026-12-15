@@ -88,6 +88,22 @@ pub const STAGE_EXCHANGE_TIMEOUT: Duration = Duration::from_mins(2);
 /// leaves open.
 pub const HELPER_EXCHANGE_TIMEOUT: Duration = Duration::from_mins(5);
 
+/// How long a client of the storage helper waits, from `connect()`, for
+/// the helper to admit its connection. The helper's listener is bound
+/// before the helper runs, so the wait holds the helper's start: its
+/// connection to the system bus, its journal's recovery and its lease
+/// custody. A listener that is bound and admits nothing within it is told
+/// apart from a helper that is slow to answer a request.
+pub const HELPER_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a daemon's process waits for one send or one receive on its
+/// storage helper connection when it asks to be run as a service. Nothing
+/// in it waits on the user: the helper asks its authority without
+/// interaction. The longest work is the service's start job, and the
+/// user's service manager gives its own unit's start 90 seconds, so a
+/// helper that does not answer fails the start inside that time.
+pub const SERVICE_EXCHANGE_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// How long a credential the command line obtains when it preauthorizes a
 /// right on macOS satisfies the helper's check of that right. The helper
 /// checks without interaction, after the request crosses to it; a right
@@ -117,14 +133,15 @@ const GDBUS_DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(25);
 pub const AUTHENTICATION_AGENT_REGISTRATION_TIMEOUT: Duration =
     GDBUS_DEFAULT_CALL_TIMEOUT.saturating_mul(5);
 
-/// How long an issued workspace lease waits for its stage to attach: the
-/// stage's two exchanges (negotiation, attachment), each
-/// [`STAGE_EXCHANGE_TIMEOUT`], and one minute for the stage's start. Past
-/// it the lease is expired, durably, and never attaches; the expiry is
-/// read on the wall clock, as a prepared plan's is, because the lease
-/// outlives the helper's process.
-pub const LEASE_ATTACH_DEADLINE: Duration = STAGE_EXCHANGE_TIMEOUT
-    .saturating_mul(2)
+/// How long an issued workspace lease waits for its stage to attach:
+/// [`HELPER_ADMISSION_TIMEOUT`] for the stage's admission,
+/// [`STAGE_EXCHANGE_TIMEOUT`] for each of its two exchanges, negotiation
+/// and attachment, and one minute for the stage's start. Past it the lease
+/// is expired, durably, and never attaches. The expiry is read on the wall
+/// clock, as a prepared plan's is, because the lease outlives the helper's
+/// process.
+pub const LEASE_ATTACH_DEADLINE: Duration = HELPER_ADMISSION_TIMEOUT
+    .saturating_add(STAGE_EXCHANGE_TIMEOUT.saturating_mul(2))
     .saturating_add(Duration::from_mins(1));
 
 // ============================================================================
@@ -198,7 +215,13 @@ mod tests {
         assert!(TRANSITION_REPLY_TIMEOUT > REPLY_TIMEOUT * 3);
         assert!(LAUNCH_REPLY_TIMEOUT > LAUNCH_DEADLINE + LAUNCH_STOP_DEADLINE);
         assert!(KEYRING_UNLOCK_REPLY_TIMEOUT > FACTOR_REPLY_TIMEOUT);
-        assert!(LEASE_ATTACH_DEADLINE > STAGE_EXCHANGE_TIMEOUT * 2);
+        assert!(LEASE_ATTACH_DEADLINE > HELPER_ADMISSION_TIMEOUT + STAGE_EXCHANGE_TIMEOUT * 2);
+        // A daemon's start, the admission and its exchange included, fails
+        // inside the 90 seconds a user's service manager gives the unit.
+        assert!(
+            HELPER_ADMISSION_TIMEOUT + SERVICE_EXCHANGE_TIMEOUT <= Duration::from_secs(90),
+            "a helper that does not serve fails the unit's start with its own error"
+        );
     }
 
     #[test]

@@ -54,6 +54,13 @@ impl Daemon {
     /// no other.
     pub const ACCOUNT_UNIT_VARIABLE: &'static str = "SESAME_ACCOUNT_UNIT";
 
+    /// The variable the storage helper states, to the service it has the
+    /// system's manager run, the helper protections that are not in
+    /// effect: their configuration names, separated by commas, empty for
+    /// none. The helper reads them of itself; the unit's environment is
+    /// root's to set.
+    pub const HELPER_UNENFORCED_VARIABLE: &'static str = "SESAME_HELPER_UNENFORCED";
+
     /// Whether this daemon belongs to the graphical-session desktop target.
     #[must_use]
     pub const fn desktop(self) -> bool {

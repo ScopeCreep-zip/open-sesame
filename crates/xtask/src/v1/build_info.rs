@@ -128,9 +128,8 @@ fn sha256(path: &Path) -> Result<(String, u64)> {
 }
 
 /// The first line `tool --version` prints, `tool` a command line split on
-/// whitespace (`rustc`, or `nix develop -c cargo deb` for a tool of the
-/// devshell); a tool that cannot be run or that fails is an error, never a
-/// line left out.
+/// whitespace: `rustc`, or `cargo deb` for a cargo subcommand. A tool that
+/// cannot be run or that fails is an error, never a line left out.
 fn version_of(tool: &str) -> Result<String> {
     let mut words = tool.split_whitespace();
     let program = words.next().context("an empty tool")?;

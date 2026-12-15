@@ -107,7 +107,7 @@ pub(crate) async fn cmd_workspace(bus: &mut Bus, cmd: WorkspaceCmd) -> anyhow::R
         }
         WorkspaceCmd::Config(WorkspaceConfigCmd::Show { path }) => done(config_show(layout, path)),
         WorkspaceCmd::Normalize { apply } => done(normalize(layout, apply)),
-        WorkspaceCmd::Storage(cmd) => done(storage_operation(cmd)),
+        WorkspaceCmd::Storage(cmd) => done(storage_operation(layout, cmd)),
     }
 }
 
@@ -160,7 +160,7 @@ fn init(
     };
 
     if root == Path::new(sesame_types::v1::CANONICAL_WORKSPACE_MOUNT) {
-        if !establish_canonical_root(&user, interaction)? {
+        if !establish_canonical_root(layout, &user, interaction)? {
             println!("Cancelled.");
             return Ok(());
         }
@@ -182,13 +182,14 @@ fn init(
 }
 
 /// Bring the canonical root to the storage `user` is the owner of,
-/// through the storage helper: its diagnostics, its plan's effects and
-/// risks, a confirmation when the plan needs the platform's authorization
-/// (a declined plan is cancelled at the helper, not left to expire), the
-/// apply, and what it did, deferred and requires. `false` when the user
-/// declined.
+/// through the storage helper `layout` places: its diagnostics, its plan's
+/// effects and risks, a confirmation when the plan needs the platform's
+/// authorization (a declined plan is cancelled at the helper, not left to
+/// expire), the apply, and what it did, deferred and requires. `false` when
+/// the user declined.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn establish_canonical_root(
+    layout: &Layout,
     user: &sesame_workspace_types::v1::WorkspaceUser,
     interaction: sesame_types::v1::AuthorizationInteraction,
 ) -> anyhow::Result<bool> {
@@ -198,7 +199,7 @@ fn establish_canonical_root(
     let owner = sesame_storage_types::v1::scope::AccountName::new(user.as_str())
         .with_context(|| format!("'{}' is not a storage account name", user.as_str()))?;
     let spec = sesame_storage_types::v1::policy::WorkspaceStorageSpec::default_for_user(owner);
-    let mut storage = crate::v1::storage::installed(interaction);
+    let mut storage = crate::v1::storage::installed(layout, interaction);
 
     let state = storage
         .inspect(&spec)
@@ -272,14 +273,14 @@ fn report_outcome(outcome: &sesame_storage_types::v1::outcome::WorkspaceStorageO
 /// paused for authorization, or the verification of what one left. Status
 /// and verification ask no authorization, so the user is never asked.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn storage_operation(cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
+fn storage_operation(layout: &Layout, cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
     use sesame_storage_types::v1::operation::OperationState;
     use sesame_storage_types::v1::plan::{AuthorizationRequirement, InterruptionRequirement};
     use sesame_types::v1::AuthorizationInteraction;
 
     match cmd {
         WorkspaceStorageCmd::Status { operation } => {
-            let status = crate::v1::storage::installed(AuthorizationInteraction::Refused)
+            let status = crate::v1::storage::installed(layout, AuthorizationInteraction::Refused)
                 .status(operation)
                 .with_context(|| format!("reading workspace storage operation {operation}"))?;
             println!("Operation:    {operation}");
@@ -299,14 +300,14 @@ fn storage_operation(cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
             Ok(())
         }
         WorkspaceStorageCmd::Recover { operation, ask } => {
-            let outcome = crate::v1::storage::installed(ask.interaction())
+            let outcome = crate::v1::storage::installed(layout, ask.interaction())
                 .authorize_recovery(operation)
                 .with_context(|| format!("recovering workspace storage operation {operation}"))?;
             report_outcome(&outcome);
             Ok(())
         }
         WorkspaceStorageCmd::Verify { operation } => {
-            let verified = crate::v1::storage::installed(AuthorizationInteraction::Refused)
+            let verified = crate::v1::storage::installed(layout, AuthorizationInteraction::Refused)
                 .verify(operation)
                 .with_context(|| format!("verifying workspace storage operation {operation}"))?;
             let state = &verified.state;
@@ -365,7 +366,7 @@ fn operation_state(state: &sesame_storage_types::v1::operation::OperationState) 
 
 /// No storage helper serves this platform, so it holds no operation.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn storage_operation(_cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
+fn storage_operation(_layout: &Layout, _cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
     anyhow::bail!(
         "workspace storage operations are the storage helper's, which this platform does not have"
     )
@@ -375,6 +376,7 @@ fn storage_operation(_cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
 /// helper's, so it is refused and any other root is created as the user.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn establish_canonical_root(
+    _layout: &Layout,
     _user: &sesame_workspace_types::v1::WorkspaceUser,
     _interaction: sesame_types::v1::AuthorizationInteraction,
 ) -> anyhow::Result<bool> {

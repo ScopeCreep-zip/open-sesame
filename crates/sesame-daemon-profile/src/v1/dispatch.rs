@@ -1075,6 +1075,7 @@ mod tests {
             custody_home: None,
             unit_unenforced: vec![],
             process_unenforced: vec![],
+            helper_unenforced: vec![],
         };
         let posture = |confinement, mapped| DaemonPosture {
             confinement,

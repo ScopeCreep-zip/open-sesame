@@ -105,6 +105,20 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         ) {
             self.report(ident.span(), "obsolete-admission-seam", &name);
         }
+        if self.package == "sesame-cli"
+            && matches!(
+                name.as_str(),
+                "LINUX_HELPER_SOCKET_PATH" | "LINUX_HELPER_INSTALL_PATH"
+            )
+        {
+            self.report(
+                ident.span(),
+                "helper-location",
+                "the command line reaches the storage helper where its layout places it \
+                 (Layout::storage_helper_socket, Layout::storage_helper_executable), never at \
+                 the compiled path",
+            );
+        }
         if self.package == "sesame-storage-mounter" && name == "unique_volume_named" {
             self.report(
                 ident.span(),

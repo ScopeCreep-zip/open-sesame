@@ -218,12 +218,21 @@ fn plain(units: &[String]) -> String {
     units.join(" ")
 }
 
-/// The deb `postinst`: each user unit enabled unless the administrator
-/// disabled it, its state kept for purge
-/// (`postinst-systemd-user-enable`); every user manager reloaded and the
-/// units restarted, a stopped unit started only where it is enabled
-/// (`postinst-systemd-user-restart`, `deb-systemd-invoke`); then the
-/// system units' fragments (`#DEBHELPER#`).
+/// The deb `postinst`, in three steps.
+///
+/// 1. Each user unit is enabled unless the administrator disabled it, and
+///    its state is kept for purge: `postinst-systemd-user-enable`.
+/// 2. The system units' fragments run at `#DEBHELPER#`: the storage
+///    helper's socket and service are enabled and started, or restarted
+///    after an upgrade.
+/// 3. Every user manager is reloaded and the user units are restarted, a
+///    stopped unit started only where it is enabled:
+///    `postinst-systemd-user-restart`, through `deb-systemd-invoke`.
+///
+/// The helper's units come before the user units' restart because a
+/// daemon's start asks the helper to run it. `dh_installsystemduser` and
+/// `dh_installsystemd` are separate programs and order nothing between
+/// them, so the order is stated here.
 fn deb_postinst(package: Package) -> String {
     let units = package.user_units();
     let mut script = format!("#!/bin/sh\n{PREAMBLE}set -e\n\n");
@@ -250,13 +259,13 @@ fn deb_postinst(package: Package) -> String {
     }
     let _ = write!(
         script,
-        "{DEB_CONFIGURE}\n\
+        "#DEBHELPER#\n\n\
+         {DEB_CONFIGURE}\n\
          \tif [ -z \"$DPKG_ROOT\" ] && [ -d /run/systemd/system ]; then\n\
          \t\tdeb-systemd-invoke --user daemon-reload >/dev/null || true\n\
          \t\tdeb-systemd-invoke --user restart {} >/dev/null || true\n\
          \tfi\n\
-         fi\n\n\
-         #DEBHELPER#\n\n",
+         fi\n\n",
         quoted(&units)
     );
     if package == Package::Headless {
@@ -454,6 +463,26 @@ mod tests {
         assert!(postinst.contains("deb-systemd-invoke --user restart"));
         assert!(postinst.contains("[ -z \"$DPKG_ROOT\" ]"));
         assert!(postinst.contains("#DEBHELPER#"));
+    }
+
+    /// The storage helper's system units are started or restarted before
+    /// the user units are. A daemon's start asks the helper to run it, so
+    /// on an upgrade a daemon restarted first reaches the helper of the
+    /// version being replaced, its start job fails, and
+    /// `deb-systemd-invoke` dies with `Could not execute systemctl`.
+    #[test]
+    fn the_deb_postinst_starts_the_helper_before_the_user_units() {
+        for package in Package::ALL {
+            let postinst = script(&format!("deb/{}/postinst", package.directory()));
+            let system = postinst.find("#DEBHELPER#").unwrap();
+            let user = postinst.find("deb-systemd-invoke --user restart").unwrap();
+            let enable = postinst.find("deb-systemd-helper --user enable").unwrap();
+            assert!(
+                enable < system && system < user,
+                "{}: enable at {enable}, system units at {system}, user restart at {user}",
+                package.directory()
+            );
+        }
     }
 
     /// Units are stopped on removal alone, never on an upgrade.

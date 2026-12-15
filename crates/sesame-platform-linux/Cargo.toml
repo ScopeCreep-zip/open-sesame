@@ -50,8 +50,9 @@ tokio = { workspace = true }
 # rlimits, pidfd_open, pidfd_send_signal; event: poll; net: AF_UNIX for the
 # seccomp socket-family rule, the seqpacket client, socket options; pipe:
 # the authentication agent's notify pipe; termios: isatty; thread: gettid,
-# no_new_privs; io_uring: the entries of the io_uring restriction.
-rustix = { workspace = true, features = ["fs", "process", "event", "net", "pipe", "termios", "thread", "io_uring"] }
+# no_new_privs; io_uring: the entries of the io_uring restriction; system:
+# uname, the running kernel's release.
+rustix = { workspace = true, features = ["fs", "process", "event", "net", "pipe", "termios", "thread", "io_uring", "system"] }
 # v1::peer and v1::membership::handle: getsockopt, recvmsg, send, ioctl,
 # getsockname, name_to_handle_at and open_by_handle_at, with the kernel
 # structures they fill.

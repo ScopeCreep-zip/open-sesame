@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "build_helpers"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic?rev=009fb9d4#009fb9d4138f25615122c4ccc42d025472da9cdd"
+source = "git+https://github.com/pop-os/libcosmic?rev=3df407f4#3df407f4374df36ef661674879ac75868f9a980f"
 dependencies = [
  "cfg_aliases",
 ]
@@ -864,7 +864,8 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 [[package]]
 name = "cosmic-client-toolkit"
 version = "0.2.0"
-source = "git+https://github.com/pop-os/cosmic-protocols?rev=815b2c5d#815b2c5df84a4a82eb8fb505343f8ebde6aefc38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97428958ad631c48d1f2fb63258a3f03eb44e071fec79e69f93ff469a11f9bda"
 dependencies = [
  "bitflags 2.13.2",
  "cosmic-protocols",
@@ -877,7 +878,7 @@ dependencies = [
 [[package]]
 name = "cosmic-config"
 version = "1.0.0"
-source = "git+https://github.com/pop-os/libcosmic?rev=009fb9d4#009fb9d4138f25615122c4ccc42d025472da9cdd"
+source = "git+https://github.com/pop-os/libcosmic?rev=3df407f4#3df407f4374df36ef661674879ac75868f9a980f"
 dependencies = [
  "atomicwrites",
  "cosmic-config-derive",
@@ -894,7 +895,7 @@ dependencies = [
 [[package]]
 name = "cosmic-config-derive"
 version = "1.0.0"
-source = "git+https://github.com/pop-os/libcosmic?rev=009fb9d4#009fb9d4138f25615122c4ccc42d025472da9cdd"
+source = "git+https://github.com/pop-os/libcosmic?rev=3df407f4#3df407f4374df36ef661674879ac75868f9a980f"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -903,7 +904,8 @@ dependencies = [
 [[package]]
 name = "cosmic-protocols"
 version = "0.2.0"
-source = "git+https://github.com/pop-os/cosmic-protocols?rev=815b2c5d#815b2c5df84a4a82eb8fb505343f8ebde6aefc38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa7c156d3b5815830a795eb35d6bac833a72cede4861e9eda935d4ffa37415ff"
 dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",
@@ -940,7 +942,7 @@ dependencies = [
 [[package]]
 name = "cosmic-theme"
 version = "1.0.0"
-source = "git+https://github.com/pop-os/libcosmic?rev=009fb9d4#009fb9d4138f25615122c4ccc42d025472da9cdd"
+source = "git+https://github.com/pop-os/libcosmic?rev=3df407f4#3df407f4374df36ef661674879ac75868f9a980f"
 dependencies = [
  "almost",
  "configparser",
@@ -1402,6 +1404,17 @@ name = "dua-core"
 version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77d4aa05c1fb32375c0d079f1b54a5b71bfe5a7eade2ffdd6f3715c49f4d4997"
+dependencies = [
+ "crossbeam",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dua-core"
+version = "7.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1227a310f81624718853bf280d8ae8971bf0907e1114da61a6981914e07aba32"
 dependencies = [
  "crossbeam",
  "libc",
@@ -2784,7 +2797,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e807850d480b352b7eff5b6671eb51e41bb1a879e46add941a18b52a8a9671a8"
 dependencies = [
  "bstr",
- "dua-core",
+ "dua-core 6.1.0",
  "gix-attributes",
  "gix-error",
  "gix-fs",
@@ -3032,7 +3045,7 @@ dependencies = [
 [[package]]
 name = "iced_core"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic?rev=009fb9d4#009fb9d4138f25615122c4ccc42d025472da9cdd"
+source = "git+https://github.com/pop-os/libcosmic?rev=3df407f4#3df407f4374df36ef661674879ac75868f9a980f"
 dependencies = [
  "bitflags 2.13.2",
  "build_helpers",
@@ -3057,7 +3070,7 @@ dependencies = [
 [[package]]
 name = "iced_futures"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic?rev=009fb9d4#009fb9d4138f25615122c4ccc42d025472da9cdd"
+source = "git+https://github.com/pop-os/libcosmic?rev=3df407f4#3df407f4374df36ef661674879ac75868f9a980f"
 dependencies = [
  "futures",
  "iced_core",
@@ -3445,13 +3458,14 @@ checksum = "60276e2d41bbb68b323e566047a1bfbf952050b157d8b5cdc74c07c1bf4ca3b6"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.40.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "cc",
  "pkg-config",
  "sqlcipher-src",
+ "sqlite-wasm-rs",
  "vcpkg",
 ]
 
@@ -4913,9 +4927,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.43.0"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -4923,7 +4937,6 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -5201,7 +5214,7 @@ dependencies = [
  "proc-macro2",
  "serde",
  "serde_json",
- "syn 2.0.119",
+ "syn 3.0.10",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -5849,7 +5862,7 @@ name = "sesame-workspace"
 version = "1.28.0"
 dependencies = [
  "crossbeam-channel",
- "dua-core",
+ "dua-core 7.1.0",
  "git2",
  "gix",
  "rustix 1.1.6",
@@ -6144,15 +6157,15 @@ dependencies = [
 
 [[package]]
 name = "sqlcipher-src"
-version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
+version = "421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd6b5280ed2593d07b2816ec531821c15c306903bcca224716f1fbcc2bbfedfe"
+checksum = "dbcf02307df45f68565e0dcba007c21db0973d911f1fd5956b24a2cea3f3f899"
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.6.3"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
+checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
 dependencies = [
  "cc",
  "rsqlite-vfs",
@@ -6570,9 +6583,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -6634,9 +6647,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",

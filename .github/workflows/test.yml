@@ -6,9 +6,23 @@ on:
   pull_request:
     branches: [main, master]
 
+# A pull request's newer push cancels its older run. A push to a branch has
+# its own commit as the group, so no run of main is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # mise runs tasks and installs nothing. The setup-devshell action installs
+  # the flake's CI toolchain, which holds every tool a task calls, and a job
+  # runs `mise run <task>`, the command a developer runs.
   MISE_AUTO_INSTALL: "false"
+  # The repository's .mise.toml is trusted in its own checkout.
+  MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
 jobs:
   test:
@@ -22,17 +36,14 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
+      - uses: ./.github/actions/setup-devshell
 
-      - name: Run tests (with raised mlock limit for ProtectedAlloc)
+      - name: Run the portable gate (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
           mise run ci:test
@@ -46,22 +57,14 @@ jobs:
   qa:
     name: QA (TOML, Markdown, links, shell, workflows, dependencies)
     runs-on: ubuntu-24.04
-    env:
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-devshell
 
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
-
-      - name: Run QA tasks in the devshell
-        run: nix develop --accept-flake-config -c mise run ci:qa
+      - name: Run QA tasks
+        run: mise run ci:qa
 
   # Each package built as the release builds it, installed in its
   # distribution's systemd container, and its units run. Release runs only
@@ -75,67 +78,55 @@ jobs:
         include:
           - format: deb
             distro: ubuntu
-            setup_task: ""
             package_task: ci:package:deb
-            devshell: true
             packages: target/x86_64-unknown-linux-gnu/debian
           - format: rpm
             distro: fedora
-            setup_task: ""
             package_task: ci:package:rpm
-            devshell: true
             packages: target/x86_64-unknown-linux-gnu/generate-rpm
           - format: pkg.tar.zst
             distro: arch
-            setup_task: ci:setup:arch-repo
             package_task: ci:package:arch
-            devshell: false
             packages: .
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
       TARGET: x86_64-unknown-linux-gnu
       ARCH: x86_64
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: jdx/mise-action@v4
-        with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
-
-      - name: Install packaging tools
-        if: matrix.setup_task != ''
-        run: mise run ${{ matrix.setup_task }}
+      - uses: ./.github/actions/setup-devshell
 
       - name: Build the executables (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
           mise run ci:build
 
-      - uses: cachix/install-nix-action@v31
-        if: matrix.devshell
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: cachix/cachix-action@v17
-        if: matrix.devshell
-        with:
-          name: scopecreep-zip
-
-      - name: Package with the devshell's packaging tools
-        if: matrix.devshell
-        run: nix develop --accept-flake-config -c mise run ${{ matrix.package_task }}
-
-      - name: Package with the distribution's packaging tools
-        if: ${{ !matrix.devshell }}
+      - name: Package
         run: mise run ${{ matrix.package_task }}
 
       - name: Install the package and run its units
-        run: ./scripts/docker/verify-install.sh ${{ matrix.distro }} local ${{ matrix.packages }}
+        shell: bash
+        run: |
+          ./scripts/docker/verify-install.sh ${{ matrix.distro }} local ${{ matrix.packages }} 2>&1 \
+            | tee "$RUNNER_TEMP/install.log"
+
+      # What the installed package runs under on this runner: its kernel,
+      # its service manager, the storage helper, and each daemon's sandbox,
+      # as `sesame status` prints them.
+      - name: Posture of the installed package
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '### Posture: ${{ matrix.format }} on ${{ matrix.distro }}'
+            echo '```text'
+            sed -n '/^=== Posture ===$/,/^=== End posture ===$/p' "$RUNNER_TEMP/install.log" \
+              | sed 's/\x1b\[[0-9;]*m//g'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The flake evaluated and checked: both packages built, the NixOS and
   # Home Manager modules checked against the units they ship, and the NixOS
@@ -144,21 +135,13 @@ jobs:
   nix:
     name: Nix flake check
     runs-on: ubuntu-24.04
-    env:
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          # A udev rule that opens /dev/kvm to the Nix build users.
-          enable_kvm: true
-
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
+      # The action's `enable-kvm` input is on by default: it installs a udev
+      # rule that opens /dev/kvm to the Nix build users.
+      - uses: ./.github/actions/setup-devshell
 
       # The install action reports a runner without KVM and goes on. The VM
       # test would then run emulated, so the job stops here.
@@ -172,68 +155,41 @@ jobs:
       - name: Run the flake's checks (with raised mlock limit for ProtectedAlloc)
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
-          nix develop --accept-flake-config -c mise run test:nix
+          mise run test:nix
 
   lifecycle:
     name: Session (${{ matrix.mode }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         mode: [headless, desktop]
     env:
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
       SESAME_TEST_MODE: ${{ matrix.mode }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
+      - uses: ./.github/actions/setup-devshell
 
       # The daemons run as transient services of the runner user's service
-      # manager, which lingering starts.
-      - name: Start the user service manager
-        run: |
-          sudo loginctl enable-linger "$USER"
-          uid=$(id -u)
-          for _ in $(seq 100); do
-            [ -S "/run/user/$uid/bus" ] && break
-            sleep 0.1
-          done
-          [ -S "/run/user/$uid/bus" ]
-          {
-            echo "XDG_RUNTIME_DIR=/run/user/$uid"
-            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
-          } >> "$GITHUB_ENV"
+      # manager.
+      - uses: ./.github/actions/setup-user-session
 
-      # The window manager and the clipboard daemon need a compositor: sway's headless
-      # backend offers the wlr toplevel and data-control protocols.
-      - name: Start a headless Wayland compositor
+      # The window manager and the clipboard daemon connect to a compositor.
+      - uses: ./.github/actions/setup-wayland-compositor
         if: matrix.mode == 'desktop'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends sway
-          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
-            nohup sway --config /dev/null > "$RUNNER_TEMP/sway.log" 2>&1 &
-          for _ in $(seq 100); do
-            compgen -G "$XDG_RUNTIME_DIR/wayland-*" > /dev/null && break
-            sleep 0.1
-          done
-          compgen -G "$XDG_RUNTIME_DIR/wayland-*" || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
+        with:
+          key-suffix: compositor
 
-      - name: Run real-systemd tests and selected lifecycle in the devshell
-        run: nix develop --accept-flake-config -c mise run test:session
+      - name: Run the session tests and the selected lifecycle
+        run: mise run test:session
 
-  # The release binaries as the packages build them (rustup, the system's
-  # libwayland-client, no development shell library path), run through the
-  # desktop lifecycle with clipboard capture on each architecture: a daemon
-  # its sandbox kills (S-02) or one that logs a sandbox defect (S-03) fails.
+  # The release executables as the packages install them, with the
+  # distribution's dynamic loader and libraries and no build environment
+  # library path, run through the desktop lifecycle with clipboard capture
+  # on each architecture. The run fails where the kernel journal holds a
+  # seccomp kill of a daemon, or a daemon logs an ERROR line.
   lifecycle-packaged:
     name: Session (packaged, desktop, ${{ matrix.arch }})
     strategy:
@@ -247,44 +203,27 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: jdx/mise-action@v4
+      - uses: ./.github/actions/setup-devshell
+
+      - uses: ./.github/actions/setup-user-session
+
+      # wl-clipboard copies the token the clipboard check reads. The rest
+      # are the library and font packages the two .deb packages depend on:
+      # a packaged executable loads the distribution's libraries.
+      - uses: ./.github/actions/setup-wayland-compositor
         with:
-          minimum_release_age: 7d
-          install_args: "rust"
-          cache: true
+          key-suffix: packaged-session
+          extra-packages: >-
+            wl-clipboard libseccomp2 libssl3t64 libxkbcommon0
+            libwayland-client0 libfontconfig1 libfreetype6 fonts-dejavu-core
 
-      - name: Start the user service manager
-        run: |
-          sudo loginctl enable-linger "$USER"
-          uid=$(id -u)
-          for _ in $(seq 100); do
-            [ -S "/run/user/$uid/bus" ] && break
-            sleep 0.1
-          done
-          [ -S "/run/user/$uid/bus" ]
-          {
-            echo "XDG_RUNTIME_DIR=/run/user/$uid"
-            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
-          } >> "$GITHUB_ENV"
-
-      - name: Start a headless Wayland compositor
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends sway wl-clipboard jq
-          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
-            nohup sway --config /dev/null > "$RUNNER_TEMP/sway.log" 2>&1 &
-          for _ in $(seq 100); do
-            compgen -G "$XDG_RUNTIME_DIR/wayland-*" > /dev/null && break
-            sleep 0.1
-          done
-          compgen -G "$XDG_RUNTIME_DIR/wayland-*" || { cat "$RUNNER_TEMP/sway.log"; exit 1; }
-
-      - name: Build the release binaries and run the desktop lifecycle
+      - name: Build the release executables and run the desktop lifecycle
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
           mise run ci:lifecycle:packaged
@@ -296,10 +235,11 @@ jobs:
   lint-pkgbuild:
     name: Lint PKGBUILDs (namcap)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     container:
       image: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Lint PKGBUILDs
         run: ./scripts/arch/lint-pkgbuild.sh

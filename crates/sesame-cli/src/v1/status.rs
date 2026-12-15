@@ -11,50 +11,95 @@ use sesame_types::v1::{
 
 use super::cli::StatusFormat;
 use super::doctor::Status;
-use super::doctor::sandbox::PostureFloors;
 use super::helpers::unexpected;
 use super::ipc::{Bus, rpc};
 
-/// `sesame status`: the hub's status in `format`.
-pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::Result<()> {
+/// What the hub answers `HubRequest::Status` with.
+type HubStatus = (
+    TrustProfileName,
+    VaultsObserved,
+    Vec<(Daemon, DaemonPosture)>,
+);
+
+/// The hub's status.
+async fn hub_status(bus: &mut Bus) -> anyhow::Result<HubStatus> {
     let client = bus.joined().await?;
     let response = rpc(client, HubRequest::Status, SecurityLevel::Internal).await?;
-    let Reply::Status {
-        default_profile,
-        vaults,
-        posture,
-        ..
-    } = response
-    else {
-        return Err(unexpected(&response));
-    };
+    match response {
+        Reply::Status {
+            default_profile,
+            vaults,
+            posture,
+            ..
+        } => Ok((default_profile, vaults, posture)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// `sesame status`: the hub's status and the storage helper's, in
+/// `format`. The storage helper is reported whether or not the hub
+/// answers: it is what the daemons ask to start.
+///
+/// # Errors
+///
+/// The hub's status is not read. What does not depend on it is printed
+/// first.
+pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::Result<()> {
+    let hub = hub_status(bus).await;
     match format {
         StatusFormat::Text => {
-            // The status is the hub's, and is shown whatever the
-            // configuration on disk: one that does not load states no
-            // floor to this command, which says so beside the verdicts.
-            let (floor, unread) = match PostureFloors::of(bus.layout()) {
-                Ok(floor) => (floor, None),
-                Err(error) => (PostureFloors::none("not read"), Some(format!("{error:#}"))),
-            };
-            print_text(&vaults, &default_profile, &posture, &floor);
-            if let Some(why) = unread {
-                println!(
-                    "  {}",
-                    format!(
-                        "the sandbox floors are not read, and no line above is held to one: {why}"
-                    )
-                    .yellow()
-                );
+            match &hub {
+                Ok((default_profile, vaults, posture)) => {
+                    // The status is the hub's and is shown whatever the
+                    // configuration on disk states.
+                    let (floor, unread) = match super::doctor::sandbox::floors(bus.layout()) {
+                        Ok(floor) => (floor, None),
+                        Err(error) => (
+                            sesame_config::v1::SandboxConfig::default(),
+                            Some(format!("{error:#}")),
+                        ),
+                    };
+                    print_text(vaults, default_profile, posture, &floor);
+                    if let Some(why) = unread {
+                        println!("  {}", format!("Floors not loaded: {why}").yellow());
+                    }
+                }
+                Err(error) => println!("Hub: {}", format!("unreachable: {error:#}").red().bold()),
             }
-            Ok(())
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let helper = super::doctor::platform::storage_helper_check(bus.layout());
+                println!("Storage helper:");
+                println!(
+                    "  {} {}",
+                    helper.status.mark(),
+                    helper.status.paint(&helper.value)
+                );
+                if !helper.description.is_empty() {
+                    println!("    {}", helper.description.dimmed());
+                }
+            }
         }
         StatusFormat::Json => {
-            let document = status_json(&vaults, &default_profile, &posture);
+            #[cfg_attr(
+                not(any(target_os = "linux", target_os = "macos")),
+                expect(unused_mut, reason = "no storage helper exists on this platform")
+            )]
+            let mut document = match &hub {
+                Ok((default_profile, vaults, posture)) => {
+                    status_json(vaults, default_profile, posture)
+                }
+                Err(error) => serde_json::json!({ "hub": { "error": format!("{error:#}") } }),
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                document["storage_helper"] =
+                    serde_json::json!(super::doctor::platform::storage_helper_check(bus.layout()));
+            }
             println!("{}", serde_json::to_string_pretty(&document)?);
-            Ok(())
         }
     }
+    hub.map(drop)
 }
 
 /// The posture `report` gives `daemon`; `None` when it is not connected.
@@ -69,7 +114,7 @@ fn print_text(
     vaults: &VaultsObserved,
     default_profile: &TrustProfileName,
     posture: &[(Daemon, DaemonPosture)],
-    floor: &PostureFloors,
+    floor: &sesame_config::v1::SandboxConfig,
 ) {
     let active_profiles: &[TrustProfileName] = match vaults {
         VaultsObserved::Unknown { reason } => {
@@ -147,7 +192,7 @@ fn print_text(
 fn sandbox_line(
     daemon: Daemon,
     reported: Option<&DaemonPosture>,
-    floor: &PostureFloors,
+    floor: &sesame_config::v1::SandboxConfig,
 ) -> (Status, String) {
     use super::doctor::sandbox::{confinement_verdict, process_verdict};
     let (confinement, ..) =
@@ -263,26 +308,26 @@ mod tests {
                 custody_home: Some("/home/alice".into()),
                 unit_unenforced: vec![],
                 process_unenforced: vec![],
+                helper_unenforced: vec![],
             },
         }
     }
 
     /// Each sandbox line's severity is the worse of the doctor's verdicts on
-    /// the confinement and the process, carried by a mark as well as a
-    /// color: the launcher's unit-only confinement warns, a daemon not
+    /// the confinement and the process: the launcher's unit-only confinement warns, a daemon not
     /// connected fails, a sandboxed daemon reporting unit-only fails, and a
     /// process another process of its user attaches to warns. A process
-    /// below a floor fails.
+    /// below a floor fails. A daemon no helper serves is no finding, and
+    /// fails below a floor that names the protection.
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_lines_carry_the_doctors_verdict() {
         use sesame_types::v1::ProcessProtection::Untraceable;
         use sesame_types::v1::UnitProtection::Home;
-        let floors = |unit: &[_], process: &[_]| PostureFloors {
-            unit: unit.to_vec(),
-            unit_origin: "set by /etc/pds/policy.toml".into(),
-            process: process.to_vec(),
-            process_origin: "set by /etc/pds/policy.toml".into(),
+        let floors = |unit: &[_], process: &[_]| sesame_config::v1::SandboxConfig {
+            require_unit: sesame_types::v1::Floor::from(unit),
+            require_process: sesame_types::v1::Floor::from(process),
+            ..sesame_config::v1::SandboxConfig::default()
         };
         let none = floors(&[], &[]);
         let sandboxed = || {
@@ -349,13 +394,22 @@ mod tests {
             sandbox_line(Daemon::Secrets, Some(&writable_home), &floors(&[Home], &[])).0,
             Status::Fail
         );
-        for status in [Status::Pass, Status::Warn, Status::Fail] {
-            let mark = status.mark();
-            assert!(
-                ["✓", "⚠", "✗"].iter().any(|glyph| mark.contains(glyph)),
-                "{mark:?}"
-            );
-        }
+        let mut helperless = reported(sandboxed());
+        helperless.process.helper_unenforced = vec![sesame_types::v1::HelperProtection::Serving];
+        assert_eq!(
+            sandbox_line(Daemon::Secrets, Some(&helperless), &none).0,
+            Status::Pass
+        );
+        let serving = sesame_config::v1::SandboxConfig {
+            require_helper: sesame_types::v1::Floor::from(
+                [sesame_types::v1::HelperProtection::Serving].as_slice(),
+            ),
+            ..sesame_config::v1::SandboxConfig::default()
+        };
+        assert_eq!(
+            sandbox_line(Daemon::Secrets, Some(&helperless), &serving).0,
+            Status::Fail
+        );
     }
 
     /// Every daemon is in the document once, connected or not, with its

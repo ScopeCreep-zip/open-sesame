@@ -25,6 +25,7 @@ It exposes these outputs:
 | `homeModules.default` | The user units and configuration (`programs.open-sesame`) |
 | `nixosModules.default` | The storage helper, the system policy and every user's headless daemons (`services.open-sesame`) |
 | `checks.<system>.{user-config,home-manager-module,nixos-module,nixos-module-vm}` | Module and configuration checks (`nix flake check`) |
+| `checks.<system>.lifecycle` | The lifecycle validation of the packages' executables in virtual machines (`nix flake check`, `mise run test:lifecycle:vm`) |
 | `devShells.<system>.default` | Rust toolchain, native dependencies, packaging tools (`cargo-deb`, `cargo-generate-rpm`, `shellcheck`) |
 
 ## Shared Inputs (`nix/common.nix`)
@@ -427,6 +428,22 @@ On the machine whose policy requires the helper it checks that the policy is roo
 file, that every daemon starts under it, and that `sesame init` refuses at its audit step naming
 the policy file, with no trust or key written.
 
+It needs the `kvm` system feature.
+
+`checks.<system>.lifecycle` (`nix/lifecycle-test.nix`) runs the lifecycle validation,
+`tests/protocol_validation.sh`, in two NixOS virtual machines against the packages' own
+executables. Neither machine has the storage helper, so the account keeps its own audit
+checkpoints and the machine's journal records them.
+
+| Machine | Executables | Mode |
+| --- | --- | --- |
+| `headless` | The headless package's | Headless: the four headless daemons |
+| `desktop` | Both packages' | Desktop with clipboard capture, against sway on its headless backend in the user's session |
+
+Each run is the whole lifecycle: first-run `sesame init`, every daemon's request, vault lock and
+unlock, profile activation, recovery from a rejected configuration, sandbox containment and
+shutdown. The harness's output, every `PASS` and `FAIL` line, is printed to the test log, and a
+failed run ends with each daemon's journal. `mise run test:lifecycle:vm` builds this check alone.
 It needs the `kvm` system feature.
 
 ## Cachix Binary Cache

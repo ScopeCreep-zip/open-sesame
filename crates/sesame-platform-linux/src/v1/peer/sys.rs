@@ -85,16 +85,20 @@ pub(super) fn getsockopt_int(
     }
 }
 
-/// `setsockopt(SOL_SOCKET, option, value)` for tests that stand in for
-/// systemd's socket configuration.
-#[cfg(test)]
-pub(super) fn test_set_int(socket: BorrowedFd<'_>, option: c_int, value: c_int) {
-    let len = socklen(size_of::<c_int>(), "setsockopt").unwrap();
+/// `setsockopt(SOL_SOCKET, option, value)` for an `int`-valued option.
+pub(super) fn setsockopt_int(
+    socket: BorrowedFd<'_>,
+    option: c_int,
+    value: c_int,
+    operation: &'static str,
+) -> Result<(), PeerError> {
+    let len = socklen(size_of::<c_int>(), operation)?;
     #[expect(
         unsafe_code,
         reason = "this kernel interface has no safe form; the SAFETY comment states why the call is sound"
     )]
-    // SAFETY: `value` is a live local `int` of `len` bytes.
+    // SAFETY: `value` is a live local `int` of `len` bytes, which the
+    // kernel reads; `socket` is a valid borrowed descriptor.
     let rc = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -104,12 +108,11 @@ pub(super) fn test_set_int(socket: BorrowedFd<'_>, option: c_int, value: c_int) 
             len,
         )
     };
-    assert_eq!(
-        rc,
-        0,
-        "setsockopt({option}) failed: {}",
-        io::Error::last_os_error()
-    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(PeerError::last_os(operation))
+    }
 }
 
 // ============================================================================

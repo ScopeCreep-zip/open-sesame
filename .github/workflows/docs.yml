@@ -6,29 +6,31 @@ on:
   pull_request:
     branches: [main, master]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # mise runs tasks and installs nothing. The setup-devshell action installs
+  # the flake's CI toolchain, which holds every tool a task calls.
   MISE_AUTO_INSTALL: "false"
+  # The repository's .mise.toml is trusted in its own checkout.
+  MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
 jobs:
   docs:
     name: Documentation
-    runs-on: ubuntu-latest
-    env:
-      # The repository's .mise.toml is trusted in its own checkout.
-      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-devshell
 
-      - uses: cachix/cachix-action@v17
-        with:
-          name: scopecreep-zip
-
-      # The devshell provides the toolchain, the system libraries, and mdbook.
-      - name: Build the documentation in the devshell
-        run: nix develop --accept-flake-config -c mise run ci:docs
+      - name: Build the documentation
+        run: mise run ci:docs

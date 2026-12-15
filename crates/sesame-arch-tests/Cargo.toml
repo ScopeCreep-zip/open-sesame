@@ -16,7 +16,7 @@ workspace = true
 cargo_metadata = "0.23"
 toml = { workspace = true }
 # full, visit: every item and expression of a source file is walked.
-syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+syn = { version = "3", features = ["full", "visit", "extra-traits"] }
 # span-locations: a finding names its line.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 serde = { workspace = true }

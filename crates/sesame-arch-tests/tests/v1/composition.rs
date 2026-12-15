@@ -58,6 +58,31 @@ fn journal_interface_and_label_lookup_are_unavailable_to_mounter() {
     assert!(findings.iter().any(|d| d.rule == "mounter-identity"));
 }
 
+/// The command line reaches the storage helper where its layout places it:
+/// the helper's compiled socket path and install path are findings there,
+/// imported or used, and the same names in the helper itself, which binds
+/// and installs at them, are none.
+#[test]
+fn the_command_line_names_no_compiled_helper_location() {
+    let client = "use sesame_types::v1::LINUX_HELPER_SOCKET_PATH; \
+                  fn connector() -> PathBuf { PathBuf::from(LINUX_HELPER_SOCKET_PATH) }";
+    let doctor = "fn installed() -> bool { \
+                  Path::new(sesame_types::v1::LINUX_HELPER_INSTALL_PATH).exists() }";
+    let placed = "fn connector(layout: &Layout) -> Option<PathBuf> { \
+                  layout.storage_helper_socket().map(PathBuf::from) }";
+    let located = |package: &str, source: &str| {
+        anti_seams::inspect_source(Path::new("storage.rs"), package, source)
+            .expect("parse")
+            .iter()
+            .filter(|d| d.rule == "helper-location")
+            .count()
+    };
+    assert_eq!(located("sesame-cli", client), 2);
+    assert_eq!(located("sesame-cli", doctor), 1);
+    assert_eq!(located("sesame-cli", placed), 0);
+    assert_eq!(located("sesame-storage-helper", client), 0);
+}
+
 #[test]
 fn runtime_product_identity_and_pathname_mutation_are_rejected() {
     let source =

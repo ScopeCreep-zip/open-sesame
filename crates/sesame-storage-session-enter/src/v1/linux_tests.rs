@@ -29,7 +29,10 @@ fn connect(path: &Path, listener_uid: u32) -> Result<LinuxConnection, Connection
     LinuxConnection::over(seqpacket::connect(
         path,
         listener_uid,
-        STAGE_EXCHANGE_TIMEOUT,
+        seqpacket::Bounds {
+            admission: STAGE_EXCHANGE_TIMEOUT,
+            exchange: STAGE_EXCHANGE_TIMEOUT,
+        },
         MAX_ATTACH_MESSAGE_SIZE,
     )?)
 }
@@ -52,12 +55,13 @@ fn hello(protocol_version: u32, capabilities: &[HelperCapability]) -> HelperResu
         protocol_version,
         helper_version: "test".to_owned(),
         capabilities: capabilities.to_vec(),
+        unenforced: Vec::new(),
     })
 }
 
-/// A helper of this user's that gives its answers to the requests it is
-/// sent, in order, and keeps its connection open until it is asked what
-/// it was sent.
+/// A helper of this user's that admits one connection, gives its answers
+/// to the requests it is sent, in order, and keeps its connection open
+/// until it is asked what it was sent.
 struct Helper {
     path: PathBuf,
     _directory: tempfile::TempDir,
@@ -69,8 +73,7 @@ impl Helper {
         let directory = tempfile::tempdir().expect("directory");
         let (listener, path) = listening(directory.path());
         let serving = std::thread::spawn(move || {
-            let accepted = rustix::net::accept_with(&listener, rustix::net::SocketFlags::CLOEXEC)
-                .expect("accepted");
+            let accepted = seqpacket::admitting(&listener);
             let mut asked = Vec::new();
             for answer in answers {
                 let mut buffer = vec![0; MAX_ATTACH_MESSAGE_SIZE];

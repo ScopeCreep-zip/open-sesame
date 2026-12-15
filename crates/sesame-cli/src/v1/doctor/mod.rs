@@ -9,7 +9,7 @@ mod config;
 mod daemon;
 mod memory;
 mod network;
-mod platform;
+pub(crate) mod platform;
 mod probe;
 pub(crate) mod sandbox;
 
@@ -23,15 +23,17 @@ use crate::v1::ipc::Bus;
 /// Result of a single diagnostic check.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Check {
-    /// Unique identifier (e.g. "daemon.wm.running").
+    /// Unique identifier, such as `daemon.wm.running`.
     pub id: String,
     /// Category for grouping.
     pub category: &'static str,
-    /// Pass / Warn / Fail.
+    /// The verdict, or [`Status::Info`] for a condition that is no verdict.
     pub status: Status,
-    /// Human-readable value (e.g. "active", "19 MB / 128 MB").
+    /// What was measured, as `key=value` fields.
     pub value: String,
-    /// What the check verifies, or the remedy when it does not pass.
+    /// What the value means for the reader: what requires it, what it
+    /// gives, and the change that alters it. Printed for every status but
+    /// [`Status::Pass`].
     pub description: String,
 }
 
@@ -68,33 +70,43 @@ impl Check {
     }
 }
 
-/// Check result severity, ordered from least to most severe: the worse of
-/// two is their `max`.
+/// A check's result, ordered from least to most severe: the worse of two
+/// is their `max`.
+///
+/// Three are verdicts. [`Status::Info`] is none: it reports a condition of
+/// the host or the deployment that is valid either way, such as a session
+/// without Wayland on a server or a host without the storage helper. Its
+/// description is printed, it counts as neither a warning nor a failure,
+/// and it does not change the exit status. Policy turns a condition into a
+/// verdict: a floor that names it fails the check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Pass,
+    Info,
     Warn,
     Fail,
 }
 
 impl Status {
-    /// The severity's mark, `✓`, `⚠`, or `✗`, in its color: the mark alone
-    /// tells the severity, without the color.
+    /// The status's mark, `✓`, `•`, `⚠`, or `✗`, in its color: the mark
+    /// alone tells the status, without the color.
     #[must_use]
     pub fn mark(self) -> String {
         match self {
             Self::Pass => "✓".green().to_string(),
+            Self::Info => "•".cyan().to_string(),
             Self::Warn => "⚠".yellow().to_string(),
             Self::Fail => "✗".red().to_string(),
         }
     }
 
-    /// `text` in the severity's color.
+    /// `text` in the status's color. A condition is printed uncolored.
     #[must_use]
     pub fn paint(self, text: &str) -> String {
         match self {
             Self::Pass => text.green().to_string(),
+            Self::Info => text.to_owned(),
             Self::Warn => text.yellow().to_string(),
             Self::Fail => text.red().to_string(),
         }
@@ -123,7 +135,7 @@ fn expand(selection: &[DoctorCategory]) -> Vec<DoctorCategory> {
 
 /// Run the checks of `categories` and print them in `format`. With
 /// `exit_code`, the exit status is 1 when any check fails and 2 when any
-/// warns.
+/// warns. A condition reported as [`Status::Info`] changes neither.
 ///
 /// # Errors
 ///
@@ -150,28 +162,60 @@ pub async fn cmd_doctor(
         });
     }
 
-    let count = |status| checks.iter().filter(|c| c.status == status).count();
-    let (pass, warn, fail) = (
-        count(Status::Pass),
-        count(Status::Warn),
-        count(Status::Fail),
-    );
+    let counts = Counts::of(&checks);
 
     if !quiet {
         match format {
-            StatusFormat::Text => print_text(&checks, pass, warn, fail),
-            StatusFormat::Json => print_json(&checks, pass, warn, fail)?,
+            StatusFormat::Text => print_text(&checks, counts),
+            StatusFormat::Json => print_json(&checks, counts)?,
         }
     }
 
-    Ok(match (exit_code, fail, warn) {
-        (false, ..) | (true, 0, 0) => ExitCode::SUCCESS,
-        (true, 0, _) => ExitCode::from(2),
-        (true, ..) => ExitCode::from(1),
+    Ok(if exit_code {
+        counts.exit_code()
+    } else {
+        ExitCode::SUCCESS
     })
 }
 
-fn print_text(checks: &[Check], pass: usize, warn: usize, fail: usize) {
+/// How many checks ended in each status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct Counts {
+    pass: usize,
+    info: usize,
+    warn: usize,
+    fail: usize,
+}
+
+impl Counts {
+    fn of(checks: &[Check]) -> Self {
+        let count = |status| checks.iter().filter(|c| c.status == status).count();
+        Self {
+            pass: count(Status::Pass),
+            info: count(Status::Info),
+            warn: count(Status::Warn),
+            fail: count(Status::Fail),
+        }
+    }
+
+    /// The exit status `--exit-code` asks for: 1 when any check fails, 2
+    /// when none fails and any warns, 0 otherwise.
+    fn exit_code(self) -> ExitCode {
+        match (self.fail, self.warn) {
+            (0, 0) => ExitCode::SUCCESS,
+            (0, _) => ExitCode::from(2),
+            _ => ExitCode::from(1),
+        }
+    }
+}
+
+fn print_text(checks: &[Check], counts: Counts) {
+    let Counts {
+        pass,
+        info,
+        warn,
+        fail,
+    } = counts;
     let mut current_category = "";
     for check in checks {
         if check.category != current_category {
@@ -193,7 +237,7 @@ fn print_text(checks: &[Check], pass: usize, warn: usize, fail: usize) {
     }
 
     println!();
-    let summary = format!("{pass} passed, {warn} warnings, {fail} failures");
+    let summary = format!("{pass} passed, {info} reported, {warn} warnings, {fail} failures");
     if fail > 0 {
         println!("{}", summary.red());
     } else if warn > 0 {
@@ -203,19 +247,19 @@ fn print_text(checks: &[Check], pass: usize, warn: usize, fail: usize) {
     }
 }
 
-fn print_json(checks: &[Check], pass: usize, warn: usize, fail: usize) -> anyhow::Result<()> {
+fn print_json(checks: &[Check], counts: Counts) -> anyhow::Result<()> {
     let output = serde_json::json!({
         "timestamp": rfc3339_utc(std::time::SystemTime::now())?,
         "version": env!("CARGO_PKG_VERSION"),
-        "summary": { "pass": pass, "warn": warn, "fail": fail },
+        "summary": counts,
         "checks": checks,
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
 
-/// `time` as an RFC 3339 UTC timestamp with second precision
-/// (`2026-11-25T08:15:00Z`).
+/// `time` as an RFC 3339 UTC timestamp with second precision, such as
+/// `2026-11-25T08:15:00Z`.
 ///
 /// # Errors
 ///
@@ -235,8 +279,8 @@ fn rfc3339_utc(time: std::time::SystemTime) -> anyhow::Result<String> {
     ))
 }
 
-/// The proleptic Gregorian date `days` after 1970-01-01 (H. Hinnant's
-/// `civil_from_days`, restricted to non-negative day counts).
+/// The proleptic Gregorian date `days` after 1970-01-01: Howard Hinnant's
+/// `civil_from_days`, restricted to non-negative day counts.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
@@ -280,5 +324,45 @@ mod tests {
             [DoctorCategory::Daemon, DoctorCategory::Platform]
         );
         assert_eq!(expand(&[DoctorCategory::All]).len(), 7);
+    }
+
+    /// A reported condition is counted apart, serialized as `info`, and
+    /// changes no exit status: only a warning or a failure does.
+    #[test]
+    fn a_reported_condition_is_no_verdict_and_changes_no_exit_status() {
+        let check = |status| Check::new("x", "platform", status, "k=v", "");
+        let counts = Counts::of(&[check(Status::Pass), check(Status::Info)]);
+        assert_eq!(
+            counts,
+            Counts {
+                pass: 1,
+                info: 1,
+                warn: 0,
+                fail: 0
+            }
+        );
+        assert_eq!(counts.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(
+            Counts::of(&[check(Status::Info), check(Status::Warn)]).exit_code(),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            Counts::of(&[check(Status::Warn), check(Status::Fail)]).exit_code(),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            serde_json::json!(counts),
+            serde_json::json!({ "pass": 1, "info": 1, "warn": 0, "fail": 0 })
+        );
+        assert_eq!(serde_json::json!(Status::Info), "info");
+        assert!(Status::Pass < Status::Info && Status::Info < Status::Warn);
+        for (status, glyph) in [
+            (Status::Pass, "✓"),
+            (Status::Info, "•"),
+            (Status::Warn, "⚠"),
+            (Status::Fail, "✗"),
+        ] {
+            assert!(status.mark().contains(glyph), "{status:?}");
+        }
     }
 }

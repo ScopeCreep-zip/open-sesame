@@ -242,7 +242,7 @@ mod tests {
             None,
         )
         .unwrap();
-        crate::v1::peer::sys::test_set_int(server.as_fd(), abi::SO_PASSPIDFD, 1);
+        crate::v1::peer::listener::hold_options(server.as_fd()).unwrap();
         (server, client)
     }
 
@@ -420,8 +420,9 @@ mod tests {
 
     #[test]
     fn rights_sent_to_passrights_disabled_receiver_fail_at_sender() {
-        let (server, client) = seqpacket_pair();
-        crate::v1::peer::sys::test_set_int(server.as_fd(), abi::SO_PASSRIGHTS, 0);
+        // The receiving end stays open: the refusal is the option's, not a
+        // closed peer's.
+        let (_server, client) = seqpacket_pair();
         let (carried, _other) = rustix::pipe::pipe().unwrap();
         let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut ancillary = rustix::net::SendAncillaryBuffer::new(&mut space);
@@ -434,6 +435,54 @@ mod tests {
             rustix::net::SendFlags::empty(),
         );
         assert_eq!(result, Err(rustix::io::Errno::PERM));
+    }
+
+    /// A kernel without `SO_PASSRIGHTS` refuses no descriptor at its
+    /// sender. The record that carries one is refused at the receiver and
+    /// every descriptor of it closed, whether its control data fits the
+    /// receive buffer or is cut: the pipe whose last write end was sent
+    /// reads its end.
+    #[test]
+    fn a_descriptor_no_option_refuses_is_closed_at_the_receiver_and_its_record_refused() {
+        for count in [1_usize, 8] {
+            let (server, client) = rustix::net::socketpair(
+                rustix::net::AddressFamily::UNIX,
+                rustix::net::SocketType::SEQPACKET,
+                rustix::net::SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            // The receiver of such a kernel: the pidfd asked for, rights
+            // left at the default.
+            sys::setsockopt_int(server.as_fd(), abi::SO_PASSPIDFD, 1, "SO_PASSPIDFD").unwrap();
+            let connector = credentials::capture(server.as_fd()).unwrap();
+            let (read, write) = rustix::pipe::pipe_with(
+                rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
+            )
+            .unwrap();
+            let carried = vec![write.as_fd(); count];
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
+            let mut ancillary = rustix::net::SendAncillaryBuffer::new(&mut space);
+            assert!(ancillary.push(rustix::net::SendAncillaryMessage::ScmRights(&carried)));
+            rustix::net::sendmsg(
+                &client,
+                &[std::io::IoSlice::new(b"x")],
+                &mut ancillary,
+                rustix::net::SendFlags::empty(),
+            )
+            .unwrap();
+            drop(carried);
+            drop(write);
+            let mut buffer = [0_u8; 64];
+            assert!(
+                matches!(
+                    receive(server.as_fd(), &mut buffer, &connector),
+                    Err(RecordError::Control(_) | RecordError::ControlTruncated)
+                ),
+                "{count} descriptors"
+            );
+            assert_eq!(read_after_last_close(&read), Ok(0), "{count} descriptors");
+        }
     }
 
     // ------------------------------------------------------------------

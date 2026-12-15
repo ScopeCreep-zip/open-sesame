@@ -117,7 +117,7 @@ holder, the witness and the floor:
 
 ```text
 AUDIT
-  ⚠ audit.custody                    holder=account witness=journal floor=prefer (the default)
+  ⚠ audit.custody                    holder=account witness=journal floor=prefer
 ```
 
 `sesame audit adopt-helper` hands an account's checkpoints to the storage helper once it is
@@ -129,9 +129,9 @@ custody files are removed. The profile daemon is stopped first.
 
 ```text
 $ sesame audit verify
-OK: 1247 entries verified against the retained checkpoint: this account keeps its own audit checkpoints, each witnessed by the system journal.
+OK: 1247 entries verified against the retained checkpoint. The account holds the audit checkpoints. The system journal witnesses each.
 OK: the system journal witnessed 1248 checkpoints up to sequence 1247; 0 later records are not witnessed.
-WARN: not detected: a rewrite of records the journal has not witnessed, by whoever can write this account's files.
+WARN: With the storage helper, a rewrite of records the journal has yet to witness is detected.
 ```
 
 It holds the log to three things:

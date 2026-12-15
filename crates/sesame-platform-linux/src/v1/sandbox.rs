@@ -48,7 +48,9 @@ use landlock::{
     Scope,
 };
 use rustix::io_uring::{IoringOp, IoringRegisterOp, IoringSqeFlags};
-use sesame_types::v1::{KernelPosture, LandlockEnforcement, SandboxProtection};
+use sesame_types::v1::{
+    Condition, Floor, KernelPosture, LandlockEnforcement, SandboxProtection, describe,
+};
 
 /// The Landlock ABI the ruleset is written against: every right and scope
 /// it defines is requested. Raising it requests the next ABI's rights; the
@@ -124,9 +126,21 @@ fn enforced(protection: SandboxProtection) -> bool {
 #[must_use]
 pub fn kernel_gaps() -> Vec<SandboxProtection> {
     SandboxProtection::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|protection| !enforced(*protection))
         .collect()
+}
+
+/// The release of the running kernel, from `uname(2)`, as the sentence a
+/// report states beside what the kernel lacks: `Host runs Linux 6.8.12.`
+/// The measured cause of every [`kernel_gaps`] member.
+#[must_use]
+pub fn running_kernel() -> String {
+    format!(
+        "Host runs Linux {}.",
+        rustix::system::uname().release().to_string_lossy()
+    )
 }
 
 /// The enforcement [`apply_landlock`] reports on a kernel with `gaps`,
@@ -186,25 +200,20 @@ pub struct LandlockRule {
 ///
 /// # Errors
 ///
-/// When the kernel does not enforce a protection of `required`, naming
-/// each one, before anything is restricted; when the ruleset cannot be
-/// built or applied (a rule's path cannot be opened or inspected, a
-/// Landlock system call fails). A kernel's other missing rights are not an
-/// error.
+/// When the kernel does not enforce a protection of `required`, with the
+/// line `Floor::hold` returns, before anything is restricted. When the
+/// ruleset cannot be built or applied: a rule's path cannot be opened or
+/// inspected, or a Landlock system call fails. A kernel's other missing
+/// rights are not an error.
 pub fn apply_landlock(
     rules: &[LandlockRule],
-    required: &[SandboxProtection],
+    required: &Floor<SandboxProtection>,
 ) -> sesame_types::v1::Result<KernelPosture> {
     let abi = SANDBOX_ABI;
     let gaps = kernel_gaps();
-    let below = sesame_types::v1::below_floor(required, &gaps);
-    if !below.is_empty() {
-        return Err(sesame_types::v1::Error::Platform(format!(
-            "the kernel does not enforce the sandbox protections the configuration requires \
-             ([global.sandbox] require): {}",
-            SandboxProtection::describe(&below)
-        )));
-    }
+    required
+        .hold(&gaps, &running_kernel())
+        .map_err(sesame_types::v1::Error::Platform)?;
     let landlock_error = |what: &str, e: RulesetError| {
         sesame_types::v1::Error::Platform(format!("landlock {what} failed: {e}"))
     };
@@ -212,6 +221,7 @@ pub fn apply_landlock(
     // the landlock crate's pattern for a minimum with opportunistic
     // additions (`Compatible::set_compatibility`).
     let mut ruleset = required
+        .protections()
         .iter()
         .try_fold(
             Ruleset::default().set_compatibility(CompatLevel::HardRequirement),
@@ -470,17 +480,18 @@ pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Resu
             tracing::info!(
                 operations = ?allowance.operations,
                 registrations = ?allowance.registrations,
-                "io_uring: every ring of this process is restricted"
+                "io_uring: restriction registered"
             );
             Ok(())
         }
         Ok(TaskRestricted::NoIoUring) => {
-            tracing::info!("io_uring: this kernel has none, so no ring can be created");
+            tracing::info!("io_uring: absent from this kernel, none to restrict");
             Ok(())
         }
         Ok(TaskRestricted::Unsupported) => Err(platform(format!(
-            "this kernel restricts no task's rings ({})",
-            SandboxProtection::describe(&[SandboxProtection::IoUringOperations])
+            "{} {}",
+            running_kernel(),
+            describe(&[SandboxProtection::IoUringOperations])
         ))),
         Err(errno) => Err(platform(format!("refused: {errno}"))),
     }
@@ -510,15 +521,20 @@ fn reported_enforcement(
         RulesetStatus::PartiallyEnforced => {
             tracing::warn!(
                 %kernel_abi,
-                unenforced = %SandboxProtection::describe(gaps),
-                "landlock: partially enforced; this kernel does not enforce every protection"
+                kernel = %running_kernel(),
+                unenforced = %sesame_types::v1::names(gaps),
+                detail = %describe(gaps),
+                "landlock: partially enforced"
             );
             LandlockEnforcement::PartiallyEnforced
         }
         RulesetStatus::NotEnforced => {
             tracing::warn!(
                 %kernel_abi,
-                "landlock: not enforced; the process is confined by seccomp and its unit only"
+                kernel = %running_kernel(),
+                unenforced = %sesame_types::v1::names(gaps),
+                detail = %describe(gaps),
+                "landlock: not enforced"
             );
             LandlockEnforcement::NotEnforced
         }
@@ -1132,7 +1148,7 @@ const RECEIVE_ATTEMPTS: usize = 8;
 /// not start below its floor or unsandboxed.
 pub fn apply_sandbox(
     landlock_rules: &[LandlockRule],
-    required: &[SandboxProtection],
+    required: &Floor<SandboxProtection>,
     io_uring: Option<&IoUringAllowance>,
     seccomp_profile: &SeccompProfile,
 ) -> sesame_types::v1::Result<KernelPosture> {
@@ -1150,17 +1166,18 @@ pub fn apply_sandbox(
     }
     let posture = apply_landlock(landlock_rules, required)?;
     match io_uring {
-        None => tracing::info!(
-            "io_uring: no restriction is registered for a process whose kernel refuses its rings"
-        ),
+        None => tracing::info!("io_uring: kernel refuses rings to this process, none to restrict"),
         Some(_)
             if posture
                 .unenforced
                 .contains(&SandboxProtection::IoUringOperations) =>
         {
+            let off = [SandboxProtection::IoUringOperations];
             tracing::warn!(
-                unenforced = %SandboxProtection::describe(&[SandboxProtection::IoUringOperations]),
-                "io_uring: this kernel restricts no task's rings; [global.sandbox] require makes it a floor"
+                kernel = %running_kernel(),
+                unenforced = %sesame_types::v1::names(&off),
+                detail = %describe(&off),
+                "io_uring: operations unrestricted"
             );
         }
         Some(allowance) => restrict_io_uring(allowance)?,
@@ -1260,7 +1277,7 @@ mod tests {
     /// In the child: connect to `socket` under `rules`, exiting with
     /// whether the connection was permitted.
     fn connect_under(rules: &[LandlockRule], socket: &Path) -> ! {
-        apply_landlock(rules, &[]).expect("landlock applies");
+        apply_landlock(rules, &Floor::default()).expect("landlock applies");
         std::process::exit(match UnixStream::connect(socket) {
             Ok(_) => PERMITTED,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => DENIED,
@@ -1279,7 +1296,7 @@ mod tests {
         if let Some(name) = child_input() {
             let addr = SocketAddr::from_abstract_name(name.as_os_str().as_encoded_bytes())
                 .expect("abstract address");
-            apply_landlock(&[], &[]).expect("landlock applies");
+            apply_landlock(&[], &Floor::default()).expect("landlock applies");
             std::process::exit(match UnixStream::connect_addr(&addr) {
                 Ok(_) => PERMITTED,
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => DENIED,
@@ -1310,7 +1327,7 @@ mod tests {
     #[test]
     fn the_status_is_the_kernels_coverage() {
         if child_input().is_some() {
-            let posture = apply_landlock(&[], &[]).expect("landlock applies");
+            let posture = apply_landlock(&[], &Floor::default()).expect("landlock applies");
             assert_eq!(posture.unenforced, kernel_gaps());
             std::process::exit(code_of(posture.landlock));
         }
@@ -1329,18 +1346,29 @@ mod tests {
     fn a_floor_is_enforced_or_refused() {
         let gaps = kernel_gaps();
         let met: Vec<SandboxProtection> = SandboxProtection::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|p| !gaps.contains(p))
             .collect();
-        assert!(sesame_types::v1::below_floor(&met, &gaps).is_empty());
+        assert_eq!(
+            Floor::from(met.as_slice()).hold(&gaps, &running_kernel()),
+            Ok(())
+        );
         let floor = met.iter().try_fold(
             Ruleset::default().set_compatibility(CompatLevel::HardRequirement),
             |ruleset, protection| handle(ruleset, *protection),
         );
         assert!(floor.is_ok(), "{floor:?}");
         if let Some(missing) = gaps.first() {
-            let error = apply_landlock(&[], &[*missing]).unwrap_err().to_string();
-            assert!(error.contains(missing.name()), "{error}");
+            let unmet = Floor::from(std::slice::from_ref(missing));
+            let error = apply_landlock(&[], &unmet).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "Policy [global.sandbox] require names {missing}. Source: default. {}",
+                    running_kernel()
+                )),
+                "{error}"
+            );
         }
     }
 
@@ -1387,7 +1415,7 @@ mod tests {
             LandlockEnforcement::PartiallyEnforced
         );
         assert_eq!(
-            landlock_enforcement(&SandboxProtection::ALL),
+            landlock_enforcement(SandboxProtection::ALL),
             LandlockEnforcement::NotEnforced
         );
     }
@@ -1402,7 +1430,7 @@ mod tests {
             BitFlags::<AccessNet>::EMPTY,
             BitFlags::<Scope>::EMPTY,
         );
-        for protection in SandboxProtection::ALL {
+        for protection in SandboxProtection::ALL.iter().copied() {
             let Some((f, n, s)) = landlock_rights(protection) else {
                 assert_eq!(protection, SandboxProtection::IoUringOperations);
                 continue;
@@ -1438,7 +1466,7 @@ mod tests {
                 .collect()
         };
         let gaps = landlock(&kernel_gaps());
-        let all = landlock(&SandboxProtection::ALL);
+        let all = landlock(SandboxProtection::ALL);
         assert_eq!(gaps.as_slice(), &all[all.len() - gaps.len()..]);
     }
 
@@ -1551,7 +1579,7 @@ mod tests {
                 path: PathBuf::from("/dev/null"),
                 access,
             };
-            apply_landlock(&[rule], &[]).expect("landlock applies");
+            apply_landlock(&[rule], &Floor::default()).expect("landlock applies");
             let device = std::fs::File::open("/dev/null").expect("/dev/null opens for reading");
             std::process::exit(match rustix::fs::ioctl_getflags(&device) {
                 Err(rustix::io::Errno::ACCESS) => DENIED,

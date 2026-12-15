@@ -5,8 +5,8 @@
 //! so each has one path: `sesame_config::v1::TypeName`.
 
 use serde::{Deserialize, Serialize};
+use sesame_types::v1::{Floor, Level, Minimum};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 // The domain schema modules' types, at this module's path.
 pub use crate::v1::schema_agents::{
@@ -47,45 +47,6 @@ pub struct Config {
 
     /// Extension policy configuration.
     pub extensions: ExtensionsConfig,
-
-    /// The layers that set each floor of this configuration. Stated by
-    /// the loader, never read from a file.
-    #[serde(skip)]
-    pub floors: FloorOrigins,
-}
-
-/// The configuration layers that raised each floor above its default, in
-/// loading order. Empty for a floor no layer sets.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FloorOrigins {
-    /// The layers that name a protection in `[global.sandbox] require`.
-    pub sandbox_require: Vec<PathBuf>,
-    /// The layers that name a protection in `[global.sandbox]
-    /// require_unit`.
-    pub sandbox_require_unit: Vec<PathBuf>,
-    /// The layers that name a protection in `[global.sandbox]
-    /// require_process`.
-    pub sandbox_require_process: Vec<PathBuf>,
-    /// The layers that set `[global.audit] custody` above `prefer`.
-    pub audit_custody: Vec<PathBuf>,
-    /// The layers that set `[global.memory] require_locked` above zero.
-    pub memory_require_locked: Vec<PathBuf>,
-}
-
-impl FloorOrigins {
-    /// `layers` as one phrase: `set by <path>, <path>`, or `the default`
-    /// for a floor no layer sets.
-    #[must_use]
-    pub fn describe(layers: &[PathBuf]) -> String {
-        if layers.is_empty() {
-            return "the default".to_owned();
-        }
-        let paths: Vec<String> = layers
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-        format!("set by {}", paths.join(", "))
-    }
 }
 
 impl Default for Config {
@@ -97,7 +58,6 @@ impl Default for Config {
             crypto: CryptoConfigToml::default(),
             agents: AgentsConfig::default(),
             extensions: ExtensionsConfig::default(),
-            floors: FloorOrigins::default(),
         }
     }
 }
@@ -224,6 +184,15 @@ impl std::str::FromStr for ByteSize {
     }
 }
 
+/// The least locked-memory limit a daemon runs with.
+impl Level for ByteSize {
+    const FLOOR: &'static str = "[global.memory] require_locked";
+
+    fn remedy(self) -> String {
+        format!("Set LimitMEMLOCK={self} or more in the system's user@.service.")
+    }
+}
+
 impl Serialize for ByteSize {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
@@ -255,19 +224,20 @@ impl<'de> Deserialize<'de> for ByteSize {
 /// (for a user unit, the `LimitMEMLOCK=` of the system's `user@.service`),
 /// so a daemon holds `locked` or its hard limit, whichever is less.
 ///
-/// `require_locked` is a floor: a daemon that holds less refuses to start,
-/// where without a floor it starts and refuses the secure allocation its
-/// limit has no room for. The floor of the configuration is the greatest
-/// any layer sets: a layer raises it and none lowers it. A daemon asks for
-/// the greater of `locked` and `require_locked`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// `require_locked` is a floor, a `sesame_types::v1::Minimum`: a daemon
+/// that holds less refuses to start, where without a floor it starts and
+/// refuses the secure allocation its limit has no room for. The floor of
+/// the configuration is the greatest any layer sets: a layer raises it and
+/// none lowers it. A daemon asks for the greater of `locked` and
+/// `require_locked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
     /// What each daemon asks its locked-memory limit be. The default is
     /// the `LimitMEMLOCK=` of the daemon units.
     pub locked: ByteSize,
     /// The least locked-memory limit a daemon runs with. Zero is no floor.
-    pub require_locked: ByteSize,
+    pub require_locked: Minimum<ByteSize>,
 }
 
 impl MemoryConfig {
@@ -279,7 +249,7 @@ impl MemoryConfig {
     /// `locked` and the floor.
     #[must_use]
     pub fn asked(&self) -> ByteSize {
-        self.locked.max(self.require_locked)
+        self.locked.max(self.require_locked.level())
     }
 }
 
@@ -287,7 +257,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             locked: Self::DEFAULT_LOCKED,
-            require_locked: ByteSize::default(),
+            require_locked: Minimum::default(),
         }
     }
 }
@@ -311,33 +281,35 @@ impl Default for GlobalConfig {
 
 /// The audit log's checkpoint custody (`[global.audit]`).
 ///
-/// `custody` is a floor (`sesame_types::v1::AuditCustodyFloor`). Under
-/// `prefer` the storage helper holds the checkpoints where it is
-/// installed, and an installation without it keeps them itself, which
-/// `sesame status --doctor` reports as a warning. Under `witnessed` an
-/// installation that keeps its own checkpoints has the system journal
-/// witness each one. Under `require` the helper holds them. An
-/// installation below the floor is not initialized and its audit log is
-/// not opened. The floor of the configuration is the strictest any layer
-/// sets: a layer raises it and none lowers it. A user layer's floor binds
-/// that user's own later edits by convention only; the floor an
-/// administrator sets is the system policy's.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `custody` is a floor, a `sesame_types::v1::Minimum` of
+/// `sesame_types::v1::AuditCustodyFloor`. Under `prefer` the storage
+/// helper holds the checkpoints where it is installed, and an installation
+/// without it keeps them itself, which `sesame status --doctor` reports as
+/// a warning. Under `witnessed` an installation that keeps its own
+/// checkpoints has the system journal witness each one. Under `require`
+/// the helper holds them. An installation below the floor is not
+/// initialized and its audit log is not opened. The floor of the
+/// configuration is the strictest any layer sets: a layer raises it and
+/// none lowers it. A user layer's floor binds that user's own later edits
+/// by convention only. The floor an administrator sets is the system
+/// policy's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditCustodyConfig {
     /// `prefer`, `witnessed` or `require`.
-    pub custody: sesame_types::v1::AuditCustodyFloor,
+    pub custody: Minimum<sesame_types::v1::AuditCustodyFloor>,
 }
 
 /// The daemons' sandbox (`[global.sandbox]`).
 ///
 /// Every daemon runs under every protection its kernel, its service
-/// manager and its process give it, reads each by its effect and reports
-/// it (`sesame status`); what a missing one leaves open is a warning
-/// (`sesame status --doctor`). Each of the three has a floor: a daemon
-/// that runs without a protection its floor names refuses to start and
-/// the doctor fails, naming the protection and the layers that require
-/// it.
+/// manager, its process and the storage helper give it, and reads each by
+/// its effect. `sesame status` reports each, and `sesame status --doctor`
+/// reports a missing one. Each kind that implements
+/// `sesame_types::v1::Floored` has a floor, a `sesame_types::v1::Floor`
+/// under the kind's own key: a daemon that runs without a protection its
+/// floor names refuses to start and the doctor fails, each with the one
+/// line `Floor::hold` returns.
 ///
 /// - `require`: the kernel's sandbox. On a kernel that does not enforce
 ///   one, every sandboxed daemon refuses to start.
@@ -347,6 +319,8 @@ pub struct AuditCustodyConfig {
 ///   none.
 /// - `require_process`: what the kernel gives the process against the
 ///   user's other processes.
+/// - `require_helper`: what the storage helper gives the host: that one
+///   serves it, and that the kernel refuses a descriptor sent to it.
 ///
 /// Each floor applies when a daemon starts, and is every protection any
 /// layer names: a layer adds to it and none removes from it.
@@ -355,12 +329,25 @@ pub struct AuditCustodyConfig {
 pub struct SandboxConfig {
     /// The protections the kernel must enforce (`pathname-sockets`,
     /// `scopes`, ...).
-    pub require: Vec<sesame_types::v1::SandboxProtection>,
+    pub require: Floor<sesame_types::v1::SandboxProtection>,
     /// The namespace protections that must be in effect (`system`,
     /// `home`, `session-bus`, `network`).
-    pub require_unit: Vec<sesame_types::v1::UnitProtection>,
+    pub require_unit: Floor<sesame_types::v1::UnitProtection>,
     /// The process protections that must be in effect (`untraceable`).
-    pub require_process: Vec<sesame_types::v1::ProcessProtection>,
+    pub require_process: Floor<sesame_types::v1::ProcessProtection>,
+    /// What the storage helper must give: `serving`, `listener-options`,
+    /// `descriptor-refusal`.
+    pub require_helper: Floor<sesame_types::v1::HelperProtection>,
+}
+
+impl SandboxConfig {
+    /// Raise every floor to what the layer at `path` states.
+    pub(crate) fn raise(&mut self, path: &std::path::Path, stated: &Self) {
+        self.require.raise(path, &stated.require);
+        self.require_unit.raise(path, &stated.require_unit);
+        self.require_process.raise(path, &stated.require_process);
+        self.require_helper.raise(path, &stated.require_helper);
+    }
 }
 
 /// IPC bus configuration.
@@ -514,12 +501,26 @@ mod tests {
 
     #[test]
     fn the_sandbox_floor_is_read_and_defaults_to_none() {
-        assert!(Config::default().global.sandbox.require.is_empty());
+        let sandbox = Config::default().global.sandbox;
+        assert!(sandbox.require.protections().is_empty());
+        assert_eq!(sandbox.require.origin(), "default");
+        assert_eq!(
+            sandbox.require.hold(sesame_types::v1::Condition::ALL, ""),
+            Ok(())
+        );
         let config: Config =
             toml::from_str("[global.sandbox]\nrequire = [\"pathname-sockets\", \"scopes\"]\n")
                 .unwrap();
+        // A floor is written as the list a file states it as.
         assert_eq!(
-            config.global.sandbox.require,
+            toml::to_string(&config.global.sandbox)
+                .unwrap()
+                .lines()
+                .next(),
+            Some("require = [\"pathname-sockets\", \"scopes\"]")
+        );
+        assert_eq!(
+            config.global.sandbox.require.protections(),
             [
                 sesame_types::v1::SandboxProtection::PathnameSockets,
                 sesame_types::v1::SandboxProtection::Scopes
@@ -534,12 +535,30 @@ mod tests {
     #[test]
     fn the_unit_floor_is_read_and_defaults_to_none() {
         use sesame_types::v1::UnitProtection::{Network, SessionBus};
-        assert!(Config::default().global.sandbox.require_unit.is_empty());
+        assert!(
+            Config::default()
+                .global
+                .sandbox
+                .require_unit
+                .protections()
+                .is_empty()
+        );
         let config: Config =
             toml::from_str("[global.sandbox]\nrequire_unit = [\"session-bus\", \"network\"]\n")
                 .unwrap();
-        assert_eq!(config.global.sandbox.require_unit, [SessionBus, Network]);
-        assert!(config.global.sandbox.require.is_empty());
+        let sandbox = &config.global.sandbox;
+        assert_eq!(sandbox.require_unit.protections(), [SessionBus, Network]);
+        assert!(sandbox.require.protections().is_empty());
+        // The floor fails by what it names and the process lacks, under
+        // its own key.
+        assert_eq!(sandbox.require_unit.hold(&[], ""), Ok(()));
+        let below = sandbox.require_unit.hold(&[Network], "").unwrap_err();
+        assert_eq!(
+            below,
+            "Policy [global.sandbox] require_unit names network. Source: default. network is \
+             off. Requires PrivateNetwork=yes. When on: The daemon has a network namespace with \
+             loopback only. Run the daemon as a system service with PrivateNetwork=yes."
+        );
         let unknown = toml::from_str::<Config>("[global.sandbox]\nrequire_unit = [\"bus\"]\n")
             .unwrap_err()
             .to_string();
@@ -554,11 +573,33 @@ mod tests {
     #[test]
     fn the_process_floor_is_read_and_defaults_to_none() {
         use sesame_types::v1::ProcessProtection::Untraceable;
-        assert!(Config::default().global.sandbox.require_process.is_empty());
-        let config: Config =
-            toml::from_str("[global.sandbox]\nrequire_process = [\"untraceable\"]\n").unwrap();
-        assert_eq!(config.global.sandbox.require_process, [Untraceable]);
-        assert!(config.global.sandbox.require_unit.is_empty());
+        assert!(
+            Config::default()
+                .global
+                .sandbox
+                .require_process
+                .protections()
+                .is_empty()
+        );
+        let config: Config = toml::from_str(
+            "[global.sandbox]\nrequire_process = [\"untraceable\"]\n\
+             require_helper = [\"descriptor-refusal\", \"serving\"]\n",
+        )
+        .unwrap();
+        let sandbox = &config.global.sandbox;
+        assert_eq!(sandbox.require_process.protections(), [Untraceable]);
+        assert_eq!(
+            sandbox.require_helper.protections(),
+            [
+                sesame_types::v1::HelperProtection::DescriptorRefusal,
+                sesame_types::v1::HelperProtection::Serving
+            ]
+        );
+        assert!(sandbox.require_unit.protections().is_empty());
+        assert!(
+            toml::from_str::<Config>("[global.sandbox]\nrequire_helper = [\"untraceable\"]\n")
+                .is_err()
+        );
         let unknown =
             toml::from_str::<Config>("[global.sandbox]\nrequire_process = [\"ptrace\"]\n")
                 .unwrap_err()
@@ -616,15 +657,30 @@ mod tests {
         let defaults = Config::default().global.memory;
         assert_eq!(defaults.locked, MemoryConfig::DEFAULT_LOCKED);
         assert_eq!(defaults.locked.to_string(), "64M");
-        assert_eq!(defaults.require_locked.bytes(), 0);
+        assert_eq!(defaults.require_locked.level().bytes(), 0);
+        assert_eq!(defaults.require_locked.origin(), "default");
         assert_eq!(defaults.asked(), MemoryConfig::DEFAULT_LOCKED);
 
         let stated: Config =
             toml::from_str("[global.memory]\nlocked = \"16M\"\nrequire_locked = 33554432\n")
                 .unwrap();
         assert_eq!(stated.global.memory.locked.bytes(), 16 << 20);
-        assert_eq!(stated.global.memory.require_locked.bytes(), 32 << 20);
+        assert_eq!(
+            stated.global.memory.require_locked.level().bytes(),
+            32 << 20
+        );
         assert_eq!(stated.global.memory.asked().bytes(), 32 << 20);
+        // A daemon below the floor is told the floor's key and level, what
+        // it holds, and the remedy.
+        assert_eq!(
+            stated
+                .global
+                .memory
+                .require_locked
+                .unmet("RLIMIT_MEMLOCK is 8388608 bytes."),
+            "Policy [global.memory] require_locked is 32M. Source: default. RLIMIT_MEMLOCK is \
+             8388608 bytes. Set LimitMEMLOCK=32M or more in the system's user@.service."
+        );
 
         let written = toml::to_string(&stated).unwrap();
         assert!(written.contains("locked = \"16M\""), "{written}");

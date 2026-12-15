@@ -40,7 +40,7 @@ pub(super) fn requires_recovery(error: &Error) -> bool {
                 return true;
             };
             !matches!(
-                native.extended_code & 0xff,
+                native.extended_code.get() & 0xff,
                 ffi::SQLITE_BUSY
                     | ffi::SQLITE_LOCKED
                     | ffi::SQLITE_CONSTRAINT

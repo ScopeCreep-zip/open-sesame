@@ -122,7 +122,7 @@ enum Task {
         #[arg(long)]
         architecture: String,
         /// A tool whose `--version` the record states, a command line split
-        /// on whitespace (`nix develop -c cargo deb`); repeated.
+        /// on whitespace, such as `cargo deb`. The option repeats.
         #[arg(long = "tool")]
         tools: Vec<String>,
         /// The files the build made, relative to the workspace root.

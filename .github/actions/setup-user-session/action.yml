@@ -1,0 +1,35 @@
+name: Setup user session
+description: >
+  Start the runner user's systemd service manager and session bus, and export
+  XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS to the job's later steps. The
+  daemons under test run as services of that manager. A runner starts none
+  for its user until lingering is enabled.
+
+inputs:
+  timeout-seconds:
+    description: Seconds to wait for the session bus socket
+    required: false
+    default: "10"
+
+runs:
+  using: composite
+  steps:
+    - name: Start the user service manager
+      shell: bash
+      run: |
+        sudo loginctl enable-linger "$USER"
+        runtime="/run/user/$(id -u)"
+        deadline=$((SECONDS + TIMEOUT))
+        until [ -S "$runtime/bus" ]; do
+          if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "::error::The session bus socket $runtime/bus is absent ${TIMEOUT}s after loginctl enable-linger $USER. Run loginctl user-status $USER on the runner for the state of its service manager."
+            exit 1
+          fi
+          sleep 0.1
+        done
+        {
+          echo "XDG_RUNTIME_DIR=$runtime"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus"
+        } >> "$GITHUB_ENV"
+      env:
+        TIMEOUT: ${{ inputs.timeout-seconds }}

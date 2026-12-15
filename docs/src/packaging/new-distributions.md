@@ -109,14 +109,21 @@ distribution sets a lower system-wide limit. The corresponding PAM limit is:
 All executables install to `/usr/bin/`, which is the `ExecStart=` path every unit names.
 Configuration lives under `~/.config/pds/`, following the XDG Base Directory specification.
 
-### Patchelf (nix devShell builds only)
+### The Dynamic Loader and the glibc Floor
 
-Binaries built inside the nix devShell carry Nix store interpreters and RPATHs. The
-`cargo:patchelf` mise task strips these before packaging.
+CI and a developer's machine build the executables with the flake's Rust toolchain. An executable
+it links names the Nix store's dynamic loader and library directories, so two mise tasks run before
+any packaging, in `ci:build` and in `build:deb`, `build:rpm` and `build:arch`:
 
-CI builds the executables on the runner's rustup toolchain instead, which produces FHS-standard
-binaries. A new packaging format that builds from the nix devShell must run patchelf; one that
-builds with rustup or the system's Rust does not.
+- `cargo:patchelf` gives each executable the distribution's dynamic loader and removes its Nix
+  library path.
+- `cargo:glibc-floor` fails unless each executable names no Nix store path and requires no glibc
+  symbol newer than the floor, `glibc_floor` in `.mise.toml`. The floor is the glibc of the oldest
+  distribution a package is published for.
+
+A new packaging format takes its executables after `ci:build`. A format for a distribution with an
+older glibc than the floor lowers `glibc_floor` to that distribution's glibc, and the check then
+names each executable that requires a newer symbol.
 
 ## Alpine Linux
 

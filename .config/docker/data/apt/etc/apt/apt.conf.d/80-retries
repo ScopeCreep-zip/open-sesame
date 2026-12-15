@@ -1,0 +1,5 @@
+// Every download, index or package, is retried up to 8 times. A mirror or
+// resolver that fails for a short time does not fail the build or the
+// install. A failure past the last retry still fails: every
+// `apt-get update` here also passes --error-on=any.
+Acquire::Retries "8";

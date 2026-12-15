@@ -301,6 +301,12 @@ impl Probe {
             .expect("the probe child ends with its parent");
         let layout = layout(Path::new(&dir));
         sesame_types::v1::init_secure_memory();
+        // No storage helper started this child: every helper protection is
+        // off for it, as `service::enter` states of a process the user's
+        // service manager runs.
+        crate::v1::posture::state_helper(
+            <sesame_types::v1::HelperProtection as sesame_types::v1::Condition>::ALL.to_vec(),
+        );
         crate::v1::posture::fix(&layout).expect("the probe child reads its process posture");
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
@@ -308,7 +314,7 @@ impl Probe {
         }
         let posture = apply_capabilities(
             &layout,
-            &[],
+            &sesame_types::v1::Floor::default(),
             DAEMON,
             self.capabilities,
             allowed,

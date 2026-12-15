@@ -89,7 +89,11 @@ fn vault_open_rejects_symlink_without_mutating_target_and_retains_native_code() 
         }
         .unwrap_err();
         assert_eq!(
-            native_source(&error).sqlite_error().unwrap().extended_code,
+            native_source(&error)
+                .sqlite_error()
+                .unwrap()
+                .extended_code
+                .get(),
             ffi::SQLITE_CANTOPEN_SYMLINK
         );
         assert_eq!(std::fs::read(&database).unwrap(), original);

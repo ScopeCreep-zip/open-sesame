@@ -1358,6 +1358,7 @@ async fn a_daemon_is_announced_again_under_its_rotated_key_with_what_it_announce
             custody_home: Some("/home/alice".into()),
             unit_unenforced: vec![],
             process_unenforced: vec![],
+            helper_unenforced: vec![],
         },
     };
     snippets

@@ -2,11 +2,12 @@
 //!
 //! TOML configuration is loaded in layers, lowest first: the user's file,
 //! its drop-ins, the profile overrides, and the system policy, which no
-//! user layer overrides. Tables merge key by key; a floor
-//! (`[global.sandbox] require`, `require_unit` and `require_process`,
-//! `[global.audit] custody`, `[global.memory] require_locked`) is the
-//! strictest any layer sets. The merged configuration is validated, and
-//! reloaded when a layer changes.
+//! user layer overrides. Tables merge key by key. A floor is the strictest
+//! any layer sets and keeps the layers that set it. The floors are
+//! `[global.sandbox] require`, `require_unit`, `require_process` and
+//! `require_helper`, `[global.audit] custody`, and `[global.memory]
+//! require_locked`. The merged configuration is validated, and reloaded
+//! when a layer changes.
 
 pub mod edit;
 mod loader;

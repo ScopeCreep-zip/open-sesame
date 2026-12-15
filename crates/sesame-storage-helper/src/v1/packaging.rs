@@ -19,10 +19,16 @@
 //! policy (`systemctl preset`); the service starts on the first
 //! connection.
 //!
-//! Socket contract (`systemd.socket(5)`, systemd 258+): one
+//! Socket contract, in the settings of `systemd.socket(5)`: one
 //! `SOCK_SEQPACKET` listener, `Accept=no`, `PassPIDFD=yes`,
 //! `AcceptFileDescriptors=no`, `PassCredentials=no`, `PassSecurity=no`,
 //! node `0666` root:root under a root-owned `0755` runtime directory.
+//! systemd 258 introduced `PassPIDFD=` and `AcceptFileDescriptors=`. An
+//! older service manager ignores both settings, and the helper sets each
+//! option on the listener it is handed. Both units state
+//! `ConditionKernelVersion=` for the first kernel with every option the
+//! helper requires. On an older kernel the socket is not bound, and every
+//! client finds no helper.
 //! Reachability is not authorization: the helper authenticates every
 //! connection from kernel credentials and asks polkit, about the
 //! connector's process, for the right each operation requires.
@@ -32,7 +38,7 @@ use std::path::{Path, PathBuf};
 use sesame_types::v1::{
     AuthorizationRight, IDENTITY_MANIFEST_JSON, LINUX_HELPER_FD_NAME, LINUX_HELPER_INSTALL_PATH,
     LINUX_HELPER_RUNTIME_DIR, LINUX_HELPER_SERVICE_UNIT, LINUX_HELPER_SOCKET_PATH,
-    LINUX_HELPER_SOCKET_UNIT, LINUX_HELPER_STATE_DIR, PRODUCT_DOMAIN,
+    LINUX_HELPER_SOCKET_UNIT, LINUX_HELPER_STATE_DIR, PRODUCT_DOMAIN, PeerAttestation,
 };
 
 use super::authentication::{DAEMON_DETAIL, INSTALLATION_DETAIL, WORKSPACE_DETAIL};
@@ -45,13 +51,24 @@ pub struct Artifact {
     pub contents: String,
 }
 
+/// The condition both units state: the kernel release with every member
+/// of [`PeerAttestation`] the helper does not serve without.
+fn kernel_condition() -> String {
+    format!(
+        "ConditionKernelVersion=>={}",
+        PeerAttestation::minimum_release()
+    )
+}
+
 /// The socket unit.
 #[must_use]
 pub fn socket_unit() -> String {
+    let kernel = kernel_condition();
     format!(
         "[Unit]\n\
          Description=Open Sesame workspace helper socket\n\
          Documentation=https://github.com/ScopeCreep-zip/open-sesame\n\
+         {kernel}\n\
          \n\
          [Socket]\n\
          ListenSequentialPacket={LINUX_HELPER_SOCKET_PATH}\n\
@@ -83,12 +100,14 @@ pub fn socket_unit() -> String {
 /// asks polkit, is an `AF_UNIX` socket.
 #[must_use]
 pub fn service_unit() -> String {
+    let kernel = kernel_condition();
     format!(
         "[Unit]\n\
          Description=Open Sesame workspace helper\n\
          Documentation=https://github.com/ScopeCreep-zip/open-sesame\n\
          Requires={LINUX_HELPER_SOCKET_UNIT}\n\
          After={LINUX_HELPER_SOCKET_UNIT}\n\
+         {kernel}\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -315,6 +334,23 @@ mod tests {
             assert!(unit.contains(required), "{required}");
         }
         assert!(!unit.contains("ListenStream"));
+    }
+
+    /// Neither unit runs on a kernel without the socket options the
+    /// helper holds: the socket is not bound there, so no client waits on
+    /// a service that cannot start.
+    #[test]
+    fn both_units_are_conditioned_on_the_kernel_the_helper_needs() {
+        let condition = kernel_condition();
+        assert_eq!(condition, "ConditionKernelVersion=>=6.13");
+        for unit in [socket_unit(), service_unit()] {
+            let stated: Vec<&str> = unit
+                .lines()
+                .take_while(|line| !line.starts_with("[S"))
+                .filter(|line| line.starts_with("Condition"))
+                .collect();
+            assert_eq!(stated, [condition.as_str()]);
+        }
     }
 
     #[test]

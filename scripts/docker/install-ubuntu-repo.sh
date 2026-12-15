@@ -9,5 +9,8 @@ curl -fsSL https://scopecreep-zip.github.io/open-sesame/gpg.key \
 echo "deb [signed-by=/usr/share/keyrings/open-sesame.gpg] https://scopecreep-zip.github.io/open-sesame noble main" \
     >/etc/apt/sources.list.d/open-sesame.list
 
-apt-get update
+# The image's /etc/apt/apt.conf.d/80-retries makes apt retry each download.
+# An index that still does not download fails here, not as a missing
+# package of the install.
+apt-get update --error-on=any
 apt-get install -y open-sesame

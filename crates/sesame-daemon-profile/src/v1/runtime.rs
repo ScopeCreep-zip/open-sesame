@@ -566,13 +566,12 @@ fn open_audit(
         .crypto()
         .context("invalid [crypto] configuration")?
         .audit_hash;
-    let floor_origin = sesame_config::v1::FloorOrigins::describe(&config.floors.audit_custody);
     let audit = audit::open(
         layout,
         agent,
         installation.id,
         audit_hash,
-        (config.global.audit.custody, &floor_origin),
+        &config.global.audit.custody,
     )
     .context("the audit log is not opened")?;
     tracing::info!(
@@ -775,6 +774,7 @@ mod tests {
                         custody_home: None,
                         unit_unenforced: vec![],
                         process_unenforced: vec![],
+                        helper_unenforced: vec![],
                     },
                 }),
             }

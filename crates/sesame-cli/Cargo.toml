@@ -14,6 +14,14 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 desktop = []
+# For tests only. Turns on sesame-layout's `test-seams`, with which a
+# program reads the storage helper's socket, the system policy and the
+# system journal from the directory `$SESAME_TEST_SYSTEM_ROOT` names. Cargo
+# gives a feature to every program of one build, so the daemons built
+# beside this command line have it too. `sesame --version` then ends in
+# "test-seams". `mise run test:lifecycle` builds with it, and no package
+# does: `cargo:glibc-floor` fails a packaged executable that has it.
+test-seams = ["sesame-layout/test-seams"]
 
 [lints]
 workspace = true
@@ -85,8 +93,10 @@ copyright = "2024-2026 scopecreep.zip"
 license-file = ["../../LICENSE", "0"]
 # init-system-helpers 1.66: `deb-systemd-invoke --user` and its
 # daemon-reload, which the user units' maintainer scripts call. polkitd: the
-# storage helper asks it for each right.
-depends = "libc6, libgcc-s1, libseccomp2, init-system-helpers (>= 1.66~), polkitd"
+# storage helper asks it for each right. libssl3t64, named libssl3 before
+# Ubuntu 24.04 and Debian 13: libcrypto.so.3, which the secrets and launcher
+# daemons' SQLCipher stores link.
+depends = "libc6, libgcc-s1, libseccomp2, libssl3t64 | libssl3, init-system-helpers (>= 1.66~), polkitd"
 recommends = "openssh-client"
 suggests = "open-sesame-desktop"
 section = "utils"
@@ -184,6 +194,9 @@ assets = [
 glibc = "*"
 libgcc = "*"
 libseccomp = "*"
+# libcrypto.so.3, which the secrets and launcher daemons' SQLCipher stores
+# link.
+openssl-libs = "*"
 # The storage helper asks polkit for each right.
 polkit = "*"
 

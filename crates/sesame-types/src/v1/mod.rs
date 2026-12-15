@@ -597,6 +597,7 @@ mod tests {
                 custody_home: Some("/home/alice".into()),
                 unit_unenforced: vec![],
                 process_unenforced: vec![],
+                helper_unenforced: vec![HelperProtection::ListenerOptions],
             },
         };
         let event = Event::DaemonStarted {
@@ -1482,6 +1483,7 @@ mod tests {
             custody_home: custody_home.map(Into::into),
             unit_unenforced: vec![],
             process_unenforced: vec![],
+            helper_unenforced: HelperProtection::ALL.to_vec(),
         };
         let reported = |confinement, process| DaemonPosture {
             confinement,

@@ -101,11 +101,11 @@ pub enum Build {
 /// the uid map and the account database are reachable. The result and the
 /// posture are what the daemon announces ([`announce_started`]).
 ///
-/// The namespace and process protections that are not in effect are part
-/// of the posture, logged with it. One a floor names (`[global.sandbox]
-/// require_unit`, `require_process`) is an error naming the layers that
-/// set the floor. A process another process of its user attaches to is
-/// logged as a warning where no floor names it.
+/// The namespace, process and helper protections that are not in effect
+/// are part of the posture, logged with it. One that a floor of
+/// `[global.sandbox]` names, `require_process`, `require_unit` or
+/// `require_helper`, is an error that names the layers that set the floor.
+/// Every floor of the posture is held here and nowhere else.
 ///
 /// # Errors
 ///
@@ -118,46 +118,40 @@ pub fn confine(
     daemon: sesame_types::v1::Daemon,
     build: Build,
 ) -> anyhow::Result<sesame_types::v1::Confinement> {
-    let process = posture::fix(layout).context("the process posture is not read")?;
+    let process = posture::fix(layout).context("Failed to read process posture")?;
     tracing::info!(%daemon, %process, "process posture");
+    let sandbox = &config.global.sandbox;
+    sandbox
+        .require_process
+        .hold(&process.process_unenforced, &process.namespace())
+        .and_then(|()| {
+            sandbox
+                .require_unit
+                .hold(&process.unit_unenforced, process.manager())
+        })
+        .and_then(|()| {
+            sandbox
+                .require_helper
+                .hold(&process.helper_unenforced, process.manager())
+        })
+        .map_err(|below| anyhow::anyhow!("Failed to start {daemon}. {below}"))?;
+    if !process.process_unenforced.is_empty() {
+        tracing::warn!(
+            %daemon,
+            unenforced = %sesame_types::v1::names(&process.process_unenforced),
+            namespace = %process.namespace(),
+            detail = %sesame_types::v1::describe(&process.process_unenforced),
+            "Process protections off"
+        );
+    }
     #[cfg(target_os = "linux")]
     {
-        use sesame_config::v1::FloorOrigins;
-        let sandbox = &config.global.sandbox;
-        sesame_platform_linux::v1::security::hold_process_to_floor(
-            &sandbox.require_process,
-            &process.process_unenforced,
-        )
-        .with_context(|| {
-            format!(
-                "{daemon} does not start: the floor is {}",
-                FloorOrigins::describe(&config.floors.sandbox_require_process)
-            )
-        })?;
-        sesame_platform_linux::v1::unit::hold_to_floor(
-            &sandbox.require_unit,
-            &process.unit_unenforced,
-        )
-        .with_context(|| {
-            format!(
-                "{daemon} does not start: the floor is {}",
-                FloorOrigins::describe(&config.floors.sandbox_require_unit)
-            )
-        })?;
-        if !process.process_unenforced.is_empty() {
-            tracing::warn!(
-                %daemon,
-                unenforced = %sesame_types::v1::ProcessProtection::describe(&process.process_unenforced),
-                "the process runs without a process protection: [global.sandbox] \
-                 require_process makes it a floor"
-            );
-        }
         sandbox::apply(layout, config, daemon, build)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (layout, config, build);
-        tracing::warn!(%daemon, "this platform has no in-process sandbox");
+        let _ = (layout, build);
+        tracing::warn!(%daemon, "In-process sandbox unsupported on this platform");
         Ok(sesame_types::v1::Confinement::Unsupported)
     }
 }
@@ -175,25 +169,20 @@ pub fn confine(
 ///
 /// # Errors
 ///
-/// When the locked-memory limit the process then holds is below the
-/// configuration's floor (`require_locked`), naming the layers that set
-/// it: the daemon does not run below its floor.
+/// When the locked-memory limit the process then holds is below
+/// `require_locked`, the configuration's floor, with the line
+/// `Minimum::unmet` returns: the daemon does not run below its floor.
 pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use sesame_platform_linux::v1::security::{ResourceLimits, apply_resource_limits};
-        let memory = config.global.memory;
+        let memory = &config.global.memory;
         apply_resource_limits(&ResourceLimits {
             nofile,
             memlock_bytes: memory.asked().bytes(),
-            memlock_floor_bytes: memory.require_locked.bytes(),
+            memlock_floor_bytes: memory.require_locked.level().bytes(),
         })
-        .with_context(|| {
-            format!(
-                "the floor is {}",
-                sesame_config::v1::FloorOrigins::describe(&config.floors.memory_require_locked)
-            )
-        })?;
+        .map_err(|below| anyhow::anyhow!(memory.require_locked.unmet(&below.to_string())))?;
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -211,6 +200,10 @@ pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> any
 /// call returns the process layout with its configuration, cache, and
 /// runtime directories created, and the configuration loaded from it.
 ///
+/// The helper protections that are not in effect for this process are
+/// stated to its posture, which [`confine`] reads and holds to the
+/// configuration's floors.
+///
 /// # Errors
 ///
 /// When the service could not be entered, a directory cannot be placed or
@@ -219,13 +212,13 @@ pub fn startup(
     daemon: sesame_types::v1::Daemon,
 ) -> anyhow::Result<(Layout, sesame_config::v1::Config)> {
     tracing::info!(%daemon, "starting");
-    service::enter(daemon).with_context(|| format!("{daemon} is not started as a service"))?;
+    let helper_unenforced =
+        service::enter(daemon).with_context(|| format!("Failed to start {daemon}"))?;
+    posture::state_helper(helper_unenforced);
     #[cfg(target_os = "linux")]
     sesame_platform_linux::v1::security::harden_process();
     let layout = Layout::from_process();
-    layout
-        .bootstrap()
-        .context("failed to bootstrap directories")?;
-    let config = sesame_config::v1::load_config(&layout).context("failed to load config")?;
+    layout.bootstrap().context("Failed to create directories")?;
+    let config = sesame_config::v1::load_config(&layout).context("Failed to load configuration")?;
     Ok((layout, config))
 }

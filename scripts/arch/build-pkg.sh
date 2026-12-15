@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# build-pkg.sh — build .pkg.tar.zst packages using Ubuntu's makepkg.
-# Called by the ci:package:arch mise task after build-tarball.sh.
+# build-pkg.sh — build the .pkg.tar.zst packages with the flake's makepkg, on
+# any distribution. Called by the ci:package:arch mise task after
+# build-tarball.sh.
 #
-# Environment:
-#   ARCH    — x86_64 or aarch64 (required)
-#   VERSION — package version without v prefix (required)
+# Environment, each required except where stated:
+#   ARCH         — x86_64 or aarch64
+#   VERSION      — package version without v prefix
+#   MAKEPKG_CONF — makepkg's configuration file. Optional on Arch, which
+#                  has /etc/makepkg.conf. The flake's build environment
+#                  names the file its pacman package ships.
 set -euo pipefail
 
 : "${ARCH:?ARCH must be set}"
 : "${VERSION:?VERSION must be set}"
+if [ ! -r "${MAKEPKG_CONF:-/etc/makepkg.conf}" ]; then
+    echo "ERROR: makepkg has no configuration file at ${MAKEPKG_CONF:-/etc/makepkg.conf}. Run mise run ci:package:arch from the flake's devshell or CI toolchain, whose environment sets MAKEPKG_CONF." >&2
+    exit 1
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUTPUT_DIR="$(pwd)"
@@ -48,11 +56,17 @@ else
         PKGBUILD
 fi
 
-# Build with Ubuntu's makepkg — override CARCH, PKGEXT, PACKAGER, PKGDEST
+# makepkg keeps these four from its environment over its configuration file.
 export CARCH="${ARCH}"
 export PKGEXT='.pkg.tar.zst'
 export PACKAGER="user <user@example.invalid>"
 export PKGDEST="${OUTPUT_DIR}"
+# makepkg lists the installed packages in .BUILDINFO by running pacman -Qi.
+# A host with no pacman database has none to list, and pacman fails there
+# with "failed to initialize alpm library".
+if [ ! -d /var/lib/pacman/local ]; then
+    export PACMAN=true
+fi
 makepkg --nodeps --force
 
 echo "Built packages:"

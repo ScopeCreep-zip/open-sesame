@@ -1251,9 +1251,9 @@ All-mode (both factors required):
 - **No attach by the user's other processes** -- Each daemon is not dumpable and runs in the initial user namespace,
   where the kernel refuses a ptrace attach by another process of the user. The shipped units state no mount or
   network namespace setting: a user's service manager applies one in a user namespace the user owns, where the
-  attach is allowed. Each daemon reads whether it is traceable and which namespace protections it has, `sesame
-  status` and the doctor report them by the risk each leaves open, and `[global.sandbox] require_process` and
-  `require_unit` make them floors a daemon refuses to start below
+  attach is allowed. Each daemon reads which protections it runs with, and `sesame status` prints the ones that are
+  off. `[global.sandbox] require_process`, `require_unit` and `require_helper` make them floors: a daemon with a
+  listed protection off fails its start
 - **Namespaces from the system's service manager** -- Where the storage helper is installed, it has the system's
   service manager run each daemon under its user with a read-only root and home, no session bus socket and, for
   the secrets daemon, no network, in the initial user namespace. A request names a daemon and nothing else, and
@@ -1264,8 +1264,10 @@ All-mode (both factors required):
   `JAVA_TOOL_OPTIONS`, and 30+ other injection vectors across all major runtimes
 - **Explicit security posture** -- A control that fails to apply is fatal. What the host does not offer is stated,
   never silent: a kernel without `memfd_secret` falls back to `mmap` with an ERROR-level audit log naming the
-  compliance frameworks not met (IL5/IL6, STIG, PCI-DSS) and the exact remediation command, and a Landlock protection
-  the kernel lacks is a warning, or a refusal to start where the configuration makes it a floor
+  compliance frameworks not met (IL5/IL6, STIG, PCI-DSS) and the exact remediation command. Every protection that is
+  off is reported in one form by the daemon's journal and `sesame status --doctor`: the fact measured on the host,
+  what the protection requires, what it does when on, and the change that turns it on. It is a warning, or a failed
+  start where the configuration makes it a floor
 
 </details>
 

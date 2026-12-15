@@ -1,0 +1,58 @@
+name: Setup Wayland compositor
+description: >
+  Install sway from the runner's distribution and start it on its headless
+  backend in the user session the setup-user-session action started. The
+  window manager and clipboard daemons connect to it as they connect to a
+  user's compositor: its headless backend offers the wlr toplevel and
+  data-control protocols. Exports WAYLAND_DISPLAY to the job's later steps.
+
+inputs:
+  key-suffix:
+    description: Suffix of the apt cache key, distinct for each package set
+    required: true
+  extra-packages:
+    description: Space-separated packages to install beside sway
+    required: false
+    default: ""
+  timeout-seconds:
+    description: Seconds to wait for the compositor's socket
+    required: false
+    default: "10"
+
+runs:
+  using: composite
+  steps:
+    - name: Install sway
+      uses: ./.github/actions/setup-apt-cache
+      with:
+        key-suffix: ${{ inputs.key-suffix }}
+        packages: sway ${{ inputs.extra-packages }}
+
+    # The session has no X clients: Xwayland is off, so sway does not look
+    # for its executable.
+    - name: Start sway on its headless backend
+      shell: bash
+      run: |
+        : "${XDG_RUNTIME_DIR:?Run the setup-user-session action before this one}"
+        printf 'xwayland disable\n' > "$RUNNER_TEMP/sway.conf"
+        WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+          nohup sway --config "$RUNNER_TEMP/sway.conf" > "$RUNNER_TEMP/sway.log" 2>&1 &
+        socket=""
+        deadline=$((SECONDS + TIMEOUT))
+        while [ -z "$socket" ]; do
+          for candidate in "$XDG_RUNTIME_DIR"/wayland-*; do
+            if [ -S "$candidate" ]; then
+              socket=$candidate
+              break
+            fi
+          done
+          if [ -z "$socket" ] && [ "$SECONDS" -ge "$deadline" ]; then
+            echo "::error::sway bound no socket under $XDG_RUNTIME_DIR within ${TIMEOUT}s. Its log follows."
+            cat "$RUNNER_TEMP/sway.log"
+            exit 1
+          fi
+          [ -n "$socket" ] || sleep 0.1
+        done
+        echo "WAYLAND_DISPLAY=${socket##*/}" >> "$GITHUB_ENV"
+      env:
+        TIMEOUT: ${{ inputs.timeout-seconds }}

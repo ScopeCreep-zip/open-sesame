@@ -74,9 +74,54 @@ expression = "MIT"
 license-files = []
 
 [bans]
-multiple-versions = "warn"
+# A second version of a crate fails the check. Each entry of `skip` and
+# `skip-tree` is a version a dependency outside this workspace still
+# requires at its newest release or its upstream head, with the dependency
+# that requires it. cargo-deny warns when an entry matches nothing, so an
+# entry is removed by the update that makes it unnecessary.
+multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
+skip = [
+  # libcosmic's cosmic-config: `notify = "8.2.1"`, and the atomicwrites fork
+  # it takes from git, whose last commit is on rustix 0.38.
+  { crate = "notify@8.2.2", reason = "cosmic-config (pop-os/libcosmic) requires notify 8" },
+  { crate = "rustix@0.38.44", reason = "atomicwrites (jackpot51/rust-atomicwrites), a cosmic-config dependency" },
+  { crate = "linux-raw-sys@0.4.15", reason = "rustix 0.38, through atomicwrites" },
+  # The COSMIC clients of smithay-client-toolkit are on 0.20; the window
+  # manager uses the current release.
+  { crate = "smithay-client-toolkit@0.20.0", reason = "cosmic-client-toolkit 0.2.0, window_clipboard and smithay-clipboard (pop-os, tag sctk-0.20)" },
+  { crate = "wayland-protocols-experimental@20250721.0.1", reason = "smithay-client-toolkit 0.20" },
+  { crate = "thiserror@1.0.69", reason = "window_clipboard and clipboard_x11 (pop-os/window_clipboard, tag sctk-0.20)" },
+  { crate = "thiserror-impl@1.0.69", reason = "thiserror 1" },
+  # cosmic-text's upstream head, the revision pinned in Cargo.toml.
+  { crate = "read-fonts@0.41.0", reason = "harfrust 0.12 and skrifa 0.44, cosmic-text dependencies" },
+  { crate = "skrifa@0.44.0", reason = "cosmic-text (pop-os/cosmic-text)" },
+  # gix's worktree traversal is on dua-core 6; the workspace inspection uses
+  # the current release.
+  { crate = "dua-core@6.1.0", reason = "gix-worktree 0.60.0, the newest release, requires dua-core 6.1" },
+  # tokio 1 is built on parking_lot 0.12; gix is on 0.13.
+  { crate = "parking_lot@0.12.5", reason = "tokio, crossterm, governor, prodash and rekindle-transport-ipc require parking_lot 0.12" },
+  { crate = "parking_lot_core@0.9.12", reason = "parking_lot 0.12 and dashmap 6" },
+  { crate = "lock_api@0.4.14", reason = "parking_lot 0.12, dashmap 6 and spinning_top" },
+  { crate = "redox_syscall@0.5.18", reason = "parking_lot_core 0.9" },
+  { crate = "hashbrown@0.14.5", reason = "dashmap 6, a gix-tempfile and rekindle-transport-ipc dependency" },
+  { crate = "hashbrown@0.15.5", reason = "petgraph 0.8, through tree_magic_mini and wl-clipboard-rs" },
+  { crate = "hashbrown@0.16.1", reason = "clru (gix-pack) and governor 0.10" },
+  { crate = "foldhash@0.1.5", reason = "hashbrown 0.15" },
+  { crate = "syn@2.0.119", reason = "derive crates not yet on syn 3: zeroize_derive, zerocopy-derive, enumflags2_derive, curve25519-dalek-derive, palette_derive" },
+  { crate = "rand_core@0.9.5", reason = "rand 0.9, through num-bigint-dig and oo7" },
+  { crate = "quick-xml@0.41.0", reason = "wayland-scanner 0.31" },
+  { crate = "untrusted@0.7.1", reason = "aws-lc-rs; rustls-webpki is on 0.9" },
+  { crate = "windows-link@0.2.1", reason = "windows-sys 0.61, jiff, libloading and parking_lot_core" },
+  { crate = "windows-sys@0.61.2", reason = "the release most of the graph is on; console and generator are on 0.101" },
+]
+skip-tree = [
+  # Each brings its own windows-targets and windows_* family, used by
+  # nothing else.
+  { crate = "windows-sys@0.48.0", reason = "atomicwrites (jackpot51/rust-atomicwrites)" },
+  { crate = "windows-sys@0.59.0", reason = "rustix 0.38, through atomicwrites" },
+]
 
 [sources]
 unknown-registry = "deny"
@@ -89,7 +134,6 @@ allow-git = [
   # The transport's io_uring binding, pinned by revision in its manifest.
   "https://github.com/usrbinkat/io-uring",
   "https://github.com/jackpot51/rust-atomicwrites",
-  "https://github.com/pop-os/cosmic-protocols",
   "https://github.com/pop-os/cosmic-text",
   "https://github.com/pop-os/libcosmic",
   "https://github.com/pop-os/smithay-clipboard",

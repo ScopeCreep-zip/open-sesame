@@ -6,7 +6,9 @@ daemons for COSMIC/Wayland.
 
 The packages take three kinds of input:
 
-- the executables, built on the runner's toolchain, so they link the distribution's glibc;
+- the executables, built by `mise run ci:build`: the flake's Rust toolchain builds them, and the
+  task gives them the distribution's dynamic loader and checks that they require no glibc symbol
+  newer than Ubuntu 24.04's ([Distribution](distribution.md#build-then-package));
 - the files `cargo xtask package-inputs --helper <built helper>` renders under `target/`;
 - the units and presets committed under `contrib/systemd/`.
 
@@ -21,7 +23,7 @@ The packages take three kinds of input:
 - `target/package-scripts/deb/{headless,desktop}/`: each package's maintainer scripts.
 
 An asset glob that matches nothing fails the package build. `cargo-deb` itself comes from the
-devshell (`nix develop -c mise run ci:package:deb`), at the version `flake.lock` pins.
+flake, at the version `flake.lock` pins.
 
 ## Package Overview
 
@@ -34,12 +36,14 @@ Defined in `crates/sesame-cli/Cargo.toml` under `[package.metadata.deb]`.
 | Package name | `open-sesame` |
 | Section | `utils` |
 | Priority | `optional` |
-| Depends | `libc6, libgcc-s1, libseccomp2, init-system-helpers (>= 1.66~), polkitd` |
+| Depends | `libc6, libgcc-s1, libseccomp2, libssl3t64 \| libssl3, init-system-helpers (>= 1.66~), polkitd` |
 | Recommends | `openssh-client` |
 | Suggests | `open-sesame-desktop` |
 
 `init-system-helpers` 1.66 provides `deb-systemd-invoke --user`, which the maintainer scripts
-call. `polkitd` answers the storage helper's authorization checks.
+call. `polkitd` answers the storage helper's authorization checks. `libssl3t64` provides
+`libcrypto.so.3`, which the SQLCipher stores of the secrets and launcher daemons link. The package
+is named `libssl3` before Ubuntu 24.04 and Debian 13.
 
 **Installed binaries** (to `/usr/bin/`):
 
@@ -93,7 +97,7 @@ Defined in `crates/sesame-daemon-wm/Cargo.toml` under `[package.metadata.deb]`.
 | Package name | `open-sesame-desktop` |
 | Section | `utils` |
 | Priority | `optional` |
-| Depends | `open-sesame, libc6, libgcc-s1, libseccomp2, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, fonts-dejavu-core, init-system-helpers (>= 1.66~)` |
+| Depends | `open-sesame, libc6, libgcc-s1, libseccomp2, libssl3t64 \| libssl3, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, fonts-dejavu-core, init-system-helpers (>= 1.66~)` |
 | Recommends | `xdg-utils, fontconfig` |
 | Suggests | `cosmic-desktop` |
 
@@ -200,14 +204,18 @@ For each user unit, on `configure` and the `abort-*` actions:
   A unit the administrator disabled stays disabled, and only its state file is updated
   (`update-state`), so a purge can remove its symlinks.
 
-Then, when systemd is running and `DPKG_ROOT` is unset:
+Then `#DEBHELPER#` enables and starts the helper's socket and service. On an upgrade it restarts
+them.
+
+After that, when systemd is running and `DPKG_ROOT` is unset:
 
 - `deb-systemd-invoke --user daemon-reload` reloads every user manager.
 - `deb-systemd-invoke --user restart` restarts the package's units. A stopped unit starts only in a
   user manager where it is enabled.
 
-After that, `#DEBHELPER#` enables and starts the helper's socket and service. On an upgrade it
-restarts them once the upgrade completes.
+The helper's units come first because a daemon's start asks the helper to run it. A daemon
+restarted before the helper reaches the helper of the version being replaced, and its start job
+fails. `deb-systemd-invoke` reports that failure as `Could not execute systemctl`.
 
 On a first install, the headless package also prints that first-time setup is `sesame init`, run as
 the user.
@@ -240,4 +248,4 @@ the fields `deb-buildinfo(5)` defines:
 - `Build-Date`: when the build ran.
 - `Environment`: `SOURCE_DATE_EPOCH`.
 - `Checksums-Sha256`: every package file.
-- `Build-Tools`: the `--version` of `rustc`, `cargo` and the devshell's `cargo deb`.
+- `Build-Tools`: the `--version` of `rustc`, `cargo` and `cargo deb`.

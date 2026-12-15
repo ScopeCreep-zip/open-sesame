@@ -128,6 +128,37 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
+# Where the package bound the storage helper's socket, the helper serves:
+# its service has not failed, and each headless daemon is a service of the
+# system's service manager under this user. No socket is bound on a kernel
+# the helper's units are conditioned against: there the daemons run under
+# the user's service manager, which the lines above verified.
+echo "Verifying the storage helper..."
+socket=$(systemctl list-units --type=socket --state=listening --no-legend --plain \
+    '*.workspace-helper.socket' | cut -d' ' -f1)
+if [ -n "$socket" ]; then
+    domain=${socket%.workspace-helper.socket}
+    helper=$domain.workspace-helper.service
+    if systemctl is-failed --quiet "$helper"; then
+        echo "ERROR: ${socket} is bound and ${helper} failed" >&2
+        journalctl -u "$helper" --no-pager -n 30 2>&1 || true
+        exit 1
+    fi
+    for daemon in profile secrets launcher snippets; do
+        unit=$domain.sesame-daemon-$daemon.$(id -u).service
+        state=$(systemctl is-active "$unit" 2>/dev/null || true)
+        echo "  ${unit}: ${state}"
+        if [ "$state" != "active" ]; then
+            echo "ERROR: ${socket} is bound and ${unit} is not a running service of the system's service manager" >&2
+            journalctl -u "$helper" --no-pager -n 30 2>&1 || true
+            journalctl --user -u "open-sesame-${daemon}.service" --no-pager -n 30 2>&1 || true
+            exit 1
+        fi
+    done
+else
+    echo "  no storage helper socket is bound: the daemons run under the user's service manager"
+fi
+
 # sesame-init's outcome: the default vault created and unlocked.
 echo "Verifying the default vault is unlocked..."
 status_out=$(sesame status 2>&1) || true
@@ -140,9 +171,19 @@ if ! grep -Eq '^ *default +unlocked' <<<"$status_plain"; then
     exit 1
 fi
 
-# The doctor's verdict: a failed check fails the install; a warning (a
-# kernel below the Landlock ABI the sandbox requests, no compositor in a
-# container) is reported and accepted.
+# The host's conditions and what the installed daemons run under, between
+# two markers: the workflow copies the block into its summary.
+echo "=== Posture ==="
+echo "kernel: $(uname -r)"
+echo "service manager: $(systemctl --version | sed -n 1p)"
+sesame status
+echo "=== End posture ==="
+
+# The doctor's verdict. A failed check fails the install. A warning is
+# reported and accepted: a container's kernel may lack a Landlock protection
+# the sandbox asks for. A condition of the host, such as a session without
+# a compositor or a host without the storage helper, is printed and is
+# neither.
 echo "=== Verification ==="
 doctor=0
 sesame status --doctor --output=json --exit-code || doctor=$?

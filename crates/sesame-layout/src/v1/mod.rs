@@ -445,6 +445,8 @@ pub struct Layout {
     input_sysfs_dirs: Vec<PathBuf>,
     /// The storage helper's socket.
     storage_helper_socket: Option<PathBuf>,
+    /// The storage helper's installed executable.
+    storage_helper_executable: Option<PathBuf>,
     /// The system journal's native-protocol socket.
     journal_socket: Option<PathBuf>,
     /// The directory the system journal keeps persistent journals in.
@@ -479,6 +481,7 @@ struct PlatformFiles {
     input_device_dir: Option<&'static str>,
     input_sysfs_dirs: &'static [&'static str],
     storage_helper_socket: Option<&'static str>,
+    storage_helper_executable: Option<&'static str>,
     journal_socket: Option<&'static str>,
     journal_storage_dir: Option<&'static str>,
 }
@@ -503,6 +506,7 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     input_device_dir: Some("/dev/input"),
     input_sysfs_dirs: &LINUX_INPUT_SYSFS_DIRS,
     storage_helper_socket: Some(sesame_types::v1::LINUX_HELPER_SOCKET_PATH),
+    storage_helper_executable: Some(sesame_types::v1::LINUX_HELPER_INSTALL_PATH),
     // systemd-journald.service(8): the native protocol's socket, and the
     // directory whose presence makes `Storage=auto` persistent.
     journal_socket: Some("/run/systemd/journal/socket"),
@@ -524,6 +528,7 @@ const PLATFORM_FILES: PlatformFiles = PlatformFiles {
     input_device_dir: None,
     input_sysfs_dirs: &[],
     storage_helper_socket: None,
+    storage_helper_executable: None,
     journal_socket: None,
     journal_storage_dir: None,
 };
@@ -601,11 +606,98 @@ fn unescape_address_value(value: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// The files of an installed product that a layout beneath a root has
+/// beneath that root: the ones a run against a root must not reach on the
+/// host: the system policy, the storage helper's socket and executable,
+/// and the system journal. One derivation serves [`Layout::under`] and the `test-seams`
+/// build's [`Layout::with_system_root`].
+struct Installation {
+    system_policy: PathBuf,
+    storage_helper_socket: PathBuf,
+    storage_helper_executable: PathBuf,
+    journal_socket: PathBuf,
+    journal_storage_dir: PathBuf,
+}
+
+impl Installation {
+    fn under(root: &Path) -> Self {
+        Self {
+            system_policy: root.join("etc").join(PDS).join("policy.toml"),
+            storage_helper_socket: root.join("run/open-sesame/storage-helper.sock"),
+            storage_helper_executable: root.join("usr/bin/sesame-storage-helper"),
+            journal_socket: root.join("run/systemd/journal/socket"),
+            journal_storage_dir: root.join("var/log/journal"),
+        }
+    }
+}
+
+/// The variable a `test-seams` build reads the root of its installed
+/// product's files from ([`Layout::from_process`]).
+#[cfg(feature = "test-seams")]
+pub const TEST_SYSTEM_ROOT_VARIABLE: &str = "SESAME_TEST_SYSTEM_ROOT";
+
+/// The directory [`TEST_SYSTEM_ROOT_VARIABLE`] names; an empty value names
+/// none.
+#[cfg(feature = "test-seams")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the single owner of location-bearing process inputs"
+)]
+fn test_system_root() -> Option<PathBuf> {
+    std::env::var_os(TEST_SYSTEM_ROOT_VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 impl Layout {
     /// The layout of this process: [`Environment::from_process`].
+    ///
+    /// A build with the `test-seams` feature takes the files of an
+    /// installed product from beneath the directory
+    /// `$SESAME_TEST_SYSTEM_ROOT` names, where that is set
+    /// ([`Self::with_system_root`]). No packaged build has the feature: an
+    /// installed program reads the platform's locations whatever its
+    /// environment holds.
     #[must_use]
     pub fn from_process() -> Self {
-        Self::new(Environment::from_process())
+        let layout = Self::new(Environment::from_process());
+        #[cfg(feature = "test-seams")]
+        let layout = match test_system_root() {
+            Some(root) => layout.with_system_root(&root),
+            None => layout,
+        };
+        layout
+    }
+
+    /// This layout with the files of an installed product beneath `root`:
+    /// the system policy `root/etc/pds/policy.toml`, the storage helper's
+    /// socket `root/run/open-sesame/storage-helper.sock` and its executable
+    /// `root/usr/bin/sesame-storage-helper`, the system journal's socket
+    /// `root/run/systemd/journal/socket` and its storage
+    /// `root/var/log/journal`. Every other location is unchanged: the
+    /// process's own environment, and the host's process filesystem, system
+    /// bus, fonts and devices.
+    ///
+    /// The system policy stays root's, as at the platform's location: a
+    /// policy file beneath `root` is read only where root owns it and its
+    /// directory, so a run that is not root supplies none and leaves
+    /// `root/etc/pds` absent. Holding the policy to this user instead would
+    /// have every read of it ask the kernel for the effective user, a call
+    /// the filter of a daemon that only reads configuration does not admit.
+    ///
+    /// The lifecycle validation runs a build's programs in a developer's
+    /// session with this: they find no storage helper, no system policy and
+    /// no system journal of the host, and so contact none.
+    #[cfg(feature = "test-seams")]
+    #[must_use]
+    pub fn with_system_root(mut self, root: &Path) -> Self {
+        let installation = Installation::under(root);
+        self.system_policy = Some(installation.system_policy);
+        self.storage_helper_socket = Some(installation.storage_helper_socket);
+        self.storage_helper_executable = Some(installation.storage_helper_executable);
+        self.journal_socket = Some(installation.journal_socket);
+        self.journal_storage_dir = Some(installation.journal_storage_dir);
+        self
     }
 
     /// The layout derived from `env`, with the platform's system policy.
@@ -631,6 +723,7 @@ impl Layout {
                 .map(PathBuf::from)
                 .collect(),
             storage_helper_socket: PLATFORM_FILES.storage_helper_socket.map(PathBuf::from),
+            storage_helper_executable: PLATFORM_FILES.storage_helper_executable.map(PathBuf::from),
             journal_socket: PLATFORM_FILES.journal_socket.map(PathBuf::from),
             journal_storage_dir: PLATFORM_FILES.journal_storage_dir.map(PathBuf::from),
             deployment_root: PathBuf::from("/nix/store"),
@@ -677,6 +770,7 @@ impl Layout {
     /// For tests and isolated runs: every location is beneath `root`.
     #[must_use]
     pub fn under(root: &Path) -> Self {
+        let installation = Installation::under(root);
         Self {
             env: Environment {
                 config_home: Some(root.join("config")),
@@ -702,7 +796,7 @@ impl Layout {
                 lc_messages: None,
                 lang: None,
             },
-            system_policy: Some(root.join("etc").join(PDS).join("policy.toml")),
+            system_policy: Some(installation.system_policy),
             system_owner: SystemOwner::ThisUser,
             machine_id: Some(root.join("etc").join("machine-id")),
             proc_root: Some(root.join("proc")),
@@ -718,9 +812,10 @@ impl Layout {
                 .iter()
                 .map(|dir| root.join(dir.trim_start_matches('/')))
                 .collect(),
-            storage_helper_socket: Some(root.join("run/open-sesame/storage-helper.sock")),
-            journal_socket: Some(root.join("run/systemd/journal/socket")),
-            journal_storage_dir: Some(root.join("var/log/journal")),
+            storage_helper_socket: Some(installation.storage_helper_socket),
+            storage_helper_executable: Some(installation.storage_helper_executable),
+            journal_socket: Some(installation.journal_socket),
+            journal_storage_dir: Some(installation.journal_storage_dir),
             deployment_root: root.join("nix/store"),
         }
     }
@@ -1007,6 +1102,16 @@ impl Layout {
     #[must_use]
     pub fn storage_helper_socket(&self) -> Option<&Path> {
         self.storage_helper_socket.as_deref()
+    }
+
+    /// The storage helper's executable where a package installs it
+    /// (`/usr/bin/sesame-storage-helper` on Linux): its presence is what
+    /// `sesame status --doctor` reports the helper installed by. `None` on
+    /// platforms where the layout places none. Whether it exists is the
+    /// reader's concern.
+    #[must_use]
+    pub fn storage_helper_executable(&self) -> Option<&Path> {
+        self.storage_helper_executable.as_deref()
     }
 
     /// The system journal's native-protocol socket, which a witness of the
@@ -1647,6 +1752,50 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `test-seams` build's system root moves the files of an installed
+    /// product and nothing else: the storage helper's socket, the system
+    /// policy and the system journal are beneath the root, and the
+    /// process's own environment, root's ownership of the system policy,
+    /// and the host's process filesystem and system bus are as they were.
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn a_system_root_moves_the_files_of_an_installed_product_alone() {
+        let host = Layout::new(Environment {
+            home: Some("/home/alice".into()),
+            runtime_dir: Some("/run/user/1000".into()),
+            ..Environment::default()
+        });
+        let root = Path::new("/home/alice/lifecycle/system");
+        let rooted = host.clone().with_system_root(root);
+        assert_eq!(
+            rooted.storage_helper_socket,
+            Some(root.join("run/open-sesame/storage-helper.sock"))
+        );
+        assert_eq!(
+            rooted.storage_helper_executable,
+            Some(root.join("usr/bin/sesame-storage-helper"))
+        );
+        assert_ne!(
+            rooted.storage_helper_executable,
+            host.storage_helper_executable
+        );
+        assert_eq!(rooted.system_policy, Some(root.join("etc/pds/policy.toml")));
+        assert_eq!(
+            rooted.journal_socket,
+            Some(root.join("run/systemd/journal/socket"))
+        );
+        assert_eq!(
+            rooted.journal_storage_dir,
+            Some(root.join("var/log/journal"))
+        );
+        assert_eq!(rooted.system_owner, SystemOwner::Root);
+        assert_ne!(rooted.storage_helper_socket, host.storage_helper_socket);
+        assert_eq!(rooted.env, host.env);
+        assert_eq!(rooted.proc_root, host.proc_root);
+        assert_eq!(rooted.system_bus, host.system_bus);
+        assert_eq!(rooted.machine_id, host.machine_id);
+    }
 
     fn profile(name: &str) -> TrustProfileName {
         TrustProfileName::try_from(name).unwrap()
