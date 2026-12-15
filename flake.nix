@@ -74,7 +74,11 @@
           (callPackage ./nix/cargo-generate-rpm.nix { })
 
           # The Arch packages: makepkg and repo-add, with what they call.
+          # makepkg prints every message through gettext. A distribution's
+          # gettext aborts under this flake's LD_LIBRARY_PATH and the
+          # messages come out empty.
           pacman
+          gettext
           fakeroot
           libarchive
           zstd
@@ -235,6 +239,12 @@
         nixos-module-vm = (pkgsFor system).callPackage ./nix/nixos-module-test.nix {
           module = self.nixosModules.default;
           headlessPkg = self.packages.${system}.open-sesame;
+        };
+        # The lifecycle validation in virtual machines
+        # (mise run test:lifecycle:vm).
+        lifecycle = (pkgsFor system).callPackage ./nix/lifecycle-test.nix {
+          headlessPkg = self.packages.${system}.open-sesame;
+          desktopPkg = self.packages.${system}.open-sesame-desktop;
         };
       });
 

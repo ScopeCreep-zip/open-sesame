@@ -10,6 +10,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For tests only. Without it a program reads the storage helper's socket,
+# the system policy and the system journal from fixed system paths, which
+# no environment variable moves. With it `Layout::from_process` reads them
+# from the directory `$SESAME_TEST_SYSTEM_ROOT` names, so the lifecycle
+# validation can run on a machine that has Open Sesame installed without
+# reaching that installation. No package is built with it.
+test-seams = []
+
 [dependencies]
 sesame-types = { workspace = true }
 dirs = { workspace = true }

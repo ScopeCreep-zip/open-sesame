@@ -23,5 +23,8 @@ if ((${#matches[@]} != 1)); then
     exit 1
 fi
 
-apt-get update
+# The image's /etc/apt/apt.conf.d/80-retries makes apt retry each download.
+# An index that still does not download fails here, not as an unmet
+# dependency of the install.
+apt-get update --error-on=any
 apt-get install -y "${matches[0]}"

@@ -8,15 +8,19 @@
 # that states what it proves; a FAIL is followed by what was expected and
 # what was observed. The installation of the user running it is not touched: no
 # config, vault, unit, running daemon, or keyring item of theirs is read or
-# changed.
+# changed, and neither is an installed storage helper, system policy or
+# system journal. See "Isolation from an installed Open Sesame" below.
 #
 # Usage:
-#   cargo build --workspace --bins
+#   mise run test:lifecycle        builds isolated binaries and runs this
+#   mise run test:lifecycle:vm     runs this in virtual machines
 #   bash tests/protocol_validation.sh [--bin DIR] [--keep] [--clipboard]
 #
 #   --bin DIR    the binaries to validate (default: target/debug of this tree)
 #   --keep       keep the isolated root (logs, config, vault) for inspection
 #   --check-session  check session prerequisites without building or starting daemons
+#   --print-compositor  print the compositor socket desktop mode uses, or
+#                nothing where the mode is headless, and exit
 #   --mode MODE  auto (default), headless, or desktop; SESAME_TEST_MODE also sets it
 #   --clipboard  also check clipboard capture: copies a token with wl-copy,
 #                replacing the session clipboard, and restores the text
@@ -36,9 +40,10 @@
 #     each daemon to report the same in `process.process_unenforced` and
 #     the unit protections it runs without in `process.unit_unenforced`.
 #   - For desktop mode, a Wayland session of the same user: the socket
-#     `$WAYLAND_DISPLAY` names, or, where it names none, the one `wayland-*`
-#     socket in `/run/user/$UID`. The window manager and the clipboard
-#     daemon connect to the compositor. In auto mode a compositor that is
+#     `$WAYLAND_DISPLAY` names, or, where it names none, the one the user
+#     service manager's environment names, or the one `wayland-*` socket in
+#     `/run/user/$UID`. A symbolic link is resolved to the socket it names.
+#     The window manager and the clipboard daemon connect to the compositor. In auto mode a compositor that is
 #     found selects desktop mode, and none selects headless.
 #   - `journalctl -k` readable by the user (the `systemd-journal` or `adm`
 #     group): a seccomp kill is read from the kernel's audit record.
@@ -76,6 +81,17 @@
 #     the selection current at its start into the isolated history, which
 #     is removed with the root.
 #
+# Isolation from an installed Open Sesame:
+#   - Open Sesame reads the storage helper's socket, the system policy and
+#     the system journal from fixed system paths, which no environment
+#     variable moves. Binaries built with the cargo feature `test-seams`
+#     read them from a private directory under the temporary root instead.
+#     `mise run test:lifecycle` builds those binaries.
+#   - Binaries without that feature, such as the packaged ones `--bin`
+#     names, are refused on a machine where the storage helper is
+#     installed. They run on a CI runner and in the virtual machines of
+#     `mise run test:lifecycle:vm`, where none is.
+#
 # Exit status: 0 when every check passes, 1 when one fails, 2 when a
 # requirement is missing.
 
@@ -86,6 +102,7 @@ BIN="$SCRIPT_DIR/../target/debug"
 KEEP=0
 CLIPBOARD=0
 CHECK_SESSION=0
+PRINT_COMPOSITOR=0
 MODE=${SESAME_TEST_MODE:-auto}
 while (($#)); do
     case "$1" in
@@ -103,6 +120,10 @@ while (($#)); do
         ;;
     --check-session)
         CHECK_SESSION=1
+        shift
+        ;;
+    --print-compositor)
+        PRINT_COMPOSITOR=1
         shift
         ;;
     --mode)
@@ -176,35 +197,69 @@ command -v jq >/dev/null || require "jq is not on PATH"
 
 HOST_RUNTIME=/run/user/$(id -u)
 [[ -d "$HOST_RUNTIME" ]] || require "no session runtime directory $HOST_RUNTIME"
-# The compositor's socket: the one `$WAYLAND_DISPLAY` names where it is a
-# socket, else the one `wayland-*` socket of the session's runtime
-# directory. A shell can carry the `$WAYLAND_DISPLAY` of a nested compositor
-# that has since ended (a terminal multiplexer's): the session's own socket
-# is then found beside it, and the line below says so. Several sockets and
-# none named are ambiguous, and no one of them is picked.
+# Run a tool of the machine itself: systemctl, systemd-run, journalctl,
+# wl-copy. It runs without a development shell's library path, and with the
+# session's real runtime directory. This script later points
+# XDG_RUNTIME_DIR at a private directory for the programs under test.
+# systemd 262 reaches the user service manager only through
+# $XDG_RUNTIME_DIR/systemd/private, which that private directory lacks, and
+# fails with "Failed to connect to user scope bus via local transport".
+# systemd 255 falls back to DBUS_SESSION_BUS_ADDRESS and so worked either
+# way.
+host() { env -u LD_LIBRARY_PATH XDG_RUNTIME_DIR="$HOST_RUNTIME" "$@"; }
+# The host's own systemctl, before the stand-in shadows it on PATH.
+HOST_SYSTEMCTL=$(command -v systemctl) || require "systemctl is not on PATH"
+
+# The path a WAYLAND_DISPLAY value names: itself where it is absolute, else
+# a name in the session's runtime directory. Nothing for an empty value.
+display_path() {
+    case "$1" in
+    "") ;;
+    /*) echo "$1" ;;
+    *) echo "$HOST_RUNTIME/$1" ;;
+    esac
+}
+
+# The compositor's socket, the first of these that is a socket:
+#   1. the one `$WAYLAND_DISPLAY` names;
+#   2. the one the user service manager's environment names, which a
+#      desktop session imports and a unit of the installed package gets;
+#   3. the one `wayland-*` socket of the session's runtime directory.
+# The daemons are given the socket's resolved path. A shell can carry a
+# `$WAYLAND_DISPLAY` that is a symbolic link to the session's socket, as a
+# terminal multiplexer sets it, and a daemon's sandbox grants the path it
+# is given and not the link's target. A shell can also carry the
+# `$WAYLAND_DISPLAY` of a nested compositor that has since ended: the
+# session's own socket is then found by 2 or 3, and a line on standard
+# error says so. Several sockets and none named are ambiguous, and no one
+# of them is picked.
 WAYLAND_SOCKET=""
 if [[ $MODE != headless ]]; then
-    named=""
-    case "${WAYLAND_DISPLAY:-}" in
-    "") ;;
-    /*) named=$WAYLAND_DISPLAY ;;
-    *) named=$HOST_RUNTIME/$WAYLAND_DISPLAY ;;
-    esac
+    named=$(display_path "${WAYLAND_DISPLAY:-}")
+    managed=$(host "$HOST_SYSTEMCTL" --user show-environment 2>/dev/null | sed -n 's/^WAYLAND_DISPLAY=//p' || true)
+    managed=$(display_path "$managed")
     if [[ -n $named && -S $named ]]; then
         WAYLAND_SOCKET=$named
+    elif [[ -n $managed && -S $managed ]]; then
+        WAYLAND_SOCKET=$managed
     else
         sockets=()
         for socket in "$HOST_RUNTIME"/wayland-*; do
             [[ -S $socket ]] && sockets+=("$socket")
         done
         ((${#sockets[@]} <= 1)) \
-            || require "several compositor sockets and \$WAYLAND_DISPLAY names none of them (${sockets[*]}); set WAYLAND_DISPLAY to one"
+            || require "several compositor sockets and neither \$WAYLAND_DISPLAY nor the user service manager names one of them (${sockets[*]}); set WAYLAND_DISPLAY to one"
         WAYLAND_SOCKET=${sockets[0]:-}
-        if [[ -n $named ]]; then
-            echo "Wayland: \$WAYLAND_DISPLAY names no socket ($named); found: ${WAYLAND_SOCKET:-none}"
-        fi
+    fi
+    if [[ -n $named && ! -S $named ]]; then
+        echo "Wayland: \$WAYLAND_DISPLAY names no socket ($named); found: ${WAYLAND_SOCKET:-none}" >&2
     fi
     if [[ -n $WAYLAND_SOCKET ]]; then
+        resolved=$(realpath -- "$WAYLAND_SOCKET")
+        if [[ $resolved != "$WAYLAND_SOCKET" ]]; then
+            echo "Wayland: $WAYLAND_SOCKET is a link to $resolved, which the daemons are given" >&2
+            WAYLAND_SOCKET=$resolved
+        fi
         MODE=desktop
     elif [[ $MODE == desktop ]]; then
         require "desktop mode requires a Wayland compositor: \$WAYLAND_DISPLAY names no socket (${named:-unset}) and $HOST_RUNTIME holds no wayland-* socket"
@@ -216,6 +271,13 @@ if [[ $MODE == headless ]]; then
     DAEMONS_DESKTOP=()
     ((CLIPBOARD == 0)) || require "--clipboard requires desktop mode"
 fi
+# The compositor socket alone, for a task that runs the window manager's
+# compositor tests where the session has one: the socket the daemons of a
+# desktop run are given as WAYLAND_DISPLAY.
+if ((PRINT_COMPOSITOR)); then
+    [[ $MODE == desktop ]] && echo "$WAYLAND_SOCKET"
+    exit 0
+fi
 for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
     # The launcher uses the session bus; other selected daemons install
     # an in-process sandbox.
@@ -223,17 +285,39 @@ for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
 done
 if ((! CHECK_SESSION)); then
     for binary in sesame "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
-        [[ -x "$BIN/$binary" ]] || require "$BIN/$binary is missing (cargo build --workspace --bins)"
+        [[ -x "$BIN/$binary" ]] || require "$BIN/$binary is missing (mise run test:lifecycle builds it)"
     done
+fi
+# Open Sesame reads three things from fixed system paths, wherever HOME and
+# the XDG directories point: the storage helper's socket under /run, the
+# system policy /etc/pds/policy.toml, and the system journal. A run of
+# ordinary binaries on a machine that has Open Sesame installed would
+# therefore reach that installation: `sesame init` registers the run's
+# audit history with the installed helper, which keeps the record as root.
+#
+# Binaries built with the cargo feature `test-seams` take those three paths
+# from the directory $SESAME_TEST_SYSTEM_ROOT names instead.
+# `mise run test:lifecycle` builds them, and `sesame --version` ends in
+# "test-seams" for such a build. ISOLATED says whether these binaries are
+# one. Ordinary binaries are refused on a machine with the helper
+# installed. They run where no helper is installed: a CI runner, or the
+# virtual machines of `mise run test:lifecycle:vm`.
+ISOLATED=0
+if ((! CHECK_SESSION)); then
+    case "$("$BIN/sesame" --version)" in
+    *" test-seams") ISOLATED=1 ;;
+    esac
+    if ((! ISOLATED)); then
+        for socket in /run/*/workspace-helper.sock; do
+            [[ -S $socket ]] || continue
+            require "Open Sesame is installed on this machine: its storage helper listens at $socket. The binaries in $BIN read that path, so this run would register a test installation with the installed helper, which keeps the record as root. Run 'mise run test:lifecycle', which builds binaries that read a private directory instead, or 'mise run test:lifecycle:vm', which runs in a virtual machine"
+        done
+    fi
 fi
 echo "Lifecycle mode: $MODE (headless daemons: ${#DAEMONS_HEADLESS[@]}, desktop daemons: ${#DAEMONS_DESKTOP[@]})"
 
-# Host tools run without a development shell's library path.
-host() { env -u LD_LIBRARY_PATH "$@"; }
 host journalctl -k -n 1 --no-pager >/dev/null 2>&1 || require "journalctl -k is not readable"
-# The host's own systemctl and systemd-run, before the stand-in shadows
-# systemctl on PATH.
-HOST_SYSTEMCTL=$(command -v systemctl) || require "systemctl is not on PATH"
+# The host's own systemd-run, beside the systemctl found above.
 HOST_SYSTEMD_RUN=$(command -v systemd-run) || require "systemd-run is not on PATH"
 # Keep the real bus address when the harness replaces XDG_RUNTIME_DIR.
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$HOST_RUNTIME/bus}
@@ -340,6 +424,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The private directory isolated binaries read in place of the system
+# paths. It holds an empty policy directory, because each daemon's sandbox
+# is granted that directory and it must exist. It holds no helper socket
+# and no journal, so the run finds neither and the account keeps its own
+# audit checkpoints.
+if ((ISOLATED)); then
+    mkdir -p "$ROOT/system/etc/pds"
+    export SESAME_TEST_SYSTEM_ROOT=$ROOT/system
+else
+    unset SESAME_TEST_SYSTEM_ROOT
+fi
 export HOME=$ROOT/home
 export XDG_CONFIG_HOME=$ROOT/config
 export XDG_CACHE_HOME=$ROOT/cache
@@ -355,6 +450,7 @@ fi
 export PDS_LOG_FORMAT=pretty
 unset NOTIFY_SOCKET DBUS_SYSTEM_BUS_ADDRESS
 export LIFECYCLE_ROOT=$ROOT LIFECYCLE_BIN=$BIN LIFECYCLE_UNITS=$UNITS LIFECYCLE_ID=$$
+export LIFECYCLE_HOST_RUNTIME=$HOST_RUNTIME
 printf '%s\n' "${DAEMONS_HEADLESS[@]}" >"$ROOT/headless"
 : >"$ROOT/desktop"
 for daemon in "${DAEMONS_DESKTOP[@]}"; do
@@ -373,7 +469,10 @@ cat >"$ROOT/bin/systemctl" <<'STANDIN'
 set -euo pipefail
 mapfile -t HEADLESS < "$LIFECYCLE_ROOT/headless"
 mapfile -t DESKTOP < "$LIFECYCLE_ROOT/desktop"
-host() { env -u LD_LIBRARY_PATH "$@"; }
+# A tool of the machine itself, with the session's real runtime directory:
+# the user service manager is reached through it, not through the private
+# one the daemons are given.
+host() { env -u LD_LIBRARY_PATH XDG_RUNTIME_DIR="$LIFECYCLE_HOST_RUNTIME" "$@"; }
 fail() { echo "systemctl stand-in: $*" >&2; exit 1; }
 running() {
   local pidfile=$LIFECYCLE_ROOT/pids/$1
@@ -435,6 +534,11 @@ spawn() {
   # through the shell's library path; a packaged binary finds the system's.
   if [[ -n "$LIFECYCLE_LD_LIBRARY_PATH" ]]; then
     props+=("--setenv=LD_LIBRARY_PATH=$LIFECYCLE_LD_LIBRARY_PATH")
+  fi
+  # Each daemon reads the same private directory as the command line does,
+  # where this run has one.
+  if [[ -n "${SESAME_TEST_SYSTEM_ROOT:-}" ]]; then
+    props+=("--setenv=SESAME_TEST_SYSTEM_ROOT=$SESAME_TEST_SYSTEM_ROOT")
   fi
   echo "$unit" >>"$LIFECYCLE_ROOT/units/$daemon"
   host "$HOST_SYSTEMD_RUN" --user --quiet --collect --unit="$unit" "${props[@]}" \
@@ -801,16 +905,18 @@ expect_match "sesame secret set stores a secret" "stored"
 sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "sesame secret get returns the stored value" "^lifecycle-value$"
 
-# The audit log's custody on this host. With the storage helper installed
-# the helper holds the checkpoints; without it the account keeps them, and
-# the system journal witnesses each one where it keeps persistent storage.
-# The doctor reports which, the log is verified against the retained
-# checkpoint, and a witnessed log is read back from the journal itself.
+# Who holds the audit log's checkpoints. A run never has a storage helper
+# to hold them, so the account keeps them itself. The system journal also
+# records each one where the run can reach a journal that keeps persistent
+# storage: a virtual machine or a CI runner has one, and a run of isolated
+# binaries reads a private directory with none. The doctor reports both
+# facts, the log is verified against the retained checkpoint, and where
+# the journal recorded the checkpoints they are read back from it.
 sesame_run status --doctor audit --output json
 CUSTODY=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
 OUT=$CUSTODY
-expect_match "sesame status --doctor audit reports the checkpoint holder, the witness and the floor" \
-    '^(pass holder=helper|warn holder=account) witness=(journal|none) floor=prefer$'
+expect_match "sesame status --doctor audit reports the account as checkpoint holder, the witness and the floor" \
+    '^warn holder=account witness=(journal|none) floor=prefer$'
 sesame_run audit verify
 expect_match "sesame audit verify verifies the log against the retained checkpoint" \
     'OK: [1-9][0-9]* entries verified against the retained checkpoint'
@@ -820,25 +926,23 @@ if [[ $CUSTODY == *witness=journal* ]]; then
     expect_match "sesame audit verify reads the witnessed checkpoints back from the system journal" \
         'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+'
 fi
-if [[ $CUSTODY == *holder=account* ]]; then
-    # A floor above what holds the checkpoints fails the doctor with the
-    # policy key and level, the file that set it, and the change that meets
-    # it. Any layer raises a floor.
-    FLOOR=$XDG_CONFIG_HOME/pds/config.d/lifecycle-floor.toml
-    mkdir -p "$(dirname "$FLOOR")"
-    printf '[global.audit]\ncustody = "require"\n' >"$FLOOR"
-    sesame_run status --doctor audit --output json
-    OUT=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value) \(.description)"' <<<"$OUT" 2>&1 || true)
-    expect_match "with [global.audit] custody = require and the account as holder, the doctor fails with the policy key, its file and the adopt-helper command" \
-        "^fail holder=account .*floor=require Policy \\[global\\.audit\\] custody is require\\. Source: $FLOOR\\. .*sesame audit adopt-helper"
-    rm "$FLOOR"
-    expect_convergence "after the custody floor file is removed, every daemon has applied the configuration"
-    # The profile daemon holds the account's custody while it runs: the
-    # recovery command changes nothing beside it.
-    sesame_run audit recover
-    expect_match "sesame audit recover exits 1 while the profile daemon holds the custody lock" \
-        'checkpoint custody lock' 1
-fi
+# A floor above what holds the checkpoints fails the doctor with the policy
+# key and level, the file that set it, and the change that meets it. Any
+# layer raises a floor.
+FLOOR=$XDG_CONFIG_HOME/pds/config.d/lifecycle-floor.toml
+mkdir -p "$(dirname "$FLOOR")"
+printf '[global.audit]\ncustody = "require"\n' >"$FLOOR"
+sesame_run status --doctor audit --output json
+OUT=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value) \(.description)"' <<<"$OUT" 2>&1 || true)
+expect_match "with [global.audit] custody = require and the account as holder, the doctor fails with the policy key, its file and the adopt-helper command" \
+    "^fail holder=account .*floor=require Policy \\[global\\.audit\\] custody is require\\. Source: $FLOOR\\. .*sesame audit adopt-helper"
+rm "$FLOOR"
+expect_convergence "after the custody floor file is removed, every daemon has applied the configuration"
+# The profile daemon holds the account's custody while it runs: the recovery
+# command changes nothing beside it.
+sesame_run audit recover
+expect_match "sesame audit recover exits 1 while the profile daemon holds the custody lock" \
+    'checkpoint custody lock' 1
 
 if [[ $MODE == desktop ]]; then
     sesame_run wm list
@@ -1045,18 +1149,16 @@ done
 # With the profile daemon stopped, the recovery command holds the history
 # to its witness, opens the account's custody, and leaves a log that ends
 # at its checkpoint as it is.
-if [[ $CUSTODY == *holder=account* ]]; then
-    before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
-    sesame_run audit recover
-    expect_match "sesame audit recover runs once the profile daemon has stopped, and finds the log at its checkpoint" \
-        'the audit log ends at its retained checkpoint, sequence [1-9][0-9]*'
-    after=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
-    if [[ $after == "$before" ]]; then
-        pass "sesame audit recover leaves a log that ends at its checkpoint unchanged"
-    else
-        fail "sesame audit recover leaves a log that ends at its checkpoint unchanged" \
-            "sha256 before: $before" "sha256 after:  $after"
-    fi
+before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+sesame_run audit recover
+expect_match "sesame audit recover runs once the profile daemon has stopped, and finds the log at its checkpoint" \
+    'the audit log ends at its retained checkpoint, sequence [1-9][0-9]*'
+after=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+if [[ $after == "$before" ]]; then
+    pass "sesame audit recover leaves a log that ends at its checkpoint unchanged"
+else
+    fail "sesame audit recover leaves a log that ends at its checkpoint unchanged" \
+        "sha256 before: $before" "sha256 after:  $after"
 fi
 
 # The audit record names the executable the kernel ran: the binaries'

@@ -204,7 +204,7 @@ async fn native_full_closes_only_failed_vault_and_cache_cannot_bypass_failure() 
         .downcast_ref::<DatabaseError>()
         .unwrap();
     assert_eq!(
-        database_error.sqlite_error().unwrap().extended_code & 0xff,
+        database_error.sqlite_error().unwrap().extended_code.get() & 0xff,
         ffi::SQLITE_FULL
     );
     assert!(Arc::ptr_eq(

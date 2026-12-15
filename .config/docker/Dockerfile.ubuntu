@@ -11,7 +11,10 @@
 # =============================================================================
 FROM rust:1.97-bookworm AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# apt retries each download. With --error-on=any, an index that does not
+# download fails `apt-get update` instead of leaving the old one.
+COPY .config/docker/data/apt/etc/apt/apt.conf.d/80-retries /etc/apt/apt.conf.d/80-retries
+RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
     pkg-config libwayland-dev libxkbcommon-dev libseccomp-dev \
     libfontconfig1-dev libfreetype-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -44,7 +47,11 @@ ARG USER_UID=1000
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LANG=C.UTF-8
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# apt retries each download. With --error-on=any, an index that does not
+# download fails `apt-get update` instead of leaving the old one. The
+# configuration stays in the image for the install scripts.
+COPY .config/docker/data/apt/etc/apt/apt.conf.d/80-retries /etc/apt/apt.conf.d/80-retries
+RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
     systemd systemd-sysv dbus curl ca-certificates sudo procps \
     openssh-client gnupg libpam-systemd \
     && rm -rf /var/lib/apt/lists/*
@@ -99,7 +106,7 @@ ENTRYPOINT ["/lib/systemd/systemd"]
 FROM base AS source
 
 # polkitd: the storage helper asks it for each right.
-RUN apt-get update && apt-get install -y --no-install-recommends polkitd \
+RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends polkitd \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /tmp/bin/ /usr/bin/

@@ -14,6 +14,14 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 desktop = []
+# For tests only. Turns on sesame-layout's `test-seams`, with which a
+# program reads the storage helper's socket, the system policy and the
+# system journal from the directory `$SESAME_TEST_SYSTEM_ROOT` names. Cargo
+# gives a feature to every program of one build, so the daemons built
+# beside this command line have it too. `sesame --version` then ends in
+# "test-seams". `mise run test:lifecycle` builds with it, and no package
+# does: `cargo:glibc-floor` fails a packaged executable that has it.
+test-seams = ["sesame-layout/test-seams"]
 
 [lints]
 workspace = true

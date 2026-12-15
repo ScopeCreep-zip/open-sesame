@@ -90,13 +90,16 @@ skip = [
   { crate = "linux-raw-sys@0.4.15", reason = "rustix 0.38, through atomicwrites" },
   # The COSMIC clients of smithay-client-toolkit are on 0.20; the window
   # manager uses the current release.
-  { crate = "smithay-client-toolkit@0.20.0", reason = "cosmic-client-toolkit (pop-os/cosmic-protocols), window_clipboard and smithay-clipboard (pop-os, tag sctk-0.20)" },
+  { crate = "smithay-client-toolkit@0.20.0", reason = "cosmic-client-toolkit 0.2.0, window_clipboard and smithay-clipboard (pop-os, tag sctk-0.20)" },
   { crate = "wayland-protocols-experimental@20250721.0.1", reason = "smithay-client-toolkit 0.20" },
   { crate = "thiserror@1.0.69", reason = "window_clipboard and clipboard_x11 (pop-os/window_clipboard, tag sctk-0.20)" },
   { crate = "thiserror-impl@1.0.69", reason = "thiserror 1" },
   # cosmic-text's upstream head, the revision pinned in Cargo.toml.
   { crate = "read-fonts@0.41.0", reason = "harfrust 0.12 and skrifa 0.44, cosmic-text dependencies" },
   { crate = "skrifa@0.44.0", reason = "cosmic-text (pop-os/cosmic-text)" },
+  # gix's worktree traversal is on dua-core 6; the workspace inspection uses
+  # the current release.
+  { crate = "dua-core@6.1.0", reason = "gix-worktree 0.60.0, the newest release, requires dua-core 6.1" },
   # tokio 1 is built on parking_lot 0.12; gix is on 0.13.
   { crate = "parking_lot@0.12.5", reason = "tokio, crossterm, governor, prodash and rekindle-transport-ipc require parking_lot 0.12" },
   { crate = "parking_lot_core@0.9.12", reason = "parking_lot 0.12 and dashmap 6" },
@@ -131,7 +134,6 @@ allow-git = [
   # The transport's io_uring binding, pinned by revision in its manifest.
   "https://github.com/usrbinkat/io-uring",
   "https://github.com/jackpot51/rust-atomicwrites",
-  "https://github.com/pop-os/cosmic-protocols",
   "https://github.com/pop-os/cosmic-text",
   "https://github.com/pop-os/libcosmic",
   "https://github.com/pop-os/smithay-clipboard",

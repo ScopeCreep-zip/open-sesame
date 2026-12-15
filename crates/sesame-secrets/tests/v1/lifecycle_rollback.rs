@@ -133,9 +133,9 @@ fn statement_and_rollback_failures_survive_poisoning_and_reopen() {
             panic!("both failure boundaries must remain typed");
         };
         assert!(matches!(*primary, LifecycleError::Database(error)
-            if error.sqlite_error().unwrap().extended_code & 0xff == ffi::SQLITE_CONSTRAINT));
+            if error.sqlite_error().unwrap().extended_code.get() & 0xff == ffi::SQLITE_CONSTRAINT));
         assert_eq!(
-            rollback.sqlite_error().unwrap().extended_code,
+            rollback.sqlite_error().unwrap().extended_code.get(),
             ffi::SQLITE_AUTH
         );
         drop(store);

@@ -118,8 +118,9 @@ pre-push:
       run: mise run test:lifecycle
       tags: [test, lifecycle]
       fail_text: |
-        Lifecycle validation failed: the daemons under their shipped units
-        (needs a Wayland session and the user service manager).
+        Lifecycle validation failed: the daemons under their shipped units.
+        It needs the user service manager and a readable kernel journal.
+        Without a Wayland compositor it runs the headless daemons alone.
         Run: mise run test:lifecycle
 
     dependencies:

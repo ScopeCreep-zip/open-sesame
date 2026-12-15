@@ -73,7 +73,13 @@ done
 
 [tasks."cargo:test"]
 hide = true
-run = "cargo test"
+# `cargo test` builds without optional features. The second command runs
+# the one test of sesame-layout's test-only feature `test-seams`, which
+# `mise run test:lifecycle` builds its binaries with.
+run = [
+  "cargo test",
+  "cargo test -p sesame-layout --features test-seams a_system_root_moves_the_files_of_an_installed_product_alone",
+]
 
 [tasks."cargo:doc"]
 hide = true
@@ -208,6 +214,22 @@ if [ "$checked" -eq 0 ]; then
   echo "ERROR: no release executable in ${RELEASE_DIR}. Build first." >&2
   exit 1
 fi
+# An installed sesame reads the administrator's policy from
+# /etc/pds/policy.toml and reaches the storage helper at its socket under
+# /run, whatever environment it is started in. The cargo feature test-seams
+# is for tests: with it those paths follow the environment variable
+# SESAME_TEST_SYSTEM_ROOT, and sesame --version ends in "test-seams". An
+# executable built with it must never be packaged, so this fails the build.
+if ! version=$(env -u LD_LIBRARY_PATH "${RELEASE_DIR}/sesame" --version); then
+  echo "ERROR: ${RELEASE_DIR}/sesame --version did not run, so this check cannot tell whether the executable was built with the test-only feature test-seams. Its error is printed above. Run mise run cargo:patchelf first, and install the libraries the executable links." >&2
+  exit 1
+fi
+case "$version" in
+  *test-seams*)
+    echo "ERROR: ${RELEASE_DIR}/sesame was built with the test-only cargo feature test-seams: it reports '${version}'. With that feature any user can point sesame away from the administrator's policy file and the installed storage helper by setting SESAME_TEST_SYSTEM_ROOT. Rebuild with mise run cargo:build:packaged, which enables no test feature, before packaging." >&2
+    failed=1
+    ;;
+esac
 exit "$failed"
 """
 
@@ -469,23 +491,80 @@ description = "Nix: evaluate the flake, build both packages, run its checks (the
 run = "nix flake check --accept-flake-config -L --option max-jobs 1"
 
 [tasks."test:lifecycle"]
-description = "Lifecycle under shipped units: headless, plus desktop when Wayland is available; requires a user manager"
+description = "Lifecycle under shipped units, in this session: headless, plus desktop when Wayland is available; requires a user manager. Reaches no installed Open Sesame"
+# Open Sesame reads the storage helper's socket, the system policy and the
+# system journal from fixed system paths. Built with the test-only cargo
+# feature `test-seams`, as below, every program reads them from a private
+# directory the harness creates. A run on a machine with Open Sesame
+# installed then leaves that installation alone. On such a machine the
+# harness refuses binaries built without the feature.
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
 bash tests/protocol_validation.sh --check-session
-cargo build --workspace --bins
+mise run cargo:build:lifecycle
 bash tests/protocol_validation.sh
 """
 
+[tasks."cargo:build:lifecycle"]
+hide = true
+description = "Build the debug executables the lifecycle runs in a developer's session: with the test-only feature test-seams, so they read the storage helper's socket, the system policy and the system journal from a private directory"
+# The last line fails the task unless the build has the feature: the
+# harness refuses a build without it on a machine with Open Sesame
+# installed, and says so only once it runs.
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --workspace --bins --features sesame-cli/test-seams
+version=$(target/debug/sesame --version)
+case "$version" in
+  *" test-seams") echo "lifecycle build: ${version}" ;;
+  *)
+    echo "ERROR: target/debug/sesame reports '${version}', which does not end in test-seams, after a build with --features sesame-cli/test-seams. The lifecycle would read the system's own paths with it. Check that the feature test-seams of crates/sesame-cli/Cargo.toml still turns on sesame-layout/test-seams." >&2
+    exit 1
+    ;;
+esac
+"""
+
+[tasks."test:lifecycle:vm"]
+description = "Lifecycle of the packages' own executables in NixOS virtual machines, headless and desktop: nothing runs in this session"
+# The flake's lifecycle check alone. test:nix runs it with every other
+# check.
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+nix build --accept-flake-config -L --no-link ".#checks.$(uname -m)-linux.lifecycle"
+"""
+
+[tasks."test:wm"]
+description = "The window manager's compositor tests: the overlay thread and the compositor backend on the session's compositor; requires Wayland"
+# The tests connect to the socket the lifecycle's desktop mode uses, which
+# the harness resolves: the one WAYLAND_DISPLAY names, or the session's one
+# wayland-* socket where that names none. Without a compositor the harness
+# exits 2 and names the requirement.
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+WAYLAND_DISPLAY=$(bash tests/protocol_validation.sh --mode desktop --print-compositor)
+export WAYLAND_DISPLAY
+cargo test -p sesame-daemon-wm --test v1_compositor_session -- --ignored
+"""
+
 [tasks."test:session"]
-description = "Session tests: the tests ignored by default (transient units on the user service manager, the session bus), then the lifecycle validation; a missing session prerequisite fails"
+description = "Session tests: the tests ignored by default (transient units on the user service manager, the session bus, and the compositor where the session has one), then the lifecycle validation; a missing session prerequisite fails"
+# A compositor is no prerequisite. A session without one runs the headless
+# coverage, and one with a compositor also runs test:wm and the desktop
+# lifecycle. test:desktop requires one.
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
 bash tests/protocol_validation.sh --check-session
 cargo test -p sesame-daemon-launcher --test v1_service_start -- --ignored
 cargo test -p sesame-platform-linux --lib v1::application::tests -- --ignored
+compositor=$(bash tests/protocol_validation.sh --print-compositor)
+if [ -n "$compositor" ]; then
+  mise run test:wm
+fi
 mise run test:lifecycle
 """
 
@@ -1301,8 +1380,10 @@ TEST (Arch packaging):
   test:arch:pkg           Build with Arch's makepkg + install + verify from local tarballs (Arch container)
 
 TEST (lifecycle, Nix):
-  test:session               The ignored tests (user service manager, session bus), then test:lifecycle; CI's session job
-  test:lifecycle             Shipped units: headless, plus desktop when Wayland exists
+  test:session               The ignored tests (user service manager, session bus), test:wm when Wayland exists, then test:lifecycle; CI's session job
+  test:wm                    The window manager's compositor tests (Wayland required)
+  test:lifecycle             Shipped units in this session, isolated from an installed Open Sesame
+  test:lifecycle:vm          The same lifecycle of the packages' executables, in virtual machines
   test:headless              Real-systemd tests and headless server lifecycle
   test:desktop               Real-systemd tests and desktop lifecycle (Wayland required)
   test:nix                   nix flake check: packages + Home Manager module against their units

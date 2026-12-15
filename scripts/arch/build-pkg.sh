@@ -61,6 +61,12 @@ export CARCH="${ARCH}"
 export PKGEXT='.pkg.tar.zst'
 export PACKAGER="user <user@example.invalid>"
 export PKGDEST="${OUTPUT_DIR}"
+# makepkg lists the installed packages in .BUILDINFO by running pacman -Qi.
+# A host with no pacman database has none to list, and pacman fails there
+# with "failed to initialize alpm library".
+if [ ! -d /var/lib/pacman/local ]; then
+    export PACMAN=true
+fi
 makepkg --nodeps --force
 
 echo "Built packages:"

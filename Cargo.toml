@@ -158,7 +158,7 @@ ssh-key = { version = "0.7.0-rc.12", default-features = false, features = ["std"
 signature = { version = "3.0.0", default-features = false }
 
 # -- Database --
-rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.44.0", features = ["bundled-sqlcipher"] }
 
 # -- Search --
 # Fuzzy matching with typo resistance (sesame-fuzzy's fuzzy and typo tiers).
@@ -170,7 +170,7 @@ unicode-normalization = "0.1.26"
 crossbeam-channel = "0.5"
 
 # -- Parallel filesystem traversal (disk usage) --
-dua-core = "6.1"
+dua-core = "7.1"
 
 # -- Config --
 notify = "9"
@@ -205,16 +205,14 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # falling back to wlr-data-control-v1.
 wl-clipboard-rs = "0.9.5"
 smithay-client-toolkit = { version = "0.21.1", features = ["xkbcommon"] }
-# Pinned to specific revs for nix build reproducibility. Without rev pins,
-# builtins.fetchGit resolves to HEAD at fetch time, producing a different
-# NAR hash every time upstream pushes. Update procedure:
-#   1. cargo update -p cosmic-theme -p cosmic-config -p cosmic-client-toolkit -p cosmic-protocols
-#   2. grep the new rev from Cargo.lock
-#   3. update rev = here AND outputHashes in nix/package.nix + nix/package-desktop.nix
-cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols", rev = "815b2c5d", package = "cosmic-client-toolkit" }
-cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols", rev = "815b2c5d", package = "cosmic-protocols" }
-cosmic-theme = { git = "https://github.com/pop-os/libcosmic", rev = "009fb9d4", package = "cosmic-theme", default-features = false }
-cosmic-config = { git = "https://github.com/pop-os/libcosmic", rev = "009fb9d4", package = "cosmic-config", default-features = false, features = ["macro"] }
+cosmic-client-toolkit = "0.2.0"
+cosmic-protocols = "0.2.0"
+# libcosmic publishes neither crate to a registry. Pinned by rev for nix
+# build reproducibility: without it builtins.fetchGit resolves to HEAD at
+# fetch time. A changed rev changes the cosmic-theme hash in
+# nix/common.nix.
+cosmic-theme = { git = "https://github.com/pop-os/libcosmic", rev = "3df407f4", package = "cosmic-theme", default-features = false }
+cosmic-config = { git = "https://github.com/pop-os/libcosmic", rev = "3df407f4", package = "cosmic-config", default-features = false, features = ["macro"] }
 # tokio: connections run on the daemons' runtime; proxy: Proxy and #[proxy].
 zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy"] }
 # The GlobalShortcuts portal (sesame_platform_linux::v1::global_shortcuts), on the same
@@ -259,7 +257,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 # depends on fontdb 0.23 and with it the unmaintained ttf-parser
 # (RUSTSEC-2026-0192). Rev b07cb90 is upstream HEAD on fontdb 0.24, which
 # vendors its own minimal parser. A crates.io release on fontdb >= 0.24
-# replaces the pin (and its nix outputHashes entry).
+# replaces the pin and its outputHashes entry in nix/common.nix.
 cosmic-text = { git = "https://github.com/pop-os/cosmic-text", rev = "b07cb90a872cb9fec7fea1c72d734f81907fe3ad" }
 
 # -- Daemon-specific --

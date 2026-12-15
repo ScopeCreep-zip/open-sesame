@@ -127,8 +127,22 @@ Every daemon runs as a transient service of the runner user's service manager, w
 runner's own kernel. The desktop mode runs against sway on its headless backend, which the
 `setup-wayland-compositor` action installs from the runner's distribution and starts: the daemons
 connect to it as they connect to a user's compositor. A daemon that fails to start under its unit
-fails the job. The lefthook pre-push hook runs
-the same task; it needs a Wayland session and the user's service manager, and exits 2 without them.
+fails the job.
+
+`test:session` requires no compositor. Where the session has one, as the desktop job's does, it
+also runs `mise run test:wm`: the window manager's overlay thread and compositor backend against
+that compositor. A developer working in `sesame-daemon-wm` runs `test:wm` or `test:desktop`, which
+require one.
+
+The lefthook pre-push hook runs `mise run test:lifecycle`, the last step of `test:session`. It
+needs the user's service manager and a readable kernel journal, and exits 2 without them. With no
+compositor socket it runs the headless daemons alone.
+
+`test:lifecycle` builds its binaries with the test-only cargo feature `test-seams`, so a run on a
+developer's machine reads the storage helper's socket, the system policy and the system journal
+from a private directory and reaches no installed Open Sesame. `mise run test:lifecycle:vm` runs
+the same lifecycle against the packages' own executables in NixOS virtual machines, and the `nix`
+job runs it as the flake's `lifecycle` check. `tests/README.md` states what each may reach.
 
 ### Packaged Lifecycle Job
 

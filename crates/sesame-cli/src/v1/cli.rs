@@ -6,12 +6,23 @@ use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 use sesame_types::v1::{ClipboardEntryId, TrustProfileName};
 
+/// What `sesame --version` prints after the name. A build with the
+/// `test-seams` feature says so: its programs read the files of an
+/// installed product from beneath `$SESAME_TEST_SYSTEM_ROOT`, and the
+/// lifecycle validation runs beside an installed storage helper only with
+/// a build that prints this.
+const VERSION: &str = if cfg!(feature = "test-seams") {
+    concat!(env!("CARGO_PKG_VERSION"), " test-seams")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 /// Open Sesame — Programmable Desktop System CLI.
 #[derive(Parser)]
 #[command(
     name = "sesame",
     about = "Open Sesame — Programmable Desktop System CLI",
-    version
+    version = VERSION
 )]
 pub struct Cli {
     #[command(subcommand)]

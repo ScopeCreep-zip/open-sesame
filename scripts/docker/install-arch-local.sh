@@ -22,4 +22,10 @@ if ((${#matches[@]} != 1)); then
     ls -la /packages/*.pkg.tar.zst >&2 || true
     exit 1
 fi
+# The package's dependencies come from the sync databases, which are the
+# image's own from when it was built: refreshed and the system upgraded to
+# them first, as Arch supports no partial upgrade. A failed download is
+# retried from the next Server of the mirrorlist; past the last one pacman
+# fails.
+pacman -Syu --noconfirm
 pacman -U --noconfirm "${matches[0]}"

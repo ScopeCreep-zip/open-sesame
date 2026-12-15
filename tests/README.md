@@ -11,14 +11,42 @@ link, shell, workflow and dependency checks. `mise run help` lists every task.
 
 `mise run test:all` adds `test:session` after those gates. The session task runs the ignored
 `service_start` integration tests, the ignored application activation tests against the session bus,
-and `test:lifecycle`. It requires a user service manager. The lifecycle selects desktop coverage
+`test:wm` where the session has a compositor, and `test:lifecycle`. It requires a user service
+manager and no compositor. The lifecycle selects desktop coverage
 when a Wayland socket exists and headless coverage otherwise, and prints the selected mode and
-daemon counts. The compositor's socket is the one `$WAYLAND_DISPLAY` names; where that names no
-socket (a shell that outlived a nested compositor), the one `wayland-*` socket of the session's
-runtime directory is used and the harness says so. Several sockets with none named is an error.
+daemon counts. The compositor's socket is the one `$WAYLAND_DISPLAY` names. Where that names no
+socket, as in a shell that outlived a nested compositor, the harness uses the one the user service
+manager's environment names, then the one `wayland-*` socket of the session's runtime directory,
+and says so. Several sockets with none named is an error. A `$WAYLAND_DISPLAY` that is a symbolic
+link, as a terminal multiplexer sets it, is resolved to the socket it names: a daemon's sandbox
+grants the path it is given and not a link's target.
+
+## Where the lifecycle runs, and what it may reach
+
+Open Sesame reads three things from fixed system paths that no environment variable moves: the
+storage helper's socket under `/run`, the system policy `/etc/pds/policy.toml`, and the system
+journal. On a machine with Open Sesame installed, a lifecycle run of ordinary binaries would
+therefore reach that installation: `sesame init` would register the run's audit history with the
+installed helper, which keeps the record as root. Three things prevent that.
+
+| What | How |
+| --- | --- |
+| `mise run test:lifecycle` | Builds the binaries with the test-only cargo feature `test-seams`. With it every program reads those three paths from a private directory under the run's temporary root. The run finds no helper, no policy and no journal, and the account keeps its own audit checkpoints |
+| The harness's refusal | `tests/protocol_validation.sh` exits 2 before it starts anything when the storage helper is installed on the machine and the binaries it was given were built without the feature. `sesame --version` ends in `test-seams` for a build that has it |
+| `mise run test:lifecycle:vm` | Runs the lifecycle against the packages' own executables in NixOS virtual machines, headless and desktop. Nothing runs in the developer's session. `mise run test:nix` runs it with the flake's other checks |
+
+No package is built with `test-seams`: with it, an environment variable would point an installed
+program away from the administrator's policy. `cargo:glibc-floor`, a step of every packaged
+build, fails an executable whose version reports the feature.
+
+A CI runner has no Open Sesame installed, so the session jobs run ordinary binaries there.
 
 `mise run test:headless` forces server coverage even on a desktop workstation.
 `mise run test:desktop` requires desktop coverage and fails without Wayland.
+`mise run test:wm` runs the window manager's own compositor tests, the ignored
+`compositor_session` tests of `sesame-daemon-wm`: the overlay thread serving the daemon's commands
+and the compositor backend listing windows. It requires Wayland, and it is the task for work in
+that crate. No commit or push requires a compositor.
 `SESAME_TEST_MODE=auto|headless|desktop` selects the same modes for `test:all`, `test:session` and
 `test:lifecycle`. The script also accepts `--mode`.
 

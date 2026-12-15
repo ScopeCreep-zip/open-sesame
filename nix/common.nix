@@ -76,11 +76,9 @@ in
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes = {
-      "cosmic-client-toolkit-0.2.0" = "sha256-5BEUK/+RwSk6X3/4NRY91Ef1b/vZ0nk0oObN0Y1ylz0=";
-      "cosmic-protocols-0.2.0" = "sha256-5BEUK/+RwSk6X3/4NRY91Ef1b/vZ0nk0oObN0Y1ylz0=";
       "atomicwrites-0.4.2" = "sha256-QZSuGPrJXh+svMeFWqAXoqZQxLq/WfIiamqvjJNVhxA=";
       "cosmic-text-0.19.0" = "sha256-1CA6i1HCk403aDe8afNa0mbp21a4SVkj8RdeOlXAIvY=";
-      "cosmic-theme-1.0.0" = "sha256-s2JQufF1l23bJKYQ7m1Tb6bFqYv+QBqwZoTUQ9p2OwY=";
+      "cosmic-theme-1.0.0" = "sha256-y5/z8vlMjFTDdEtTfXuOh/xbkVhBN5ULq395cyxn3N4=";
       "smithay-clipboard-0.8.0" = "sha256-GojAFRbhJcP0Rpr+v9WOivgW9x38PZdeBWTbMhkDB3A=";
       "window_clipboard-0.4.1" = "sha256-WO3JFbE+6ESRAfkxrnEFeZyGuhUHLOKOVHcGQyHwoK0=";
       # The bus transport (one revision of the Rekindle repository serves
