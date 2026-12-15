@@ -87,7 +87,7 @@ The `install` job builds each amd64 package as the release builds it: `ci:build`
 
 | Step | What it does |
 | --- | --- |
-| `cargo build --release --locked --target $TARGET` | Builds the executables with the flake's Rust toolchain |
+| `cargo:build:packaged` | Builds the executables with the flake's Rust toolchain through `cargo zigbuild --target $TARGET.2.39`. zig links them against glibc 2.39's symbol versions, whatever glibc the toolchain itself runs on |
 | `cargo:package-inputs` | Renders the storage helper's units, the man pages, the completions and the maintainer scripts |
 | `cargo:patchelf` | Gives each executable the distribution's dynamic loader and removes its Nix library path |
 | `cargo:glibc-floor` | Fails unless each executable names no Nix store path and requires no glibc symbol newer than 2.39, the glibc of Ubuntu 24.04, the oldest distribution a package is published for |

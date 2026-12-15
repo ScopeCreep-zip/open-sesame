@@ -310,7 +310,7 @@ async fn credential_store_check() -> Check {
     )
 }
 
-/// What a host shows of the storage helper: one of four, each told apart.
+/// What a host shows of the storage helper: one of five, each told apart.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub(crate) enum StorageHelper {
@@ -320,8 +320,13 @@ pub(crate) enum StorageHelper {
     /// connection with: the members it does not run without. Its units
     /// are conditioned on the kernel, so nothing is bound.
     Unserved(Vec<sesame_types::v1::PeerAttestation>),
-    /// One is installed, the kernel has what it needs, and it does not
-    /// serve, with why.
+    /// One is installed, the kernel has what it needs, and its socket is
+    /// not bound: its socket unit is not started. A package that enables
+    /// the unit and starts none, and one that leaves both to the
+    /// administrator, install it so.
+    NotStarted,
+    /// One is installed, the kernel has what it needs, its socket is
+    /// bound, and it does not serve, with why.
     NotServing(String),
     /// The helper answered this build's negotiation.
     Serving(sesame_storage_protocol::v1::HelperHello),
@@ -332,14 +337,15 @@ pub(crate) enum StorageHelper {
 ///
 /// The value is `key=value` fields led by `state`: `serving`,
 /// `not-installed`, `unsupported` where the kernel lacks an interface the
-/// helper requires, or `failed`.
+/// helper requires, `not-started` where its socket is not bound, or
+/// `failed`.
 ///
 /// A helper that serves with every protection on passes. A host with a
 /// protection off is a condition and no verdict, each being a deployment:
 /// the description states what is off, what it does when on, and the
 /// change. The check fails where the floor names a protection that is
-/// off, with the floor's own line, and where the helper is installed,
-/// runnable and does not serve.
+/// off, with the floor's own line, and where the helper's socket is bound
+/// and the helper does not serve.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn storage_helper_verdict(
     observed: &StorageHelper,
@@ -354,6 +360,9 @@ pub(crate) fn storage_helper_verdict(
         }
         StorageHelper::NotInstalled => "The storage helper is not installed.".to_owned(),
         StorageHelper::Unserved(_) => measured_kernel(),
+        StorageHelper::NotStarted => {
+            "The storage helper is installed and its socket is not bound.".to_owned()
+        }
         StorageHelper::NotServing(_) => String::new(),
     };
     let (value, unenforced, description) = match observed {
@@ -383,6 +392,16 @@ pub(crate) fn storage_helper_verdict(
             format!("state=unsupported lacks={}", names(absent)),
             HelperProtection::ALL.to_vec(),
             describe(absent),
+        ),
+        StorageHelper::NotStarted => (
+            "state=not-started".to_owned(),
+            HelperProtection::ALL.to_vec(),
+            format!(
+                "{} is off. When on: {}.{}",
+                HelperProtection::Serving.name(),
+                HelperProtection::Serving.enforces(),
+                start_helper_action()
+            ),
         ),
         StorageHelper::NotServing(why) => {
             return Check::new(
@@ -425,6 +444,24 @@ fn failed_helper_action() -> String {
         format!(
             " Run `systemctl status {LINUX_HELPER_SOCKET_UNIT} {LINUX_HELPER_SERVICE_UNIT}` \
              and `journalctl -u {LINUX_HELPER_SERVICE_UNIT}` for the cause."
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
+/// The command that binds an installed helper's socket now and at every
+/// boot, led by a space. Empty where the platform's service manager is not
+/// systemd.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn start_helper_action() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            " Run `sudo systemctl enable --now {}`.",
+            sesame_types::v1::LINUX_HELPER_SOCKET_UNIT
         )
     }
     #[cfg(not(target_os = "linux"))]
@@ -476,10 +513,7 @@ fn observed_storage_helper(layout: &Layout) -> StorageHelper {
             Ok(hello) => StorageHelper::Serving(hello.clone()),
             Err(error) => StorageHelper::NotServing(error.to_string()),
         },
-        Ok(false) => StorageHelper::NotServing(format!(
-            "socket {} is not bound",
-            sesame_types::v1::LINUX_HELPER_SOCKET_PATH
-        )),
+        Ok(false) => StorageHelper::NotStarted,
         Err(error) => StorageHelper::NotServing(error.to_string()),
     }
 }
@@ -583,7 +617,7 @@ mod tests {
     /// Each state of the helper is reported as fields. A helper that
     /// serves with every protection on passes. A state with a protection
     /// off is a condition, with what is off and the change. Only a helper
-    /// that is installed, runnable and does not serve fails without a
+    /// whose socket is bound and that does not serve fails without a
     /// floor.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -647,6 +681,24 @@ mod tests {
                  off. Requires Linux 6.13. When on: The kernel reports the credentials of a \
                  pidfd's process. Run Linux 6.13 or later.",
                 measured_kernel()
+            )
+        );
+        // Installed with its socket not started: a condition with the
+        // command that starts it, as a package that starts no unit leaves
+        // it.
+        let (status, value, description) = reported(&StorageHelper::NotStarted);
+        assert_eq!(
+            (status, value.as_str()),
+            (Status::Info, "state=not-started")
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            description,
+            format!(
+                "The storage helper is installed and its socket is not bound. serving is off. \
+                 When on: The storage helper holds the audit checkpoints and runs the daemons \
+                 as system services. Run `sudo systemctl enable --now {}`.",
+                sesame_types::v1::LINUX_HELPER_SOCKET_UNIT
             )
         );
         let (status, value, description) = reported(&StorageHelper::NotServing(
@@ -733,6 +785,10 @@ mod tests {
                 "The storage helper is not installed.".to_owned(),
             ),
             (&unsupported, measured_kernel()),
+            (
+                &StorageHelper::NotStarted,
+                "The storage helper is installed and its socket is not bound.".to_owned(),
+            ),
         ] {
             let check = held(helperless, &[Serving]);
             assert_eq!(check.status, Status::Fail, "{}", check.value);

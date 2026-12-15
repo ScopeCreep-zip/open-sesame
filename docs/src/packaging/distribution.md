@@ -71,8 +71,11 @@ No tool is installed from a registry or from the runner's distribution at releas
 
 1. **Build** (`mise run ci:build`). Before building, `RLIMIT_MEMLOCK` is raised to 256 MiB with
    `prlimit`, which `ProtectedAlloc` needs. The task runs four steps:
-   - `cargo build --release --locked --target $TARGET` builds the executables with the flake's Rust
-     toolchain.
+   - `cargo:build:packaged` builds the executables with the flake's Rust toolchain through
+     `cargo zigbuild --release --locked --target $TARGET.2.39`. zig links them against the symbol
+     versions of glibc 2.39, the floor, whatever glibc the toolchain itself runs on. Linked against
+     the flake's own glibc, the window manager daemon required `atan2f` and `acosf` at version
+     2.43 and did not start on Ubuntu 24.04.
    - `cargo:package-inputs` makes a host build of the storage helper and runs
      `cargo xtask package-inputs`. That renders the helper's system artifacts, the man pages, the
      completions, and the maintainer scripts and scriptlets.

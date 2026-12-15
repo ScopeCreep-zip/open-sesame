@@ -149,7 +149,8 @@ over the helper's own connection. The helper admits a connection within 30 secon
 | `state=serving ... unenforced=<names>`. The description states each protection that is off, what it requires and the change | condition |
 | `state=not-installed`. The description states what the helper provides and how to get it | condition |
 | `state=unsupported lacks=<names>`. The kernel lacks an interface the helper requires. The description states the running kernel and what each requires | condition |
-| `state=failed`. The helper is installed, the kernel has what it requires, and the helper does not serve. The description states the cause, then the `systemctl status` and `journalctl -u` commands for the helper's own units | fail |
+| `state=not-started`. The helper is installed and its socket is not bound. The RPM package enables the socket and starts no unit, and the Arch package leaves both to the administrator. The description states the `sudo systemctl enable --now` command for the socket | condition |
+| `state=failed`. The helper's socket is bound and the helper does not serve. The description states the cause, then the `systemctl status` and `journalctl -u` commands for the helper's own units | fail |
 | A floor `[global.sandbox] require_helper` names a protection that is off | fail |
 
 No state but `failed` is a verdict. Each is a valid deployment, and only the floor decides

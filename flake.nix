@@ -65,6 +65,12 @@
           # Build tools
           pkg-config
           patchelf
+          # The packaged executables link against the glibc of the oldest
+          # distribution a package is published for, not this flake's:
+          # cargo-zigbuild links with zig, which holds every glibc
+          # release's symbol versions.
+          cargo-zigbuild
+          zig
           cargo-deb
           (callPackage ./nix/cargo-generate-rpm.nix { })
 
@@ -151,6 +157,12 @@
             # makepkg reads /etc/makepkg.conf unless this names another
             # file, and only Arch has that file: the package's own.
             MAKEPKG_CONF = "${pkgs.pacman}/etc/makepkg.conf";
+            # libsqlite3-sys's build script, for the bundled SQLCipher,
+            # states the OpenSSL it links by these two: a linker that
+            # reads no LIBRARY_PATH, as zig's, finds libcrypto by the
+            # search path the script then gives rustc.
+            OPENSSL_LIB_DIR = "${lib.getLib pkgs.openssl}/lib";
+            OPENSSL_INCLUDE_DIR = "${lib.getDev pkgs.openssl}/include";
           };
         };
 
@@ -165,7 +177,11 @@
         let
           inherit (pkgs) lib;
           common = pkgs.callPackage ./nix/common.nix { };
-          tools = [ common.toolchain ] ++ ciTools pkgs;
+          # The devshell's stdenv puts its own coreutils, findutils, grep,
+          # sed, awk, tar, gzip and bash on PATH. A task here runs the same
+          # ones: a distribution's `sort` links libcrypto, and under this
+          # LD_LIBRARY_PATH it loads the flake's, built for another glibc.
+          tools = [ common.toolchain ] ++ ciTools pkgs ++ pkgs.stdenv.initialPath;
           inherit (buildEnvironment pkgs) searchPaths settings;
           environment = lib.concatStringsSep " " (
             lib.mapAttrsToList (name: value: "--prefix ${name} : ${lib.escapeShellArg value}") searchPaths

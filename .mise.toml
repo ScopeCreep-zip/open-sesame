@@ -308,21 +308,14 @@ mise run cargo:build:arm64
 
 [tasks."build:deb"]
 alias = ["bde"]
-description = "Build all .deb packages (headless + desktop)"
+description = "Build all .deb packages (headless + desktop), as CI's ci:build and ci:package:deb build them, into target/<triple>/debian"
+env.TARGET = "{{vars.arch_amd64}}"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
 mise run test
-mise run cargo:build
-mise run cargo:package-inputs
-mise run cargo:patchelf
-mise run cargo:glibc-floor
-
-echo "==> Building headless .deb (open-sesame)..."
-cargo deb -p sesame-cli --no-build
-
-echo "==> Building desktop .deb (open-sesame-desktop)..."
-cargo deb -p sesame-daemon-wm --no-build
+mise run ci:build
+mise run ci:package:deb
 """
 
 [tasks."build:deb:debug"]
@@ -358,16 +351,14 @@ mise run build:deb:arm64
 
 [tasks."build:rpm"]
 alias = ["brpm"]
-description = "Build all .rpm packages (headless + desktop)"
+description = "Build all .rpm packages (headless + desktop), as CI's ci:build and ci:package:rpm build them, into target/<triple>/generate-rpm"
+env.TARGET = "{{vars.arch_amd64}}"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
 mise run test
-mise run cargo:build
-mise run cargo:package-inputs
-mise run cargo:patchelf
-mise run cargo:glibc-floor
-./scripts/rpm/build-rpm.sh
+mise run ci:build
+mise run ci:package:rpm
 """
 
 [tasks."build:arch"]
@@ -448,9 +439,9 @@ depends = ["build:arch"]
 run = "./scripts/docker/verify-install.sh arch local ."
 
 [tasks."test:docker:ubuntu:local"]
-description = "Ubuntu: install from locally built .deb (target/debian)"
+description = "Ubuntu: install from the locally built .deb, the packages CI's install job builds"
 depends = ["build:deb"]
-run = "./scripts/docker/verify-install.sh ubuntu local target/debian"
+run = "./scripts/docker/verify-install.sh ubuntu local target/{{vars.arch_amd64}}/debian"
 
 [tasks."test:nix"]
 description = "Nix: evaluate the flake, build both packages, run its checks (the NixOS and Home Manager modules against the packages' units, the NixOS module in virtual machines)"
@@ -492,9 +483,9 @@ env.SESAME_TEST_MODE = "desktop"
 run = "mise run test:session"
 
 [tasks."test:docker:fedora:local"]
-description = "Fedora: install from locally built .rpm (target/generate-rpm)"
+description = "Fedora: install from the locally built .rpm, the packages CI's install job builds"
 depends = ["build:rpm"]
-run = "./scripts/docker/verify-install.sh fedora local target/generate-rpm"
+run = "./scripts/docker/verify-install.sh fedora local target/{{vars.arch_amd64}}/generate-rpm"
 
 [tasks."test:docker:ubuntu:source"]
 description = "Ubuntu: build from source (Dockerfile builder stage)"
@@ -514,14 +505,14 @@ run = """
 set -euo pipefail
 
 echo "==> Installing .deb packages..."
-HEADLESS_DEB=$(ls -t target/debian/open-sesame_*_amd64.deb 2>/dev/null | head -1)
-DESKTOP_DEB=$(ls -t target/debian/open-sesame-desktop_*_amd64.deb 2>/dev/null | head -1)
+HEADLESS_DEB=$(ls -t target/{{vars.arch_amd64}}/debian/open-sesame_*_amd64.deb 2>/dev/null | head -1)
+DESKTOP_DEB=$(ls -t target/{{vars.arch_amd64}}/debian/open-sesame-desktop_*_amd64.deb 2>/dev/null | head -1)
 if [ -z "$HEADLESS_DEB" ]; then
-  echo "ERROR: no headless .deb found in target/debian/" >&2
+  echo "ERROR: no headless .deb found in target/{{vars.arch_amd64}}/debian/" >&2
   exit 1
 fi
 if [ -z "$DESKTOP_DEB" ]; then
-  echo "ERROR: no desktop .deb found in target/debian/" >&2
+  echo "ERROR: no desktop .deb found in target/{{vars.arch_amd64}}/debian/" >&2
   exit 1
 fi
 # dpkg prerm stops services, postinst daemon-reloads + restarts them.
@@ -552,9 +543,9 @@ run = """
 set -euo pipefail
 
 echo "==> Installing headless .deb..."
-HEADLESS_DEB=$(ls -t target/debian/open-sesame_*_amd64.deb 2>/dev/null | head -1)
+HEADLESS_DEB=$(ls -t target/{{vars.arch_amd64}}/debian/open-sesame_*_amd64.deb 2>/dev/null | head -1)
 if [ -z "$HEADLESS_DEB" ]; then
-  echo "ERROR: no headless .deb found in target/debian/" >&2
+  echo "ERROR: no headless .deb found in target/{{vars.arch_amd64}}/debian/" >&2
   exit 1
 fi
 sudo dpkg -i "$HEADLESS_DEB"
@@ -891,7 +882,7 @@ run = """
 #!/usr/bin/env bash
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
-cargo build --release --locked --target "${TARGET}"
+mise run cargo:build:packaged
 mise run cargo:patchelf
 mise run cargo:glibc-floor
 bash tests/protocol_validation.sh --check-session
@@ -905,13 +896,24 @@ env -u LD_LIBRARY_PATH bash tests/protocol_validation.sh --bin "target/${TARGET}
 # packaging tools read only the built files. TARGET names the triple. Each
 # package task takes SOURCE_DATE_EPOCH, the time every package's files carry,
 # from scripts/common/source-date-epoch.sh.
+[tasks."cargo:build:packaged"]
+hide = true
+description = "Build the release executables for TARGET against the glibc floor: cargo-zigbuild links them to that release's symbol versions, whatever glibc the toolchain itself runs on"
+env.GLIBC_FLOOR = "{{vars.glibc_floor}}"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+: "${TARGET:?TARGET names the triple}"
+cargo zigbuild --release --locked --target "${TARGET}.${GLIBC_FLOOR}"
+"""
+
 [tasks."ci:build"]
 description = "CI build the executables and the package inputs for TARGET, as the packages install them"
 run = """
 #!/usr/bin/env bash
 set -euxo pipefail
 : "${TARGET:?TARGET names the triple}"
-cargo build --release --locked --target "${TARGET}"
+mise run cargo:build:packaged
 mise run cargo:package-inputs
 mise run cargo:patchelf
 mise run cargo:glibc-floor
