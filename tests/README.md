@@ -23,16 +23,18 @@ grants the path it is given and not a link's target.
 
 ## Where the lifecycle runs, and what it may reach
 
-Open Sesame reads three things from fixed system paths that no environment variable moves: the
-storage helper's socket under `/run`, the system policy `/etc/pds/policy.toml`, and the system
-journal. On a machine with Open Sesame installed, a lifecycle run of ordinary binaries would
-therefore reach that installation: `sesame init` would register the run's audit history with the
-installed helper, which keeps the record as root. Three things prevent that.
+Open Sesame reads these from fixed system paths that no environment variable moves: the storage
+helper's socket under `/run` and its executable `/usr/bin/sesame-storage-helper`, the system policy
+`/etc/pds/policy.toml`, and the system journal. On a machine with Open Sesame installed, a
+lifecycle run of ordinary binaries would therefore reach that installation: `sesame init` would
+register the run's audit history with the installed helper, which keeps the record as root. Three
+things prevent that, and one check of every run proves it: `sesame status --doctor` must report
+`state=not-installed` for the storage helper.
 
 | What | How |
 | --- | --- |
-| `mise run test:lifecycle` | Builds the binaries with the test-only cargo feature `test-seams`. With it every program reads those three paths from a private directory under the run's temporary root. The run finds no helper, no policy and no journal, and the account keeps its own audit checkpoints |
-| The harness's refusal | `tests/protocol_validation.sh` exits 2 before it starts anything when the storage helper is installed on the machine and the binaries it was given were built without the feature. `sesame --version` ends in `test-seams` for a build that has it |
+| `mise run test:lifecycle` | Builds the binaries with the test-only cargo feature `test-seams`. With it every program reads those paths from a private directory under the run's temporary root. The run finds no helper, no policy and no journal, and the account keeps its own audit checkpoints |
+| The harness's refusal | `tests/protocol_validation.sh` exits 2 before it starts anything when the storage helper's socket or executable is on the machine and the binaries it was given were built without the feature. `sesame --version` ends in `test-seams` for a build that has it |
 | `mise run test:lifecycle:vm` | Runs the lifecycle against the packages' own executables in NixOS virtual machines, headless and desktop. Nothing runs in the developer's session. `mise run test:nix` runs it with the flake's other checks |
 
 No package is built with `test-seams`: with it, an environment variable would point an installed

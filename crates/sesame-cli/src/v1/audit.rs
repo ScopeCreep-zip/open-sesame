@@ -301,9 +301,9 @@ pub(crate) fn cmd_audit_recover(_layout: &Layout) -> anyhow::Result<()> {
     anyhow::bail!("the audit log's custody is not implemented on this platform")
 }
 
-/// Ask the storage helper to enroll the history `genesis` begins, with
-/// `initial` as the first checkpoint it holds, under the audit enrollment
-/// right, asking the user only as `interaction` allows.
+/// Ask the storage helper `layout` places to enroll the history `genesis`
+/// begins, with `initial` as the first checkpoint it holds, under the audit
+/// enrollment right, asking the user only as `interaction` allows.
 ///
 /// # Errors
 ///
@@ -311,11 +311,12 @@ pub(crate) fn cmd_audit_recover(_layout: &Layout) -> anyhow::Result<()> {
 /// reached.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn enroll_at_helper(
+    layout: &Layout,
     interaction: sesame_types::v1::AuthorizationInteraction,
     genesis: &AuditGenesis,
     initial: &AuditCheckpoint,
 ) -> sesame_types::v1::Result<()> {
-    crate::v1::storage::installed(interaction)
+    crate::v1::storage::installed(layout, interaction)
         .enroll_audit(genesis, initial)
         .map_err(|error| {
             sesame_types::v1::Error::Other(format!(
@@ -354,7 +355,7 @@ pub(crate) fn cmd_audit_adopt_helper(
         .context("the audit signing seed is not provisioned; run `sesame init`")?;
     let authority = AuditAuthority::from_seed(seed).public_key();
     let adopted = adopt_helper(layout, &directory, &trust, authority, |genesis, initial| {
-        enroll_at_helper(interaction, genesis, initial)
+        enroll_at_helper(layout, interaction, genesis, initial)
     })?;
     println!(
         "{} the storage helper holds the audit checkpoints of installation {}.",

@@ -82,11 +82,13 @@
 #     is removed with the root.
 #
 # Isolation from an installed Open Sesame:
-#   - Open Sesame reads the storage helper's socket, the system policy and
-#     the system journal from fixed system paths, which no environment
-#     variable moves. Binaries built with the cargo feature `test-seams`
-#     read them from a private directory under the temporary root instead.
-#     `mise run test:lifecycle` builds those binaries.
+#   - Open Sesame reads the storage helper's socket and executable, the
+#     system policy and the system journal from fixed system paths, which
+#     no environment variable moves. Binaries built with the cargo feature
+#     `test-seams` read them from a private directory under the temporary
+#     root instead. `mise run test:lifecycle` builds those binaries.
+#   - The run checks that `sesame status --doctor` reports no storage
+#     helper installed.
 #   - Binaries without that feature, such as the packaged ones `--bin`
 #     names, are refused on a machine where the storage helper is
 #     installed. They run on a CI runner and in the virtual machines of
@@ -288,15 +290,16 @@ if ((! CHECK_SESSION)); then
         [[ -x "$BIN/$binary" ]] || require "$BIN/$binary is missing (mise run test:lifecycle builds it)"
     done
 fi
-# Open Sesame reads three things from fixed system paths, wherever HOME and
-# the XDG directories point: the storage helper's socket under /run, the
-# system policy /etc/pds/policy.toml, and the system journal. A run of
-# ordinary binaries on a machine that has Open Sesame installed would
-# therefore reach that installation: `sesame init` registers the run's
-# audit history with the installed helper, which keeps the record as root.
+# Open Sesame reads these from fixed system paths, wherever HOME and the
+# XDG directories point: the storage helper's socket under /run and its
+# executable /usr/bin/sesame-storage-helper, the system policy
+# /etc/pds/policy.toml, and the system journal. A run of ordinary binaries
+# on a machine that has Open Sesame installed would therefore reach that
+# installation: `sesame init` registers the run's audit history with the
+# installed helper, which keeps the record as root.
 #
-# Binaries built with the cargo feature `test-seams` take those three paths
-# from the directory $SESAME_TEST_SYSTEM_ROOT names instead.
+# Binaries built with the cargo feature `test-seams` take those paths from
+# the directory $SESAME_TEST_SYSTEM_ROOT names instead.
 # `mise run test:lifecycle` builds them, and `sesame --version` ends in
 # "test-seams" for such a build. ISOLATED says whether these binaries are
 # one. Ordinary binaries are refused on a machine with the helper
@@ -308,9 +311,9 @@ if ((! CHECK_SESSION)); then
     *" test-seams") ISOLATED=1 ;;
     esac
     if ((! ISOLATED)); then
-        for socket in /run/*/workspace-helper.sock; do
-            [[ -S $socket ]] || continue
-            require "Open Sesame is installed on this machine: its storage helper listens at $socket. The binaries in $BIN read that path, so this run would register a test installation with the installed helper, which keeps the record as root. Run 'mise run test:lifecycle', which builds binaries that read a private directory instead, or 'mise run test:lifecycle:vm', which runs in a virtual machine"
+        for installed in /run/*/workspace-helper.sock /usr/bin/sesame-storage-helper; do
+            [[ -e $installed ]] || continue
+            require "Open Sesame is installed on this machine: $installed is its storage helper's. The binaries in $BIN read the system's own paths, so this run would register a test installation with the installed helper, which keeps the record as root. Run 'mise run test:lifecycle', which builds binaries that read a private directory instead, or 'mise run test:lifecycle:vm', which runs in a virtual machine"
         done
     fi
 fi
@@ -425,12 +428,12 @@ cleanup() {
 trap cleanup EXIT
 
 # The private directory isolated binaries read in place of the system
-# paths. It holds an empty policy directory, because each daemon's sandbox
-# is granted that directory and it must exist. It holds no helper socket
-# and no journal, so the run finds neither and the account keeps its own
-# audit checkpoints.
+# paths. It is empty: no policy, no helper socket and no journal. The run
+# therefore finds none of them, as on a machine with no Open Sesame
+# installed and no /etc/pds, and the account keeps its own audit
+# checkpoints.
 if ((ISOLATED)); then
-    mkdir -p "$ROOT/system/etc/pds"
+    mkdir -p "$ROOT/system"
     export SESAME_TEST_SYSTEM_ROOT=$ROOT/system
 else
     unset SESAME_TEST_SYSTEM_ROOT
@@ -778,10 +781,18 @@ echo " session:  pid $$ $(caps_of "$$")"
 echo "========================================"
 
 sesame_run status --doctor platform --output json
+PLATFORM_JSON=$OUT
 kernel=$(jq -r '.checks[] | select(.id == "platform.kernel") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
 OUT=$kernel
 expect_match "sesame status --doctor platform reports the kernel release and its Landlock enforcement" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
 ENFORCEMENT=${kernel##*, Landlock }
+# No run has a storage helper: isolated binaries read a private directory
+# that holds none, and ordinary binaries are refused above on a machine
+# where one is installed. The doctor therefore reports none installed. Any
+# other state means a program of this run read an installed helper's
+# executable or socket.
+OUT=$(jq -r '.checks[] | select(.id == "platform.storage_helper") | "\(.status) \(.value)"' <<<"$PLATFORM_JSON" 2>&1 || true)
+expect_match "sesame status --doctor platform finds no storage helper installed: the run reads none of an installed Open Sesame" '^info state=not-installed$'
 
 systemctl --user start open-sesame-headless.target open-sesame-profile.service
 if [[ $MODE == desktop ]]; then
@@ -1104,12 +1115,31 @@ expect_match "after the malformed files are removed, sesame profile activate wor
 sesame_run secret get -p "$PROFILE" lifecycle-key
 expect_match "after the malformed files are removed, sesame secret get returns the value stored before" "^lifecycle-value$"
 
-alive "$SECRETS_DAEMON" && kill -TERM "$(<"$ROOT/pids/$SECRETS_DAEMON")"
+# The secrets daemon is stopped, and has exited, before the status is
+# asked. It leaves its session with the hub as it ends. A status asked
+# while it is still ending finds the session held, asks the daemon, and is
+# answered "did not answer: the session with the hub ended", and the
+# transport logs the request it could not finish as an ERROR in the
+# profile daemon. That is the status of a daemon caught ending, not of one
+# stopped, which is what this check is of.
+if alive "$SECRETS_DAEMON"; then
+    secrets_pid=$(<"$ROOT/pids/$SECRETS_DAEMON")
+    kill -TERM "$secrets_pid"
+    for _ in $(seq 20); do
+        kill -0 "$secrets_pid" 2>/dev/null || break
+        sleep 0.5
+    done
+fi
+if alive "$SECRETS_DAEMON"; then
+    fail "$SECRETS_DAEMON exits within 10 s of SIGTERM, alone" "$(log_tail "$SECRETS_DAEMON")"
+else
+    pass "$SECRETS_DAEMON exits within 10 s of SIGTERM, alone"
+fi
 # The hub keeps the secrets daemon's last account while it stands (90 s)
 # and says that it is not renewed: neither locked nor as it last was is
 # guessed, and the status is answered at once, not after a wait for a
 # daemon that holds no session.
-wait_for "not renewed: " 10 status
+wait_for "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub" 10 status
 expect_match "with the secrets daemon stopped, sesame status shows the last vault state and 'not renewed' with the cause" \
     "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub"
 

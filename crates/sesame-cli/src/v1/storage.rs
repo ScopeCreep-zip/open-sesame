@@ -480,6 +480,7 @@ pub(crate) use linux::{installed, observer};
 mod linux {
     use std::path::PathBuf;
 
+    use sesame_layout::v1::Layout;
     use sesame_platform_linux::v1::polkit_agent::{self, Agent};
     use sesame_platform_linux::v1::seqpacket::{self, ClientError, Connection};
     use sesame_storage_protocol::v1::MAX_MESSAGE_SIZE;
@@ -487,7 +488,7 @@ mod linux {
     use sesame_storage_types::v1::error::{TransportErrorKind, WorkspaceStorageError};
     use sesame_types::v1::{
         AUDIT_CUSTODY_EXCHANGE_TIMEOUT, AuthorizationInteraction, AuthorizationRight,
-        HELPER_EXCHANGE_TIMEOUT, LINUX_HELPER_SOCKET_PATH,
+        HELPER_EXCHANGE_TIMEOUT,
     };
 
     use super::{
@@ -497,28 +498,26 @@ mod linux {
     /// The client of the installed helper.
     pub(crate) type InstalledClient = StorageClient<SeqpacketConnector, PolkitProofs>;
 
-    /// The client of the installed helper, whose listener must be root's;
-    /// `interaction` states whether the user may be asked when polkit
-    /// needs the user.
-    pub(crate) fn installed(interaction: AuthorizationInteraction) -> InstalledClient {
+    /// The client of the installed helper, reached at the socket `layout`
+    /// places, whose listener must be root's; `interaction` states whether
+    /// the user may be asked when polkit needs the user.
+    pub(crate) fn installed(
+        layout: &Layout,
+        interaction: AuthorizationInteraction,
+    ) -> InstalledClient {
         StorageClient::new(
-            SeqpacketConnector {
-                path: PathBuf::from(LINUX_HELPER_SOCKET_PATH),
-                exchange: HELPER_EXCHANGE_TIMEOUT,
-            },
+            SeqpacketConnector::of(layout, HELPER_EXCHANGE_TIMEOUT),
             PolkitProofs { interaction },
         )
     }
 
-    /// The client `sesame status` reads the helper's hello with. It asks
-    /// for nothing the platform authorizes, so no exchange waits on the
-    /// user: each is bounded as custody's non-interactive ones are.
-    pub(crate) fn observer() -> InstalledClient {
+    /// The client `sesame status` reads the helper's hello with, at the
+    /// socket `layout` places. It asks for nothing the platform
+    /// authorizes, so no exchange waits on the user: each is bounded as
+    /// custody's non-interactive ones are.
+    pub(crate) fn observer(layout: &Layout) -> InstalledClient {
         StorageClient::new(
-            SeqpacketConnector {
-                path: PathBuf::from(LINUX_HELPER_SOCKET_PATH),
-                exchange: AUDIT_CUSTODY_EXCHANGE_TIMEOUT,
-            },
+            SeqpacketConnector::of(layout, AUDIT_CUSTODY_EXCHANGE_TIMEOUT),
             PolkitProofs {
                 interaction: AuthorizationInteraction::Refused,
             },
@@ -527,9 +526,21 @@ mod linux {
 
     /// Connector for the systemd-activated helper socket.
     pub(crate) struct SeqpacketConnector {
-        path: PathBuf,
+        /// The helper's socket as the layout places it: the one the audit
+        /// log's custody and each daemon's sandbox name. `None` where the
+        /// layout places none, which every connection reports.
+        path: Option<PathBuf>,
         /// The bound of one send or one receive.
         exchange: std::time::Duration,
+    }
+
+    impl SeqpacketConnector {
+        fn of(layout: &Layout, exchange: std::time::Duration) -> Self {
+            Self {
+                path: layout.storage_helper_socket().map(PathBuf::from),
+                exchange,
+            }
+        }
     }
 
     /// A connected, peer-verified helper socket.
@@ -539,7 +550,13 @@ mod linux {
         type Transport = SeqpacketTransport;
 
         fn connect(&self) -> Result<Self::Transport, WorkspaceStorageError> {
-            seqpacket::connect_to_root(&self.path, self.exchange, MAX_MESSAGE_SIZE)
+            let Some(path) = &self.path else {
+                return Err(transport_error(
+                    TransportErrorKind::Unavailable,
+                    "the layout places no storage helper socket",
+                ));
+            };
+            seqpacket::connect_to_root(path, self.exchange, MAX_MESSAGE_SIZE)
                 .map(SeqpacketTransport)
                 .map_err(|error| storage_error(&error))
         }
@@ -748,6 +765,7 @@ pub(crate) use macos::{installed, observer};
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use sesame_layout::v1::Layout;
     use sesame_platform_macos::v1::authorization::{
         AcquiredAuthorization, ClientAuthorizationError, preauthorize,
     };
@@ -764,18 +782,22 @@ mod macos {
     /// The client of the installed helper.
     pub(crate) type InstalledClient = StorageClient<LibXpcConnector, AuthorizationServicesProofs>;
 
-    /// The client of the installed helper. Authorization Services asks
-    /// the user in this process before the request is sent; with
+    /// The client of the installed helper. The platform names its Mach
+    /// service, so the layout places nothing of it. Authorization Services
+    /// asks the user in this process before the request is sent; with
     /// `interaction` refused, a right is not asked for and the request is
     /// `AuthorizationUnavailable` before anything reaches the helper.
-    pub(crate) fn installed(interaction: AuthorizationInteraction) -> InstalledClient {
+    pub(crate) fn installed(
+        _layout: &Layout,
+        interaction: AuthorizationInteraction,
+    ) -> InstalledClient {
         StorageClient::new(LibXpcConnector, AuthorizationServicesProofs { interaction })
     }
 
     /// The client `sesame status` reads the helper's hello with: it asks
     /// for no right, so Authorization Services is never asked.
-    pub(crate) fn observer() -> InstalledClient {
-        installed(AuthorizationInteraction::Refused)
+    pub(crate) fn observer(layout: &Layout) -> InstalledClient {
+        installed(layout, AuthorizationInteraction::Refused)
     }
 
     /// Connector for the installed helper's Mach service.

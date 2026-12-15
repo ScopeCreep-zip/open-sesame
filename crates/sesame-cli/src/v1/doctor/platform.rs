@@ -486,13 +486,16 @@ fn measured_kernel() -> String {
 
 /// What this host shows of the storage helper: whether one is installed,
 /// whether the kernel has what it serves with, and its hello over its own
-/// connection. `sesame_platform_linux::v1::peer::credentials::absent` asks
+/// connection. The helper's executable and socket are where `layout`
+/// places them. `sesame_platform_linux::v1::peer::credentials::absent` asks
 /// the kernel for each interface and infers none from its release.
 #[cfg(target_os = "linux")]
 fn observed_storage_helper(layout: &Layout) -> StorageHelper {
     use sesame_profile::v1::audit::remote::helper_installed;
-    use sesame_types::v1::{LINUX_HELPER_INSTALL_PATH, PeerAttestation};
-    let executable = std::path::Path::new(LINUX_HELPER_INSTALL_PATH);
+    use sesame_types::v1::PeerAttestation;
+    let Some(executable) = layout.storage_helper_executable() else {
+        return StorageHelper::NotInstalled;
+    };
     match executable.try_exists() {
         Ok(true) => {}
         Ok(false) => return StorageHelper::NotInstalled,
@@ -508,7 +511,7 @@ fn observed_storage_helper(layout: &Layout) -> StorageHelper {
         return StorageHelper::Unserved(lacking);
     }
     match helper_installed(layout) {
-        Ok(true) => match crate::v1::storage::observer().hello() {
+        Ok(true) => match crate::v1::storage::observer(layout).hello() {
             Ok(hello) => StorageHelper::Serving(hello.clone()),
             Err(error) => StorageHelper::NotServing(error.to_string()),
         },
@@ -524,7 +527,7 @@ fn observed_storage_helper(layout: &Layout) -> StorageHelper {
     use sesame_profile::v1::audit::remote::helper_installed;
     match helper_installed(layout) {
         Ok(false) => StorageHelper::NotInstalled,
-        Ok(true) => match crate::v1::storage::observer().hello() {
+        Ok(true) => match crate::v1::storage::observer(layout).hello() {
             Ok(hello) => StorageHelper::Serving(hello.clone()),
             Err(error) => StorageHelper::NotServing(error.to_string()),
         },

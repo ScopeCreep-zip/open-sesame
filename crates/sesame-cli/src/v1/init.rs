@@ -325,6 +325,7 @@ fn init_audit(
         enrollment.genesis.authority,
         || {
             crate::v1::audit::enroll_at_helper(
+                layout,
                 interaction,
                 &enrollment.genesis,
                 &enrollment.initial,
