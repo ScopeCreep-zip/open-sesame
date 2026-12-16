@@ -1,4 +1,8 @@
-//! Daemon health checks — running state, memory, restarts, uptime.
+//! Daemon health checks: running state, resident memory, restarts, uptime.
+//!
+//! The running state, the restarts, and the memory of a unit with a limit
+//! are verdicts, each against the expected state its description names.
+//! Uptime, and the memory of a unit with no limit, are measurements.
 
 use anyhow::Context;
 use sesame_layout::v1::Layout;
@@ -36,11 +40,14 @@ pub fn checks(layout: &Layout) -> Vec<Check> {
             id("running"),
             CATEGORY,
             if running { Status::Pass } else { Status::Fail },
-            active.unwrap_or_else(|| "not loaded".into()),
+            format!(
+                "state={}",
+                active.unwrap_or_else(|| "not-loaded".to_owned())
+            ),
             if running {
-                String::new()
+                "Expected: state=active.".to_owned()
             } else {
-                format!("systemctl --user status {unit}")
+                format!("Expected: state=active. Remediation: `systemctl --user status {unit}`.")
             },
         ));
         if !running {
@@ -54,8 +61,11 @@ pub fn checks(layout: &Layout) -> Vec<Check> {
                     id("pid"),
                     CATEGORY,
                     Status::Fail,
-                    "none",
-                    "the unit is active but has no main process",
+                    "main-pid=none",
+                    format!(
+                        "Cause: the unit is active with no main process. Remediation: \
+                         `systemctl --user restart {unit}`."
+                    ),
                 ));
                 continue;
             }
@@ -91,11 +101,48 @@ impl Check {
     }
 }
 
+/// The verdict on `resident` bytes of memory under a unit's `MemoryMax`
+/// of `limit` bytes, `None` for a unit that sets none: the status, the
+/// value, and the description for `unit`.
+///
+/// With a limit, resident memory below half of it passes, from half of it
+/// warns, and at it fails. With none there is no expected state: the
+/// value is a measurement.
+fn memory_verdict(resident: u64, limit: Option<u64>, unit: &str) -> (Status, String, String) {
+    const EXPECTED: &str =
+        "Expected: resident below half of limit. Warn: from half of limit. Fail: at limit.";
+    let mib = |bytes: u64| bytes / (1024 * 1024);
+    let Some(limit) = limit else {
+        return (
+            Status::Info,
+            format!("resident={}M limit=none", mib(resident)),
+            "Measures: resident memory of the main process. Rationale: the unit sets no \
+             MemoryMax."
+                .to_owned(),
+        );
+    };
+    let value = format!("resident={}M limit={}M", mib(resident), mib(limit));
+    if resident >= limit / 2 {
+        let status = if resident >= limit {
+            Status::Fail
+        } else {
+            Status::Warn
+        };
+        (
+            status,
+            value,
+            format!("{EXPECTED} Remediation: `systemctl --user restart {unit}`."),
+        )
+    } else {
+        (Status::Pass, value, EXPECTED.to_owned())
+    }
+}
+
 /// Resident memory against the unit's `MemoryMax`.
 fn memory_check(layout: &Layout, unit: &str, pid: u32) -> anyhow::Result<Check> {
     let rss = probe::process_status_field(layout, pid, "VmRSS")?
-        .ok_or_else(|| anyhow::anyhow!("process {pid} has no VmRSS (it exited)"))?;
-    let rss_bytes = probe::kib(&rss)? * 1024;
+        .ok_or_else(|| anyhow::anyhow!("process {pid} has no VmRSS: the process exited"))?;
+    let resident = probe::kib(&rss)? * 1024;
     let limit = match probe::unit_property(unit, "MemoryMax")?.as_deref() {
         None | Some("infinity") => None,
         Some(raw) => Some(
@@ -103,31 +150,32 @@ fn memory_check(layout: &Layout, unit: &str, pid: u32) -> anyhow::Result<Check> 
                 .with_context(|| format!("{unit} MemoryMax '{raw}' is not a byte count"))?,
         ),
     };
-    let mib = |bytes: u64| bytes / (1024 * 1024);
-    let (status, value) = match limit {
-        None => (Status::Pass, format!("{} MB / unlimited", mib(rss_bytes))),
-        Some(max) => {
-            let status = if rss_bytes >= max {
-                Status::Fail
-            } else if rss_bytes >= max / 2 {
-                Status::Warn
-            } else {
-                Status::Pass
-            };
-            (status, format!("{} MB / {} MB", mib(rss_bytes), mib(max)))
-        }
-    };
+    let (status, value, description) = memory_verdict(resident, limit, unit);
     Ok(Check::new(
         String::new(),
         CATEGORY,
         status,
         value,
-        if status == Status::Pass {
-            ""
-        } else {
-            "memory usage approaching the MemoryMax ceiling"
-        },
+        description,
     ))
+}
+
+/// The verdict on `restarts` of `unit` since it was loaded: none passes,
+/// one to three warn, more fail.
+fn restart_verdict(restarts: u32, unit: &str) -> (Status, String, String) {
+    const EXPECTED: &str =
+        "Expected: restarts=0 since the unit was loaded. Warn: 1 to 3. Fail: above 3.";
+    let status = match restarts {
+        0 => Status::Pass,
+        1..=3 => Status::Warn,
+        _ => Status::Fail,
+    };
+    let description = if status == Status::Pass {
+        EXPECTED.to_owned()
+    } else {
+        format!("{EXPECTED} Remediation: `journalctl --user -u {unit}` states each exit.")
+    };
+    (status, format!("restarts={restarts}"), description)
 }
 
 /// Restarts since the unit was last loaded.
@@ -138,21 +186,13 @@ fn restart_check(unit: &str) -> anyhow::Result<Check> {
             .parse()
             .with_context(|| format!("{unit} NRestarts '{raw}' is not a count"))?,
     };
-    let status = match restarts {
-        0 => Status::Pass,
-        1..=3 => Status::Warn,
-        _ => Status::Fail,
-    };
+    let (status, value, description) = restart_verdict(restarts, unit);
     Ok(Check::new(
         String::new(),
         CATEGORY,
         status,
-        restarts.to_string(),
-        if restarts == 0 {
-            String::new()
-        } else {
-            format!("restarted {restarts} times since the unit was loaded")
-        },
+        value,
+        description,
     ))
 }
 
@@ -182,29 +222,100 @@ fn process_uptime_secs(layout: &Layout, pid: u32) -> anyhow::Result<u64> {
     Ok(system.saturating_sub(started))
 }
 
-fn uptime_check(layout: &Layout, pid: u32) -> anyhow::Result<Check> {
-    let secs = process_uptime_secs(layout, pid)?;
+/// `secs` as an uptime field: `uptime=3h12m`, `uptime=12m`, `uptime=40s`.
+fn uptime_value(secs: u64) -> String {
     let (hours, minutes) = (secs / 3600, secs % 3600 / 60);
-    let value = if hours > 0 {
-        format!("{hours}h {minutes}m")
+    if hours > 0 {
+        format!("uptime={hours}h{minutes}m")
     } else if minutes > 0 {
-        format!("{minutes}m")
+        format!("uptime={minutes}m")
     } else {
-        format!("{secs}s")
-    };
+        format!("uptime={secs}s")
+    }
+}
+
+/// The time since the main process started: a measurement, with no
+/// expected state.
+fn uptime_check(layout: &Layout, pid: u32) -> anyhow::Result<Check> {
     Ok(Check::new(
         String::new(),
         CATEGORY,
-        if secs == 0 {
-            Status::Warn
-        } else {
-            Status::Pass
-        },
-        value,
-        if secs == 0 {
-            "started within the last second"
-        } else {
-            ""
-        },
+        Status::Info,
+        uptime_value(process_uptime_secs(layout, pid)?),
+        "Measures: time since the main process started.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+    const UNIT: &str = "open-sesame-secrets.service";
+
+    /// Memory under a limit is a verdict against the limit, and the
+    /// description states what passes, warns and fails. Without a limit
+    /// the value is a measurement and no verdict.
+    #[test]
+    fn memory_is_a_verdict_only_under_a_limit() {
+        let (status, value, description) = memory_verdict(10 * MIB, None, UNIT);
+        assert_eq!(
+            (status, value.as_str()),
+            (Status::Info, "resident=10M limit=none")
+        );
+        assert!(description.starts_with("Measures: "), "{description}");
+        assert!(!description.contains("Expected:"), "{description}");
+
+        for (resident, expected) in [
+            (10, Status::Pass),
+            (63, Status::Pass),
+            (64, Status::Warn),
+            (127, Status::Warn),
+            (128, Status::Fail),
+        ] {
+            let (status, value, description) =
+                memory_verdict(resident * MIB, Some(128 * MIB), UNIT);
+            assert_eq!(status, expected, "{value}");
+            assert_eq!(value, format!("resident={resident}M limit=128M"));
+            assert!(
+                description.starts_with("Expected: resident below half of limit."),
+                "{description}"
+            );
+            assert_eq!(
+                description.contains("Remediation: "),
+                status != Status::Pass,
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn restarts_pass_at_none_warn_to_three_and_fail_above() {
+        for (restarts, expected) in [
+            (0, Status::Pass),
+            (1, Status::Warn),
+            (3, Status::Warn),
+            (4, Status::Fail),
+        ] {
+            let (status, value, description) = restart_verdict(restarts, UNIT);
+            assert_eq!(status, expected);
+            assert_eq!(value, format!("restarts={restarts}"));
+            assert!(
+                description.starts_with("Expected: restarts=0"),
+                "{description}"
+            );
+            assert_eq!(
+                description.contains(&format!("`journalctl --user -u {UNIT}`")),
+                restarts > 0
+            );
+        }
+    }
+
+    #[test]
+    fn uptime_is_one_field_in_its_largest_units() {
+        assert_eq!(uptime_value(0), "uptime=0s");
+        assert_eq!(uptime_value(59), "uptime=59s");
+        assert_eq!(uptime_value(60), "uptime=1m");
+        assert_eq!(uptime_value(3 * 3600 + 12 * 60 + 5), "uptime=3h12m");
+    }
 }

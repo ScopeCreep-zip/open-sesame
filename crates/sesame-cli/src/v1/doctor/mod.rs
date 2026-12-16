@@ -1,8 +1,38 @@
-//! `sesame status --doctor` — system health and security posture diagnostics.
+//! `sesame status --doctor`: the checks of an installation's health and of
+//! what its protections enforce.
 //!
-//! Each check category is a module returning its checks. A probe that
-//! cannot be completed is a failed check carrying the error as its value,
-//! never a guessed value.
+//! Each check category is a module returning its checks. Every check
+//! reads the same way in every category:
+//!
+//! - Its id is `<category>.<subject>`, the category as `--doctor` names it.
+//! - Its value is the measured state, as space-separated `key=value`
+//!   fields. A field that lists members not enforced or lacking is present
+//!   only where there is one.
+//! - Its description is labelled statements, each label with one meaning
+//!   in every check, as a compliance report states a finding:
+//!
+//!   | Label | States |
+//!   |---|---|
+//!   | `Measures:` | what a measurement with no expected state reads |
+//!   | `Expected:` | the state that passes |
+//!   | `Warn:`, `Fail:` | the states that warn and fail |
+//!   | `Cause:` | the measured fact behind a state that does not pass |
+//!   | `Impact:` | what that state exposes |
+//!   | `Control:` | what the mechanism enforces |
+//!   | `Rationale:` | why a state that is by design is no finding |
+//!   | `Remediation:` | the action that clears the finding |
+//!   | `Mitigation:` | the action that reduces exposure while it stands |
+//!   | `See:` | the check that states the detail |
+//!   | `Policy:` | the configuration key of a floor that is not met, with what it states |
+//!   | `Source:` | the configuration files that set that floor, or `default` |
+//!
+//!   Every check has a description, and every status prints it.
+//! - Its status is a verdict, `pass`, `warn` or `fail`, only where the
+//!   description states `Expected:`. A measurement with no expected state,
+//!   and a state that is by design or a deployment's own, are `info`.
+//!
+//! A probe that cannot be completed is a failed check whose description
+//! carries the error, never a guessed value.
 
 mod audit;
 mod config;
@@ -15,7 +45,7 @@ pub(crate) mod sandbox;
 
 use std::process::ExitCode;
 
-use owo_colors::OwoColorize;
+use crate::v1::style::Paint as _;
 
 use crate::v1::cli::{DoctorCategory, StatusFormat};
 use crate::v1::ipc::Bus;
@@ -31,9 +61,8 @@ pub struct Check {
     pub status: Status,
     /// What was measured, as `key=value` fields.
     pub value: String,
-    /// What the value means for the reader: what requires it, what it
-    /// gives, and the change that alters it. Printed for every status but
-    /// [`Status::Pass`].
+    /// The labelled statements the module states: the expected state, the
+    /// cause, the control, the remediation. Printed for every status.
     pub description: String,
 }
 
@@ -64,8 +93,8 @@ impl Check {
             id,
             category,
             Status::Fail,
-            format!("{error:#}"),
-            "the probe could not be completed",
+            "probe=failed",
+            format!("Cause: {error:#}."),
         )
     }
 }
@@ -73,12 +102,15 @@ impl Check {
 /// A check's result, ordered from least to most severe: the worse of two
 /// is their `max`.
 ///
-/// Three are verdicts. [`Status::Info`] is none: it reports a condition of
-/// the host or the deployment that is valid either way, such as a session
-/// without Wayland on a server or a host without the storage helper. Its
-/// description is printed, it counts as neither a warning nor a failure,
-/// and it does not change the exit status. Policy turns a condition into a
-/// verdict: a floor that names it fails the check.
+/// Three are verdicts. [`Status::Info`] is none: it reports a measurement
+/// with no expected state, such as a daemon's uptime, or a state that is
+/// valid either way: the host's or the deployment's, such as a session
+/// without Wayland on a server or a host without the storage helper, and
+/// one that is by design, such as the launcher's confinement. It counts as
+/// neither a warning nor a failure, and it does not change the exit
+/// status. Policy turns such a state into a verdict: a floor that names it
+/// fails the check. Each is named the same in the text summary and in
+/// JSON: `pass`, `info`, `warn`, `fail`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -231,13 +263,11 @@ fn print_text(checks: &[Check], counts: Counts) {
             check.id,
             check.status.paint(&check.value)
         );
-        if check.status != Status::Pass && !check.description.is_empty() {
-            println!("    {}", check.description.dimmed());
-        }
+        println!("    {}", check.description.dimmed());
     }
 
     println!();
-    let summary = format!("{pass} passed, {info} reported, {warn} warnings, {fail} failures");
+    let summary = format!("{pass} pass, {info} info, {warn} warn, {fail} fail");
     if fail > 0 {
         println!("{}", summary.red());
     } else if warn > 0 {

@@ -32,6 +32,7 @@ sesame-workspace-types = { workspace = true }
 sesame-layout = { workspace = true }
 sesame-daemon = { workspace = true }
 sesame-memory = { workspace = true }
+sesame-logging = { workspace = true }
 sesame-config = { workspace = true }
 sesame-bus = { workspace = true }
 sesame-profile = { workspace = true }
@@ -49,7 +50,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 comfy-table = { workspace = true }
 dialoguer = { workspace = true }
-owo-colors = { workspace = true }
 zeroize = { workspace = true }
 notify = { workspace = true }
 toml = { workspace = true }

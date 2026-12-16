@@ -97,21 +97,20 @@ impl AuditCustody {
         }
     }
 
-    /// What a stricter custody detects that this one leaves to the
-    /// account, as a sentence. `None` for the helper's, which is the
+    /// What this custody exposes: the rewrite of the audit history that no
+    /// party detects, as a sentence. `None` for the helper's, which is the
     /// strictest.
     #[must_use]
     pub const fn undetected(self) -> Option<&'static str> {
         match (self.holder, self.witnessed) {
             (CustodyHolder::Helper, _) => None,
             (CustodyHolder::Account, true) => Some(
-                "With the storage helper, a rewrite of records the journal has yet to witness \
-                 is detected.",
+                "A process of the account rewrites the audit records the system journal has not \
+                 yet witnessed, undetected.",
             ),
-            (CustodyHolder::Account, false) => Some(
-                "With the storage helper or a persistent system journal, a rewrite of the \
-                 history is detected.",
-            ),
+            (CustodyHolder::Account, false) => {
+                Some("A process of the account rewrites the audit history, undetected.")
+            }
         }
     }
 
@@ -239,9 +238,9 @@ mod tests {
         assert_eq!(floor.origin(), "/etc/pds/policy.toml, c");
         assert_eq!(
             unwitnessed.hold(&floor).unwrap_err(),
-            "Policy [global.audit] custody is require. Source: /etc/pds/policy.toml, c. The \
-             account holds the audit checkpoints. The account is their only witness. Install \
-             the storage helper and run `sesame audit adopt-helper`."
+            "Policy: [global.audit] custody=require. Source: /etc/pds/policy.toml, c. Cause: The \
+             account holds the audit checkpoints. The account is their only witness. \
+             Remediation: Install the storage helper and run `sesame audit adopt-helper`."
         );
         let helper = AuditCustody {
             holder: Helper,

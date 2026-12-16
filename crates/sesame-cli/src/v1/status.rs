@@ -1,11 +1,11 @@
 //! `sesame status`: the vaults' lock state as the hub last heard it, the
-//! profiles, and the posture of every daemon; and the key rotation.
+//! profiles, and the enforcement of every daemon; and the key rotation.
 
 use std::collections::BTreeMap;
 
-use owo_colors::OwoColorize;
+use crate::v1::style::Paint as _;
 use sesame_types::v1::{
-    Confinement, Daemon, DaemonPosture, HubRequest, Reply, SecurityLevel, TrustProfileName,
+    Confinement, Daemon, DaemonEnforcement, HubRequest, Reply, SecurityLevel, TrustProfileName,
     VaultsObserved,
 };
 
@@ -18,7 +18,7 @@ use super::ipc::{Bus, rpc};
 type HubStatus = (
     TrustProfileName,
     VaultsObserved,
-    Vec<(Daemon, DaemonPosture)>,
+    Vec<(Daemon, DaemonEnforcement)>,
 );
 
 /// The hub's status.
@@ -29,9 +29,9 @@ async fn hub_status(bus: &mut Bus) -> anyhow::Result<HubStatus> {
         Reply::Status {
             default_profile,
             vaults,
-            posture,
+            enforcement,
             ..
-        } => Ok((default_profile, vaults, posture)),
+        } => Ok((default_profile, vaults, enforcement)),
         other => Err(unexpected(&other)),
     }
 }
@@ -49,7 +49,7 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
     match format {
         StatusFormat::Text => {
             match &hub {
-                Ok((default_profile, vaults, posture)) => {
+                Ok((default_profile, vaults, enforcement)) => {
                     // The status is the hub's and is shown whatever the
                     // configuration on disk states.
                     let (floor, unread) = match super::doctor::sandbox::floors(bus.layout()) {
@@ -59,9 +59,16 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                             Some(format!("{error:#}")),
                         ),
                     };
-                    print_text(vaults, default_profile, posture, &floor);
+                    print_text(vaults, default_profile, enforcement, &floor);
                     if let Some(why) = unread {
-                        println!("  {}", format!("Floors not loaded: {why}").yellow());
+                        println!(
+                            "  {}",
+                            format!(
+                                "Cause: {why}. Impact: each sandbox line is judged under no \
+                                 [global.sandbox] floor."
+                            )
+                            .yellow()
+                        );
                     }
                 }
                 Err(error) => println!("Hub: {}", format!("unreachable: {error:#}").red().bold()),
@@ -75,9 +82,7 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                     helper.status.mark(),
                     helper.status.paint(&helper.value)
                 );
-                if !helper.description.is_empty() {
-                    println!("    {}", helper.description.dimmed());
-                }
+                println!("    {}", helper.description.dimmed());
             }
         }
         StatusFormat::Json => {
@@ -86,8 +91,8 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                 expect(unused_mut, reason = "no storage helper exists on this platform")
             )]
             let mut document = match &hub {
-                Ok((default_profile, vaults, posture)) => {
-                    status_json(vaults, default_profile, posture)
+                Ok((default_profile, vaults, enforcement)) => {
+                    status_json(vaults, default_profile, enforcement)
                 }
                 Err(error) => serde_json::json!({ "hub": { "error": format!("{error:#}") } }),
             };
@@ -102,18 +107,21 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
     hub.map(drop)
 }
 
-/// The posture `report` gives `daemon`; `None` when it is not connected.
-fn posture_of(report: &[(Daemon, DaemonPosture)], daemon: Daemon) -> Option<&DaemonPosture> {
+/// The enforcement `report` gives `daemon`; `None` when it is not connected.
+fn enforcement_of(
+    report: &[(Daemon, DaemonEnforcement)],
+    daemon: Daemon,
+) -> Option<&DaemonEnforcement> {
     report
         .iter()
         .find(|(reporter, _)| *reporter == daemon)
-        .map(|(_, posture)| posture)
+        .map(|(_, enforcement)| enforcement)
 }
 
 fn print_text(
     vaults: &VaultsObserved,
     default_profile: &TrustProfileName,
-    posture: &[(Daemon, DaemonPosture)],
+    enforcement: &[(Daemon, DaemonEnforcement)],
     floor: &sesame_config::v1::SandboxConfig,
 ) {
     let active_profiles: &[TrustProfileName] = match vaults {
@@ -167,7 +175,7 @@ fn print_text(
         .max()
         .unwrap_or_default();
     for daemon in Daemon::ALL {
-        let reported = posture_of(posture, daemon);
+        let reported = enforcement_of(enforcement, daemon);
         let (status, line) = sandbox_line(daemon, reported, floor);
         println!(
             "  {} {:width$}  {}",
@@ -179,31 +187,32 @@ fn print_text(
             println!(
                 "    {:width$}  {}",
                 "",
-                reported.process.to_string().dimmed()
+                reported.process.fields(daemon).dimmed()
             );
         }
     }
+    println!(
+        "  {}",
+        "Expected states and remediation: `sesame status --doctor sandbox`.".dimmed()
+    );
 }
 
-/// `daemon`'s sandbox line and its severity: the worse of the doctor's
-/// verdicts on its confinement (`sandbox.<daemon>.confinement`) and its
-/// process (`sandbox.<daemon>.process`) under `floor`, so the two never
-/// disagree. The line is the confinement, or `not-connected`.
+/// `daemon`'s sandbox line and its status: the worse of the doctor's
+/// verdicts on its confinement and its process under `floor`, so the two
+/// never disagree. The line is the confinement's summary. The doctor's
+/// sandbox checks state each expected state and each remediation.
 fn sandbox_line(
     daemon: Daemon,
-    reported: Option<&DaemonPosture>,
+    reported: Option<&DaemonEnforcement>,
     floor: &sesame_config::v1::SandboxConfig,
 ) -> (Status, String) {
     use super::doctor::sandbox::{confinement_verdict, process_verdict};
-    let (confinement, ..) =
-        confinement_verdict(daemon, reported.map(|posture| &posture.confinement));
-    let status = reported.map_or(confinement, |posture| {
-        confinement.max(process_verdict(posture, floor).0)
+    let (confinement, unreported, _) =
+        confinement_verdict(daemon, reported.map(|enforcement| &enforcement.confinement));
+    let status = reported.map_or(confinement, |enforcement| {
+        confinement.max(process_verdict(daemon, enforcement, floor).0)
     });
-    let line = reported.map_or_else(
-        || "not-connected".to_owned(),
-        |posture| posture.confinement.to_string(),
-    );
+    let line = reported.map_or(unreported, |enforcement| enforcement.confinement.summary());
     (status, line)
 }
 
@@ -223,26 +232,26 @@ fn print_vaults(lock_state: &BTreeMap<TrustProfileName, bool>, age: &str) {
 
 /// The status as one JSON document: the vaults' account (with its age, or
 /// why it is unknown), and every daemon of `Daemon::ALL` with whether it
-/// is connected, its confinement kind, its sandbox posture (`null` unless
-/// sandboxed), and its process posture (`null` unless connected).
+/// is connected, its confinement kind, its sandbox enforcement (`null` unless
+/// sandboxed), and its process enforcement (`null` unless connected).
 fn status_json(
     vaults: &VaultsObserved,
     default_profile: &TrustProfileName,
-    posture: &[(Daemon, DaemonPosture)],
+    enforcement: &[(Daemon, DaemonEnforcement)],
 ) -> serde_json::Value {
     let daemons: Vec<serde_json::Value> = Daemon::ALL
         .into_iter()
         .map(|daemon| {
-            let reported = posture_of(posture, daemon);
+            let reported = enforcement_of(enforcement, daemon);
             serde_json::json!({
                 "daemon": daemon.name(),
                 "connected": reported.is_some(),
-                "confinement": reported.map(|posture| posture.confinement.kind()),
-                "sandbox": match reported.map(|posture| &posture.confinement) {
+                "confinement": reported.map(|enforcement| enforcement.confinement.kind()),
+                "sandbox": match reported.map(|enforcement| &enforcement.confinement) {
                     Some(Confinement::Sandboxed(sandbox)) => serde_json::json!(sandbox),
                     _ => serde_json::Value::Null,
                 },
-                "process": reported.map(|posture| &posture.process),
+                "process": reported.map(|enforcement| &enforcement.process),
             })
         })
         .collect();
@@ -297,12 +306,12 @@ pub(crate) async fn cmd_rotate_keys(bus: &mut Bus) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// A posture in the initial user namespace with custody's home bound
-    /// and every protection in effect.
-    fn reported(confinement: Confinement) -> DaemonPosture {
-        DaemonPosture {
+    /// A daemon in the initial user namespace with custody's home bound
+    /// and every protection enforced.
+    fn reported(confinement: Confinement) -> DaemonEnforcement {
+        DaemonEnforcement {
             confinement,
-            process: sesame_types::v1::ProcessPosture {
+            process: sesame_types::v1::ProcessEnforcement {
                 transport_io: sesame_types::v1::TransportIo::Ring,
                 user_namespace: sesame_types::v1::UserNamespace::Initial,
                 custody_home: Some("/home/alice".into()),
@@ -313,12 +322,13 @@ mod tests {
         }
     }
 
-    /// Each sandbox line's severity is the worse of the doctor's verdicts on
-    /// the confinement and the process: the launcher's unit-only confinement warns, a daemon not
-    /// connected fails, a sandboxed daemon reporting unit-only fails, and a
-    /// process another process of its user attaches to warns. A process
-    /// below a floor fails. A daemon no helper serves is no finding, and
-    /// fails below a floor that names the protection.
+    /// Each sandbox line's status is the worse of the doctor's verdicts on
+    /// the confinement and the process: the launcher's declared unit-only
+    /// confinement is a condition, a daemon not connected fails, a
+    /// sandboxed daemon reporting unit-only fails, and a process another
+    /// process of its user attaches to warns. A process below a floor
+    /// fails. A daemon no helper serves is a condition, and fails below a
+    /// floor that names the protection.
     #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_lines_carry_the_doctors_verdict() {
@@ -331,10 +341,10 @@ mod tests {
         };
         let none = floors(&[], &[]);
         let sandboxed = || {
-            Confinement::Sandboxed(sesame_types::v1::SandboxPosture {
+            Confinement::Sandboxed(sesame_types::v1::SandboxEnforcement {
                 architecture: std::env::consts::ARCH.into(),
                 capabilities: vec!["BusClient".into()],
-                kernel: sesame_types::v1::KernelPosture {
+                kernel: sesame_types::v1::KernelEnforcement {
                     landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
                     unenforced: vec![],
                 },
@@ -343,8 +353,11 @@ mod tests {
             })
         };
         assert_eq!(
-            sandbox_line(Daemon::Secrets, Some(&reported(sandboxed())), &none).0,
-            Status::Pass
+            sandbox_line(Daemon::Secrets, Some(&reported(sandboxed())), &none),
+            (
+                Status::Pass,
+                "confinement=sandboxed landlock=fully-enforced kernel-enforced=9/9".to_owned()
+            )
         );
         let mut traceable = reported(sandboxed());
         traceable.process.process_unenforced = vec![Untraceable];
@@ -367,11 +380,11 @@ mod tests {
                 Some(&reported(Confinement::UnitOnly)),
                 &none
             ),
-            (Status::Warn, "unit-only".to_owned())
+            (Status::Info, "confinement=unit-only".to_owned())
         );
         assert_eq!(
             sandbox_line(Daemon::Secrets, None, &none),
-            (Status::Fail, "not-connected".to_owned())
+            (Status::Fail, "confinement=not-connected".to_owned())
         );
         assert_eq!(
             sandbox_line(
@@ -398,7 +411,7 @@ mod tests {
         helperless.process.helper_unenforced = vec![sesame_types::v1::HelperProtection::Serving];
         assert_eq!(
             sandbox_line(Daemon::Secrets, Some(&helperless), &none).0,
-            Status::Pass
+            Status::Info
         );
         let serving = sesame_config::v1::SandboxConfig {
             require_helper: sesame_types::v1::Floor::from(
@@ -413,14 +426,14 @@ mod tests {
     }
 
     /// Every daemon is in the document once, connected or not, with its
-    /// posture only when sandboxed; an unknown account is stated as such
+    /// enforcement only when sandboxed; an unknown account is stated as such
     /// with its reason, and an observed one with its age.
     #[test]
     fn the_json_status_lists_every_daemon_and_the_vaults_account() {
-        let posture = sesame_types::v1::SandboxPosture {
+        let enforcement = sesame_types::v1::SandboxEnforcement {
             architecture: "x86_64".into(),
             capabilities: vec!["BusServer".into()],
-            kernel: sesame_types::v1::KernelPosture {
+            kernel: sesame_types::v1::KernelEnforcement {
                 landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
                 unenforced: vec![],
             },
@@ -428,7 +441,10 @@ mod tests {
             allowed_calls: vec!["accept4".into(), "read".into()],
         };
         let report = [
-            (Daemon::Profile, reported(Confinement::Sandboxed(posture))),
+            (
+                Daemon::Profile,
+                reported(Confinement::Sandboxed(enforcement)),
+            ),
             (Daemon::Launcher, reported(Confinement::UnitOnly)),
         ];
         let work = TrustProfileName::try_from("work").unwrap();

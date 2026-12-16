@@ -1,7 +1,7 @@
 //! `sesame clipboard`: the clipboard daemon's history, one entry, and
 //! clearing a profile's history.
 
-use owo_colors::OwoColorize;
+use crate::v1::style::Paint as _;
 use sesame_types::v1::{
     ClipboardEntryId, ClipboardRequest, Reply, SecurityLevel, TrustProfileName,
 };

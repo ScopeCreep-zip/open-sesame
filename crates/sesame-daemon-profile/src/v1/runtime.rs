@@ -11,17 +11,19 @@ use sesame_bus::v1::dialler::Asked;
 use sesame_bus::v1::hub::{Hub, Inboxes};
 use sesame_bus::v1::serve::{Principal, Served};
 use sesame_config::v1::Config;
-use sesame_daemon::v1::{ConfigWatch, LogFormat, Reload, Shutdown, Watchdog};
+use sesame_daemon::v1::{ConfigWatch, Reload, Shutdown, Watchdog};
 use sesame_layout::v1::Layout;
 use sesame_profile::v1::ContextSignal;
 use sesame_types::v1::{
-    AgentId, Confinement, Daemon, DaemonPosture, DaemonRequest, Event, HubRequest, Reply,
+    AgentId, Confinement, Daemon, DaemonEnforcement, DaemonRequest, Event, HubRequest, Reply,
     TrustProfileName, VaultsObserved,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::dispatch::{DaemonTracker, Orchestrator, Postures, RECONCILE_INTERVAL, Vaults, given};
+use super::dispatch::{
+    DaemonTracker, Enforcements, Orchestrator, RECONCILE_INTERVAL, Vaults, given,
+};
 use super::{audit, children, context};
 
 /// Key rotation interval.
@@ -130,8 +132,8 @@ fn spawn_context_monitors(
     about = "PDS profile orchestrator and bus hub"
 )]
 struct Cli {
-    #[arg(long, value_enum, default_value = "json", env = "PDS_LOG_FORMAT")]
-    log_format: LogFormat,
+    #[command(flatten)]
+    logging: sesame_logging::v1::DaemonArguments,
 }
 
 /// The daemon's entry: logging, hardening, the configuration, the sandbox
@@ -143,7 +145,7 @@ struct Cli {
 pub(crate) fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    sesame_daemon::v1::init_logging(cli.log_format)?;
+    cli.logging.install()?;
 
     // An invalid configuration fails startup here, before the bus is
     // bound. The configuration used at runtime is read again once
@@ -253,10 +255,10 @@ struct Installed {
 /// were started.
 ///
 /// While waiting, a status request is answered with the vaults not known
-/// (none exists yet) and the daemons' postures, so `sesame status` does not wait
+/// (none exists yet) and the daemons' enforcements, so `sesame status` does not wait
 /// out its time, and a configuration status request with the
-/// configuration's status; each daemon's announced posture is
-/// recorded in `postures`. Any other request reads the configuration
+/// configuration's status; each daemon's announced enforcement is
+/// recorded in `enforcements`. Any other request reads the configuration
 /// now (`ConfigWatch::reconcile`) instead of waiting for the watcher:
 /// `sesame init` writes `installation.toml` and its next request can
 /// arrive first. With the installation found, full mode answers that
@@ -271,7 +273,7 @@ async fn await_installation(
     shutdown: &mut Shutdown,
     sighup: &mut tokio::signal::unix::Signal,
     default_profile: &TrustProfileName,
-    postures: &mut Postures,
+    enforcements: &mut Enforcements,
 ) -> anyhow::Result<Option<Installed>> {
     let initial = config_watch.candidate()?;
     if initial.snapshot.installation.is_some() {
@@ -312,14 +314,14 @@ async fn await_installation(
             error = bus.ended() => return Err(error),
             Some(asked) = hub.asked() => {
                 if let Some(installed) =
-                    answer_before_installation(asked, config_watch, hub, default_profile, postures).await?
+                    answer_before_installation(asked, config_watch, hub, default_profile, enforcements).await?
                 {
                     return Ok(Some(installed));
                 }
             }
             Some(told) = hub.told() => {
                 if let Event::DaemonStarted { announcement, .. } = &told.event {
-                    postures.record(told.publisher, announcement);
+                    enforcements.record(told.publisher, announcement);
                 }
                 tracing::debug!(event = told.event.name(), publisher = %told.publisher, "event told before installation");
             }
@@ -370,7 +372,7 @@ async fn answer_before_installation(
     config_watch: &mut ConfigWatch,
     hub: &Hub,
     default_profile: &TrustProfileName,
-    postures: &Postures,
+    enforcements: &Enforcements,
 ) -> anyhow::Result<Option<Installed>> {
     let name = asked.request.name();
     tracing::info!(request = name, asker = %asked.asker.name, "request received before installation");
@@ -382,7 +384,7 @@ async fn answer_before_installation(
                 vaults: VaultsObserved::Unknown {
                     reason: "installation is not initialized: no vault exists yet".into(),
                 },
-                posture: postures.report(&hub.connected()),
+                enforcement: enforcements.report(&hub.connected()),
             };
             given(asked.reply(&status).await, name);
         }
@@ -595,9 +597,9 @@ async fn orchestrate(
     let started = Instant::now();
     let default_profile = startup_config.global.default_profile.clone();
     let mut config_watch = sesame_daemon::v1::watch_config(layout, startup_config)?;
-    let mut postures = Postures::new(DaemonPosture {
+    let mut enforcements = Enforcements::new(DaemonEnforcement {
         confinement: own_confinement,
-        process: sesame_daemon::v1::process_posture().clone(),
+        process: sesame_daemon::v1::process_enforcement().clone(),
     });
 
     // Registered before the first READY=1: systemd checks for a SIGHUP
@@ -615,7 +617,7 @@ async fn orchestrate(
         &mut shutdown,
         &mut sighup,
         &default_profile,
-        &mut postures,
+        &mut enforcements,
     )
     .await?
     else {
@@ -650,7 +652,7 @@ async fn orchestrate(
         install_ns,
         context_engine,
         daemon_tracker: DaemonTracker::default(),
-        postures,
+        enforcements,
         rotation_done_tx,
         pending_rotation: None,
         children: JoinSet::new(),
@@ -736,7 +738,7 @@ mod tests {
         shutdown: Shutdown,
         sighup: tokio::signal::unix::Signal,
         default_profile: TrustProfileName,
-        postures: Postures,
+        enforcements: Enforcements,
     }
 
     impl PreInit {
@@ -766,9 +768,9 @@ mod tests {
                 shutdown: Shutdown::register().unwrap(),
                 sighup: sesame_daemon::v1::reload_signal().unwrap(),
                 default_profile: TrustProfileName::try_from("default").unwrap(),
-                postures: Postures::new(DaemonPosture {
+                enforcements: Enforcements::new(DaemonEnforcement {
                     confinement: Confinement::Unsupported,
-                    process: sesame_types::v1::ProcessPosture {
+                    process: sesame_types::v1::ProcessEnforcement {
                         transport_io: sesame_types::v1::TransportIo::Ring,
                         user_namespace: sesame_types::v1::UserNamespace::Unsupported,
                         custody_home: None,
@@ -811,7 +813,7 @@ mod tests {
                 &mut pre.shutdown,
                 &mut pre.sighup,
                 &pre.default_profile,
-                &mut pre.postures,
+                &mut pre.enforcements,
             ) => panic!(
                 "no installation exists, yet waiting ended: {:?}",
                 installed.map(|installed| installed.is_some())
@@ -862,7 +864,7 @@ mod tests {
                 &mut pre.shutdown,
                 &mut pre.sighup,
                 &pre.default_profile,
-                &mut pre.postures,
+                &mut pre.enforcements,
             ),
             request
         );

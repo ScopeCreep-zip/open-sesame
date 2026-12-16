@@ -49,6 +49,7 @@ pub fn classify(name: &str) -> Option<Role> {
         "sesame-cli" => Role::Cli,
         "sesame-workspace" => Role::Consumer,
         "sesame-memory"
+        | "sesame-logging"
         | "sesame-layout"
         | "sesame-daemon"
         | "sesame-crypto"

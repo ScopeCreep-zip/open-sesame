@@ -4065,12 +4065,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "owo-colors"
-version = "4.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
-
-[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5271,7 +5265,6 @@ dependencies = [
  "flate2",
  "libc",
  "notify 9.0.0",
- "owo-colors",
  "predicates",
  "rustix 1.1.6",
  "serde",
@@ -5282,6 +5275,7 @@ dependencies = [
  "sesame-crypto",
  "sesame-daemon",
  "sesame-layout",
+ "sesame-logging",
  "sesame-memory",
  "sesame-platform-linux",
  "sesame-platform-macos",
@@ -5340,7 +5334,6 @@ name = "sesame-daemon"
 version = "1.29.0"
 dependencies = [
  "anyhow",
- "clap",
  "parking_lot 0.12.5",
  "rusqlite",
  "rustix 1.1.6",
@@ -5356,7 +5349,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "zbus",
 ]
@@ -5372,6 +5364,7 @@ dependencies = [
  "sesame-config",
  "sesame-daemon",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-types",
  "tempfile",
@@ -5391,6 +5384,7 @@ dependencies = [
  "sesame-config",
  "sesame-daemon",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-types",
  "tokio",
@@ -5414,6 +5408,7 @@ dependencies = [
  "sesame-daemon",
  "sesame-fuzzy",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-types",
  "tempfile",
@@ -5437,6 +5432,7 @@ dependencies = [
  "sesame-config",
  "sesame-daemon",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-platform-unix",
  "sesame-profile",
@@ -5465,6 +5461,7 @@ dependencies = [
  "sesame-crypto",
  "sesame-daemon",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-platform-unix",
  "sesame-secrets",
@@ -5486,6 +5483,7 @@ dependencies = [
  "sesame-config",
  "sesame-daemon",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-types",
  "tokio",
@@ -5507,6 +5505,7 @@ dependencies = [
  "sesame-daemon",
  "sesame-fuzzy",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-types",
  "smithay-client-toolkit 0.21.1",
@@ -5550,6 +5549,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "whoami",
+]
+
+[[package]]
+name = "sesame-logging"
+version = "1.29.0"
+dependencies = [
+ "clap",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5728,6 +5737,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sesame-layout",
+ "sesame-logging",
  "sesame-platform-linux",
  "sesame-platform-macos",
  "sesame-platform-unix",
@@ -5745,7 +5755,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "zbus",
  "zeroize",
@@ -5787,12 +5796,12 @@ dependencies = [
 name = "sesame-storage-mounter"
 version = "1.29.0"
 dependencies = [
+ "sesame-logging",
  "sesame-storage-enrollment",
  "sesame-storage-macos",
  "sesame-types",
  "thiserror 2.0.21",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

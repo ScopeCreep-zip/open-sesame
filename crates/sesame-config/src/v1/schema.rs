@@ -555,9 +555,9 @@ mod tests {
         let below = sandbox.require_unit.hold(&[Network], "").unwrap_err();
         assert_eq!(
             below,
-            "Policy [global.sandbox] require_unit names network. Source: default. network is \
-             off. Requires PrivateNetwork=yes. When on: The daemon has a network namespace with \
-             loopback only. Run the daemon as a system service with PrivateNetwork=yes."
+            "Policy: [global.sandbox] require_unit includes network. Source: default. network: \
+             not enforced. Control: The daemon has a network namespace with loopback only. \
+             Remediation: Run the daemon as a system service with PrivateNetwork=yes."
         );
         let unknown = toml::from_str::<Config>("[global.sandbox]\nrequire_unit = [\"bus\"]\n")
             .unwrap_err()
@@ -678,8 +678,9 @@ mod tests {
                 .memory
                 .require_locked
                 .unmet("RLIMIT_MEMLOCK is 8388608 bytes."),
-            "Policy [global.memory] require_locked is 32M. Source: default. RLIMIT_MEMLOCK is \
-             8388608 bytes. Set LimitMEMLOCK=32M or more in the system's user@.service."
+            "Policy: [global.memory] require_locked=32M. Source: default. Cause: RLIMIT_MEMLOCK \
+             is 8388608 bytes. Remediation: Set LimitMEMLOCK=32M or more in the system's \
+             user@.service."
         );
 
         let written = toml::to_string(&stated).unwrap();

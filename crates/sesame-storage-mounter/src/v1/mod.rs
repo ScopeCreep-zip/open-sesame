@@ -16,7 +16,10 @@ use error::MounterError;
 /// Runs the mounter once. Returns success only after the enrolled volume
 /// is mounted and verified.
 pub fn run() -> ExitCode {
-    init_tracing();
+    if let Err(error) = sesame_logging::v1::install(sesame_logging::v1::Process::Mounter) {
+        eprintln!("sesame-storage-mounter: {error}");
+        return ExitCode::FAILURE;
+    }
     match mount_enrolled() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -24,16 +27,6 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
 }
 
 /// The mounter accepts no arguments; any argument is a refusal.

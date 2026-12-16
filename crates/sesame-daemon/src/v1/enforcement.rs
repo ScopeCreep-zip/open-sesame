@@ -1,5 +1,5 @@
 //! What a daemon's process runs under beside its confinement
-//! ([`ProcessPosture`]): the I/O its bus sessions run on, the user
+//! ([`ProcessEnforcement`]): the I/O its bus sessions run on, the user
 //! namespace it runs in, the home directory custody's user policy is
 //! bounded at, and the namespace, process and helper protections that are
 //! not in effect. Read once, by [`crate::v1::confine`], after the process is
@@ -8,11 +8,12 @@
 
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    Condition, HelperProtection, ProcessPosture, ProcessProtection, UnitProtection, UserNamespace,
+    Condition, HelperProtection, ProcessEnforcement, ProcessProtection, UnitProtection,
+    UserNamespace,
 };
 
-/// This process's posture, fixed by [`fix`].
-static PROCESS: std::sync::OnceLock<ProcessPosture> = std::sync::OnceLock::new();
+/// This process's enforcement, fixed by [`fix`].
+static PROCESS: std::sync::OnceLock<ProcessEnforcement> = std::sync::OnceLock::new();
 
 /// The helper protections that are not in effect for this process, stated
 /// by [`state_helper`].
@@ -25,7 +26,7 @@ pub(crate) fn state_helper(unenforced: Vec<HelperProtection>) {
     HELPER.get_or_init(|| unenforced);
 }
 
-/// Read this process's posture and keep it for the process's life. The
+/// Read this process's enforcement and keep it for the process's life. The
 /// first call reads; a later one returns what the first kept.
 ///
 /// # Errors
@@ -34,7 +35,7 @@ pub(crate) fn state_helper(unenforced: Vec<HelperProtection>) {
 /// run. The platform's process filesystem is not known, or the uid map is
 /// read and is not in its documented form. A namespace the process is
 /// refused is no error: it is reported unread.
-pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessPosture> {
+pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessEnforcement> {
     use anyhow::Context;
     if let Some(fixed) = PROCESS.get() {
         return Ok(fixed);
@@ -45,7 +46,7 @@ pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessPosture> {
         .context("Helper protections unset. startup runs before confine.")?;
     let custody_home = custody_home();
     let user_namespace = user_namespace(layout)?;
-    let read = ProcessPosture {
+    let read = ProcessEnforcement {
         transport_io: sesame_bus::v1::io::transport_io(),
         user_namespace,
         unit_unenforced: unit_unenforced(layout, custody_home.as_deref()),
@@ -85,17 +86,17 @@ fn process_unenforced(layout: &Layout, namespace: UserNamespace) -> Vec<ProcessP
     }
 }
 
-/// This process's posture, as [`crate::v1::confine`] fixed it.
+/// This process's enforcement, as [`crate::v1::confine`] fixed it.
 ///
 /// # Panics
 ///
 /// Before [`crate::v1::confine`] has run: a daemon announces itself only
 /// once confined.
 #[must_use]
-pub fn process_posture() -> &'static ProcessPosture {
+pub fn process_enforcement() -> &'static ProcessEnforcement {
     PROCESS
         .get()
-        .expect("confine fixes the process posture before the daemon announces itself")
+        .expect("confine fixes the process enforcement before the daemon announces itself")
 }
 
 /// The inode the kernel gives the initial user namespace,
@@ -308,7 +309,7 @@ mod tests {
 
     /// Without the link, the initial namespace's own map decides nothing,
     /// and neither does a map that is not read: each is reported unread,
-    /// and reading the posture does not fail.
+    /// and reading the enforcement does not fail.
     #[cfg(target_os = "linux")]
     #[test]
     fn without_the_link_the_initial_map_or_no_map_is_reported_unread() {

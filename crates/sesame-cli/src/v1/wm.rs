@@ -1,8 +1,8 @@
 //! `sesame wm`: the window manager's windows, hints, switching, focus, and
 //! the overlay with its resident fast path.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_bus::v1::dialler::Dialler;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{OverlayRequest, Reply, SecurityLevel, Window, WindowManagerRequest};

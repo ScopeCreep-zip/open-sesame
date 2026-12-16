@@ -931,17 +931,19 @@ pub fn service_error(error: &ServiceError) -> HelperError {
         ServiceError::Account(_) | ServiceError::Executable(_) | ServiceError::Location { .. } => {
             Code::Internal
         }
-        ServiceError::Unit(_) | ServiceError::Hold(_) => Code::IoError,
+        ServiceError::Unit { .. } | ServiceError::Hold(_) => Code::IoError,
     };
     let message = match error {
         ServiceError::Authorization(_) => {
             "authorization did not establish the service right".to_owned()
         }
-        ServiceError::Unit(_) => {
-            "the system's service manager did not complete the service's job; its journal \
-             says why"
-                .to_owned()
-        }
+        // The unit and the command that shows the cause: the manager's own
+        // account of it is in the unit's journal and in the helper's.
+        ServiceError::Unit { unit, .. } => format!(
+            "The system service manager did not complete the job of {unit}. Run `journalctl \
+             -u {unit} -u {}` for the cause.",
+            sesame_types::v1::LINUX_HELPER_SERVICE_UNIT
+        ),
         ServiceError::Account(_) => "the account database was not read".to_owned(),
         other => other.to_string(),
     };

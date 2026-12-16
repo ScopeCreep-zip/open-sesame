@@ -45,14 +45,14 @@ pub const COMPLETED: i32 = 42;
 /// past it is killed and fails its probe.
 pub const RUN_DEADLINE: Duration = Duration::from_mins(1);
 
-/// The posture this process's probe child applied.
-static POSTURE: OnceLock<sesame_types::v1::SandboxPosture> = OnceLock::new();
+/// The enforcement this process's probe child applied.
+static ENFORCEMENT: OnceLock<sesame_types::v1::SandboxEnforcement> = OnceLock::new();
 
 /// In a probe child's work: the sandbox it runs under, as applied; `None`
 /// outside one.
 #[must_use]
-pub fn posture() -> Option<&'static sesame_types::v1::SandboxPosture> {
-    POSTURE.get()
+pub fn enforcement() -> Option<&'static sesame_types::v1::SandboxEnforcement> {
+    ENFORCEMENT.get()
 }
 
 /// Names the probe a child runs.
@@ -285,7 +285,7 @@ impl Probe {
     /// The child: end with its parent (`SIGKILL`: once the parent's
     /// [`Supervisor`] is gone a refused call is answered `ENOSYS`,
     /// kernel/seccomp.c `seccomp_do_user_notification`, and a child refused
-    /// `exit` would outlive its parent, parked), fix its process posture
+    /// `exit` would outlive its parent, parked), fix its process enforcement
     /// and confine this process as a daemon does, with the runtime's and [`Probe::capabilities`]' calls
     /// less the one a removal run leaves out (the filter's start gate
     /// returns once the parent holds its listener), run [`Probe::work`],
@@ -304,15 +304,16 @@ impl Probe {
         // No storage helper started this child: every helper protection is
         // off for it, as `service::enter` states of a process the user's
         // service manager runs.
-        crate::v1::posture::state_helper(
+        crate::v1::enforcement::state_helper(
             <sesame_types::v1::HelperProtection as sesame_types::v1::Condition>::ALL.to_vec(),
         );
-        crate::v1::posture::fix(&layout).expect("the probe child reads its process posture");
+        crate::v1::enforcement::fix(&layout)
+            .expect("the probe child reads its process enforcement");
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
             allowed.remove(without.to_string_lossy().as_ref());
         }
-        let posture = apply_capabilities(
+        let enforcement = apply_capabilities(
             &layout,
             &sesame_types::v1::Floor::default(),
             DAEMON,
@@ -321,8 +322,8 @@ impl Probe {
             Violation::Notify,
         )
         .expect("the probe's sandbox applies");
-        POSTURE
-            .set(posture)
+        ENFORCEMENT
+            .set(enforcement)
             .expect("a probe child confines itself once");
         (self.work)(&layout);
         std::process::exit(COMPLETED);

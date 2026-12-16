@@ -1,7 +1,7 @@
 //! `sesame profile`: list, activate, deactivate, set the default, show.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_bus::v1::transition;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{HubRequest, ProfileAvailability, Reply, SecurityLevel, TrustProfileName};

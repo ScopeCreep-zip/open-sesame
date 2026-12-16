@@ -744,9 +744,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             below,
-            "Policy [global.sandbox] require names udp. Source: layer-0.toml, layer-2.toml. Host \
-             runs Linux 7.1.0. udp is off. Requires Linux 7.2. When on: Landlock blocks UDP \
-             bind, connect and send. Run Linux 7.2 or later."
+            "Policy: [global.sandbox] require includes udp. Source: layer-0.toml, layer-2.toml. \
+             Cause: Host runs Linux 7.1.0. udp: not enforced. Control: Landlock blocks UDP bind, \
+             connect and send. Remediation: Run Linux 7.2 or later."
         );
         assert_eq!(config.global.audit.custody.origin(), "layer-2.toml");
         let defaults = merged(&["[global]\ndefault_profile = \"work\"\n"]);
@@ -809,8 +809,8 @@ mod tests {
             assert_eq!(floor.origin(), "layer-0.toml, layer-1.toml");
             assert_eq!(floor.hold(&[], ""), Ok(()));
             assert!(floor.hold(&[Serving], "").unwrap_err().starts_with(
-                "Policy [global.sandbox] require_helper names serving. Source: \
-                     layer-0.toml, layer-1.toml. serving is off."
+                "Policy: [global.sandbox] require_helper includes serving. Source: \
+                     layer-0.toml, layer-1.toml. serving: not enforced."
             ));
         }
     }

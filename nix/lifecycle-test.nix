@@ -134,12 +134,14 @@ testers.runNixOSTest {
 
     # Run the lifecycle in the user's service manager and print all it
     # printed, whether it passes or not. A failed run ends with every
-    # daemon's journal.
+    # daemon's journal. `truncate:` empties the output file as the unit
+    # opens it, where `file:` keeps what a run before it wrote
+    # (systemd.exec(5)).
     def lifecycle(machine, arguments):
         output = "/tmp/lifecycle.out"
         status, _ = machine.execute(
             f"systemd-run --user --machine={user}@ --wait --collect --quiet "
-            f"--property=StandardOutput=file:{output} --property=StandardError=file:{output} "
+            f"--property=StandardOutput=truncate:{output} --property=StandardError=truncate:{output} "
             f"${lib.getExe lifecycle} {arguments}"
         )
         said = machine.succeed(f"cat {output}")

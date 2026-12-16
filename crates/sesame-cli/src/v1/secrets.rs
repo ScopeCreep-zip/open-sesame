@@ -2,8 +2,8 @@
 
 use std::io::Write;
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_types::v1::{
     Reply, SecretsRequest, SecurityLevel, SensitiveBytes, TrustProfileName, validate_secret_key,
 };

@@ -318,7 +318,7 @@ require`, is a hard requirement), the task's `io_uring` restriction (`restrict_i
 creates afterwards may use, Linux 7.0), and the seccomp filter
 (default action kill-process, other architectures killed, `socket`/`socketpair` only for `AF_UNIX`,
 synchronized onto every thread). `apply_sandbox(rules, required, io_uring, seccomp)` applies the
-three in that order and returns the `KernelPosture` the kernel applied (`restrict_self`'s
+three in that order and returns the `KernelEnforcement` the kernel applied (`restrict_self`'s
 enforcement and the protections the kernel lacks). `io_uring` is `None` for a process whose kernel
 refuses its rings (`sesame_bus::v1::confinement::runs_on_rings`). The bus's transport runs that
 process's sessions on blocking reads and writes, and no restriction is registered. Docker's default

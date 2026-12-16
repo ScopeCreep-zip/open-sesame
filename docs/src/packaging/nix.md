@@ -400,11 +400,13 @@ unit meets and under which no daemon starts. On each of the others it checks the
 - each service's `Environment=` is the one its unit file states;
 - each service's process holds the hard locked-memory limit its unit states;
 - the three directories belong to the user with mode `0700`;
-- every daemon reports the process posture the machine sets, and the doctor's verdicts match it;
+- every daemon reports the process state the machine sets, and the doctor's verdicts match it;
 - `audit.custody` reports the holder, the witness and the floor the machine sets;
-- `platform.credential_store` warns where the session has no Secret Service and passes where
-  gnome-keyring runs in it;
-- `mem.lock_limit` passes at the locked memory the configuration asks for by default.
+- `platform.credential_store` reports `store=none` where the session has no Secret Service and the
+  store where gnome-keyring runs in it, as `info` on both;
+- the launcher's confinement is `info`, every value is `key=value` fields, and every check has a
+  description;
+- `memory.lock_limit` passes at the locked memory the configuration asks for by default.
 
 On each machine the whole `sesame status --doctor --output json` report, each check that does not
 pass, and the user's journal are printed to the test log.

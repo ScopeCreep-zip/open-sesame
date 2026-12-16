@@ -338,7 +338,18 @@ jobs:
           path: packages
 
       - name: Install the package and run its units
-        run: ./scripts/docker/verify-install.sh ${{ matrix.distro }} local packages
+        shell: bash
+        run: |
+          ./scripts/docker/verify-install.sh ${{ matrix.distro }} local packages 2>&1 \
+            | tee "$RUNNER_TEMP/install.log"
+
+      # What the released package runs under: its kernel, its service
+      # manager, `sesame status`, and the whole doctor report.
+      - uses: ./.github/actions/status-summary
+        if: always()
+        with:
+          title: ${{ needs.semantic-release.outputs.tag }} ${{ matrix.format }} package
+          log: ${{ runner.temp }}/install.log
 
   # ==========================================================================
   # Generate build attestations for supply chain security
@@ -354,7 +365,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.semantic-release.outputs.tag }}
-          sparse-checkout: /.github/actions/
+          # A directory, as git's cone mode names one: a leading slash
+          # makes it a pattern, which cone mode refuses.
+          sparse-checkout: .github/actions
 
       - uses: ./.github/actions/download-artifact
         with:

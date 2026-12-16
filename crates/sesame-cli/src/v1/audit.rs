@@ -1,8 +1,8 @@
 //! `sesame audit`: verify the audit log against what is held apart from
 //! it, and print its records.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_profile::v1::audit::history::{AuditRecovery, AuthenticatedAuditHead};
 use sesame_profile::v1::audit::installed::{

@@ -24,6 +24,7 @@ sesame-daemon = { workspace = true }
 sesame-bus = { workspace = true }
 sesame-fuzzy = { workspace = true, features = ["frecency"] }
 sesame-layout = { workspace = true }
+sesame-logging = { workspace = true, features = ["clap"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true }

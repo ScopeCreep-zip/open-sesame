@@ -22,6 +22,7 @@ sesame-daemon = { workspace = true }
 # and the refusal a failed query is answered with.
 sesame-bus = { workspace = true }
 sesame-layout = { workspace = true }
+sesame-logging = { workspace = true, features = ["clap"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true }

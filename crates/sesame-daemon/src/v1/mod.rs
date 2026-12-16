@@ -6,8 +6,6 @@
 //! - [`prepare_resources`]: the open-file limit and the locked-memory
 //!   limit the configuration states, with its floor, and secure memory
 //!   initialized under them.
-//! - [`init_logging`]: the tracing subscriber for a [`LogFormat`];
-//!   [`init_cli_logging`] for the `sesame` CLI.
 //! - [`service`]: the daemon as a service of the system's service manager
 //!   where the storage helper runs it.
 //! - [`Shutdown`]: SIGINT and SIGTERM; [`reload_signal`]: SIGHUP.
@@ -23,16 +21,15 @@
 //!   ([`Wake::Asked`]), given by [`answer`] or [`refuse`]; an event is
 //!   told with [`tell`].
 //! - [`confine`]: the daemon's confinement, applied before any other
-//!   thread starts, with its process's posture read first; [`sandbox`]
+//!   thread starts, with its process's enforcement read first; [`sandbox`]
 //!   (Linux) is its capabilities, their Landlock grants derived from the
 //!   layout, and their system call tables.
 //! - [`credential_store`]: the platform's credential store, connected.
 
 mod bus;
 mod config_watch;
+mod enforcement;
 mod event_loop;
-mod logging;
-mod posture;
 mod reload;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
@@ -43,9 +40,8 @@ pub use bus::{
     DaemonIdentity, announce_started, announce_stopped, answer, connect_bus, refuse, tell,
 };
 pub use config_watch::{ConfigWatch, watch_config};
+pub use enforcement::process_enforcement;
 pub use event_loop::{EventLoop, Wake, Watchdog};
-pub use logging::{LogFormat, init_cli_logging, init_logging};
-pub use posture::process_posture;
 pub use reload::{ConfigApplicationState, Reload};
 #[cfg(unix)]
 pub use signals::reload_signal;
@@ -97,19 +93,19 @@ pub enum Build {
 /// capabilities (`sandbox::apply`; its unit's hardening only for a daemon
 /// that declares none); on any other platform no in-process sandbox
 /// exists, which is logged. Called on the process's only thread, before
-/// the async runtime starts. The process's posture is read first, while
+/// the async runtime starts. The process's enforcement is read first, while
 /// the uid map and the account database are reachable. The result and the
-/// posture are what the daemon announces ([`announce_started`]).
+/// enforcement are what the daemon announces ([`announce_started`]).
 ///
 /// The namespace, process and helper protections that are not in effect
-/// are part of the posture, logged with it. One that a floor of
+/// are part of the enforcement, logged with it. One that a floor of
 /// `[global.sandbox]` names, `require_process`, `require_unit` or
 /// `require_helper`, is an error that names the layers that set the floor.
-/// Every floor of the posture is held here and nowhere else.
+/// Every floor of the enforcement is held here and nowhere else.
 ///
 /// # Errors
 ///
-/// When the process's posture cannot be read, a protection a floor names
+/// When the process's enforcement cannot be read, a protection a floor names
 /// is not in effect, or the sandbox cannot be applied: the daemon does not
 /// run.
 pub fn confine(
@@ -118,8 +114,8 @@ pub fn confine(
     daemon: sesame_types::v1::Daemon,
     build: Build,
 ) -> anyhow::Result<sesame_types::v1::Confinement> {
-    let process = posture::fix(layout).context("Failed to read process posture")?;
-    tracing::info!(%daemon, %process, "process posture");
+    let process = enforcement::fix(layout).context("Failed to read process enforcement")?;
+    tracing::info!(%daemon, process = %process.fields(daemon), "process enforcement");
     let sandbox = &config.global.sandbox;
     sandbox
         .require_process
@@ -141,7 +137,7 @@ pub fn confine(
             unenforced = %sesame_types::v1::names(&process.process_unenforced),
             namespace = %process.namespace(),
             detail = %sesame_types::v1::describe(&process.process_unenforced),
-            "Process protections off"
+            "process protections not enforced"
         );
     }
     #[cfg(target_os = "linux")]
@@ -192,8 +188,9 @@ pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> any
     Ok(())
 }
 
-/// Start `daemon`'s process, once its logging is initialized and before
-/// anything else it does, on its only thread and outside any async
+/// Start `daemon`'s process, once `sesame_logging::v1::install` has
+/// installed its subscriber and before anything else it does, on its only
+/// thread and outside any async
 /// runtime: where the storage helper has the system's service manager run
 /// the daemon, this process stands for that service and the call does not
 /// return ([`service::enter`]). Otherwise the process is hardened, and the
@@ -201,7 +198,7 @@ pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> any
 /// runtime directories created, and the configuration loaded from it.
 ///
 /// The helper protections that are not in effect for this process are
-/// stated to its posture, which [`confine`] reads and holds to the
+/// stated to its enforcement, which [`confine`] reads and holds to the
 /// configuration's floors.
 ///
 /// # Errors
@@ -211,10 +208,13 @@ pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> any
 pub fn startup(
     daemon: sesame_types::v1::Daemon,
 ) -> anyhow::Result<(Layout, sesame_config::v1::Config)> {
-    tracing::info!(%daemon, "starting");
     let helper_unenforced =
         service::enter(daemon).with_context(|| format!("Failed to start {daemon}"))?;
-    posture::state_helper(helper_unenforced);
+    // Stated once by the process that runs the daemon: the process that
+    // stands for a service does not return from `enter`, and the service's
+    // own executes itself once inside it before it does.
+    tracing::info!(%daemon, "starting");
+    enforcement::state_helper(helper_unenforced);
     #[cfg(target_os = "linux")]
     sesame_platform_linux::v1::security::harden_process();
     let layout = Layout::from_process();

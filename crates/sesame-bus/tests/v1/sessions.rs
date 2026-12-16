@@ -1352,7 +1352,7 @@ async fn a_daemon_is_announced_again_under_its_rotated_key_with_what_it_announce
         version: "1.2.3".into(),
         capabilities: vec!["snippets".into()],
         confinement: Confinement::UnitOnly,
-        process: sesame_types::v1::ProcessPosture {
+        process: sesame_types::v1::ProcessEnforcement {
             transport_io: sesame_types::v1::TransportIo::Ring,
             user_namespace: sesame_types::v1::UserNamespace::Private { mapped: 1 },
             custody_home: Some("/home/alice".into()),

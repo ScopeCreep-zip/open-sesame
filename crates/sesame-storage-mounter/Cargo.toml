@@ -15,9 +15,9 @@ name = "sesame-storage-mounter"
 path = "src/main.rs"
 
 [dependencies]
+sesame-logging = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 # The mounter is a macOS LaunchDaemon. It reads the enrollment and links
 # the APFS primitives only there; on every other target the binary

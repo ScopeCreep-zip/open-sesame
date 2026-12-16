@@ -1,8 +1,8 @@
 //! `sesame ssh`: SSH agent factor enrollment, listing, and revocation, and
 //! the SSH key resolution `sesame init` shares.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_auth::v1::VaultAuthBackend as _;
 use sesame_layout::v1::Layout;
 

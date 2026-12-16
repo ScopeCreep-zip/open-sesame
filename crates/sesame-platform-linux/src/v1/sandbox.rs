@@ -49,7 +49,7 @@ use landlock::{
 };
 use rustix::io_uring::{IoringOp, IoringRegisterOp, IoringSqeFlags};
 use sesame_types::v1::{
-    Condition, Floor, KernelPosture, LandlockEnforcement, SandboxProtection, describe,
+    Condition, Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, describe,
 };
 
 /// The Landlock ABI the ruleset is written against: every right and scope
@@ -183,9 +183,9 @@ pub struct LandlockRule {
 /// Apply the Landlock sandbox with `rules` to the calling thread and the
 /// threads it starts afterwards: every protection of `required` as a hard
 /// requirement, and every other right and scope of Landlock ABI 10 that the
-/// kernel supports. Returns the posture the kernel applied: the
-/// enforcement `landlock_restrict_self(2)` reported, and the protections
-/// the kernel lacks ([`kernel_gaps`]).
+/// kernel supports. Returns what the kernel enforces: the enforcement
+/// `landlock_restrict_self(2)` reported, and the protections the kernel
+/// lacks ([`kernel_gaps`]).
 ///
 /// Where the kernel enforces the scopes, the sandboxed process can neither
 /// connect to an abstract-namespace Unix socket nor signal a process
@@ -208,7 +208,7 @@ pub struct LandlockRule {
 pub fn apply_landlock(
     rules: &[LandlockRule],
     required: &Floor<SandboxProtection>,
-) -> sesame_types::v1::Result<KernelPosture> {
+) -> sesame_types::v1::Result<KernelEnforcement> {
     let abi = SANDBOX_ABI;
     let gaps = kernel_gaps();
     required
@@ -291,7 +291,7 @@ pub fn apply_landlock(
     let status = ruleset
         .restrict_self()
         .map_err(|e| landlock_error("restrict_self", e))?;
-    Ok(KernelPosture {
+    Ok(KernelEnforcement {
         landlock: reported_enforcement(&status, &gaps),
         unenforced: gaps,
     })
@@ -1126,7 +1126,7 @@ const RECEIVE_ATTEMPTS: usize = 8;
 /// Apply the full sandbox stack for a daemon: the libraries this crate
 /// loads with `dlopen(3)` (desktop builds: libwayland-client,
 /// `crate::v1::wayland`), then Landlock, then the `io_uring` restriction of
-/// `io_uring`, then seccomp. Returns the kernel posture applied.
+/// `io_uring`, then seccomp. Returns what the kernel enforces.
 ///
 /// `io_uring` is `None` for a process whose kernel refuses its rings, and
 /// no restriction is registered for it. Docker's default seccomp profile
@@ -1137,9 +1137,9 @@ const RECEIVE_ATTEMPTS: usize = 8;
 /// the threads it starts later, not threads that already exist: call this
 /// while the calling thread is the process's only thread
 /// (`sesame_daemon::v1::sandbox` checks). A kernel that takes no `io_uring`
-/// restriction (before Linux 7.0) runs without it, reported in the
-/// posture; one the configuration requires is refused before anything is
-/// restricted.
+/// restriction (before Linux 7.0) runs without it, named among the
+/// protections returned as not enforced; one the configuration requires is
+/// refused before anything is restricted.
 ///
 /// # Errors
 ///
@@ -1151,7 +1151,7 @@ pub fn apply_sandbox(
     required: &Floor<SandboxProtection>,
     io_uring: Option<&IoUringAllowance>,
     seccomp_profile: &SeccompProfile,
-) -> sesame_types::v1::Result<KernelPosture> {
+) -> sesame_types::v1::Result<KernelEnforcement> {
     // An installation without libwayland-client fails each connection
     // instead (wayland::ConnectFailure::NoLibrary); a daemon that makes
     // none (the input daemon) does not need it.
@@ -1164,11 +1164,11 @@ pub fn apply_sandbox(
              connection of this process fails"
         );
     }
-    let posture = apply_landlock(landlock_rules, required)?;
+    let kernel = apply_landlock(landlock_rules, required)?;
     match io_uring {
         None => tracing::info!("io_uring: kernel refuses rings to this process, none to restrict"),
         Some(_)
-            if posture
+            if kernel
                 .unenforced
                 .contains(&SandboxProtection::IoUringOperations) =>
         {
@@ -1183,7 +1183,7 @@ pub fn apply_sandbox(
         Some(allowance) => restrict_io_uring(allowance)?,
     }
     apply_seccomp(seccomp_profile)?;
-    Ok(posture)
+    Ok(kernel)
 }
 
 #[cfg(test)]
@@ -1327,9 +1327,9 @@ mod tests {
     #[test]
     fn the_status_is_the_kernels_coverage() {
         if child_input().is_some() {
-            let posture = apply_landlock(&[], &Floor::default()).expect("landlock applies");
-            assert_eq!(posture.unenforced, kernel_gaps());
-            std::process::exit(code_of(posture.landlock));
+            let kernel = apply_landlock(&[], &Floor::default()).expect("landlock applies");
+            assert_eq!(kernel.unenforced, kernel_gaps());
+            std::process::exit(code_of(kernel.landlock));
         }
         let gaps = kernel_gaps();
         assert_eq!(
@@ -1364,7 +1364,8 @@ mod tests {
             let error = apply_landlock(&[], &unmet).unwrap_err().to_string();
             assert!(
                 error.contains(&format!(
-                    "Policy [global.sandbox] require names {missing}. Source: default. {}",
+                    "Policy: [global.sandbox] require includes {missing}. Source: default. \
+                     Cause: {}",
                     running_kernel()
                 )),
                 "{error}"

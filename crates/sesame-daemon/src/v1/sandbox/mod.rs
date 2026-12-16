@@ -44,7 +44,7 @@ use sesame_layout::v1::Layout;
 use sesame_platform_linux::v1::sandbox::{
     FsAccess, IoUringAllowance, LandlockRule, SeccompProfile, Violation,
 };
-use sesame_types::v1::{Confinement, Daemon, SandboxPosture};
+use sesame_types::v1::{Confinement, Daemon, SandboxEnforcement};
 
 use crate::v1::Build;
 
@@ -469,7 +469,7 @@ fn thread_count(layout: &Layout) -> anyhow::Result<usize> {
 /// with the floor `required`, then their `io_uring` allowance
 /// ([`io_uring_allowance`]) where the process runs rings
 /// (`sesame_bus::v1::confinement::runs_on_rings`), then the seccomp filter
-/// of `allowed` refusing every other call as `violation` says, and the posture the kernel
+/// of `allowed` refusing every other call as `violation` says, and the enforcement the kernel
 /// applied. The one confinement path: [`apply`] runs it for a
 /// daemon ([`Violation::KillProcess`]), and a capability probe's child
 /// ([`probe`]) for its work ([`Violation::Notify`]: the same allowlist,
@@ -492,7 +492,7 @@ fn apply_capabilities(
     capabilities: &[Capability],
     allowed: BTreeSet<&str>,
     violation: Violation,
-) -> anyhow::Result<SandboxPosture> {
+) -> anyhow::Result<SandboxEnforcement> {
     let name = daemon.name();
     let threads = thread_count(layout)?;
     anyhow::ensure!(
@@ -516,7 +516,7 @@ fn apply_capabilities(
         &seccomp,
     )
     .with_context(|| format!("{name} refuses to start"))?;
-    Ok(SandboxPosture {
+    Ok(SandboxEnforcement {
         architecture: std::env::consts::ARCH.to_owned(),
         capabilities: capabilities.iter().map(|c| format!("{c:?}")).collect(),
         kernel,
@@ -550,7 +550,7 @@ pub fn apply(
         return Ok(Confinement::UnitOnly);
     };
     let capabilities = declared.capabilities(build, layout.environment().wayland_display.is_some());
-    let posture = apply_capabilities(
+    let enforcement = apply_capabilities(
         layout,
         &config.global.sandbox.require,
         daemon,
@@ -560,14 +560,14 @@ pub fn apply(
     )?;
     tracing::info!(
         %daemon,
-        architecture = %posture.architecture,
-        landlock = %posture.kernel.landlock,
-        unenforced = ?posture.kernel.unenforced,
+        architecture = %enforcement.architecture,
+        landlock = %enforcement.kernel.landlock,
+        unenforced = ?enforcement.kernel.unenforced,
         ?capabilities,
-        allowed_calls = posture.allowed_calls.len(),
+        allowed_calls = enforcement.allowed_calls.len(),
         "sandbox applied"
     );
-    Ok(Confinement::Sandboxed(posture))
+    Ok(Confinement::Sandboxed(enforcement))
 }
 
 fn rule(path: PathBuf, access: FsAccess) -> LandlockRule {

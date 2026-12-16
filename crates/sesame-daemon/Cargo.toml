@@ -1,6 +1,6 @@
 [package]
 name = "sesame-daemon"
-description = "Daemon lifecycle shared by every PDS daemon: startup, logging, signals, config watch, bus session, sandbox capabilities"
+description = "Daemon lifecycle shared by every PDS daemon: startup, signals, config watch, bus session, sandbox capabilities"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,10 +16,8 @@ sesame-layout = { workspace = true }
 sesame-config = { workspace = true }
 sesame-bus = { workspace = true }
 anyhow = { workspace = true }
-clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -36,7 +34,7 @@ sesame-storage-types = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# v1::posture: custody's home bound, read before the sandbox. The Custody
+# v1::enforcement: custody's home bound, read before the sandbox. The Custody
 # capability is held to custody's own statement of its calls.
 sesame-platform-unix = { workspace = true }
 

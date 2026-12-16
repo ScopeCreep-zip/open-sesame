@@ -206,14 +206,6 @@ pub unsafe fn activate() -> Result<Activation, ServiceError> {
 pub fn run(activation: Activation) -> Result<(), ServiceError> {
     let Activation { listener } = activation;
     let held = listener::validate(listener.as_fd(), Path::new(LINUX_HELPER_SOCKET_PATH))?;
-    let unenforced = unenforced_of(&held);
-    if !unenforced.is_empty() {
-        tracing::warn!(
-            unenforced = %sesame_types::v1::names(&unenforced),
-            detail = %sesame_types::v1::describe(&unenforced),
-            "Helper protections off"
-        );
-    }
 
     // Owned for the service's life: its workers drive the bus connection
     // while a connection's thread waits on polkit.
@@ -232,6 +224,14 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
         let manager = SystemManager::connect(&connection).await?;
         Ok::<_, ServiceError>((authority, manager))
     })?;
+    let unenforced = unenforced_of(&held, manager.version());
+    if !unenforced.is_empty() {
+        tracing::warn!(
+            unenforced = %sesame_types::v1::names(&unenforced),
+            detail = %sesame_types::v1::describe(&unenforced),
+            "helper protections not enforced"
+        );
+    }
     let authorizer: Arc<dyn OperationAuthorizer> = Arc::new(LinuxOperationAuthorizer::new(
         SystemAuthority::new(authority, runtime.handle().clone()),
     ));
@@ -269,14 +269,21 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
     serve(&listener, &service, &audit, &native)
 }
 
-/// The helper protections that how the listener was held shows are not in
-/// effect, in the kind's own order: `listener-options` where the service
-/// manager left an option for the helper to set, and `descriptor-refusal`
-/// where the kernel has no option that refuses a descriptor at its
-/// sender. Stated in every hello and to every service the helper starts.
-fn unenforced_of(held: &listener::HeldOptions) -> Vec<HelperProtection> {
+/// The helper protections that are not in effect, in the kind's own order:
+/// `listener-options` where the service manager, of major version
+/// `manager`, did not set the listener's options, and `descriptor-refusal`
+/// where the kernel has no option that refuses a descriptor at its sender.
+/// Stated in every hello and to every service the helper starts.
+///
+/// The manager set the options only where it is of the version whose
+/// socket units state them and it left none for the helper to set. The
+/// listener alone does not say: it outlives the helper's process, so a
+/// helper started again finds the options its last run set, under a
+/// manager that set none.
+fn unenforced_of(held: &listener::HeldOptions, manager: u32) -> Vec<HelperProtection> {
+    use sesame_platform_linux::v1::systemd::SOCKET_PEER_OPTIONS_VERSION;
     let mut unenforced = Vec::new();
-    if !held.set.is_empty() {
+    if manager < SOCKET_PEER_OPTIONS_VERSION || !held.set.is_empty() {
         unenforced.push(HelperProtection::ListenerOptions);
     }
     if held.unsupported.contains(&listener::SO_PASSRIGHTS) {
@@ -820,26 +827,36 @@ mod tests {
     }
 
     /// The helper states `listener-options` where it set an option its
-    /// service manager left, `descriptor-refusal` where the kernel has no
-    /// option to refuse one, and nothing where the listener came held.
+    /// service manager left, and under a manager that predates the unit
+    /// settings whatever the listener carries: a helper started again
+    /// under systemd 255 finds the options its last run set. It states
+    /// `descriptor-refusal` where the kernel has no option to refuse one,
+    /// and nothing where a manager that states the options handed the
+    /// listener over held.
     #[test]
-    fn the_helper_states_what_its_listener_shows_is_not_in_effect() {
+    fn the_helper_states_what_its_listener_and_manager_show_is_not_in_effect() {
         use HelperProtection::{DescriptorRefusal, ListenerOptions};
+        use sesame_platform_linux::v1::systemd::SOCKET_PEER_OPTIONS_VERSION as STATES;
         let held = |set: &[&'static str], unsupported: &[&'static str]| listener::HeldOptions {
             set: set.to_vec(),
             unsupported: unsupported.to_vec(),
         };
-        assert!(unenforced_of(&held(&[], &[])).is_empty());
+        assert!(unenforced_of(&held(&[], &[]), STATES).is_empty());
+        assert_eq!(unenforced_of(&held(&[], &[]), 255), [ListenerOptions]);
         assert_eq!(
-            unenforced_of(&held(&["SO_PASSPIDFD"], &[])),
+            unenforced_of(&held(&["SO_PASSPIDFD"], &[]), 255),
             [ListenerOptions]
         );
         assert_eq!(
-            unenforced_of(&held(&[], &[listener::SO_PASSRIGHTS])),
+            unenforced_of(&held(&["SO_PASSPIDFD"], &[]), STATES),
+            [ListenerOptions]
+        );
+        assert_eq!(
+            unenforced_of(&held(&[], &[listener::SO_PASSRIGHTS]), STATES),
             [DescriptorRefusal]
         );
         assert_eq!(
-            unenforced_of(&held(&["SO_PASSPIDFD"], &[listener::SO_PASSRIGHTS])),
+            unenforced_of(&held(&["SO_PASSPIDFD"], &[listener::SO_PASSRIGHTS]), 255),
             [ListenerOptions, DescriptorRefusal]
         );
     }

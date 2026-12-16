@@ -12,7 +12,7 @@
 
 use anyhow::Context;
 use clap::Parser;
-use sesame_daemon::v1::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
+use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_types::v1::{InputLayerInfo, InputRequest, Reply};
 use std::convert::Infallible;
 
@@ -25,8 +25,8 @@ const IDENTITY: DaemonIdentity = DaemonIdentity {
 #[derive(Parser, Debug)]
 #[command(name = IDENTITY.daemon.name(), about = "Input programmability daemon")]
 struct Cli {
-    #[arg(long, value_enum, default_value = "json", env = "PDS_LOG_FORMAT")]
-    log_format: LogFormat,
+    #[command(flatten)]
+    logging: sesame_logging::v1::DaemonArguments,
 }
 
 /// Run the daemon to its end.
@@ -39,7 +39,7 @@ struct Cli {
 pub(crate) fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    sesame_daemon::v1::init_logging(cli.log_format)?;
+    cli.logging.install()?;
     let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
     sesame_daemon::v1::prepare_resources(&config, 4096)?;
 

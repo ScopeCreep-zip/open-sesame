@@ -50,6 +50,26 @@ pub const JOURNAL_FILENAME: &str = "workspace-journal.jsonl";
 /// APFS enrollment filename.
 pub const ENROLLMENT_FILENAME: &str = "workspace-enrollment.toml";
 
+/// The directory of the storage helper's state that holds every account's
+/// audit histories.
+pub const HELPER_AUDIT_DIRECTORY: &str = "audit";
+
+/// Where the storage helper keeps the audit history of `installation` for
+/// the account of `uid`, under its state directory `state`:
+/// `<state>/audit/<uid>/<installation>`. The helper stores a history there
+/// and nowhere else, and a report that names the history names this path.
+#[must_use]
+pub fn helper_audit_history(
+    state: &std::path::Path,
+    uid: u32,
+    installation: uuid::Uuid,
+) -> std::path::PathBuf {
+    state
+        .join(HELPER_AUDIT_DIRECTORY)
+        .join(uid.to_string())
+        .join(installation.to_string())
+}
+
 // ============================================================================
 // Typed authorization rights
 // ============================================================================
@@ -328,6 +348,16 @@ mod tests {
             format!("{PRODUCT_DOMAIN}.{LINUX_HELPER_FD_NAME}.socket")
         );
         assert!(LINUX_HELPER_SOCKET_PATH.len() <= identity::MAX_UNIX_SOCKET_PATH_LENGTH);
+    }
+
+    #[test]
+    fn an_audit_history_is_kept_by_account_and_installation() {
+        let installation = uuid::Uuid::from_u128(7);
+        assert_eq!(
+            helper_audit_history(std::path::Path::new("/var/lib/helper"), 1000, installation),
+            std::path::Path::new("/var/lib/helper/audit/1000")
+                .join("00000000-0000-0000-0000-000000000007")
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use owo_colors::OwoColorize;
+use crate::v1::style::Paint as _;
 use sesame_types::v1::{
     ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure, LaunchOutcome,
     LaunchTarget, LaunchedProcess, LauncherRequest, ProcessState, Reply, SecurityLevel,

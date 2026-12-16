@@ -39,7 +39,7 @@ use super::rpc::{
     AppStanding, ClipboardEntry, ForgetTarget, HintEntry, InputLayerInfo, LaunchExecuteRequest,
     LaunchResult, ProfileSummary, SnippetInfo, UsageEntry, VaultsObserved,
 };
-use super::sandbox::DaemonPosture;
+use super::sandbox::DaemonEnforcement;
 use super::security::{
     AgentType, AttestationType, CapabilitySet, InstallationId, OrganizationNamespace,
     SensitivityClass,
@@ -410,11 +410,11 @@ pub enum Reply {
         /// What the hub knows of the secrets daemon's vaults: its last
         /// account with its age, or that none is known.
         vaults: VaultsObserved,
-        /// The posture of the profile daemon and of every daemon in session
-        /// with the hub now, as each announced it
+        /// The enforcement of the profile daemon and of every daemon in
+        /// session with the hub now, as each announced it
         /// ([`Event::DaemonStarted`]), in `Daemon::ALL` order. A daemon
         /// absent from it is not in session.
-        posture: Vec<(Daemon, DaemonPosture)>,
+        enforcement: Vec<(Daemon, DaemonEnforcement)>,
     },
 
     // -- Unlock and lock --
@@ -985,7 +985,7 @@ named_and_redacted! {
         ProfileReceipt { operation_id, result },
         ProfileList { profiles },
         SetDefaultProfile { success },
-        Status { default_profile, daemon_uptimes_ms, vaults, posture },
+        Status { default_profile, daemon_uptimes_ms, vaults, enforcement },
         UnlockRejected { reason, profile },
         Lock { success, profiles_locked },
         Factor { accepted, unlock_complete, remaining_factors, remaining_additional, profile, error },

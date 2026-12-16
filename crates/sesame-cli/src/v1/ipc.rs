@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AskError, Attempts, Dialler};
 use sesame_bus::v1::serve::Principal;

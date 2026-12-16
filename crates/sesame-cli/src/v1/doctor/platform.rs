@@ -19,11 +19,17 @@ pub(super) fn kernel_release() -> anyhow::Result<String> {
         .context("Failed to read kernel release as UTF-8")
 }
 
+/// What the kernel check states is expected, and what warns and fails.
+#[cfg(target_os = "linux")]
+const KERNEL_EXPECTED: &str = "Expected: the kernel enforces every sandbox protection. Warn: a \
+                               sandbox protection not enforced. Fail: a protection below the \
+                               [global.sandbox] require floor.";
+
 /// The verdict on a kernel that does not enforce `gaps`, under `require`,
 /// the floor of `[global.sandbox] require`. Below the floor it fails with
 /// the line `Floor::hold` returns. Otherwise a kernel that lacks a
-/// protection warns with what each requires, and one that lacks none
-/// passes.
+/// protection warns with each one's control, remediation and mitigation,
+/// and one that lacks none passes.
 #[cfg(target_os = "linux")]
 fn landlock_verdict(
     gaps: &[sesame_types::v1::SandboxProtection],
@@ -35,17 +41,20 @@ fn landlock_verdict(
         return (Status::Fail, below);
     }
     if gaps.is_empty() {
-        return (Status::Pass, String::new());
+        return (Status::Pass, KERNEL_EXPECTED.to_owned());
     }
-    (Status::Warn, format!("{measured} {}", describe(gaps)))
+    (
+        Status::Warn,
+        format!("{KERNEL_EXPECTED} Cause: {measured} {}", describe(gaps)),
+    )
 }
 
 /// The kernel release and the daemons' sandbox on it, under the configured
 /// floor. `sesame_platform_linux::v1::sandbox::kernel_gaps` asks the kernel
 /// for each protection and infers none from the release. The value is the
-/// release and the Landlock enforcement every sandboxed daemon reports, and
-/// `landlock_verdict` judges every gap. `memfd_secret` is the memory
-/// category's check.
+/// fields `release` and `landlock`, the Landlock enforcement every
+/// sandboxed daemon reports, and `landlock_verdict` judges every gap.
+/// `memfd_secret` is the memory category's check.
 fn kernel_check(layout: &Layout) -> anyhow::Result<Check> {
     let release = kernel_release()?;
     #[cfg(target_os = "linux")]
@@ -57,7 +66,7 @@ fn kernel_check(layout: &Layout) -> anyhow::Result<Check> {
         let enforcement = sesame_platform_linux::v1::sandbox::landlock_enforcement(&gaps);
         (
             status,
-            format!("{release}, Landlock {enforcement}"),
+            format!("release={release} landlock={enforcement}"),
             description,
         )
     };
@@ -65,9 +74,11 @@ fn kernel_check(layout: &Layout) -> anyhow::Result<Check> {
     let (status, value, description) = {
         let _ = layout;
         (
-            Status::Warn,
-            release,
-            "The kernel sandbox is implemented on Linux, with Landlock and seccomp.".to_owned(),
+            Status::Info,
+            format!("release={release} landlock=unsupported"),
+            "Cause: this platform has no kernel sandbox. Control on Linux: Landlock and \
+             seccomp."
+                .to_owned(),
         )
     };
     Ok(Check::new(
@@ -83,34 +94,38 @@ fn ptrace_check(layout: &Layout) -> anyhow::Result<Check> {
     // The scope is a setting of the host, reported as a condition. Each
     // value is stated with what it does. Whether a daemon is untraceable
     // is that daemon's own report.
-    let (value, does) = match probe::proc_file(layout, "sys/kernel/yama/ptrace_scope")?.as_deref() {
-        None => (
-            "ptrace_scope=absent",
-            "Yama is off. The kernel's own check decides each attach.",
-        ),
-        Some(raw) => match raw.trim() {
-            "0" => (
-                "ptrace_scope=0",
-                "Scope 0 lets a process attach a debugger to any process of its user.",
+    let (value, control) =
+        match probe::proc_file(layout, "sys/kernel/yama/ptrace_scope")?.as_deref() {
+            None => (
+                "ptrace_scope=absent",
+                "Yama is not loaded; the kernel's own check decides each attach.",
             ),
-            "1" => (
-                "ptrace_scope=1",
-                "Scope 1 limits attaching to a process's own descendants.",
-            ),
-            "2" => (
-                "ptrace_scope=2",
-                "Scope 2 limits attaching to processes that hold CAP_SYS_PTRACE.",
-            ),
-            "3" => ("ptrace_scope=3", "Scope 3 blocks every attach."),
-            other => anyhow::bail!("Unknown ptrace_scope value '{other}'"),
-        },
-    };
+            Some(raw) => match raw.trim() {
+                "0" => (
+                    "ptrace_scope=0",
+                    "scope 0 lets a process attach a debugger to any process of its user.",
+                ),
+                "1" => (
+                    "ptrace_scope=1",
+                    "scope 1 limits attaching to a process's own descendants.",
+                ),
+                "2" => (
+                    "ptrace_scope=2",
+                    "scope 2 limits attaching to processes that hold CAP_SYS_PTRACE.",
+                ),
+                "3" => ("ptrace_scope=3", "scope 3 blocks every attach."),
+                other => anyhow::bail!("Unknown ptrace_scope value '{other}'"),
+            },
+        };
     Ok(Check::new(
         "platform.ptrace_scope",
         CATEGORY,
         Status::Info,
         value,
-        format!("{does} sandbox.<daemon>.process states untraceable for each daemon."),
+        format!(
+            "Measures: kernel.yama.ptrace_scope. Control: {control} See: the process check of \
+             each daemon in the sandbox category, which states untraceable."
+        ),
     ))
 }
 
@@ -132,24 +147,25 @@ fn user_namespaces_verdict(max: Option<u64>, apparmor: Option<bool>) -> (Status,
     // shipped units ask a user's service manager for no namespace, and the
     // system's needs no user namespace to build one. What a unit that does
     // ask gets is each daemon's own report.
-    let granted = match (max, apparmor) {
-        (None, _) => "The kernel is built without user namespaces.",
+    let control = match (max, apparmor) {
+        (None, _) => "the kernel is built without user namespaces.",
         (Some(0), _) => "max_user_namespaces=0 blocks every new user namespace.",
         (Some(_), Some(true)) => {
             "AppArmor places the new user namespace of an unprivileged process in its \
              unprivileged_userns profile, which holds zero capabilities."
         }
         (Some(_), Some(false) | None) => {
-            "The kernel grants an unprivileged process a user namespace."
+            "the kernel grants an unprivileged process a user namespace."
         }
     };
     (
         Status::Info,
         value,
         format!(
-            "{granted} A user unit that states a mount or network namespace setting runs in a \
-             user namespace of its user. sandbox.<daemon>.process states the namespace of each \
-             daemon."
+            "Measures: the host's user namespace controls. Control: {control} Impact: a user \
+             unit that states a mount or network namespace setting runs in a user namespace of \
+             its user. See: the process check of each daemon in the sandbox category, which \
+             states user-namespace."
         ),
     )
 }
@@ -184,21 +200,22 @@ fn user_namespaces_check(layout: &Layout) -> anyhow::Result<Check> {
     ))
 }
 
-/// `platform.wayland`: the session type, as a setting of the session. A
-/// headless host and a desktop are both deployments, so every value is a
-/// condition and none a verdict. The description states which daemons
+/// `platform.session_type`: the session type, as a setting of the session.
+/// A headless host and a desktop are both deployments, so every value is a
+/// measurement and none a verdict. The description states which daemons
 /// require which value.
 fn session_check(layout: &Layout) -> Check {
     let session = layout
         .session_type()
         .map_or_else(|| "unset".to_owned(), |s| s.to_string_lossy().into_owned());
     Check::new(
-        "platform.wayland",
+        "platform.session_type",
         CATEGORY,
         Status::Info,
         format!("XDG_SESSION_TYPE={session}"),
-        "The window manager, clipboard and input daemons require XDG_SESSION_TYPE=wayland. \
-         The profile, secrets, launcher and snippets daemons run in any session.",
+        "Measures: the session type. The window manager, clipboard and input daemons require \
+         XDG_SESSION_TYPE=wayland. The profile, secrets, launcher and snippets daemons run in \
+         any session.",
     )
 }
 
@@ -231,7 +248,8 @@ fn group_gid(database: &str, name: &str) -> anyhow::Result<Option<u32>> {
 /// it and the change.
 fn input_group_check(layout: &Layout) -> anyhow::Result<Check> {
     const ID: &str = "platform.input_group";
-    const REQUIRES: &str = "The input daemon requires the input group to read /dev/input.";
+    const REQUIRES: &str = "Measures: membership of the input group, which the input daemon \
+                            requires to read /dev/input.";
     let path = layout
         .group_database()
         .ok_or_else(|| anyhow::anyhow!("Group database unsupported on this platform"))?;
@@ -244,8 +262,8 @@ fn input_group_check(layout: &Layout) -> anyhow::Result<Check> {
             Status::Info,
             "input_group=absent",
             format!(
-                "{REQUIRES} Run `sudo groupadd --system input`, then `sudo usermod -aG input \
-                 $USER`, then log in again."
+                "{REQUIRES} Remediation: `sudo groupadd --system input`, then `sudo usermod \
+                 -aG input $USER`, then a new login."
             ),
         ));
     };
@@ -262,7 +280,7 @@ fn input_group_check(layout: &Layout) -> anyhow::Result<Check> {
             CATEGORY,
             Status::Info,
             "input_group=not-member",
-            format!("{REQUIRES} Run `sudo usermod -aG input $USER`, then log in again."),
+            format!("{REQUIRES} Remediation: `sudo usermod -aG input $USER`, then a new login."),
         )
     })
 }
@@ -281,9 +299,10 @@ fn credential_store_verdict(
         Some(_) => Check::new(
             ID,
             CATEGORY,
-            Status::Pass,
+            Status::Info,
             value,
-            "`sesame keyring enroll` keeps a vault's key-encryption key in this store.",
+            "Measures: the credential store the session reaches. `sesame keyring enroll` \
+             keeps a vault's key-encryption key in this store.",
         ),
         None => Check::new(
             ID,
@@ -291,7 +310,8 @@ fn credential_store_verdict(
             Status::Info,
             value,
             format!(
-                "{} The password and SSH agent factors work without one.",
+                "Measures: the credential store the session reaches. Rationale: the password \
+                 and SSH agent factors work without one. {}",
                 crate::v1::keyring::NO_STORE
             ),
         ),
@@ -340,19 +360,22 @@ pub(crate) enum StorageHelper {
 /// helper requires, `not-started` where its socket is not bound, or
 /// `failed`.
 ///
-/// A helper that serves with every protection on passes. A host with a
-/// protection off is a condition and no verdict, each being a deployment:
-/// the description states what is off, what it does when on, and the
-/// change. The check fails where the floor names a protection that is
-/// off, with the floor's own line, and where the helper's socket is bound
-/// and the helper does not serve.
+/// A helper that serves with every protection enforced passes. A host
+/// with a protection not enforced is a deployment's own state and no
+/// verdict: the description states each one's control and remediation. The
+/// check fails where the floor names a protection that is not enforced,
+/// with the floor's own line, and where the helper's socket is bound and
+/// the helper does not serve.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn storage_helper_verdict(
     observed: &StorageHelper,
     floor: &sesame_types::v1::Floor<sesame_types::v1::HelperProtection>,
 ) -> Check {
-    use sesame_types::v1::{Condition, HelperProtection, describe, names};
+    use sesame_types::v1::{Condition, HelperProtection, describe, enforced, names};
     const ID: &str = "platform.storage_helper";
+    const EXPECTED: &str = "Expected: state=serving with every helper protection enforced. \
+                            Fail: state=failed, or a protection below the [global.sandbox] \
+                            require_helper floor.";
     // The measured cause of each state, stated before what is off.
     let measured = match observed {
         StorageHelper::Serving(hello) => {
@@ -375,9 +398,9 @@ pub(crate) fn storage_helper_verdict(
                 .join(",");
             (
                 format!(
-                    "state=serving version={} capabilities={capabilities} unenforced={}",
+                    "state=serving version={} capabilities={capabilities} {}",
                     hello.helper_version,
-                    names(&hello.unenforced)
+                    enforced("helper", HelperProtection::ALL, &hello.unenforced)
                 ),
                 hello.unenforced.clone(),
                 describe(&hello.unenforced),
@@ -397,10 +420,10 @@ pub(crate) fn storage_helper_verdict(
             "state=not-started".to_owned(),
             HelperProtection::ALL.to_vec(),
             format!(
-                "{} is off. When on: {}.{}",
+                "{}: not enforced. Control: {}.{}",
                 HelperProtection::Serving.name(),
                 HelperProtection::Serving.enforces(),
-                start_helper_action()
+                start_helper_remediation()
             ),
         ),
         StorageHelper::NotServing(why) => {
@@ -410,40 +433,40 @@ pub(crate) fn storage_helper_verdict(
                 Status::Fail,
                 "state=failed",
                 format!(
-                    "The storage helper is installed and failed to serve: {why}. When \
-                     serving: {}.{}",
+                    "{EXPECTED} Cause: the storage helper is installed and does not serve: \
+                     {why}. Control: {}.{}",
                     HelperProtection::Serving.enforces(),
-                    failed_helper_action()
+                    failed_helper_remediation()
                 ),
             );
         }
     };
     match floor.hold(&unenforced, &measured) {
         Err(below) => Check::new(ID, CATEGORY, Status::Fail, value, below),
-        Ok(()) if description.is_empty() => {
-            Check::new(ID, CATEGORY, Status::Pass, value, description)
-        }
+        Ok(()) if description.is_empty() => Check::new(ID, CATEGORY, Status::Pass, value, EXPECTED),
         Ok(()) => Check::new(
             ID,
             CATEGORY,
             Status::Info,
             value,
-            format!("{measured} {description}"),
+            format!("{EXPECTED} Cause: {measured} {description}"),
         ),
     }
 }
 
-/// The commands that show why an installed helper failed to serve, led by
-/// a space: its socket and service units' state, and the service's
-/// journal. Empty where the platform's service manager is not systemd.
+/// The commands that show why an installed helper does not serve, as a
+/// remediation statement led by a space: its socket and service units'
+/// state, and the service's journal. Empty where the platform's service
+/// manager is not systemd.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn failed_helper_action() -> String {
+fn failed_helper_remediation() -> String {
     #[cfg(target_os = "linux")]
     {
         use sesame_types::v1::{LINUX_HELPER_SERVICE_UNIT, LINUX_HELPER_SOCKET_UNIT};
         format!(
-            " Run `systemctl status {LINUX_HELPER_SOCKET_UNIT} {LINUX_HELPER_SERVICE_UNIT}` \
-             and `journalctl -u {LINUX_HELPER_SERVICE_UNIT}` for the cause."
+            " Remediation: `systemctl status {LINUX_HELPER_SOCKET_UNIT} \
+             {LINUX_HELPER_SERVICE_UNIT}` and `journalctl -u {LINUX_HELPER_SERVICE_UNIT}` \
+             state the failure."
         )
     }
     #[cfg(not(target_os = "linux"))]
@@ -453,14 +476,14 @@ fn failed_helper_action() -> String {
 }
 
 /// The command that binds an installed helper's socket now and at every
-/// boot, led by a space. Empty where the platform's service manager is not
-/// systemd.
+/// boot, as a remediation statement led by a space. Empty where the
+/// platform's service manager is not systemd.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn start_helper_action() -> String {
+fn start_helper_remediation() -> String {
     #[cfg(target_os = "linux")]
     {
         format!(
-            " Run `sudo systemctl enable --now {}`.",
+            " Remediation: `sudo systemctl enable --now {}`.",
             sesame_types::v1::LINUX_HELPER_SOCKET_UNIT
         )
     }
@@ -560,8 +583,9 @@ fn architecture_check() -> Check {
         "platform.architecture",
         CATEGORY,
         Status::Info,
-        std::env::consts::ARCH,
-        "The daemons' seccomp filters are built from this architecture's system call table.",
+        format!("architecture={}", std::env::consts::ARCH),
+        "Measures: the architecture whose system call table every daemon's seccomp filter is \
+         built from.",
     )
 }
 
@@ -611,49 +635,65 @@ mod tests {
         ])
     }
 
-    /// What the doctor states for `descriptor-refusal` off.
+    /// What the doctor states for `descriptor-refusal` not enforced.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    const REFUSAL: &str = "descriptor-refusal is off. Requires Linux 6.16. When on: The kernel \
-                           blocks file descriptors sent to the helper's socket. Run Linux 6.16 \
-                           or later.";
+    const REFUSAL: &str = "descriptor-refusal: not enforced. Control: The kernel blocks file \
+                           descriptors sent to the helper's socket. Remediation: Run Linux \
+                           6.16 or later.";
 
-    /// Each state of the helper is reported as fields. A helper that
-    /// serves with every protection on passes. A state with a protection
-    /// off is a condition, with what is off and the change. Only a helper
-    /// whose socket is bound and that does not serve fails without a
-    /// floor.
+    /// What the doctor states for `serving` not enforced, without its
+    /// remediation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const SERVING: &str = "serving: not enforced. Control: The storage helper holds the audit \
+                           checkpoints and runs the daemons as system services.";
+
+    /// What every state of the helper states first.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const EXPECTED: &str = "Expected: state=serving with every helper protection enforced. \
+                            Fail: state=failed, or a protection below the [global.sandbox] \
+                            require_helper floor.";
+
+    /// The status, value and description of `observed` under no floor.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reported(observed: &StorageHelper) -> (Status, String, String) {
+        let check = storage_helper_verdict(observed, &sesame_types::v1::Floor::default());
+        (check.status, check.value, check.description)
+    }
+
+    /// Each state of the helper is reported as fields, and every
+    /// description states what is expected first. A helper that serves
+    /// with every protection enforced passes. A state with a protection
+    /// not enforced is the deployment's own, with each one's control and
+    /// remediation.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_storage_helper_is_reported_by_state() {
-        use sesame_types::v1::Floor;
         use sesame_types::v1::HelperProtection::{DescriptorRefusal, ListenerOptions};
-        let none = Floor::default();
-        let reported = |observed: &StorageHelper| {
-            let check = storage_helper_verdict(observed, &none);
-            (check.status, check.value, check.description)
-        };
         assert_eq!(
             reported(&serving(&[])),
             (
                 Status::Pass,
-                "state=serving version=1.2.3 capabilities=AuditCustody,Service unenforced=none"
+                "state=serving version=1.2.3 capabilities=AuditCustody,Service \
+                 helper-enforced=3/3"
                     .to_owned(),
-                String::new()
+                EXPECTED.to_owned()
             )
         );
         let (status, value, description) =
             reported(&serving(&[ListenerOptions, DescriptorRefusal]));
         assert_eq!(status, Status::Info);
         assert!(
-            value.ends_with("unenforced=listener-options,descriptor-refusal"),
+            value.ends_with(
+                " helper-enforced=1/3 helper-not-enforced=listener-options,descriptor-refusal"
+            ),
             "{value}"
         );
         assert_eq!(
             description,
             format!(
-                "Storage helper 1.2.3 is serving. listener-options is off. Requires systemd \
-                 258. When on: The service manager sets the peer identity options on the \
-                 helper's socket. Run systemd 258 or later. {REFUSAL}"
+                "{EXPECTED} Cause: Storage helper 1.2.3 is serving. listener-options: not \
+                 enforced. Control: The service manager sets the peer identity options on the \
+                 helper's socket. Remediation: Run systemd 258 or later. {REFUSAL}"
             )
         );
         assert_eq!(
@@ -661,11 +701,11 @@ mod tests {
             (
                 Status::Info,
                 "state=not-installed".to_owned(),
-                "The storage helper is not installed. serving is off. When on: The storage \
-                 helper holds the audit checkpoints and runs the daemons as system services. \
-                 Install the storage helper on a kernel with peer-pidfd, pidfs and \
-                 pidfd-information."
-                    .to_owned()
+                format!(
+                    "{EXPECTED} Cause: The storage helper is not installed. {SERVING} \
+                     Remediation: Install the storage helper on a kernel with peer-pidfd, \
+                     pidfs and pidfd-information."
+                )
             )
         );
         let (status, value, description) = reported(&unsupported());
@@ -679,16 +719,22 @@ mod tests {
         assert_eq!(
             description,
             format!(
-                "{} pidfs is off. Requires Linux 6.9. When on: The kernel gives each pidfd an \
-                 inode that names one process. Run Linux 6.9 or later. pidfd-information is \
-                 off. Requires Linux 6.13. When on: The kernel reports the credentials of a \
-                 pidfd's process. Run Linux 6.13 or later.",
+                "{EXPECTED} Cause: {} pidfs: not enforced. Control: The kernel gives each \
+                 pidfd an inode that names one process. Remediation: Run Linux 6.9 or later. \
+                 pidfd-information: not enforced. Control: The kernel reports the credentials \
+                 of a pidfd's process. Remediation: Run Linux 6.13 or later.",
                 measured_kernel()
             )
         );
-        // Installed with its socket not started: a condition with the
-        // command that starts it, as a package that starts no unit leaves
-        // it.
+    }
+
+    /// A helper installed with its socket not started is the deployment's
+    /// own state, as a package that starts no unit leaves it, with the
+    /// command that starts it. Only a helper whose socket is bound and that
+    /// does not serve fails without a floor.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_helper_that_is_installed_and_does_not_serve_states_its_remediation() {
         let (status, value, description) = reported(&StorageHelper::NotStarted);
         assert_eq!(
             (status, value.as_str()),
@@ -698,9 +744,8 @@ mod tests {
         assert_eq!(
             description,
             format!(
-                "The storage helper is installed and its socket is not bound. serving is off. \
-                 When on: The storage helper holds the audit checkpoints and runs the daemons \
-                 as system services. Run `sudo systemctl enable --now {}`.",
+                "{EXPECTED} Cause: The storage helper is installed and its socket is not \
+                 bound. {SERVING} Remediation: `sudo systemctl enable --now {}`.",
                 sesame_types::v1::LINUX_HELPER_SOCKET_UNIT
             )
         );
@@ -708,15 +753,17 @@ mod tests {
             "admission timed out after 30s".into(),
         ));
         assert_eq!((status, value.as_str()), (Status::Fail, "state=failed"));
-        let cause = "The storage helper is installed and failed to serve: admission timed out \
-                     after 30s. When serving: The storage helper holds the audit checkpoints \
-                     and runs the daemons as system services.";
+        let cause = format!(
+            "{EXPECTED} Cause: the storage helper is installed and does not serve: admission \
+             timed out after 30s. Control: The storage helper holds the audit checkpoints and \
+             runs the daemons as system services."
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(
             description,
             format!(
-                "{cause} Run `systemctl status {socket} {service}` and `journalctl -u \
-                 {service}` for the cause.",
+                "{cause} Remediation: `systemctl status {socket} {service}` and `journalctl -u \
+                 {service}` state the failure.",
                 socket = sesame_types::v1::LINUX_HELPER_SOCKET_UNIT,
                 service = sesame_types::v1::LINUX_HELPER_SERVICE_UNIT
             )
@@ -778,8 +825,8 @@ mod tests {
         assert_eq!(
             below.description,
             format!(
-                "Policy [global.sandbox] require_helper names descriptor-refusal. Source: \
-                 default. Storage helper 1.2.3 is serving. {REFUSAL}"
+                "Policy: [global.sandbox] require_helper includes descriptor-refusal. Source: \
+                 default. Cause: Storage helper 1.2.3 is serving. {REFUSAL}"
             )
         );
         for (helperless, measured) in [
@@ -797,9 +844,8 @@ mod tests {
             assert_eq!(check.status, Status::Fail, "{}", check.value);
             assert!(
                 check.description.starts_with(&format!(
-                    "Policy [global.sandbox] require_helper names serving. Source: default. \
-                     {measured} serving is off. When on: The storage helper holds the audit \
-                     checkpoints and runs the daemons as system services."
+                    "Policy: [global.sandbox] require_helper includes serving. Source: default. \
+                     Cause: {measured} {SERVING}"
                 )),
                 "{}",
                 check.description
@@ -817,7 +863,7 @@ mod tests {
         assert_eq!(
             check.value,
             format!(
-                "{}, Landlock {}",
+                "release={} landlock={}",
                 kernel_release().unwrap(),
                 landlock_enforcement(&gaps)
             )
@@ -838,14 +884,15 @@ mod tests {
             landlock_verdict(&[PathnameSockets, Udp], &floor(&[PathnameSockets]));
         assert_eq!(status, Status::Fail);
         let kernel = measured_kernel();
-        let sockets = "pathname-sockets is off. Requires Linux 7.1. When on: Landlock limits \
-                       the daemon to the Unix sockets its rules grant. Run Linux 7.1 or later, \
-                       or run the daemon as a system service with InaccessiblePaths=%t/bus.";
+        let sockets = "pathname-sockets: not enforced. Control: Landlock limits the daemon to \
+                       the Unix sockets its rules grant. Remediation: Run Linux 7.1 or later. \
+                       Mitigation: Run the daemon as a system service with \
+                       InaccessiblePaths=%t/bus.";
         assert_eq!(
             description,
             format!(
-                "Policy [global.sandbox] require names pathname-sockets. Source: default. \
-                 {kernel} {sockets}"
+                "Policy: [global.sandbox] require includes pathname-sockets. Source: default. \
+                 Cause: {kernel} {sockets}"
             )
         );
 
@@ -854,8 +901,9 @@ mod tests {
         assert_eq!(
             description,
             format!(
-                "{kernel} {sockets} udp is off. Requires Linux 7.2. When on: Landlock blocks \
-                 UDP bind, connect and send. Run Linux 7.2 or later."
+                "{KERNEL_EXPECTED} Cause: {kernel} {sockets} udp: not enforced. Control: \
+                 Landlock blocks UDP bind, connect and send. Remediation: Run Linux 7.2 or \
+                 later."
             )
         );
 
@@ -866,7 +914,7 @@ mod tests {
         );
         assert_eq!(
             landlock_verdict(&[], &Floor::default()),
-            (Status::Pass, String::new())
+            (Status::Pass, KERNEL_EXPECTED.to_owned())
         );
         assert_eq!(
             landlock_verdict(SandboxProtection::ALL, &floor(&[Filesystem])).0,
@@ -895,7 +943,7 @@ mod tests {
                 None,
                 None,
                 "max_user_namespaces=absent apparmor_restrict_unprivileged_userns=absent",
-                "The kernel is built without user namespaces.",
+                "Control: the kernel is built without user namespaces.",
             ),
             (
                 Some(63_419),
@@ -907,7 +955,7 @@ mod tests {
                 Some(1),
                 Some(false),
                 "max_user_namespaces=1 apparmor_restrict_unprivileged_userns=0",
-                "The kernel grants an unprivileged process a user namespace.",
+                "Control: the kernel grants an unprivileged process a user namespace.",
             ),
         ] {
             let (status, reported, description) = user_namespaces_verdict(max, apparmor);
@@ -915,9 +963,11 @@ mod tests {
             assert_eq!(reported, value);
             assert!(description.contains(said), "{said}: {description}");
             assert!(
-                description.contains("sandbox.<daemon>.process"),
+                description.contains("See: the process check of each daemon in the sandbox"),
                 "{description}"
             );
+            // A report names no template for the reader to fill in.
+            assert!(!description.contains('<'), "{description}");
         }
     }
 
@@ -960,8 +1010,8 @@ mod tests {
             (held.id.as_str(), held.status, held.value.as_str()),
             (
                 "platform.credential_store",
-                Status::Pass,
-                "store=Secret Service persistence=until-delete"
+                Status::Info,
+                "store=\"Secret Service\" persistence=until-delete"
             )
         );
         let none = credential_store_verdict(None);
@@ -971,9 +1021,11 @@ mod tests {
         );
         assert_eq!(
             none.description,
-            "The platform keyring factor requires a credential store. Start a Secret Service \
-             provider in the session: gnome-keyring, KWallet, oo7-daemon or KeePassXC. The \
-             password and SSH agent factors work without one."
+            "Measures: the credential store the session reaches. Rationale: the password and \
+             SSH agent factors work without one. Cause: the session reaches no credential \
+             store, which the platform keyring factor requires. Remediation: start a Secret \
+             Service provider in the session, one of gnome-keyring, KWallet, oo7-daemon or \
+             KeePassXC."
         );
     }
 

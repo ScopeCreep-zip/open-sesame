@@ -131,7 +131,7 @@ custody files are removed. The profile daemon is stopped first.
 $ sesame audit verify
 OK: 1247 entries verified against the retained checkpoint. The account holds the audit checkpoints. The system journal witnesses each.
 OK: the system journal witnessed 1248 checkpoints up to sequence 1247; 0 later records are not witnessed.
-WARN: With the storage helper, a rewrite of records the journal has yet to witness is detected.
+WARN: A process of the account rewrites the audit records the system journal has not yet witnessed, undetected.
 ```
 
 It holds the log to three things:

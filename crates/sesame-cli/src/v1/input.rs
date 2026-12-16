@@ -1,6 +1,6 @@
 //! `sesame input`: the input daemon's layers and status.
 
-use owo_colors::OwoColorize;
+use crate::v1::style::Paint as _;
 use sesame_types::v1::{InputRequest, Reply, SecurityLevel};
 
 use super::helpers::{table, unexpected};

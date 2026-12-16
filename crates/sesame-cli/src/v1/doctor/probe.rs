@@ -166,8 +166,9 @@ pub(super) fn inspectable_daemons(
             id,
             category,
             super::Status::Warn,
-            "no daemon running",
-            "start the daemons to inspect them: systemctl --user start open-sesame-headless.target",
+            "daemons=0",
+            "Expected: a running daemon to read. Remediation: `systemctl --user start \
+             open-sesame-headless.target`.",
         )),
         Ok(pids) => Ok(pids),
     }

@@ -25,7 +25,7 @@ fn incarnation() -> uuid::Uuid {
 impl DaemonIdentity {
     /// What the daemon announces of itself, confined by `confinement`
     /// (what [`crate::v1::confine`] applied), as this process, with the
-    /// process posture `confine` read.
+    /// process enforcement `confine` read.
     ///
     /// # Panics
     ///
@@ -37,7 +37,7 @@ impl DaemonIdentity {
             version: self.version.to_owned(),
             capabilities: self.capabilities.iter().map(|&c| c.to_owned()).collect(),
             confinement,
-            process: crate::v1::posture::process_posture().clone(),
+            process: crate::v1::enforcement::process_enforcement().clone(),
         }
     }
 }

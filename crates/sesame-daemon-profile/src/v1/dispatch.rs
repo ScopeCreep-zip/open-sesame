@@ -16,7 +16,7 @@ use sesame_bus::v1::serve::Served;
 use sesame_daemon::v1::{ConfigApplicationState, Reload};
 use sesame_profile::v1::{AuditAction, ContextEngine, ContextSignal};
 use sesame_types::v1::{
-    Daemon, DaemonAnnouncement, DaemonId, DaemonPosture, DaemonRequest, Event, HubRequest,
+    Daemon, DaemonAnnouncement, DaemonEnforcement, DaemonId, DaemonRequest, Event, HubRequest,
     ProfileAvailability, ProfileId, ProfileSummary, Reply, SecretsRequest, SecurityLevel,
     TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName, VaultsObserved,
 };
@@ -28,45 +28,45 @@ use super::audit::ProductionAudit;
 use super::key_rotation::PendingRotation;
 use super::runtime::KEY_ROTATION_GRACE;
 
-/// What each daemon runs under: the profile daemon's own posture, and each
+/// What each daemon runs under: the profile daemon's own enforcement, and each
 /// daemon's as it announced it (`Event::DaemonStarted`). Whose
 /// announcement it is, is the daemon its session was admitted as
 /// (`Told::publisher`), never anything the announcement states.
-pub(crate) struct Postures {
-    own: DaemonPosture,
-    announced: HashMap<Daemon, DaemonPosture>,
+pub(crate) struct Enforcements {
+    own: DaemonEnforcement,
+    announced: HashMap<Daemon, DaemonEnforcement>,
 }
 
-impl Postures {
-    pub(crate) fn new(own: DaemonPosture) -> Self {
+impl Enforcements {
+    pub(crate) fn new(own: DaemonEnforcement) -> Self {
         Self {
             own,
             announced: HashMap::new(),
         }
     }
 
-    /// Record the posture `daemon` announces.
+    /// Record the enforcement `daemon` announces.
     pub(crate) fn record(&mut self, daemon: Daemon, announcement: &DaemonAnnouncement) {
         self.announced.insert(
             daemon,
-            DaemonPosture {
+            DaemonEnforcement {
                 confinement: announcement.confinement.clone(),
                 process: announcement.process.clone(),
             },
         );
     }
 
-    /// The report `status` gives: the profile daemon's own posture, then
+    /// The report `status` gives: the profile daemon's own enforcement, then
     /// that of each daemon of `connected` (in session with the hub now), in
     /// `Daemon::ALL` order. A daemon in session that announced nothing is
     /// absent.
-    pub(crate) fn report(&self, connected: &[Daemon]) -> Vec<(Daemon, DaemonPosture)> {
+    pub(crate) fn report(&self, connected: &[Daemon]) -> Vec<(Daemon, DaemonEnforcement)> {
         std::iter::once((Daemon::Profile, self.own.clone()))
             .chain(Daemon::ALL.into_iter().filter_map(|daemon| {
                 (daemon != Daemon::Profile && connected.contains(&daemon))
                     .then(|| self.announced.get(&daemon))
                     .flatten()
-                    .map(|posture| (daemon, posture.clone()))
+                    .map(|enforcement| (daemon, enforcement.clone()))
             }))
             .collect()
     }
@@ -269,7 +269,7 @@ pub(crate) struct Orchestrator {
     pub(crate) context_engine: ContextEngine,
     pub(crate) daemon_tracker: DaemonTracker,
     /// What each daemon runs under, reported by `status`.
-    pub(crate) postures: Postures,
+    pub(crate) enforcements: Enforcements,
     /// Signals the event loop to run key rotation phase 2.
     pub(crate) rotation_done_tx: mpsc::Sender<()>,
     /// The rotation between its phases, if one is.
@@ -623,7 +623,7 @@ impl Orchestrator {
                 daemon_id,
                 announcement,
             } => {
-                self.postures.record(publisher, &announcement);
+                self.enforcements.record(publisher, &announcement);
                 if self
                     .daemon_tracker
                     .track(publisher, announcement.incarnation)
@@ -802,7 +802,7 @@ impl Orchestrator {
 
     /// The status reply: the secrets daemon's account of its vaults, asked
     /// for now, or the one before with its age while it stands, or that
-    /// none is known; and the posture of every daemon in session with the
+    /// none is known; and the enforcement of every daemon in session with the
     /// hub.
     ///
     /// The status is answered inside the time its asker waits, `deadline`.
@@ -828,7 +828,7 @@ impl Orchestrator {
             default_profile: self.default_profile_name.clone(),
             daemon_uptimes_ms: vec![(self.hub.daemon_id(), uptime_ms)],
             vaults: self.vaults.report(Instant::now()),
-            posture: self.postures.report(&self.hub.connected()),
+            enforcement: self.enforcements.report(&self.hub.connected()),
         }
     }
 
@@ -1063,13 +1063,13 @@ mod tests {
         assert!(!tracker.track(Daemon::Wm, second));
     }
 
-    /// The report is the profile daemon's own posture, then each daemon's
+    /// The report is the profile daemon's own enforcement, then each daemon's
     /// that is in session and announced one, in `Daemon::ALL` order, each
     /// as its announcement states its confinement and its process.
     #[test]
-    fn the_posture_report_is_of_the_daemons_in_session_that_announced_one() {
-        use sesame_types::v1::{Confinement, ProcessPosture, TransportIo, UserNamespace};
-        let process = |mapped| ProcessPosture {
+    fn the_enforcement_report_is_of_the_daemons_in_session_that_announced_one() {
+        use sesame_types::v1::{Confinement, ProcessEnforcement, TransportIo, UserNamespace};
+        let process = |mapped| ProcessEnforcement {
             transport_io: TransportIo::Ring,
             user_namespace: UserNamespace::Private { mapped },
             custody_home: None,
@@ -1077,7 +1077,7 @@ mod tests {
             process_unenforced: vec![],
             helper_unenforced: vec![],
         };
-        let posture = |confinement, mapped| DaemonPosture {
+        let enforcement = |confinement, mapped| DaemonEnforcement {
             confinement,
             process: process(mapped),
         };
@@ -1088,24 +1088,24 @@ mod tests {
             confinement,
             process: process(mapped),
         };
-        let own = posture(Confinement::Unsupported, 0);
-        let mut postures = Postures::new(own.clone());
-        postures.record(Daemon::Launcher, &announcement(Confinement::UnitOnly, 1));
-        postures.record(Daemon::Wm, &announcement(Confinement::Unsupported, 2));
+        let own = enforcement(Confinement::Unsupported, 0);
+        let mut enforcements = Enforcements::new(own.clone());
+        enforcements.record(Daemon::Launcher, &announcement(Confinement::UnitOnly, 1));
+        enforcements.record(Daemon::Wm, &announcement(Confinement::Unsupported, 2));
         assert_eq!(
-            postures.report(&[Daemon::Launcher, Daemon::Wm, Daemon::Snippets]),
+            enforcements.report(&[Daemon::Launcher, Daemon::Wm, Daemon::Snippets]),
             [
                 (Daemon::Profile, own.clone()),
-                (Daemon::Wm, posture(Confinement::Unsupported, 2)),
-                (Daemon::Launcher, posture(Confinement::UnitOnly, 1)),
+                (Daemon::Wm, enforcement(Confinement::Unsupported, 2)),
+                (Daemon::Launcher, enforcement(Confinement::UnitOnly, 1)),
             ],
             "a daemon in session that announced nothing (snippets) is absent"
         );
         assert_eq!(
-            postures.report(&[Daemon::Wm]),
+            enforcements.report(&[Daemon::Wm]),
             [
                 (Daemon::Profile, own),
-                (Daemon::Wm, posture(Confinement::Unsupported, 2))
+                (Daemon::Wm, enforcement(Confinement::Unsupported, 2))
             ],
             "a daemon no longer in session (launcher) is absent"
         );
