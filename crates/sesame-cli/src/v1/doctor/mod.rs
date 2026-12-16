@@ -36,6 +36,7 @@
 
 mod audit;
 mod config;
+mod connection;
 mod daemon;
 mod memory;
 mod network;
@@ -49,6 +50,7 @@ use crate::v1::style::Paint as _;
 
 use crate::v1::cli::{DoctorCategory, StatusFormat};
 use crate::v1::ipc::Bus;
+use crate::v1::status::HubStatus;
 
 /// Result of a single diagnostic check.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -147,12 +149,13 @@ impl Status {
 
 /// The categories `selection` names, in their canonical order, each once.
 fn expand(selection: &[DoctorCategory]) -> Vec<DoctorCategory> {
-    const ORDER: [DoctorCategory; 7] = [
+    const ORDER: [DoctorCategory; 8] = [
         DoctorCategory::Daemon,
         DoctorCategory::Config,
         DoctorCategory::Audit,
         DoctorCategory::Memory,
         DoctorCategory::Network,
+        DoctorCategory::Connection,
         DoctorCategory::Sandbox,
         DoctorCategory::Platform,
     ];
@@ -181,6 +184,9 @@ pub async fn cmd_doctor(
 ) -> anyhow::Result<ExitCode> {
     let layout = &bus.layout().clone();
     let mut checks = Vec::new();
+    // Each is asked once, by the first category that reads it.
+    let mut hub = None;
+    let mut helper = None;
     for category in expand(categories) {
         checks.extend(match category {
             DoctorCategory::Daemon => daemon::checks(layout),
@@ -188,8 +194,22 @@ pub async fn cmd_doctor(
             DoctorCategory::Audit => vec![audit::check(layout)],
             DoctorCategory::Memory => memory::checks(layout),
             DoctorCategory::Network => network::checks(),
-            DoctorCategory::Sandbox => sandbox::checks(bus, layout).await,
-            DoctorCategory::Platform => platform::checks(layout).await,
+            DoctorCategory::Connection => {
+                connection::checks(
+                    hub_once(&mut hub, bus).await,
+                    layout,
+                    helper.get_or_insert_with(|| platform::observed_storage_helper(layout)),
+                )
+                .await
+            }
+            DoctorCategory::Sandbox => sandbox::checks(hub_once(&mut hub, bus).await, layout),
+            DoctorCategory::Platform => {
+                platform::checks(
+                    layout,
+                    helper.get_or_insert_with(|| platform::observed_storage_helper(layout)),
+                )
+                .await
+            }
             DoctorCategory::All => unreachable!("expand resolves All"),
         });
     }
@@ -208,6 +228,19 @@ pub async fn cmd_doctor(
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// The hub's status, asked on the first call and kept in `held` for the
+/// categories after it: one report states one reading of the hub.
+async fn hub_once<'held>(
+    held: &'held mut Option<anyhow::Result<HubStatus>>,
+    bus: &mut Bus,
+) -> Result<&'held HubStatus, &'held anyhow::Error> {
+    let status = match held.take() {
+        Some(status) => status,
+        None => crate::v1::status::hub_status(bus).await,
+    };
+    held.insert(status).as_ref()
 }
 
 /// How many checks ended in each status.
@@ -353,7 +386,7 @@ mod tests {
             ]),
             [DoctorCategory::Daemon, DoctorCategory::Platform]
         );
-        assert_eq!(expand(&[DoctorCategory::All]).len(), 7);
+        assert_eq!(expand(&[DoctorCategory::All]).len(), 8);
     }
 
     /// A reported condition is counted apart, serialized as `info`, and

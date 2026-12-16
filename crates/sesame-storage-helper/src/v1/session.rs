@@ -45,7 +45,7 @@ use sesame_storage_protocol::v1::{
     PROTOCOL_VERSION, PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse, StatusRequest,
     StatusResponse, VerifyRequest, VerifyResponse,
 };
-use sesame_types::v1::HelperProtection;
+use sesame_types::v1::{HelperMeasured, HelperProtection};
 use std::os::fd::OwnedFd;
 
 use super::authentication::context::AuthenticatedClient;
@@ -280,7 +280,13 @@ pub struct Session {
     /// The helper protections the transport reads as not in effect on
     /// this host, stated in the hello.
     unenforced: Vec<HelperProtection>,
+    /// What the transport measures of itself, read at the hello.
+    measures: Option<Measures>,
 }
+
+/// What a transport measures of its listener and of its use of the
+/// system's service manager, read when a hello states it.
+pub type Measures = Arc<dyn Fn() -> HelperMeasured + Send + Sync>;
 
 /// One reply record, and the hold it carries when it issues a lease.
 pub struct Reply {
@@ -305,7 +311,16 @@ impl Session {
             leases: None,
             reply_capacity: MAX_MESSAGE_SIZE,
             unenforced: Vec::new(),
+            measures: None,
         }
+    }
+
+    /// State what `measures` reads, the transport's own measurements, in
+    /// this session's hello.
+    #[must_use]
+    pub fn with_measures(mut self, measures: Measures) -> Self {
+        self.measures = Some(measures);
+        self
     }
 
     /// State `unenforced`, the helper protections the transport reads as
@@ -460,10 +475,9 @@ impl Session {
         }
         self.negotiation = Negotiation::Negotiated;
         HelperResult::Negotiated(HelperHello {
-            protocol_version: PROTOCOL_VERSION,
-            helper_version: self.helper_version.to_owned(),
-            capabilities: self.capabilities(),
             unenforced: self.unenforced.clone(),
+            measured: self.measures.as_ref().map(|measures| measures()),
+            ..HelperHello::offering(self.helper_version, self.capabilities())
         })
     }
 

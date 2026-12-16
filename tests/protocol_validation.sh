@@ -954,6 +954,22 @@ if [[ $CUSTODY == *witness=journal* ]]; then
     expect_match "sesame audit verify reads the witnessed checkpoints back from the system journal" \
         'witnessed [1-9][0-9]* checkpoints up to sequence [0-9]+'
 fi
+# The connections each end counts. The account's own custody takes no
+# connection, and a run has no storage helper to measure a listener. Where
+# the journal witnesses, the profile daemon counts each checkpoint it sent.
+sesame_run status --doctor connection --output json
+OUT=$(jq -r '.checks[] | "\(.id) \(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
+expect_match "sesame status --doctor connection reports that the account's custody takes no connection" \
+    '^connection\.custody info holder=account state=none$'
+expect_match "sesame status --doctor connection reports no storage helper to measure a listener" \
+    '^connection\.helper info state=not-installed$'
+if [[ $CUSTODY == *witness=journal* ]]; then
+    expect_match "sesame status --doctor connection reports every checkpoint sent to the system journal" \
+        '^connection\.witness pass state=connected opened=1 reopened=0 exchanges=[1-9][0-9]* failed=0 '
+else
+    expect_match "sesame status --doctor connection reports no journal that witnesses" \
+        '^connection\.witness info state=none$'
+fi
 # A floor above what holds the checkpoints fails the doctor with the policy
 # key and level, the file that set it, and the change that meets it. Any
 # layer raises a floor.

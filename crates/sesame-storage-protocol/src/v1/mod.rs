@@ -42,14 +42,16 @@ use sesame_storage_types::v1::plan::{
 };
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 use sesame_storage_types::v1::state::WorkspaceStorageState;
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, CustodyAcknowledgement, HelperProtection};
+use sesame_types::v1::{
+    AuditCheckpoint, AuditGenesis, CustodyAcknowledgement, HelperMeasured, HelperProtection,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Current protocol version. A client and a helper of different versions
 /// do not serve each other, as [`HelperHello::serves`] decides. A change
 /// to a message's shape raises it.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Maximum serialized message size in bytes, enforced before decode.
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
@@ -82,6 +84,11 @@ pub struct HelperHello {
     /// held to. `serving` is never among them: a helper that answers
     /// serves.
     pub unenforced: Vec<HelperProtection>,
+    /// What the helper measures of its listener and of its use of the
+    /// system's service manager, at this hello: what `sesame status
+    /// --doctor` reports of them. `None` from a helper that serves over
+    /// neither.
+    pub measured: Option<HelperMeasured>,
 }
 
 /// An operation the helper advertises.
@@ -732,6 +739,21 @@ impl ClientHello {
 }
 
 impl HelperHello {
+    /// The hello of a helper of this build's protocol, of version
+    /// `helper_version`, that offers `capabilities`, with every helper
+    /// protection in effect and nothing measured. The one statement of a
+    /// hello's fields: a helper states what differs for it over this.
+    #[must_use]
+    pub fn offering(helper_version: &str, capabilities: Vec<HelperCapability>) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            helper_version: helper_version.to_owned(),
+            capabilities,
+            unenforced: Vec::new(),
+            measured: None,
+        }
+    }
+
     /// Whether this helper serves a client of this build that uses the
     /// capabilities in `required`: every client's one decision on a hello.
     ///
@@ -1147,12 +1169,7 @@ mod tests {
             )
         };
         vec![
-            HelperResult::Negotiated(HelperHello {
-                protocol_version: PROTOCOL_VERSION,
-                helper_version: "t".into(),
-                capabilities: Vec::new(),
-                unenforced: Vec::new(),
-            }),
+            HelperResult::Negotiated(hello(PROTOCOL_VERSION, &[])),
             HelperResult::Inspected(InspectResponse { state: state() }),
             HelperResult::Prepared(PrepareResponse {
                 plan: WorkspaceStoragePlan::issue(PlanFields {
@@ -1340,9 +1357,7 @@ mod tests {
     fn hello(protocol_version: u32, capabilities: &[HelperCapability]) -> HelperHello {
         HelperHello {
             protocol_version,
-            helper_version: "t".into(),
-            capabilities: capabilities.to_vec(),
-            unenforced: Vec::new(),
+            ..HelperHello::offering("t", capabilities.to_vec())
         }
     }
 

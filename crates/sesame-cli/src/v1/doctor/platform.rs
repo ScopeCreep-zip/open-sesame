@@ -509,12 +509,31 @@ fn measured_kernel() -> String {
 
 /// What this host shows of the storage helper: whether one is installed,
 /// whether the kernel has what it serves with, and its hello over its own
-/// connection. The helper's executable and socket are where `layout`
-/// places them. `sesame_platform_linux::v1::peer::credentials::absent` asks
+/// connection. `sesame_platform_linux::v1::peer::credentials::absent` asks
 /// the kernel for each interface and infers none from its release.
-#[cfg(target_os = "linux")]
-fn observed_storage_helper(layout: &Layout) -> StorageHelper {
+///
+/// The helper's socket is what says a helper is installed: it is bound
+/// from the helper's installation on, wherever a package places the
+/// executable. A Nix installation places it in the store and none at the
+/// path `layout` names. That path is read only where no socket is bound,
+/// to tell a helper that is installed and not started from none at all.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn observed_storage_helper(layout: &Layout) -> StorageHelper {
     use sesame_profile::v1::audit::remote::helper_installed;
+    match helper_installed(layout) {
+        Ok(true) => match crate::v1::storage::observer(layout).hello() {
+            Ok(hello) => StorageHelper::Serving(hello.clone()),
+            Err(error) => StorageHelper::NotServing(error.to_string()),
+        },
+        Ok(false) => unbound_storage_helper(layout),
+        Err(error) => StorageHelper::NotServing(error.to_string()),
+    }
+}
+
+/// The helper where no socket of it is bound: not installed, installed on
+/// a kernel that lacks what it serves with, or installed and not started.
+#[cfg(target_os = "linux")]
+fn unbound_storage_helper(layout: &Layout) -> StorageHelper {
     use sesame_types::v1::PeerAttestation;
     let Some(executable) = layout.storage_helper_executable() else {
         return StorageHelper::NotInstalled;
@@ -530,43 +549,26 @@ fn observed_storage_helper(layout: &Layout) -> StorageHelper {
         .into_iter()
         .filter(|member| member.required())
         .collect();
-    if !lacking.is_empty() {
-        return StorageHelper::Unserved(lacking);
-    }
-    match helper_installed(layout) {
-        Ok(true) => match crate::v1::storage::observer(layout).hello() {
-            Ok(hello) => StorageHelper::Serving(hello.clone()),
-            Err(error) => StorageHelper::NotServing(error.to_string()),
-        },
-        Ok(false) => StorageHelper::NotStarted,
-        Err(error) => StorageHelper::NotServing(error.to_string()),
+    if lacking.is_empty() {
+        StorageHelper::NotStarted
+    } else {
+        StorageHelper::Unserved(lacking)
     }
 }
 
-/// What this host shows of the storage helper: whether one is installed,
-/// and its hello over its own connection.
+/// On macOS the helper's executable is its installation, which
+/// `helper_installed` reads: without it none is installed.
 #[cfg(target_os = "macos")]
-fn observed_storage_helper(layout: &Layout) -> StorageHelper {
-    use sesame_profile::v1::audit::remote::helper_installed;
-    match helper_installed(layout) {
-        Ok(false) => StorageHelper::NotInstalled,
-        Ok(true) => match crate::v1::storage::observer(layout).hello() {
-            Ok(hello) => StorageHelper::Serving(hello.clone()),
-            Err(error) => StorageHelper::NotServing(error.to_string()),
-        },
-        Err(error) => StorageHelper::NotServing(error.to_string()),
-    }
+fn unbound_storage_helper(_layout: &Layout) -> StorageHelper {
+    StorageHelper::NotInstalled
 }
 
-/// `platform.storage_helper`: the helper as this host shows it, under the
-/// configured floor.
+/// `platform.storage_helper`: the helper `observed` on this host, under
+/// the configured floor.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn storage_helper_check(layout: &Layout) -> Check {
+pub(crate) fn storage_helper_check(layout: &Layout, observed: &StorageHelper) -> Check {
     match sesame_config::v1::load_config(layout) {
-        Ok(config) => storage_helper_verdict(
-            &observed_storage_helper(layout),
-            &config.global.sandbox.require_helper,
-        ),
+        Ok(config) => storage_helper_verdict(observed, &config.global.sandbox.require_helper),
         Err(error) => Check::probe_failed(
             "platform.storage_helper",
             CATEGORY,
@@ -589,7 +591,19 @@ fn architecture_check() -> Check {
     )
 }
 
-pub async fn checks(layout: &Layout) -> Vec<Check> {
+/// On a platform with no storage helper, nothing is observed of one.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) type StorageHelper = ();
+
+/// On a platform with no storage helper, nothing is observed of one.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn observed_storage_helper(_layout: &Layout) -> StorageHelper {}
+
+/// The platform checks; `helper` is the storage helper as this host shows
+/// it ([`observed_storage_helper`]).
+pub async fn checks(layout: &Layout, helper: &StorageHelper) -> Vec<Check> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let () = helper;
     vec![
         kernel_check(layout)
             .unwrap_or_else(|e| Check::probe_failed("platform.kernel", CATEGORY, &e)),
@@ -604,7 +618,7 @@ pub async fn checks(layout: &Layout) -> Vec<Check> {
             .unwrap_or_else(|e| Check::probe_failed("platform.input_group", CATEGORY, &e)),
         credential_store_check().await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        storage_helper_check(layout),
+        storage_helper_check(layout, helper),
     ]
 }
 
@@ -615,12 +629,13 @@ mod tests {
     /// A helper of version 1.2.3 that serves with `unenforced` off.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn serving(unenforced: &[sesame_types::v1::HelperProtection]) -> StorageHelper {
-        use sesame_storage_protocol::v1::{HelperCapability, HelperHello, PROTOCOL_VERSION};
+        use sesame_storage_protocol::v1::{HelperCapability, HelperHello};
         StorageHelper::Serving(HelperHello {
-            protocol_version: PROTOCOL_VERSION,
-            helper_version: "1.2.3".into(),
-            capabilities: vec![HelperCapability::AuditCustody, HelperCapability::Service],
             unenforced: unenforced.to_vec(),
+            ..HelperHello::offering(
+                "1.2.3",
+                vec![HelperCapability::AuditCustody, HelperCapability::Service],
+            )
         })
     }
 

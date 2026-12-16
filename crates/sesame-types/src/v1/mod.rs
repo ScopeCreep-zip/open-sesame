@@ -13,6 +13,7 @@ mod attestation;
 mod audit_custody;
 mod auth;
 mod config;
+mod connection;
 mod constants;
 mod credential;
 mod crypto;
@@ -43,6 +44,7 @@ pub use attestation::*;
 pub use audit_custody::*;
 pub use auth::*;
 pub use config::*;
+pub use connection::*;
 pub use constants::*;
 pub use credential::*;
 pub use crypto::*;
@@ -1530,11 +1532,28 @@ mod tests {
             lock_state: Ok(lock_state),
             unrenewed: Some("the secrets daemon did not answer".into()),
         };
+        let meter = ConnectionMeter::default();
+        meter.opened();
+        meter.completed(std::time::Duration::from_millis(4));
+        let connections = Connections {
+            sessions: vec![SessionMeasured {
+                daemon: Daemon::Secrets,
+                age_ms: 9000,
+                admissions: 2,
+            }],
+            user_sessions: 1,
+            audit: Some(Box::new(AuditConnections {
+                holder: CustodyHolder::Helper,
+                custody: Some(meter.measured()),
+                witness: None,
+            })),
+        };
         let reply = Reply::Status {
             default_profile: TrustProfileName::try_from("work").unwrap(),
             daemon_uptimes_ms: vec![],
             vaults: vaults.clone(),
             enforcement: enforcements.clone(),
+            connections: connections.clone(),
         };
         let json = serde_json::to_string(&reply).unwrap();
         let decoded: Reply = serde_json::from_str(&json).unwrap();
@@ -1544,10 +1563,12 @@ mod tests {
                 Reply::Status {
                     vaults: v,
                     enforcement: e,
+                    connections: c,
                     ..
                 } => {
                     assert_eq!(v, vaults);
                     assert_eq!(e, enforcements);
+                    assert_eq!(c, connections);
                 }
                 other => panic!("wrong variant: {other:?}"),
             }
@@ -1579,6 +1600,11 @@ mod tests {
                 daemon_uptimes_ms: vec![],
                 vaults: vaults.clone(),
                 enforcement: vec![],
+                connections: Connections {
+                    sessions: vec![],
+                    user_sessions: 0,
+                    audit: None,
+                },
             };
             let wire = postcard::to_allocvec(&reply).unwrap();
             match postcard::from_bytes::<Reply>(&wire).unwrap() {

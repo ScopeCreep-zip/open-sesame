@@ -15,8 +15,8 @@ use sesame_daemon::v1::{ConfigWatch, Reload, Shutdown, Watchdog};
 use sesame_layout::v1::Layout;
 use sesame_profile::v1::ContextSignal;
 use sesame_types::v1::{
-    AgentId, Confinement, Daemon, DaemonEnforcement, DaemonRequest, Event, HubRequest, Reply,
-    TrustProfileName, VaultsObserved,
+    AgentId, AuditMeters, Confinement, Daemon, DaemonEnforcement, DaemonRequest, Event, HubRequest,
+    Reply, TrustProfileName, VaultsObserved,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -385,6 +385,7 @@ async fn answer_before_installation(
                     reason: "installation is not initialized: no vault exists yet".into(),
                 },
                 enforcement: enforcements.report(&hub.connected()),
+                connections: hub.connections(None),
             };
             given(asked.reply(&status).await, name);
         }
@@ -558,7 +559,7 @@ fn open_audit(
     layout: &Layout,
     installation: &sesame_config::v1::InstallationConfig,
     config: &Config,
-) -> anyhow::Result<audit::ProductionAudit> {
+) -> anyhow::Result<(audit::ProductionAudit, AuditMeters)> {
     let uid = sesame_platform_unix::v1::process::effective_uid();
     let agent = AgentId::from_uuid(uuid::Uuid::new_v5(
         &installation.namespace,
@@ -568,7 +569,7 @@ fn open_audit(
         .crypto()
         .context("invalid [crypto] configuration")?
         .audit_hash;
-    let audit = audit::open(
+    let (audit, meters) = audit::open(
         layout,
         agent,
         installation.id,
@@ -581,7 +582,7 @@ fn open_audit(
         sequence = audit.sequence(),
         "authenticated audit log opened"
     );
-    Ok(audit)
+    Ok((audit, meters))
 }
 
 /// From the hub opened to shutdown: the wait for the installation, the
@@ -631,7 +632,7 @@ async fn orchestrate(
     let install_ns = installation.namespace;
     let config = initial.snapshot.config.clone();
     tracing::info!(default_profile = %config.global.default_profile, "config loaded");
-    let audit = open_audit(layout, &installation, &config)?;
+    let (audit, audit_meters) = open_audit(layout, &installation, &config)?;
 
     let (ctx_tx, context_rx) = mpsc::channel::<ContextSignal>(64);
     // Rotation phase 2 runs on the event loop, signalled after the grace
@@ -644,6 +645,7 @@ async fn orchestrate(
         hub: Arc::clone(hub),
         started,
         audit,
+        audit_meters,
         vaults: Vaults::unknown(
             "the secrets daemon has given no account of its vaults since the profile daemon started",
         ),

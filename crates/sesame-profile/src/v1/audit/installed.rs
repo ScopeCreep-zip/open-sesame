@@ -13,12 +13,13 @@
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_platform_unix::v1::custody::{CustodyFile, TrustedDirectory};
 use sesame_types::v1::{
-    AgentId, AuditCheckpoint, AuditCustody, AuditGenesis, CustodyAcknowledgement, CustodyHolder,
-    Error, Result,
+    AgentId, AuditCheckpoint, AuditCustody, AuditGenesis, AuditMeters, ConnectionMeter,
+    CustodyAcknowledgement, CustodyHolder, Error, Result,
 };
 use uuid::Uuid;
 
@@ -199,6 +200,8 @@ enum Custodian {
 pub struct InstalledCustody {
     custodian: Custodian,
     witness: Option<JournalWitness>,
+    /// The count of the checkpoints sent to `witness`.
+    witnessed: Arc<ConnectionMeter>,
     genesis: AuditGenesis,
     authority: [u8; 32],
 }
@@ -244,9 +247,15 @@ impl InstalledCustody {
             }
         };
         trust.answered_under(authority)?;
+        let witness = JournalWitness::of(layout)?;
+        let witnessed = Arc::new(ConnectionMeter::default());
+        if witness.is_some() {
+            witnessed.opened();
+        }
         let mut opened = Self {
             custodian,
-            witness: JournalWitness::of(layout)?,
+            witness,
+            witnessed,
             genesis,
             authority,
         };
@@ -290,6 +299,21 @@ impl InstalledCustody {
         AuditCustody {
             holder: self.holder(),
             witnessed: self.witness.is_some(),
+        }
+    }
+
+    /// The meters of this custody's connections, for the daemon that
+    /// reports them: the helper's where it holds the checkpoints, and the
+    /// journal's where it witnesses them.
+    #[must_use]
+    pub fn meters(&self) -> AuditMeters {
+        AuditMeters {
+            holder: self.holder(),
+            custody: match &self.custodian {
+                Custodian::Helper(custody) => Some(custody.meter()),
+                Custodian::Account(_) => None,
+            },
+            witness: self.witness.as_ref().map(|_| Arc::clone(&self.witnessed)),
         }
     }
 
@@ -383,16 +407,22 @@ impl InstalledCustody {
     /// the custodian has acknowledged, so a refusal is logged and the
     /// commit stands: a verifier reports the journal trailing the log.
     fn send_witness(&self, checkpoint: &AuditCheckpoint) {
-        if let Some(witness) = &self.witness
-            && let Err(error) = witness.witness(&self.genesis, checkpoint)
-        {
-            tracing::warn!(
-                audit = "custody",
-                event_type = "audit-witness-not-sent",
-                sequence = checkpoint.sequence,
-                %error,
-                "audit checkpoint not witnessed"
-            );
+        let Some(witness) = &self.witness else {
+            return;
+        };
+        let sent_at = std::time::Instant::now();
+        match witness.witness(&self.genesis, checkpoint) {
+            Ok(()) => self.witnessed.completed(sent_at.elapsed()),
+            Err(error) => {
+                self.witnessed.failed();
+                tracing::warn!(
+                    audit = "custody",
+                    event_type = "audit-witness-not-sent",
+                    sequence = checkpoint.sequence,
+                    %error,
+                    "audit checkpoint not witnessed"
+                );
+            }
         }
     }
 }

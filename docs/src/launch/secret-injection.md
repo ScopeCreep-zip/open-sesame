@@ -71,26 +71,14 @@ Output is written to stdout. Secret values are zeroized after printing.
 
 ## Secret Name to Env Var Conversion
 
-Two conversion implementations exist, with slightly different rules:
+One conversion serves every process that injects secrets, `env_var_name()` in
+`crates/sesame-types/src/v1/secret_env.rs`: the launcher, `sesame env`, `sesame export` and
+`sesame workspace shell`.
 
-### daemon-launcher (launch.rs)
+- ASCII letters and digits are uppercased.
+- Every other character becomes an underscore.
 
-Applies to secrets injected via launch profile tags:
-
-- Uppercase the entire name.
-- Replace hyphens with underscores.
-
-Examples: `github-token` becomes `GITHUB_TOKEN`. `anthropic-api-key` becomes
-`ANTHROPIC_API_KEY`.
-
-### sesame env / sesame export (env.rs)
-
-Applies to secrets injected via the CLI:
-
-- Uppercase the entire name.
-- Replace hyphens, dots, and non-alphanumeric characters (except underscores) with underscores.
-
-Examples: `api-key` becomes `API_KEY`. `db.host-name` becomes `DB_HOST_NAME`.
+Examples: `github-token` becomes `GITHUB_TOKEN`. `db.host-name` becomes `DB_HOST_NAME`.
 
 ## Prefix System
 
@@ -114,9 +102,9 @@ The prefix is applied after the name-to-env-var conversion, so the full transfor
 
 ## Denied Environment Variables
 
-The `sesame env` and `sesame export` commands maintain a deny list of environment variable names
-that must never be overwritten by secret injection. This prevents secrets with adversarial names
-from hijacking the dynamic linker, shell execution, or privilege escalation vectors. The deny
+`is_protected_env_var()` in `crates/sesame-types/src/v1/secret_env.rs` names the variables no
+secret may set. Every process that injects secrets applies it, so a secret with an adversarial
+name does not direct the dynamic linker, the shell, the search path or a language runtime. The
 list includes:
 
 - Dynamic linker variables: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, and
@@ -124,10 +112,17 @@ list includes:
 - Core execution: `PATH`, `HOME`, `SHELL`, `USER`.
 - Shell injection vectors: `BASH_ENV`, `IFS`, `PROMPT_COMMAND`, and others.
 - Language runtime injection: `PYTHONPATH`, `NODE_OPTIONS`, `RUBYOPT`, and others.
-- Open Sesame's own namespace: `SESAME_PROFILE`.
+- Open Sesame's own namespace: every name that starts with `SESAME_`.
 
-Matching is case-insensitive. The `BASH_FUNC_` prefix is matched as a prefix pattern to block
-Bash function export injection.
+Matching is case-insensitive. The `BASH_FUNC_` prefix blocks Bash function export injection.
+
+The launcher refuses a launch whose secret maps to a protected variable. The CLI skips the
+secret and warns.
+
+A workspace's `.sesame.toml` is a file of its repository, which its user did not write.
+`sesame workspace shell` holds its `env` entries to the same list: a protected variable is
+skipped with a warning, and the shell's own `SESAME_PROFILES` and `SESAME_WORKSPACE` are set
+after the file's variables.
 
 ## Implicit Environment Variables
 

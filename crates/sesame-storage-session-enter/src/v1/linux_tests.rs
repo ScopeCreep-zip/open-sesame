@@ -53,9 +53,7 @@ fn answering(result: HelperResult) -> Answer {
 fn hello(protocol_version: u32, capabilities: &[HelperCapability]) -> HelperResult {
     HelperResult::Negotiated(HelperHello {
         protocol_version,
-        helper_version: "test".to_owned(),
-        capabilities: capabilities.to_vec(),
-        unenforced: Vec::new(),
+        ..HelperHello::offering("test", capabilities.to_vec())
     })
 }
 

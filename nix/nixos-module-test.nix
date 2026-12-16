@@ -196,6 +196,7 @@ testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
     import shlex
 
     user ="${user}"
@@ -350,6 +351,15 @@ testers.runNixOSTest {
         assert len(checks) == 1, doctor
         return checks[0]
 
+    # The doctor's connection checks, by id.
+    def connections(machine):
+        doctor = sesame(machine, "status --doctor connection --output json", "/tmp/connection.json")
+        for check in doctor["checks"]:
+            fields = shlex.split(check["value"])
+            assert fields and all("=" in field for field in fields), check
+            assert check["description"], check
+        return {check["id"]: check for check in doctor["checks"]}
+
     # The machines the subtests after the common ones run on.
     kept = {helperless, restricted, keyring, helperlessRequire}
 
@@ -474,6 +484,12 @@ testers.runNixOSTest {
             # one less.
             helper_states = ("pass", "info") if sets["helper"] else ("info",)
             assert verdicts["platform.storage_helper"] in helper_states, verdicts
+            # An installed helper is reported as the one that serves, where
+            # the package places its executable in the store and not at the
+            # path a distribution's package does.
+            helper = [c["value"] for c in doctor["checks"] if c["id"] == "platform.storage_helper"]
+            helper_state = "state=serving " if sets["helper"] else "state=not-installed"
+            assert len(helper) == 1 and helper[0].startswith(helper_state), helper
             # The launcher applies no in-process sandbox by design, which is
             # no warning.
             assert verdicts["sandbox.launcher.confinement"] == "info", verdicts
@@ -491,6 +507,17 @@ testers.runNixOSTest {
                 assert check["description"], check
             store = [c for c in doctor["checks"] if c["id"] == "platform.credential_store"]
             assert [(c["status"], c["value"]) for c in store] == [sets["credential_store"]], store
+            # Every daemon but the hub holds a session with it. No audit log
+            # is open before `sesame init`. Only a serving helper measures
+            # its listener and its use of the system's service manager.
+            links = connections(machine)
+            sessions = len(services) - 1
+            assert links["connection.bus"]["status"] == "pass", links
+            assert f"sessions={sessions}/{sessions} " in links["connection.bus"]["value"], links
+            assert links["connection.custody"]["value"] == "state=not-initialized", links
+            assert "connection.witness" not in links, links
+            assert links["connection.helper"]["status"] == ("pass" if sets["helper"] else "info"), links
+            assert ("connection.service_manager" in links) == sets["helper"], links
 
         with subtest(f"{machine.name}: the whole doctor report is in the log, and every daemon holds the locked memory asked for"):
             print_status(machine)
@@ -676,6 +703,57 @@ testers.runNixOSTest {
         assert "RLIMIT_MEMLOCK is 0 bytes" in said, said
         said = said_by(machine, "secret set -p default vm-probe", "/tmp/stored.out", stdin="/tmp/value")
         assert "Secret 'vm-probe' stored in profile 'default'." in said, said
+
+    # The profile daemon keeps one audit custody connection for its life.
+    # The helper closes a connection that asks nothing for at least its
+    # idle bound: the close is the helper's to state, and it has been seen
+    # tens of seconds past the bound. The machine records nothing until
+    # the helper counts the close. The daemon's end still states the
+    # connection held, which is all it knows. Its next audit record finds
+    # the connection closed, is committed over a new one, and the daemon
+    # runs on as the same process. A daemon that took the closed
+    # connection for a failed commit would exit and end every session of
+    # the bus.
+    with subtest("keyring: an audit record is committed after the helper closed the idle custody connection"):
+        served = account_unit("sesame-daemon-profile")
+        state = f"systemctl show --property=MainPID --property=NRestarts {served}"
+        before = machine.succeed(state)
+        links = connections(machine)
+        assert "holder=helper state=held " in links["connection.custody"]["value"], links
+        assert " idle-closed=0 " in links["connection.helper"]["value"], links
+        stated = re.search(r" idle-bound=(\d+)s", links["connection.helper"]["value"])
+        assert stated is not None, links
+        bound = int(stated.group(1))
+        machine.sleep(bound)
+        machine.wait_until_succeeds(
+            run("status --doctor connection --output json", "/tmp/idle.json")
+            + " && grep -E 'idle-closed=[1-9]' /tmp/idle.json",
+            timeout=bound,
+        )
+        links = connections(machine)
+        assert links["connection.custody"]["status"] == "pass", links
+        assert "holder=helper state=held " in links["connection.custody"]["value"], links
+        assert "its idle bound or longer" in links["connection.custody"]["description"], links
+        said = said_by(machine, "secret set -p default vm-reconnect", "/tmp/reconnect.out", stdin="/tmp/value")
+        assert "Secret 'vm-reconnect' stored in profile 'default'." in said, said
+        machine.wait_until_succeeds(
+            f"journalctl --no-pager --quiet --unit={served}"
+            " | grep -F 'the storage helper closed the audit custody connection'",
+            timeout=30,
+        )
+        assert machine.succeed(state) == before, "the profile daemon did not run on"
+        machine.succeed(f"systemctl is-active {served}")
+        # The daemon states the connection it found closed and the one it
+        # holds now.
+        links = connections(machine)
+        held = links["connection.custody"]
+        assert held["status"] == "pass", held
+        assert "holder=helper state=held " in held["value"], held
+        assert re.search(r" reopened=[1-9]", held["value"]), held
+        assert " failed=0 " in held["value"], held
+        assert links["connection.witness"]["status"] == "pass", links
+        assert links["connection.helper"]["status"] == "pass", links
+        assert links["connection.service_manager"]["status"] == "pass", links
 
     # The profile daemon does not start without its audit trust. Its start
     # as a service of the system's manager fails, and the unit of that

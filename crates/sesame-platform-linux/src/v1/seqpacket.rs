@@ -106,6 +106,14 @@ pub enum ClientError {
     /// The service closed the connection instead of replying.
     #[error("the service closed the connection")]
     Closed,
+    /// The service had closed the connection before the request was sent.
+    /// The kernel refuses that send with `EPIPE` before it queues the
+    /// record (`net/unix/af_unix.c` `unix_dgram_sendmsg`, which a
+    /// seqpacket send calls): nothing was delivered, so the same request
+    /// sent on a new connection is asked once. A service closes a
+    /// connection that sends nothing for its idle bound.
+    #[error("sending request: the service had closed the connection")]
+    ClosedBeforeSend,
     /// The reply carried `actual` descriptors where the exchange takes
     /// `expected`. Every received descriptor is closed.
     #[error("the reply carried {actual} descriptors, expected {expected}")]
@@ -366,6 +374,7 @@ impl Connection {
             match rustix::net::send(&self.socket, request, rustix::net::SendFlags::NOSIGNAL) {
                 Ok(sent) => break sent,
                 Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::PIPE) => return Err(ClientError::ClosedBeforeSend),
                 Err(errno) => return Err(io_failure("sending request", errno)),
             }
         };
@@ -764,5 +773,40 @@ mod tests {
             Err(ClientError::Closed)
         ));
         server.join().unwrap();
+    }
+
+    /// A service that closes a connection it admitted, as one does at its
+    /// idle bound, is told apart at the next request: the send is refused
+    /// before anything is queued. The same request on a new connection
+    /// reaches the service once.
+    #[test]
+    fn a_request_to_a_service_that_had_closed_is_not_delivered_and_is_asked_once_anew() {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, path) = listening(directory.path());
+        let (closed, when_closed) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            drop(admitting(&listener));
+            closed.send(()).unwrap();
+            let accepted = admitting(&listener);
+            let mut buffer = [0_u8; 64];
+            let (_, len) =
+                rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
+            rustix::net::send(accepted.as_fd(), b"reply", rustix::net::SendFlags::empty()).unwrap();
+            buffer[..len].to_vec()
+        });
+        let mut idle = connect(&path, me(), BOUNDS, LARGEST).unwrap();
+        when_closed.recv().unwrap();
+        let refused = idle.exchange(b"request");
+        assert!(
+            matches!(refused, Err(ClientError::ClosedBeforeSend)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "sending request: the service had closed the connection"
+        );
+        let mut anew = connect(&path, me(), BOUNDS, LARGEST).unwrap();
+        assert_eq!(anew.exchange(b"request").unwrap(), b"reply");
+        assert_eq!(server.join().unwrap(), b"request");
     }
 }

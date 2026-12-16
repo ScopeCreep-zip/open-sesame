@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::v1::style::Paint as _;
 use sesame_types::v1::{
-    Confinement, Daemon, DaemonEnforcement, HubRequest, Reply, SecurityLevel, TrustProfileName,
-    VaultsObserved,
+    Confinement, Connections, Daemon, DaemonEnforcement, HubRequest, Reply, SecurityLevel,
+    TrustProfileName, VaultsObserved,
 };
 
 use super::cli::StatusFormat;
@@ -15,14 +15,16 @@ use super::helpers::unexpected;
 use super::ipc::{Bus, rpc};
 
 /// What the hub answers `HubRequest::Status` with.
-type HubStatus = (
-    TrustProfileName,
-    VaultsObserved,
-    Vec<(Daemon, DaemonEnforcement)>,
-);
+pub(crate) struct HubStatus {
+    pub(crate) default_profile: TrustProfileName,
+    pub(crate) vaults: VaultsObserved,
+    pub(crate) enforcement: Vec<(Daemon, DaemonEnforcement)>,
+    pub(crate) connections: Connections,
+}
 
-/// The hub's status.
-async fn hub_status(bus: &mut Bus) -> anyhow::Result<HubStatus> {
+/// The hub's status: the one request `sesame status` and every category of
+/// `sesame status --doctor` read it from.
+pub(crate) async fn hub_status(bus: &mut Bus) -> anyhow::Result<HubStatus> {
     let client = bus.joined().await?;
     let response = rpc(client, HubRequest::Status, SecurityLevel::Internal).await?;
     match response {
@@ -30,8 +32,14 @@ async fn hub_status(bus: &mut Bus) -> anyhow::Result<HubStatus> {
             default_profile,
             vaults,
             enforcement,
+            connections,
             ..
-        } => Ok((default_profile, vaults, enforcement)),
+        } => Ok(HubStatus {
+            default_profile,
+            vaults,
+            enforcement,
+            connections,
+        }),
         other => Err(unexpected(&other)),
     }
 }
@@ -49,7 +57,12 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
     match format {
         StatusFormat::Text => {
             match &hub {
-                Ok((default_profile, vaults, enforcement)) => {
+                Ok(HubStatus {
+                    default_profile,
+                    vaults,
+                    enforcement,
+                    ..
+                }) => {
                     // The status is the hub's and is shown whatever the
                     // configuration on disk states.
                     let (floor, unread) = match super::doctor::sandbox::floors(bus.layout()) {
@@ -75,7 +88,7 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                let helper = super::doctor::platform::storage_helper_check(bus.layout());
+                let helper = storage_helper(bus.layout());
                 println!("Storage helper:");
                 println!(
                     "  {} {}",
@@ -91,15 +104,17 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                 expect(unused_mut, reason = "no storage helper exists on this platform")
             )]
             let mut document = match &hub {
-                Ok((default_profile, vaults, enforcement)) => {
-                    status_json(vaults, default_profile, enforcement)
-                }
+                Ok(HubStatus {
+                    default_profile,
+                    vaults,
+                    enforcement,
+                    ..
+                }) => status_json(vaults, default_profile, enforcement),
                 Err(error) => serde_json::json!({ "hub": { "error": format!("{error:#}") } }),
             };
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                document["storage_helper"] =
-                    serde_json::json!(super::doctor::platform::storage_helper_check(bus.layout()));
+                document["storage_helper"] = serde_json::json!(storage_helper(bus.layout()));
             }
             println!("{}", serde_json::to_string_pretty(&document)?);
         }
@@ -107,8 +122,16 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
     hub.map(drop)
 }
 
+/// The storage helper as this host shows it now, judged as the doctor's
+/// `platform.storage_helper` judges it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn storage_helper(layout: &sesame_layout::v1::Layout) -> super::doctor::Check {
+    use super::doctor::platform::{observed_storage_helper, storage_helper_check};
+    storage_helper_check(layout, &observed_storage_helper(layout))
+}
+
 /// The enforcement `report` gives `daemon`; `None` when it is not connected.
-fn enforcement_of(
+pub(crate) fn enforcement_of(
     report: &[(Daemon, DaemonEnforcement)],
     daemon: Daemon,
 ) -> Option<&DaemonEnforcement> {

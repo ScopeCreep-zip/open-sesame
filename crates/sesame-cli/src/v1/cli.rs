@@ -161,6 +161,11 @@ pub enum DoctorCategory {
     Memory,
     /// The environment proxy policy of git and forge transports.
     Network,
+    /// The connections each end keeps: every daemon's session with the
+    /// hub, the audit log's connections to the storage helper and to the
+    /// system journal, the helper's listener and its use of the system's
+    /// service manager, and the SSH agent.
+    Connection,
     /// Every daemon's announced confinement against its declaration, the
     /// unit, process and helper protections enforced for its process, and
     /// its seccomp mode and `no_new_privs`.

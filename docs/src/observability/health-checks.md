@@ -313,6 +313,49 @@ warn from half, fail at it. A unit with no `MemoryMax` reports `limit=none` as `
 forge transports. `network.no_proxy` warns with `no-proxy-entries=0` where a proxy is active and
 `NO_PROXY` is unset, and is `info` with the count otherwise.
 
+### Connections
+
+```sh
+sesame status --doctor connection --output json
+```
+
+Each end counts the connections it keeps, and the count is reported from that end. The profile
+daemon states the bus sessions and the audit log's connections in the hub's status. The storage
+helper states its listener and its use of the system's service manager in the hello it answers
+every client with.
+
+| Check | Value | Verdict |
+| --- | --- | --- |
+| `connection.bus` | `sessions=<n>/<m>`, `absent=<names>`, `admissions=<name>:<n>`, `youngest=<name>:<n>s`, `user-sessions=<n>` | fail where an expected daemon holds no session with the hub |
+| `connection.custody` | `holder=`, `state=held\|none`, `opened=`, `reopened=`, `exchanges=`, `failed=`, `last-exchange-age=`, `last-exchange=`, `slowest-exchange=`, `exchange-bound=10s`, `idle-bound=` | fail on `failed` over 0, warn where the slowest exchange took half the bound or more |
+| `connection.witness` | `state=connected\|none` and the same counts for the checkpoints sent to the system journal | warn on `failed` over 0 |
+| `connection.helper` | `connections=<n>/<limit>`, `admitted=`, `idle-closed=`, `failed=`, `idle-bound=`: this account's connections | warn where this account holds three quarters of the limit |
+| `connection.service_manager` | `version=`, `started=`, `refused=`: this account's services | warn where a daemon of this account has its last start or reload refused |
+| `connection.ssh_agent` | `state=reached keys=<n>` or `state=not-reached` | `info` |
+
+The storage helper serves every account of the host. It states to an account that account's own
+connections and services and nothing of another's: the limit is every account's, and the count
+beside it is this account's part. Another unprivileged user learns no account's use of the helper
+from it.
+
+`admissions` names a daemon the hub has admitted more than once since the hub started: once more
+for each restart of the daemon, each rotation of its key and each session it lost and dialled again.
+
+The storage helper closes a connection that asks nothing for at least its idle bound, five
+minutes. The bound is the socket's receive timeout: the close has been seen tens of seconds past
+it, and the helper's own `idle-closed` count is what states that a close happened. The profile
+daemon keeps one connection to it for the audit log and learns of the close at its next audit
+record, which it commits over a new connection: `reopened` counts those. `state` is what the
+daemon's end knows, `held` or `none`. A connection idle for the bound or longer stays `held`,
+passes, and its description says the helper closes such a connection. The kernel refuses a send
+to a closed connection before it queues the record, so the request the closed connection refused
+was not delivered and custody is asked once.
+
+`connection.custody` is `info` where the account holds the checkpoints, which takes no connection,
+and before `sesame init`. `connection.helper` is `info` where no helper serves over a socket, and
+`connection.service_manager` is then absent. The session's credential store and its compositor are
+`platform.credential_store` and `platform.session_type`.
+
 ### Configuration Convergence
 
 ```sh

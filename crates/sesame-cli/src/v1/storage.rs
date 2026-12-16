@@ -585,9 +585,9 @@ mod linux {
             ClientError::Timeout { .. } | ClientError::NotAdmitted { .. } => {
                 TransportErrorKind::Timeout
             }
-            ClientError::Interrupted { .. } | ClientError::Closed => {
-                TransportErrorKind::Interrupted
-            }
+            ClientError::Interrupted { .. }
+            | ClientError::Closed
+            | ClientError::ClosedBeforeSend => TransportErrorKind::Interrupted,
         };
         transport_error(kind, &format!("helper connection: {error}"))
     }
@@ -722,6 +722,10 @@ mod linux {
                     TransportErrorKind::Interrupted,
                 ),
                 (ClientError::Closed, TransportErrorKind::Interrupted),
+                (
+                    ClientError::ClosedBeforeSend,
+                    TransportErrorKind::Interrupted,
+                ),
             ] {
                 let said = failure.to_string();
                 match storage_error(&failure) {
