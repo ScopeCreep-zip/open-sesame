@@ -114,19 +114,12 @@ jobs:
             | tee "$RUNNER_TEMP/install.log"
 
       # What the installed package runs under on this runner: its kernel,
-      # its service manager, the storage helper, and each daemon's sandbox,
-      # as `sesame status` prints them.
-      - name: Posture of the installed package
+      # its service manager, `sesame status`, and the whole doctor report.
+      - uses: ./.github/actions/status-summary
         if: always()
-        shell: bash
-        run: |
-          {
-            echo '### Posture: ${{ matrix.format }} on ${{ matrix.distro }}'
-            echo '```text'
-            sed -n '/^=== Posture ===$/,/^=== End posture ===$/p' "$RUNNER_TEMP/install.log" \
-              | sed 's/\x1b\[[0-9;]*m//g'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+        with:
+          title: ${{ matrix.format }} package
+          log: ${{ runner.temp }}/install.log
 
   # The flake evaluated and checked: both packages built, the NixOS and
   # Home Manager modules checked against the units they ship, and the NixOS
@@ -153,9 +146,18 @@ jobs:
           fi
 
       - name: Run the flake's checks (with raised mlock limit for ProtectedAlloc)
+        shell: bash
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
-          mise run test:nix
+          mise run test:nix 2>&1 | tee "$RUNNER_TEMP/nix.log"
+
+      # What the NixOS module runs under on each machine of its test. A
+      # check the binary cache substitutes builds nothing and prints none.
+      - uses: ./.github/actions/status-summary
+        if: always()
+        with:
+          title: NixOS module
+          log: ${{ runner.temp }}/nix.log
 
   lifecycle:
     name: Session (${{ matrix.mode }})
@@ -183,7 +185,17 @@ jobs:
           key-suffix: compositor
 
       - name: Run the session tests and the selected lifecycle
-        run: mise run test:session
+        shell: bash
+        run: mise run test:session 2>&1 | tee "$RUNNER_TEMP/session.log"
+
+      # What the daemons of the lifecycle run under on this runner: its
+      # kernel, its service manager, `sesame status`, and the whole doctor
+      # report.
+      - uses: ./.github/actions/status-summary
+        if: always()
+        with:
+          title: Session (${{ matrix.mode }})
+          log: ${{ runner.temp }}/session.log
 
   # The release executables as the packages install them, with the
   # distribution's dynamic loader and libraries and no build environment
@@ -224,9 +236,17 @@ jobs:
             libwayland-client0 libfontconfig1 libfreetype6 fonts-dejavu-core
 
       - name: Build the release executables and run the desktop lifecycle
+        shell: bash
         run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456
-          mise run ci:lifecycle:packaged
+          mise run ci:lifecycle:packaged 2>&1 | tee "$RUNNER_TEMP/session.log"
+
+      # What the packaged executables' daemons run under on this runner.
+      - uses: ./.github/actions/status-summary
+        if: always()
+        with:
+          title: Session (packaged, desktop, ${{ matrix.arch }})
+          log: ${{ runner.temp }}/session.log
 
       - name: Seccomp audit records
         if: failure()

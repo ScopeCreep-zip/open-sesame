@@ -167,16 +167,17 @@ systemd's default of 8M it has room for 2048 key-sized allocations across the ac
 pages, and beyond that its allocation is the same `LockLimit` error.
 
 The limit itself is the daemons' configuration, `[global.memory]`
-([Health Checks](../observability/health-checks.md#locked-memory), `mem.lock_limit`):
+([Health Checks](../observability/health-checks.md#locked-memory), `memory.lock_limit`):
 
 - `locked` is what each daemon asks its limit be (default `64M`, the `LimitMEMLOCK=` of the daemon
   units). A process raises its soft limit no further than its hard limit. For a user unit the hard
   limit is the user manager's own, which systemd sets from `DefaultLimitMEMLOCK` (8M) and only the
   system's `user@.service` raises.
 - `require_locked` is a floor. A daemon that holds less fails its start with the policy key, the
-  file that set it, the limit it holds and the value that meets it: `Policy [global.memory]
-  require_locked is 32M. Source: /etc/pds/policy.toml. RLIMIT_MEMLOCK is 8388608 bytes. The hard
-  limit is 8388608. Set LimitMEMLOCK=32M or more in the system's user@.service.` The greatest
+  file that set it, the limit it holds and the value that meets it: `Policy: [global.memory]
+  require_locked=32M. Source: /etc/pds/policy.toml. Cause: RLIMIT_MEMLOCK is 8388608 bytes. The
+  hard limit is 8388608. Remediation: Set LimitMEMLOCK=32M or more in the system's
+  user@.service.` The greatest
   floor any layer sets holds, and `/etc/pds/policy.toml` is the layer no user file overrides.
 
 ## Fallback: mmap(MAP_ANONYMOUS)
@@ -387,4 +388,4 @@ platform.
 - [Architecture Overview](./overview.md): crate topology and daemon model
 - [IPC Protocol](./ipc-protocol.md): the Noise IK transport that carries `SensitiveBytes`
 - [Sandbox Model](./sandbox-model.md): Landlock and seccomp, applied after `init_secure_memory()`
-- [Health Checks](../observability/health-checks.md#locked-memory): `mem.lock_limit`
+- [Health Checks](../observability/health-checks.md#locked-memory): `memory.lock_limit`

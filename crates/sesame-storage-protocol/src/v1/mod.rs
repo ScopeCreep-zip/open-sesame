@@ -783,7 +783,14 @@ impl<E: fmt::Display> fmt::Display for CallError<E> {
             Self::RequestTooLarge => f.write_str("request exceeds the protocol size limit"),
             Self::ResponseTooLarge => f.write_str("response exceeds the protocol size limit"),
             Self::Uncorrelated => f.write_str("response does not correlate with request"),
-            Self::Helper(error) => write!(f, "{}: {}", error.code, error.message),
+            // What the helper states first, then its code as a sentence of
+            // its own for whoever looks the code up.
+            Self::Helper(error) => write!(
+                f,
+                "{}. Helper code {}.",
+                error.message.trim_end_matches('.'),
+                error.code
+            ),
             Self::Unexpected(unexpected) => write!(f, "{unexpected}"),
         }
     }

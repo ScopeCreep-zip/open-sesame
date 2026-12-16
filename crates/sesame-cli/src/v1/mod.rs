@@ -35,14 +35,15 @@ mod snippets;
 mod ssh;
 mod status;
 mod storage;
+mod style;
 mod unlock;
 mod wm;
 mod workspace;
 
 use std::process::ExitCode;
 
+use crate::v1::style::Paint as _;
 use clap::Parser;
-use owo_colors::OwoColorize;
 use sesame_layout::v1::Layout;
 
 use cli::{
@@ -56,8 +57,11 @@ use ipc::Bus;
 #[must_use]
 pub fn main() -> ExitCode {
     restore_default_sigpipe();
+    style::decide();
     let cli = Cli::parse();
-    let result = sesame_daemon::v1::init_cli_logging().and_then(|()| {
+    let installed = sesame_logging::v1::install(sesame_logging::v1::Process::CommandLine)
+        .map_err(anyhow::Error::from);
+    let result = installed.and_then(|()| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

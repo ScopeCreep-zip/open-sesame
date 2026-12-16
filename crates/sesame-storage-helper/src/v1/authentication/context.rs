@@ -368,7 +368,9 @@ const fn ensure(condition: bool, mismatch: PrincipalMismatch) -> Result<(), Prin
     if condition { Ok(()) } else { Err(mismatch) }
 }
 
-/// Lossless audit rendering of an [`AuthenticatedClient`].
+/// Lossless audit rendering of an [`AuthenticatedClient`]: every fact its
+/// admission captured. A Linux principal has no executable identity to
+/// render, as the module states, so its rendering names none.
 pub struct AuditPrincipal<'a>(&'a AuthenticatedClient);
 
 impl fmt::Display for AuditPrincipal<'_> {
@@ -398,7 +400,7 @@ impl fmt::Display for AuditPrincipal<'_> {
                 }
                 write!(
                     f,
-                    "] boot_local_pidfs_inode={} executable=unattested",
+                    "] boot_local_pidfs_inode={}",
                     principal.process.boot_local_inode
                 )
             }
@@ -679,7 +681,7 @@ mod tests {
         let linux = AuthenticatedClient::unix_peer(1000, 1000, &[27, 4], 41);
         assert_eq!(
             linux.audit().to_string(),
-            "linux euid=1000 egid=1000 groups=[4,27] boot_local_pidfs_inode=41 executable=unattested"
+            "linux euid=1000 egid=1000 groups=[4,27] boot_local_pidfs_inode=41"
         );
         assert_eq!(
             AuthenticatedClient::test_default().audit().to_string(),

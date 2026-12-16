@@ -591,7 +591,7 @@ mod tests {
             version: "0.1.0".into(),
             capabilities: vec!["wm".into(), "tiling".into()],
             confinement: Confinement::UnitOnly,
-            process: ProcessPosture {
+            process: ProcessEnforcement {
                 transport_io: TransportIo::Ring,
                 user_namespace: UserNamespace::Private { mapped: 1 },
                 custody_home: Some("/home/alice".into()),
@@ -721,12 +721,12 @@ mod tests {
         }
     }
 
-    /// A sandboxed daemon's posture.
-    fn posture() -> SandboxPosture {
-        SandboxPosture {
+    /// A sandboxed daemon's enforcement.
+    fn sandboxed() -> SandboxEnforcement {
+        SandboxEnforcement {
             architecture: "x86_64".into(),
             capabilities: vec!["BusClient".into(), "Notify".into()],
-            kernel: KernelPosture {
+            kernel: KernelEnforcement {
                 landlock: LandlockEnforcement::PartiallyEnforced,
                 unenforced: vec![SandboxProtection::Udp],
             },
@@ -1477,23 +1477,24 @@ mod tests {
         lock_state.insert(TrustProfileName::try_from("work").unwrap(), false);
         lock_state.insert(TrustProfileName::try_from("personal").unwrap(), true);
 
-        let process = |transport_io, user_namespace, custody_home: Option<&str>| ProcessPosture {
-            transport_io,
-            user_namespace,
-            custody_home: custody_home.map(Into::into),
-            unit_unenforced: vec![],
-            process_unenforced: vec![],
-            helper_unenforced: HelperProtection::ALL.to_vec(),
-        };
-        let reported = |confinement, process| DaemonPosture {
+        let process =
+            |transport_io, user_namespace, custody_home: Option<&str>| ProcessEnforcement {
+                transport_io,
+                user_namespace,
+                custody_home: custody_home.map(Into::into),
+                unit_unenforced: vec![],
+                process_unenforced: vec![],
+                helper_unenforced: HelperProtection::ALL.to_vec(),
+            };
+        let reported = |confinement, process| DaemonEnforcement {
             confinement,
             process,
         };
-        let postures = vec![
+        let enforcements = vec![
             (
                 Daemon::Profile,
                 reported(
-                    Confinement::Sandboxed(posture()),
+                    Confinement::Sandboxed(sandboxed()),
                     process(
                         TransportIo::Ring,
                         UserNamespace::Private { mapped: 1 },
@@ -1533,7 +1534,7 @@ mod tests {
             default_profile: TrustProfileName::try_from("work").unwrap(),
             daemon_uptimes_ms: vec![],
             vaults: vaults.clone(),
-            posture: postures.clone(),
+            enforcement: enforcements.clone(),
         };
         let json = serde_json::to_string(&reply).unwrap();
         let decoded: Reply = serde_json::from_str(&json).unwrap();
@@ -1542,11 +1543,11 @@ mod tests {
             match decoded {
                 Reply::Status {
                     vaults: v,
-                    posture: c,
+                    enforcement: e,
                     ..
                 } => {
                     assert_eq!(v, vaults);
-                    assert_eq!(c, postures);
+                    assert_eq!(e, enforcements);
                 }
                 other => panic!("wrong variant: {other:?}"),
             }
@@ -1577,7 +1578,7 @@ mod tests {
                 default_profile: TrustProfileName::try_from("work").unwrap(),
                 daemon_uptimes_ms: vec![],
                 vaults: vaults.clone(),
-                posture: vec![],
+                enforcement: vec![],
             };
             let wire = postcard::to_allocvec(&reply).unwrap();
             match postcard::from_bytes::<Reply>(&wire).unwrap() {

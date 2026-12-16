@@ -107,9 +107,25 @@ impl LinuxServices {
         let manager = &self.units.manager;
         self.units.runtime.block_on(async {
             manager.stop_unit(&name).await?;
-            manager
+            let started = manager
                 .start_account_service(&plan.unit(&name, self.identity.effective_gid()))
-                .await
+                .await;
+            if started.is_err() {
+                // The start took its reference when the manager accepted
+                // the unit, whether or not its job then completed. Held, it
+                // keeps a failed unit loaded for as long as the helper
+                // runs, and the manager refuses every later start of that
+                // name with `UnitExists`: the daemon could not be started
+                // again until the helper itself was restarted.
+                if let Err(error) = manager.release(&name).await {
+                    tracing::warn!(unit = %name, %error, "the reference of a service that did not start was not released");
+                }
+            }
+            started
+        })
+        .map_err(|source| ServiceError::Unit {
+            unit: name.clone(),
+            source,
         })?;
         let (kept, given) = match hold(&self.units.runtime) {
             Ok(hold) => hold,
@@ -145,6 +161,9 @@ impl ServiceRunner for LinuxServices {
         self.authorize(client, daemon, &authorization)
             .and_then(|()| self.started(daemon))
             .inspect(|(running, _)| {
+                if let Ok(mut refusals) = REFUSALS.lock() {
+                    refusals.served((client.effective_uid().as_raw(), daemon));
+                }
                 tracing::info!(identity = %client.audit(), unit = %running.unit, "service running");
             })
             .map_err(|error| refused(client, daemon, &error))
@@ -168,7 +187,10 @@ impl ServiceRunner for LinuxServices {
                         if error.is_no_such_unit() {
                             ServiceError::NotRunning { daemon }
                         } else {
-                            ServiceError::Unit(error)
+                            ServiceError::Unit {
+                                unit: name.clone(),
+                                source: error,
+                            }
                         }
                     })
             })
@@ -177,9 +199,65 @@ impl ServiceRunner for LinuxServices {
     }
 }
 
+/// How long one account's daemon is refused with one error before that
+/// refusal is logged again. A daemon's unit asks again every few seconds
+/// for as long as its start fails: the journal holds the refusal once, then
+/// once an interval with how many it stands for.
+const REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_mins(10);
+
+/// A refusal as it was last logged.
+struct Logged {
+    said: String,
+    at: std::time::Instant,
+    /// The same refusals since, which were not logged.
+    repeats: u64,
+}
+
+/// The refusal last logged for each account's daemon.
+struct Refusals(std::collections::BTreeMap<(u32, Daemon), Logged>);
+
+impl Refusals {
+    /// Whether the refusal `said` of `asker` is logged at `now`: `Some`,
+    /// with how many refusals it stands for beside itself, for one that
+    /// differs from the last logged or follows it by [`REPEAT_INTERVAL`];
+    /// `None` for one counted in its place.
+    fn logged(&mut self, asker: (u32, Daemon), said: &str, now: std::time::Instant) -> Option<u64> {
+        match self.0.get_mut(&asker) {
+            Some(last) if last.said == said && now.duration_since(last.at) < REPEAT_INTERVAL => {
+                last.repeats += 1;
+                None
+            }
+            last => {
+                let repeats = last
+                    .filter(|last| last.said == said)
+                    .map_or(0, |last| last.repeats);
+                self.0.insert(
+                    asker,
+                    Logged {
+                        said: said.to_owned(),
+                        at: now,
+                        repeats: 0,
+                    },
+                );
+                Some(repeats)
+            }
+        }
+    }
+
+    /// `asker`'s service runs: its next refusal is a new one.
+    fn served(&mut self, asker: (u32, Daemon)) {
+        self.0.remove(&asker);
+    }
+}
+
+/// The one table of every connection's runner.
+static REFUSALS: std::sync::Mutex<Refusals> =
+    std::sync::Mutex::new(Refusals(std::collections::BTreeMap::new()));
+
 /// `error` logged with who asked, and as its wire answer. An account or a
 /// daemon the helper does not serve is its ordinary answer on an
-/// installation without them; every other outcome is read by an operator.
+/// installation without them; every other outcome is read by an operator,
+/// once for as long as it repeats, as [`Refusals`] counts it.
 fn refused(client: &AuthenticatedClient, daemon: Daemon, error: &ServiceError) -> HelperError {
     match error {
         ServiceError::Root
@@ -188,7 +266,21 @@ fn refused(client: &AuthenticatedClient, daemon: Daemon, error: &ServiceError) -
             tracing::info!(identity = %client.audit(), %daemon, %error, "service not served");
         }
         _ => {
-            tracing::warn!(identity = %client.audit(), %daemon, %error, "service request refused");
+            let asker = (client.effective_uid().as_raw(), daemon);
+            // A table another thread left poisoned bounds nothing: the
+            // refusal is logged.
+            let repeats = REFUSALS.lock().map_or(Some(0), |mut refusals| {
+                refusals.logged(asker, &error.to_string(), std::time::Instant::now())
+            });
+            if let Some(repeats) = repeats {
+                tracing::warn!(
+                    identity = %client.audit(),
+                    %daemon,
+                    %error,
+                    repeats,
+                    "service request refused"
+                );
+            }
         }
     }
     service_error(error)
@@ -535,6 +627,50 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A refusal that repeats is logged once, then once an interval with
+    /// how many it stands for. Another error, another daemon, another
+    /// account, and the first refusal after the service ran are each
+    /// logged at once.
+    #[test]
+    fn a_refusal_that_repeats_is_logged_once_an_interval_with_its_count() {
+        let mut refusals = Refusals(std::collections::BTreeMap::new());
+        let start = std::time::Instant::now();
+        let after = |seconds| start + std::time::Duration::from_secs(seconds);
+        let profile = (1000, Daemon::Profile);
+        assert_eq!(refusals.logged(profile, "unit exists", start), Some(0));
+        for attempt in 1..=3 {
+            assert_eq!(
+                refusals.logged(profile, "unit exists", after(5 * attempt)),
+                None
+            );
+        }
+        assert_eq!(
+            refusals.logged((1000, Daemon::Secrets), "unit exists", after(16)),
+            Some(0)
+        );
+        assert_eq!(
+            refusals.logged((1001, Daemon::Profile), "unit exists", after(16)),
+            Some(0)
+        );
+        assert_eq!(
+            refusals.logged(profile, "unit exists", start + REPEAT_INTERVAL),
+            Some(3)
+        );
+        assert_eq!(
+            refusals.logged(profile, "job failed", start + REPEAT_INTERVAL),
+            Some(0)
+        );
+        assert_eq!(
+            refusals.logged(profile, "job failed", start + REPEAT_INTERVAL),
+            None
+        );
+        refusals.served(profile);
+        assert_eq!(
+            refusals.logged(profile, "job failed", start + REPEAT_INTERVAL),
+            Some(0)
+        );
     }
 
     /// The end the helper keeps reads its asker's end closed, and what it

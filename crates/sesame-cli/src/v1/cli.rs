@@ -161,8 +161,9 @@ pub enum DoctorCategory {
     Memory,
     /// The environment proxy policy of git and forge transports.
     Network,
-    /// Every daemon's announced confinement against its declaration, its
-    /// process posture, and its seccomp mode and `no_new_privs`.
+    /// Every daemon's announced confinement against its declaration, the
+    /// unit, process and helper protections enforced for its process, and
+    /// its seccomp mode and `no_new_privs`.
     Sandbox,
     /// Kernel and Landlock coverage, architecture, ptrace scope, user
     /// namespace controls, session type, input group.
@@ -241,7 +242,7 @@ pub enum Command {
     },
 
     /// Show the vaults' lock state, the profiles, and each daemon's
-    /// confinement and process posture.
+    /// confinement and the protections enforced for its process.
     Status {
         /// Run diagnostic checks. Takes a comma-separated list of
         /// categories; without a value, every category.

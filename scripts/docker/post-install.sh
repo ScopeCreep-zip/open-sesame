@@ -163,27 +163,38 @@ fi
 echo "Verifying the default vault is unlocked..."
 status_out=$(sesame status 2>&1) || true
 echo "$status_out"
-# CLI status styles the vault state even when captured from a non-TTY.
-status_plain=$(printf '%s\n' "$status_out" | sed 's/\x1b\[[0-9;]*m//g')
-if ! grep -Eq '^ *default +unlocked' <<<"$status_plain"; then
+# Captured output carries no terminal styling: the vault's line is plain.
+if ! grep -Eq '^ *default +unlocked' <<<"$status_out"; then
     echo "ERROR: the default vault is not unlocked after sesame-init" >&2
     journalctl --user -u sesame-init.service --no-pager -n 50 2>&1 || true
     exit 1
 fi
 
-# The host's conditions and what the installed daemons run under, between
-# two markers: the workflow copies the block into its summary.
-echo "=== Posture ==="
+# What the installed package runs under, between two markers:
+# scripts/common/status-summary.sh copies the block into a workflow's job
+# summary. The block is the kernel, the service manager, `sesame status`,
+# and the whole doctor report in text, every check with its fields and its
+# description. A doctor check that fails does not end the block: the
+# verdict is the step after it.
+distribution=$(
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    echo "${ID} ${VERSION_ID:-rolling}"
+)
+echo "=== Status: ${distribution} ==="
 echo "kernel: $(uname -r)"
 echo "service manager: $(systemctl --version | sed -n 1p)"
+echo
 sesame status
-echo "=== End posture ==="
+echo
+sesame status --doctor
+echo "=== End status ==="
 
 # The doctor's verdict. A failed check fails the install. A warning is
 # reported and accepted: a container's kernel may lack a Landlock protection
-# the sandbox asks for. A condition of the host, such as a session without
-# a compositor or a host without the storage helper, is printed and is
-# neither.
+# the sandbox asks for. An `info` check, such as a session without a
+# compositor, a host without the storage helper, or the launcher's
+# confinement, is printed and is neither.
 echo "=== Verification ==="
 doctor=0
 sesame status --doctor --output=json --exit-code || doctor=$?

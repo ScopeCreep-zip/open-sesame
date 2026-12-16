@@ -262,7 +262,7 @@ pub struct DaemonAnnouncement {
     pub confinement: super::Confinement,
     /// What its process runs under beside its confinement, read before its
     /// sandbox applied.
-    pub process: super::ProcessPosture,
+    pub process: super::ProcessEnforcement,
 }
 
 #[cfg(test)]

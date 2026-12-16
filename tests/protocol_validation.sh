@@ -672,40 +672,36 @@ fail() {
     FAIL=$((FAIL + 1))
 }
 
-# Standard input with terminal color codes removed. A stream filter: bash
-# pattern substitution over a whole daemon log takes minutes.
-uncolor() { sed 's/\x1b\[[0-9;]*m//g'; }
-
-# A daemon's log, from the journal of every service it ran as, colors
-# removed. Callers search it as a here-string: under pipefail a `grep -q`
-# that stops at its first match fails the pipeline it reads (SIGPIPE).
+# A daemon's log, from the journal of every service it ran as. A daemon
+# writes terminal styling to a terminal alone, so the journal holds none.
+# Callers search it as a here-string: under pipefail a `grep -q` that stops
+# at its first match fails the pipeline it reads (SIGPIPE).
 log_of() {
     local unit
     [[ -e "$ROOT/units/$1" ]] || return 0
     while read -r unit; do
         host journalctl --user --unit="$unit" --output=cat --no-pager
-    done <"$ROOT/units/$1" | uncolor
+    done <"$ROOT/units/$1"
 }
 
-# The last 20 lines of a daemon's log, colors removed.
+# The last 20 lines of a daemon's log.
 log_tail() { log_of "$1" | tail -n 20; }
 
-# Run `sesame "$@"`, with `$INPUT` (when set) as one piped line: its output,
-# colors removed, in $OUT and its exit status in $STATUS. Called directly,
-# not in a command substitution, so both reach the caller.
+# Run `sesame "$@"`, with `$INPUT` (when set) as one piped line: its output
+# in $OUT and its exit status in $STATUS. Called directly, not in a command
+# substitution, so both reach the caller. The output is captured, so the
+# command writes it without terminal styling, which a check below holds.
 OUT=""
 STATUS=0
 INPUT=""
 sesame_run() {
-    local raw
     STATUS=0
     if [[ -n "$INPUT" ]]; then
-        raw=$(printf '%s\n' "$INPUT" | sesame "$@" 2>&1) || STATUS=$?
+        OUT=$(printf '%s\n' "$INPUT" | sesame "$@" 2>&1) || STATUS=$?
     else
-        raw=$(sesame "$@" 2>&1 </dev/null) || STATUS=$?
+        OUT=$(sesame "$@" 2>&1 </dev/null) || STATUS=$?
     fi
     INPUT=""
-    OUT=$(uncolor <<<"$raw")
 }
 
 # The same with `$1` piped.
@@ -784,8 +780,8 @@ sesame_run status --doctor platform --output json
 PLATFORM_JSON=$OUT
 kernel=$(jq -r '.checks[] | select(.id == "platform.kernel") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
 OUT=$kernel
-expect_match "sesame status --doctor platform reports the kernel release and its Landlock enforcement" '^(pass|warn) .*, Landlock (fully|partially|not)-enforced$'
-ENFORCEMENT=${kernel##*, Landlock }
+expect_match "sesame status --doctor platform reports the kernel release and its Landlock enforcement" '^(pass|warn) release=[^ ]+ landlock=(fully|partially|not)-enforced$'
+ENFORCEMENT=${kernel##* landlock=}
 # No run has a storage helper: isolated binaries read a private directory
 # that holds none, and ordinary binaries are refused above on a machine
 # where one is installed. The doctor therefore reports none installed. Any
@@ -884,11 +880,32 @@ done
 if [[ " ${DAEMONS_HEADLESS[*]} " == *" $LAUNCHER "* ]]; then
     OUT=$(jq -r --arg daemon "$LAUNCHER" '.daemons[] | select(.daemon == $daemon) | .confinement' <<<"$STATUS_JSON" 2>&1 || true)
     expect_match "$LAUNCHER reports confinement=unit-only" '^unit-only$'
+    # The launcher applies no in-process sandbox by design: the doctor
+    # reports it and gives no warning for it, so a host on which every
+    # daemon runs as designed has none.
+    sesame_run status --doctor sandbox --output json
+    OUT=$(jq -r '.checks[] | select(.id == "sandbox.launcher.confinement") | "\(.status) \(.value)"' <<<"$OUT" 2>&1 || true)
+    expect_match "sesame status --doctor sandbox reports the launcher's confinement as info, not a warning" '^info confinement=unit-only$'
 fi
-# The posture every daemon announced, as `sesame status` shows it.
+# What every daemon of this run runs under, as `sesame status` shows it,
+# and the whole doctor report in text, every check with its fields and its
+# description. A captured report carries no terminal escape sequence.
 sesame_run status
-echo "INFO: sesame status"
-printf '%s\n' "$OUT" | sed 's/\x1b\[[0-9;]*m//g'
+STATUS_TEXT=$OUT
+expect_no_match "sesame status writes no terminal escape sequence to a pipe" $'\x1b'
+sesame_run status --doctor
+expect_no_match "sesame status --doctor writes no terminal escape sequence to a pipe" $'\x1b'
+expect_match "sesame status --doctor counts each status under the name its JSON gives it" '^[0-9]+ pass, [0-9]+ info, [0-9]+ warn, [0-9]+ fail$'
+# Both between the two markers scripts/common/status-summary.sh reads from
+# a log, as scripts/docker/post-install.sh prints them for a package: a
+# workflow copies the block into its job summary.
+echo "=== Status: lifecycle, $MODE mode ==="
+echo "kernel: $(uname -r)"
+echo "service manager: $(host "$HOST_SYSTEMCTL" --version | head -n 1)"
+echo
+printf '%s\n\n' "$STATUS_TEXT"
+printf '%s\n' "$OUT"
+echo "=== End status ==="
 
 # The input daemon opens no input device while no configuration claims one,
 # and none does (sesame_daemon_input::v1): no descriptor of it names
@@ -946,7 +963,7 @@ printf '[global.audit]\ncustody = "require"\n' >"$FLOOR"
 sesame_run status --doctor audit --output json
 OUT=$(jq -r '.checks[] | select(.id == "audit.custody") | "\(.status) \(.value) \(.description)"' <<<"$OUT" 2>&1 || true)
 expect_match "with [global.audit] custody = require and the account as holder, the doctor fails with the policy key, its file and the adopt-helper command" \
-    "^fail holder=account .*floor=require Policy \\[global\\.audit\\] custody is require\\. Source: $FLOOR\\. .*sesame audit adopt-helper"
+    "^fail holder=account .*floor=require Policy: \\[global\\.audit\\] custody=require\\. Source: $FLOOR\\. Cause: .*Remediation: .*sesame audit adopt-helper"
 rm "$FLOOR"
 expect_convergence "after the custody floor file is removed, every daemon has applied the configuration"
 # The profile daemon holds the account's custody while it runs: the recovery

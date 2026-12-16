@@ -32,7 +32,7 @@ use rusqlite::Connection;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{Dialler, Events};
 use sesame_config::v1::{ClipboardConfig, Config};
-use sesame_daemon::v1::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
+use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_types::v1::{
     ClipboardEntry, ClipboardEntryId, ClipboardRequest, Daemon, Event, HubRequest, ProfileId,
     REPLY_TIMEOUT, Reply, SecurityLevel, SensitiveBytes, SensitivityClass, TrustProfileName,
@@ -56,8 +56,8 @@ const DEFAULT_PROFILE_CHANGED: &str = "DefaultProfileChanged";
 #[derive(Parser, Debug)]
 #[command(name = IDENTITY.daemon.name(), about = "Clipboard history daemon")]
 struct Cli {
-    #[arg(long, value_enum, default_value = "json", env = "PDS_LOG_FORMAT")]
-    log_format: LogFormat,
+    #[command(flatten)]
+    logging: sesame_logging::v1::DaemonArguments,
 }
 
 /// Open the history database at `db_path` (in the cache directory
@@ -518,7 +518,7 @@ fn serve(
 /// that subscription ends. systemd restarts it.
 pub(crate) fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    sesame_daemon::v1::init_logging(cli.log_format)?;
+    cli.logging.install()?;
     let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
     sesame_daemon::v1::prepare_resources(&config, 4096)?;
     let db = init_db(&layout.clipboard_db()?)?;

@@ -10,7 +10,7 @@ use super::vault::{PARTIAL_UNLOCK_SWEEP_INTERVAL, VaultState};
 
 use anyhow::Context as _;
 use clap::Parser;
-use sesame_daemon::v1::{Build, DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
+use sesame_daemon::v1::{Build, DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{Confinement, Daemon, SecretsRequest};
 use std::time::Duration;
@@ -30,8 +30,8 @@ struct Cli {
     #[arg(long, default_value = "300", env = "PDS_SECRET_TTL")]
     ttl: u64,
 
-    #[arg(long, value_enum, default_value = "json", env = "PDS_LOG_FORMAT")]
-    log_format: LogFormat,
+    #[command(flatten)]
+    logging: sesame_logging::v1::DaemonArguments,
 }
 
 /// Run the daemon to its end.
@@ -46,7 +46,7 @@ struct Cli {
 pub(crate) fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    sesame_daemon::v1::init_logging(cli.log_format)?;
+    cli.logging.install()?;
     let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
     sesame_daemon::v1::prepare_resources(&config, 1024)?;
 

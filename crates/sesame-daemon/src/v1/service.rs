@@ -28,7 +28,7 @@
 //! A host without the helper, a helper that does not offer the capability
 //! or does not serve this account or this installation, and a session
 //! whose directories are not the account's defaults each leave the daemon
-//! running under the user's manager, which the daemon's posture reports and
+//! running under the user's manager, which the daemon's enforcement reports and
 //! the floors of `[global.sandbox]` hold. A helper that serves the daemon
 //! and does not run it is an error: the daemon does not start.
 

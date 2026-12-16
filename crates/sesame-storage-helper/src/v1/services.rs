@@ -43,9 +43,13 @@ pub enum ServiceError {
     /// unit's settings are.
     #[error("the account's {what}: {detail}")]
     Location { what: &'static str, detail: String },
-    /// The system's service manager refused the unit or its job failed.
-    #[error("the system's service manager: {0}")]
-    Unit(#[from] UnitError),
+    /// The system's service manager refused `unit` or its job failed.
+    #[error("system unit {unit}: {source}")]
+    Unit {
+        unit: String,
+        #[source]
+        source: UnitError,
+    },
     /// The asker has no running service of the daemon.
     #[error("no service of {daemon} runs for this account")]
     NotRunning { daemon: Daemon },

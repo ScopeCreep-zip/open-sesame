@@ -19,7 +19,7 @@
 //! and each protection that is off. A setting ordered from least to most
 //! strict is a [`Level`], and its floor a [`Minimum`]. Both floors state a
 //! failure through one builder. Each daemon's [`Confinement`], as it
-//! applied it, and its [`ProcessPosture`] travel in its `DaemonStarted`
+//! applied it, and its [`ProcessEnforcement`] travel in its `DaemonStarted`
 //! announcement and are reported by `sesame status`.
 
 use serde::{Deserialize, Serialize};
@@ -49,21 +49,10 @@ impl Provision {
         }
     }
 
-    /// What the host must have, `None` where the action alone states it:
-    /// `Linux 7.1`, `PrivateNetwork=yes`.
+    /// The action that enforces the condition, as an imperative without a
+    /// period: `Run Linux 7.1 or later`.
     #[must_use]
-    pub fn requirement(self) -> Option<String> {
-        match self {
-            Self::Release { system, since } => Some(format!("{system} {since}")),
-            Self::Setting(setting) => Some(setting.to_owned()),
-            Self::Action(_) => None,
-        }
-    }
-
-    /// The change that puts the condition in effect, as an imperative
-    /// without a period: `Run Linux 7.1 or later`.
-    #[must_use]
-    pub fn action(self) -> String {
+    pub fn remediation(self) -> String {
         match self {
             Self::Release { system, since } => format!("Run {system} {since} or later"),
             Self::Setting(setting) => {
@@ -99,28 +88,33 @@ pub trait Condition: Copy + Ord + std::fmt::Debug + 'static {
         &[]
     }
 
-    /// The change that puts it in effect or covers it, as one imperative
-    /// sentence: `Run Linux 7.1 or later, or run the daemon as a system
-    /// service with InaccessiblePaths=%t/bus.`
+    /// The action that enforces it, as one imperative sentence: `Run Linux
+    /// 7.1 or later.` It clears the finding.
     #[must_use]
-    fn action(self) -> String {
-        let cover: Vec<String> = self
+    fn remediation(self) -> String {
+        format!("{}.", self.provision().remediation())
+    }
+
+    /// The action that mediates the same access while it is not enforced,
+    /// as one imperative sentence: `Run the daemon as a system service with
+    /// InaccessiblePaths=%t/bus.` The finding stands and its exposure is
+    /// reduced. `None` where no unit protection covers it.
+    #[must_use]
+    fn mitigation(self) -> Option<String> {
+        let covers: Vec<String> = self
             .covered_by()
             .iter()
             .map(|unit| match unit.provision() {
                 Provision::Setting(setting) => setting.to_owned(),
-                other => other.action(),
+                other => other.remediation(),
             })
             .collect();
-        if cover.is_empty() {
-            format!("{}.", self.provision().action())
-        } else {
+        (!covers.is_empty()).then(|| {
             format!(
-                "{}, or run the daemon as a system service with {}.",
-                self.provision().action(),
-                cover.join(" and ")
+                "Run the daemon as a system service with {}.",
+                covers.join(" and ")
             )
-        }
+        })
     }
 
     /// The member named `name`.
@@ -140,27 +134,32 @@ pub trait Floored: Condition {
     const FLOOR: &'static str;
 }
 
-/// Each of `conditions` that is not in effect, in this order: its name
-/// and state, what it requires, what it does when on, and the change that
-/// turns it on. `pathname-sockets is off. Requires Linux 7.1. When on:
-/// Landlock limits the daemon to the Unix sockets its rules grant. Run
-/// Linux 7.1 or later, or run the daemon as a system service with
+/// Each of `conditions` that is not enforced, as labelled statements: its
+/// state, its control, its remediation, and its mitigation where a unit
+/// protection covers it. `pathname-sockets: not enforced. Control: Landlock
+/// limits the daemon to the Unix sockets its rules grant. Remediation: Run
+/// Linux 7.1 or later. Mitigation: Run the daemon as a system service with
 /// InaccessiblePaths=%t/bus.` Empty for none. The reporter states the
-/// measured cause beside it: the release the host runs.
+/// measured cause first: the release the host runs.
+///
+/// The labels are a compliance report's: the control is what the mechanism
+/// enforces, the remediation clears the finding, and the mitigation
+/// reduces its exposure while it stands.
 #[must_use]
 pub fn describe<C: Condition>(conditions: &[C]) -> String {
     conditions
         .iter()
         .map(|condition| {
-            let requires = condition
-                .provision()
-                .requirement()
-                .map_or_else(String::new, |required| format!(" Requires {required}."));
+            let mitigation = condition
+                .mitigation()
+                .map_or_else(String::new, |mitigation| {
+                    format!(" Mitigation: {mitigation}")
+                });
             format!(
-                "{} is off.{requires} When on: {}. {}",
+                "{}: not enforced. Control: {}. Remediation: {}{mitigation}",
                 condition.name(),
                 condition.enforces(),
-                condition.action()
+                condition.remediation()
             )
         })
         .collect::<Vec<_>>()
@@ -178,6 +177,32 @@ pub fn names<C: Condition>(conditions: &[C]) -> String {
             .map(|condition| condition.name())
             .collect::<Vec<_>>()
             .join(",")
+    }
+}
+
+/// How many of the conditions `of` are enforced where `unenforced` are
+/// not, as the fields every report states a kind by: `<kind>-enforced`
+/// with the count enforced over the count expected, and
+/// `<kind>-not-enforced` with the names of the rest, only where there is
+/// one. `unit-enforced=3/3`, `kernel-enforced=7/9
+/// kernel-not-enforced=pathname-sockets,udp`. A condition outside `of` is
+/// no part of either field.
+///
+/// The words are the ones the mechanisms use of themselves: Landlock
+/// reports a ruleset fully, partially or not enforced, and `AppArmor` a
+/// profile in enforce mode.
+#[must_use]
+pub fn enforced<C: Condition>(kind: &str, of: &[C], unenforced: &[C]) -> String {
+    let rest: Vec<C> = of
+        .iter()
+        .copied()
+        .filter(|condition| unenforced.contains(condition))
+        .collect();
+    let counted = format!("{kind}-enforced={}/{}", of.len() - rest.len(), of.len());
+    if rest.is_empty() {
+        counted
+    } else {
+        format!("{counted} {kind}-not-enforced={}", names(&rest))
     }
 }
 
@@ -602,7 +627,7 @@ pub enum LandlockEnforcement {
     /// protection.
     FullyEnforced,
     /// The rights and scopes of the kernel's ABI; the rest are named by
-    /// [`KernelPosture::unenforced`].
+    /// [`KernelEnforcement::unenforced`].
     PartiallyEnforced,
     /// None: the kernel has no Landlock.
     NotEnforced,
@@ -630,7 +655,7 @@ impl std::fmt::Display for LandlockEnforcement {
 /// ruleset as `landlock_restrict_self(2)` reported it, and every
 /// protection it does not enforce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KernelPosture {
+pub struct KernelEnforcement {
     pub landlock: LandlockEnforcement,
     /// The protections the running kernel does not enforce, in the order
     /// of [`SandboxProtection::ALL`].
@@ -639,12 +664,12 @@ pub struct KernelPosture {
 
 /// A daemon's in-process sandbox, as the daemon applied it at startup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SandboxPosture {
+pub struct SandboxEnforcement {
     /// The architecture whose system call table the filter was built from.
     pub architecture: String,
     /// The capabilities the daemon declares, by name.
     pub capabilities: Vec<String>,
-    pub kernel: KernelPosture,
+    pub kernel: KernelEnforcement,
     /// The configured floor (`[global.sandbox] require`) it was applied
     /// under.
     pub required: Vec<SandboxProtection>,
@@ -658,7 +683,7 @@ pub struct SandboxPosture {
 pub enum Confinement {
     /// Landlock and seccomp, applied in-process before any other thread
     /// started, under its unit's hardening.
-    Sandboxed(SandboxPosture),
+    Sandboxed(SandboxEnforcement),
     /// Its unit's hardening only: the daemon declares no in-process sandbox
     /// (sesame-daemon-launcher, whose work is on the session bus).
     UnitOnly,
@@ -713,7 +738,7 @@ pub enum UserNamespace {
 /// What a daemon's process runs under beside its confinement, read before
 /// its sandbox applies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProcessPosture {
+pub struct ProcessEnforcement {
     pub transport_io: TransportIo,
     pub user_namespace: UserNamespace,
     /// The home directory custody's user policy is bounded at, as the
@@ -825,41 +850,45 @@ impl<P: Floored> Floor<P> {
     ///
     /// # Errors
     ///
-    /// What `unenforced` holds of the floor, as sentences in this order:
-    /// the policy key and the protections it names that are off, the
-    /// layers that set it, `measured`, and each protection as [`describe`]
-    /// states it. `measured` is the fact the reporter read on this host,
-    /// as a sentence: `Host runs Linux 6.8.12.` Empty where it read none.
+    /// What `unenforced` holds of the floor, as labelled statements in
+    /// this order: `Policy:` the key and the protections it includes that
+    /// are not enforced, `Source:` the layers that set it, `Cause:`
+    /// `measured`, and each protection as [`describe`] states it.
+    /// `measured` is the fact the reporter read on this host, as a
+    /// sentence: `Host runs Linux 6.8.12.` Empty where it read none.
     pub fn hold(&self, unenforced: &[P], measured: &str) -> Result<(), String> {
         let below = self.below(unenforced);
         if below.is_empty() {
             return Ok(());
         }
         Err(unmet(
-            &format!("[global.sandbox] {}", P::FLOOR),
-            "names",
-            &names(&below),
+            &format!("[global.sandbox] {} includes {}", P::FLOOR, names(&below)),
             &self.origin(),
-            &[measured, &describe(&below)],
+            measured,
+            &describe(&below),
         ))
     }
 }
 
-/// The one statement of a floor's failure, as sentences in this order: the
-/// policy key with what it states, the layers that state it, then each of
-/// `rest` that is not empty. `Policy [global.audit] custody is require.
-/// Source: /etc/pds/policy.toml.`
-fn unmet(key: &str, verb: &str, what: &str, origin: &str, rest: &[&str]) -> String {
+/// The one statement of a floor's failure, as labelled statements in this
+/// order: `Policy:` the key with what it states, `Source:` the layers that
+/// state it, `Cause:` the measured fact where there is one, then `rest`.
+/// `Policy: [global.audit] custody=require. Source: /etc/pds/policy.toml.`
+/// `cause` and `rest` are whole sentences, or empty.
+fn unmet(policy: &str, origin: &str, cause: &str, rest: &str) -> String {
+    let cause = if cause.is_empty() {
+        String::new()
+    } else {
+        format!("Cause: {cause}")
+    };
     [
-        format!("Policy {key} {verb} {what}."),
+        format!("Policy: {policy}."),
         format!("Source: {origin}."),
+        cause,
+        rest.to_owned(),
     ]
     .into_iter()
-    .chain(
-        rest.iter()
-            .filter(|sentence| !sentence.is_empty())
-            .map(|sentence| (*sentence).to_owned()),
-    )
+    .filter(|statement| !statement.is_empty())
     .collect::<Vec<_>>()
     .join(" ")
 }
@@ -914,17 +943,23 @@ impl<L: Level> Minimum<L> {
         }
     }
 
-    /// The floor's failure for a host that `held` states, as sentences in
-    /// this order: the floor's key and its level, the layers that set it,
-    /// `held`, and the level's remedy.
+    /// The floor's failure for a host that `held` states, as labelled
+    /// statements in this order: `Policy:` the floor's key and its level,
+    /// `Source:` the layers that set it, `Cause:` `held`, and
+    /// `Remediation:` the level's remedy.
     #[must_use]
     pub fn unmet(&self, held: &str) -> String {
+        let remedy = self.level.remedy();
+        let remediation = if remedy.is_empty() {
+            String::new()
+        } else {
+            format!("Remediation: {remedy}")
+        };
         unmet(
-            L::FLOOR,
-            "is",
-            &self.level.to_string(),
+            &format!("{}={}", L::FLOOR, self.level),
             &self.origin(),
-            &[held, &self.level.remedy()],
+            held,
+            &remediation,
         )
     }
 }
@@ -952,36 +987,40 @@ impl<P: Floored> From<&[P]> for Floor<P> {
     }
 }
 
-/// Space-separated `key=value` fields: `io=ring namespace=initial
-/// custody-home=/home/alice unit-unenforced=system,home
-/// process-unenforced=none helper-unenforced=listener-options`.
-impl std::fmt::Display for ProcessPosture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.transport_io {
-            TransportIo::Ring => f.write_str("io=ring")?,
-            TransportIo::Blocking { .. } => f.write_str("io=blocking")?,
-        }
-        match self.user_namespace {
-            UserNamespace::Initial => f.write_str(" namespace=initial")?,
-            UserNamespace::Private { mapped } => write!(f, " namespace=private:{mapped}")?,
-            UserNamespace::Unread => f.write_str(" namespace=unread")?,
-            UserNamespace::Unsupported => f.write_str(" namespace=unsupported")?,
-        }
-        match &self.custody_home {
-            Some(home) => write!(f, " custody-home={}", home.display())?,
-            None => f.write_str(" custody-home=none")?,
-        }
-        write!(
-            f,
-            " unit-unenforced={} process-unenforced={} helper-unenforced={}",
-            names(&self.unit_unenforced),
-            names(&self.process_unenforced),
-            names(&self.helper_unenforced)
+impl ProcessEnforcement {
+    /// The enforcement of `daemon`'s process as one line of space-separated
+    /// `key=value` fields, each kind of protection as [`enforced`] states
+    /// it: `io=ring user-namespace=initial custody-home=/home/alice
+    /// unit-enforced=1/3 unit-not-enforced=system,home process-enforced=1/1
+    /// helper-enforced=2/3 helper-not-enforced=listener-options`.
+    ///
+    /// The unit protections counted are those `daemon`'s service declares,
+    /// [`Daemon::unit_protections`](super::Daemon::unit_protections): one
+    /// it does not declare is no part of the line.
+    #[must_use]
+    pub fn fields(&self, daemon: super::Daemon) -> String {
+        let io = match &self.transport_io {
+            TransportIo::Ring => "ring",
+            TransportIo::Blocking { .. } => "blocking",
+        };
+        let namespace = match self.user_namespace {
+            UserNamespace::Initial => "initial".to_owned(),
+            UserNamespace::Private { mapped } => format!("private:{mapped}"),
+            UserNamespace::Unread => "unread".to_owned(),
+            UserNamespace::Unsupported => "unsupported".to_owned(),
+        };
+        let home = self
+            .custody_home
+            .as_ref()
+            .map_or_else(|| "unbounded".to_owned(), |home| home.display().to_string());
+        format!(
+            "io={io} user-namespace={namespace} custody-home={home} {} {} {}",
+            enforced("unit", daemon.unit_protections(), &self.unit_unenforced),
+            enforced("process", ProcessProtection::ALL, &self.process_unenforced),
+            enforced("helper", HelperProtection::ALL, &self.helper_unenforced)
         )
     }
-}
 
-impl ProcessPosture {
     /// Which service manager runs the daemon, as the sentence a report
     /// states beside a unit or helper protection that is off: the measured
     /// cause. The system's runs it where the storage helper serves it.
@@ -1010,31 +1049,57 @@ impl ProcessPosture {
 }
 
 /// What a daemon runs under, as it announced it: its confinement and its
-/// process's posture.
+/// process's enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DaemonPosture {
+pub struct DaemonEnforcement {
     pub confinement: Confinement,
-    pub process: ProcessPosture,
+    pub process: ProcessEnforcement,
 }
 
-/// One line of space-separated `key=value` fields after the kind
-/// (sesame-daemon-snippets on Linux 7.2, `x86_64`):
-/// `sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none
-/// required=none seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify`.
+impl Confinement {
+    /// The kind as a field, and for a sandbox what the kernel enforces of
+    /// it, as [`enforced`] states it: `confinement=sandboxed
+    /// landlock=fully-enforced kernel-enforced=9/9`,
+    /// `confinement=unit-only`. What `sesame status` prints for each
+    /// daemon.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Sandboxed(enforcement) => format!(
+                "confinement={} landlock={} {}",
+                self.kind(),
+                enforcement.kernel.landlock,
+                enforced(
+                    "kernel",
+                    SandboxProtection::ALL,
+                    &enforcement.kernel.unenforced
+                )
+            ),
+            Self::UnitOnly | Self::Unsupported => format!("confinement={}", self.kind()),
+        }
+    }
+}
+
+/// The [`summary`](Confinement::summary), then for a sandbox the floor it
+/// was applied under, how many system calls its filter admits, and its
+/// capabilities. sesame-daemon-snippets on Linux 7.2: `confinement=sandboxed
+/// landlock=fully-enforced kernel-enforced=9/9 floor=unset
+/// seccomp-calls=53 capabilities=BusClient,ConfigRead,Notify`. The
+/// architecture is the host's, which `platform.architecture` reports once.
 impl std::fmt::Display for Confinement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.kind())?;
-        if let Self::Sandboxed(posture) = self {
+        f.write_str(&self.summary())?;
+        if let Self::Sandboxed(enforcement) = self {
+            let floor = if enforcement.required.is_empty() {
+                "unset".to_owned()
+            } else {
+                names(&enforcement.required)
+            };
             write!(
                 f,
-                " architecture={} landlock={} unenforced={} required={} seccomp-calls={} \
-                 capabilities={}",
-                posture.architecture,
-                posture.kernel.landlock,
-                names(&posture.kernel.unenforced),
-                names(&posture.required),
-                posture.allowed_calls.len(),
-                posture.capabilities.join(",")
+                " floor={floor} seccomp-calls={} capabilities={}",
+                enforcement.allowed_calls.len(),
+                enforcement.capabilities.join(",")
             )?;
         }
         Ok(())
@@ -1070,29 +1135,72 @@ mod tests {
 
     #[test]
     fn a_confinement_is_one_line_of_fields() {
-        let posture = SandboxPosture {
+        let enforcement = SandboxEnforcement {
             architecture: "aarch64".into(),
             capabilities: vec!["BusClient".into(), "ConfigRead".into()],
-            kernel: KernelPosture {
+            kernel: KernelEnforcement {
                 landlock: LandlockEnforcement::PartiallyEnforced,
                 unenforced: vec![SandboxProtection::PathnameSockets, SandboxProtection::Udp],
             },
             required: vec![],
             allowed_calls: vec!["read".into(), "write".into(), "ioctl".into()],
         };
+        let partial = Confinement::Sandboxed(enforcement.clone());
         assert_eq!(
-            Confinement::Sandboxed(posture).to_string(),
-            "sandboxed architecture=aarch64 landlock=partially-enforced \
-             unenforced=pathname-sockets,udp required=none seccomp-calls=3 \
+            partial.summary(),
+            "confinement=sandboxed landlock=partially-enforced kernel-enforced=7/9 \
+             kernel-not-enforced=pathname-sockets,udp"
+        );
+        assert_eq!(
+            partial.to_string(),
+            "confinement=sandboxed landlock=partially-enforced kernel-enforced=7/9 \
+             kernel-not-enforced=pathname-sockets,udp floor=unset seccomp-calls=3 \
              capabilities=BusClient,ConfigRead"
         );
-        assert_eq!(Confinement::UnitOnly.to_string(), "unit-only");
-        assert_eq!(Confinement::Unsupported.to_string(), "unsupported");
+        let whole = Confinement::Sandboxed(SandboxEnforcement {
+            kernel: KernelEnforcement {
+                landlock: LandlockEnforcement::FullyEnforced,
+                unenforced: vec![],
+            },
+            required: vec![SandboxProtection::Filesystem, SandboxProtection::Udp],
+            ..enforcement
+        });
+        assert_eq!(
+            whole.to_string(),
+            "confinement=sandboxed landlock=fully-enforced kernel-enforced=9/9 \
+             floor=filesystem,udp seccomp-calls=3 capabilities=BusClient,ConfigRead"
+        );
+        assert_eq!(Confinement::UnitOnly.to_string(), "confinement=unit-only");
+        assert_eq!(
+            Confinement::Unsupported.summary(),
+            "confinement=unsupported"
+        );
+    }
+
+    /// A kind is stated by how many of the protections expected are
+    /// enforced, and names the rest only where there is one. One that is
+    /// not enforced and not expected is no part of it.
+    #[test]
+    fn a_kind_is_stated_by_its_count_enforced_and_what_is_not() {
+        use UnitProtection::{Home, Network, SessionBus, System};
+        assert_eq!(enforced("unit", &[System, Home], &[]), "unit-enforced=2/2");
+        assert_eq!(
+            enforced("unit", &[System, Home], &[SessionBus, Network]),
+            "unit-enforced=2/2"
+        );
+        assert_eq!(
+            enforced("unit", UnitProtection::ALL, &[Home, Network]),
+            "unit-enforced=2/4 unit-not-enforced=home,network"
+        );
+        assert_eq!(
+            enforced::<ProcessProtection>("process", &[], &[]),
+            "process-enforced=0/0"
+        );
     }
 
     #[test]
-    fn a_process_posture_is_one_line_of_fields() {
-        let posture = ProcessPosture {
+    fn a_process_enforcement_is_one_line_of_fields() {
+        let enforcement = ProcessEnforcement {
             transport_io: TransportIo::Blocking {
                 cause: "io_uring_setup returned ENOSYS".into(),
             },
@@ -1103,12 +1211,12 @@ mod tests {
             helper_unenforced: HelperProtection::ALL.to_vec(),
         };
         assert_eq!(
-            posture.to_string(),
-            "io=blocking namespace=private:1 custody-home=/home/alice unit-unenforced=none \
-             process-unenforced=untraceable \
-             helper-unenforced=serving,listener-options,descriptor-refusal"
+            enforcement.fields(crate::v1::Daemon::Secrets),
+            "io=blocking user-namespace=private:1 custody-home=/home/alice unit-enforced=4/4 \
+             process-enforced=0/1 process-not-enforced=untraceable helper-enforced=0/3 \
+             helper-not-enforced=serving,listener-options,descriptor-refusal"
         );
-        let posture = ProcessPosture {
+        let enforcement = ProcessEnforcement {
             transport_io: TransportIo::Ring,
             user_namespace: UserNamespace::Initial,
             custody_home: None,
@@ -1116,11 +1224,19 @@ mod tests {
             process_unenforced: vec![],
             helper_unenforced: vec![HelperProtection::ListenerOptions],
         };
+        // The secrets daemon declares a network namespace and the launcher
+        // none: the same process counts it for the one alone.
         assert_eq!(
-            posture.to_string(),
-            "io=ring namespace=initial custody-home=none \
-             unit-unenforced=system,network process-unenforced=none \
-             helper-unenforced=listener-options"
+            enforcement.fields(crate::v1::Daemon::Secrets),
+            "io=ring user-namespace=initial custody-home=unbounded unit-enforced=2/4 \
+             unit-not-enforced=system,network process-enforced=1/1 helper-enforced=2/3 \
+             helper-not-enforced=listener-options"
+        );
+        assert_eq!(
+            enforcement.fields(crate::v1::Daemon::Launcher),
+            "io=ring user-namespace=initial custody-home=unbounded unit-enforced=1/2 \
+             unit-not-enforced=system process-enforced=1/1 helper-enforced=2/3 \
+             helper-not-enforced=listener-options"
         );
     }
 
@@ -1154,7 +1270,9 @@ mod tests {
                     !enforces.contains(" not ") && !enforces.contains(" no "),
                     "{enforces}"
                 );
-                assert!(member.action().ends_with('.'), "{}", member.action());
+                for action in std::iter::once(member.remediation()).chain(member.mitigation()) {
+                    assert!(action.ends_with('.'), "{action}");
+                }
             }
             assert_eq!(named::<C>(&names(C::ALL)).unwrap(), C::ALL);
             assert_eq!(names::<C>(&[]), "none");
@@ -1219,11 +1337,11 @@ mod tests {
         let failure = floor.hold(&[System, Home, Network], "").unwrap_err();
         assert_eq!(
             failure,
-            "Policy [global.sandbox] require_unit names system,network. Source: a. system is \
-             off. Requires ProtectSystem=strict. When on: The root file system is read-only for \
-             the daemon. Run the daemon as a system service with ProtectSystem=strict. network \
-             is off. Requires PrivateNetwork=yes. When on: The daemon has a network namespace \
-             with loopback only. Run the daemon as a system service with PrivateNetwork=yes."
+            "Policy: [global.sandbox] require_unit includes system,network. Source: a. system: \
+             not enforced. Control: The root file system is read-only for the daemon. \
+             Remediation: Run the daemon as a system service with ProtectSystem=strict. network: \
+             not enforced. Control: The daemon has a network namespace with loopback only. \
+             Remediation: Run the daemon as a system service with PrivateNetwork=yes."
         );
         // A condition whose action alone states what it needs has no
         // requirement sentence. The measured fact follows the source.
@@ -1234,10 +1352,11 @@ mod tests {
                     "Daemon runs in a user namespace its user owns."
                 )
                 .unwrap_err(),
-            "Policy [global.sandbox] require_process names untraceable. Source: default. Daemon \
-             runs in a user namespace its user owns. untraceable is off. When on: The kernel \
-             blocks other processes of the user from attaching a debugger to the daemon. Run \
-             the daemon in the initial user namespace, or set kernel.yama.ptrace_scope=3."
+            "Policy: [global.sandbox] require_process includes untraceable. Source: default. \
+             Cause: Daemon runs in a user namespace its user owns. untraceable: not enforced. \
+             Control: The kernel blocks other processes of the user from attaching a debugger \
+             to the daemon. Remediation: Run the daemon in the initial user namespace, or set \
+             kernel.yama.ptrace_scope=3."
         );
         // A kernel protection a namespace covers states the cover as the
         // second way to the same result.
@@ -1248,17 +1367,27 @@ mod tests {
                     "Host runs Linux 6.8.12."
                 )
                 .unwrap_err(),
-            "Policy [global.sandbox] require names pathname-sockets. Source: a. Host runs Linux \
-             6.8.12. pathname-sockets is off. Requires Linux 7.1. When on: Landlock limits the \
-             daemon to the Unix sockets its rules grant. Run Linux 7.1 or later, or run the \
-             daemon as a system service with InaccessiblePaths=%t/bus."
+            "Policy: [global.sandbox] require includes pathname-sockets. Source: a. Cause: Host \
+             runs Linux 6.8.12. pathname-sockets: not enforced. Control: Landlock limits the \
+             daemon to the Unix sockets its rules grant. Remediation: Run Linux 7.1 or later. \
+             Mitigation: Run the daemon as a system service with InaccessiblePaths=%t/bus."
         );
         assert_eq!(
-            SandboxProtection::Filesystem.action(),
-            "Run Linux 5.13 or later, or run the daemon as a system service with \
-             ProtectSystem=strict and ProtectHome=read-only."
+            SandboxProtection::Filesystem.remediation(),
+            "Run Linux 5.13 or later."
         );
-        assert_eq!(SandboxProtection::Udp.action(), "Run Linux 7.2 or later.");
+        assert_eq!(
+            SandboxProtection::Filesystem.mitigation().as_deref(),
+            Some(
+                "Run the daemon as a system service with ProtectSystem=strict and \
+                 ProtectHome=read-only."
+            )
+        );
+        assert_eq!(
+            SandboxProtection::Udp.remediation(),
+            "Run Linux 7.2 or later."
+        );
+        assert_eq!(SandboxProtection::Udp.mitigation(), None);
         assert_eq!(
             raised(HelperProtection::ALL)
                 .hold(
@@ -1269,11 +1398,12 @@ mod tests {
                     ""
                 )
                 .unwrap_err(),
-            "Policy [global.sandbox] require_helper names listener-options,descriptor-refusal. \
-             Source: a. listener-options is off. Requires systemd 258. When on: The service \
-             manager sets the peer identity options on the helper's socket. Run systemd 258 or \
-             later. descriptor-refusal is off. Requires Linux 6.16. When on: The kernel blocks \
-             file descriptors sent to the helper's socket. Run Linux 6.16 or later."
+            "Policy: [global.sandbox] require_helper includes \
+             listener-options,descriptor-refusal. Source: a. listener-options: not enforced. \
+             Control: The service manager sets the peer identity options on the helper's socket. \
+             Remediation: Run systemd 258 or later. descriptor-refusal: not enforced. Control: \
+             The kernel blocks file descriptors sent to the helper's socket. Remediation: Run \
+             Linux 6.16 or later."
         );
     }
 
@@ -1305,8 +1435,8 @@ mod tests {
         assert_eq!(describe::<UnitProtection>(&[]), "");
         assert_eq!(
             describe(&[PeerAttestation::Pidfs]),
-            "pidfs is off. Requires Linux 6.9. When on: The kernel gives each pidfd an inode \
-             that names one process. Run Linux 6.9 or later."
+            "pidfs: not enforced. Control: The kernel gives each pidfd an inode that names one \
+             process. Remediation: Run Linux 6.9 or later."
         );
     }
 

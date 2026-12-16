@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_config::v1::{WorkspaceAutoMode, WorkspaceConfig};
 use sesame_layout::v1::Layout;
 use sesame_types::v1::TrustProfileName;

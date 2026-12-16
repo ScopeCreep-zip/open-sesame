@@ -103,6 +103,20 @@ is active under its installed unit, the default vault is unlocked, and no doctor
 failure the container's system and user journals are printed. The release workflow runs only after
 this workflow succeeds, so no version is tagged whose packages do not start.
 
+#### Status in the Job Summary
+
+Every run that installs Open Sesame prints what the installation runs under between two marker
+lines, `=== Status: <label> ===` and `=== End status ===`: the kernel, the service manager,
+`sesame status`, and the whole `sesame status --doctor` report in text, every check with its fields
+and its description. The `status-summary` action appends each block of the step's log to the job
+summary (`scripts/common/status-summary.sh`), whether the step succeeded or not.
+
+| Job | Block printed by | Blocks |
+| --- | --- | --- |
+| `install` (Test) and `verify-packages` (Release), for `.deb`, `.rpm` and `.pkg.tar.zst` alike | `scripts/docker/post-install.sh` | One, labelled with the container's distribution |
+| `nix` (Test) | `nix/nixos-module-test.nix`, and `tests/protocol_validation.sh` in the flake's `lifecycle` check | One per machine of the NixOS module's test and one per mode of the lifecycle. A check the binary cache substitutes builds nothing and prints none, which the summary states |
+| `lifecycle` and `lifecycle-packaged` (Test) | `tests/protocol_validation.sh` | One, labelled with the lifecycle's mode |
+
 ### Nix Job
 
 The `nix` job runs `mise run test:nix` (`nix flake check`, one derivation at a time) on

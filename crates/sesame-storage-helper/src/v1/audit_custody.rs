@@ -4,8 +4,9 @@
 //! No request selects files, replaces an authority, or obtains private
 //! custody material.
 //!
-//! Each history is stored at `<state>/audit/<uid>/<installation>`, where
-//! `<uid>` is the uid the connection is admitted as. A request reads and
+//! Each history is stored where `sesame_types::v1::helper_audit_history`
+//! places it, `<state>/audit/<uid>/<installation>`, where `<uid>` is the
+//! uid the connection is admitted as. A request reads and
 //! writes only under the directory of its own uid. An account holds at
 //! most [`MAX_HISTORIES_PER_OWNER`] histories.
 
@@ -161,7 +162,10 @@ impl AuditCustodian {
     ) -> Result<Self, CustodyServiceError> {
         let state = TrustedDirectory::open(installed_state(), CustodyPolicy::ROOT_PRIVATE)?;
         Ok(Self::new(
-            state.create_directory("audit", CustodyPolicy::ROOT_PRIVATE)?,
+            state.create_directory(
+                sesame_types::v1::HELPER_AUDIT_DIRECTORY,
+                CustodyPolicy::ROOT_PRIVATE,
+            )?,
             authorizer,
         ))
     }

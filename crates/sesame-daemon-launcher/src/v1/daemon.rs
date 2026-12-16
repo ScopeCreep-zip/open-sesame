@@ -46,7 +46,7 @@ use clap::Parser;
 use futures_util::StreamExt;
 use sesame_bus::v1::carried::Asker;
 use sesame_bus::v1::dialler::{Dialler, Owed};
-use sesame_daemon::v1::{DaemonIdentity, EventLoop, LogFormat, Shutdown, Wake};
+use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_fuzzy::v1::{FrecencyDb, SearchEngine};
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
@@ -117,9 +117,8 @@ struct Cli {
     #[arg(long, default_value = sesame_types::v1::DEFAULT_PROFILE_NAME, value_parser = parse_profile)]
     profile: TrustProfileName,
 
-    /// Log format.
-    #[arg(long, value_enum, default_value = "json", env = "PDS_LOG_FORMAT")]
-    log_format: LogFormat,
+    #[command(flatten)]
+    logging: sesame_logging::v1::DaemonArguments,
 
     #[command(subcommand)]
     mode: Option<Mode>,
@@ -908,7 +907,7 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
     if let Some(Mode::Exec { report }) = &cli.mode {
         return Ok(std::process::ExitCode::from(spawn::run_helper(report)));
     }
-    sesame_daemon::v1::init_logging(cli.log_format)?;
+    cli.logging.install()?;
     // Outside the runtime: where the storage helper runs the launcher,
     // this process stands for that service and does not return.
     let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;

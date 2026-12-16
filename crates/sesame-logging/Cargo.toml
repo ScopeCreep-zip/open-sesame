@@ -1,0 +1,21 @@
+[package]
+name = "sesame-logging"
+description = "The tracing subscriber every Open Sesame process installs: one filter rule and one event format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# `Format` as a command line's value (`--log-format`), for the daemons.
+clap = ["dep:clap"]
+
+[dependencies]
+clap = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

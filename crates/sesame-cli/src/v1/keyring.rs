@@ -3,8 +3,8 @@
 //! Service on Linux) and wraps the vault's master key under it; status
 //! reports both halves; revocation removes both.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use serde::Serialize;
 use sesame_auth::v1::{PlatformKeyringBackend, WrappedKey, keyring_credential};
 use sesame_layout::v1::{Layout, VaultFile};
@@ -16,18 +16,24 @@ use std::sync::Arc;
 use crate::v1::cli::ProfileSpecs;
 use crate::v1::helpers::table;
 
-/// What the platform keyring factor requires and the change that gives
-/// it, for every command and check that finds a session without a
-/// credential store.
-pub(crate) const NO_STORE: &str = "The platform keyring factor requires a credential store. \
-     Start a Secret Service provider in the session: gnome-keyring, KWallet, oo7-daemon or \
-     KeePassXC.";
+/// The cause and the remediation every command and check states for a
+/// session that reaches no credential store.
+pub(crate) const NO_STORE: &str = "Cause: the session reaches no credential store, which the \
+     platform keyring factor requires. Remediation: start a Secret Service provider in the \
+     session, one of gnome-keyring, KWallet, oo7-daemon or KeePassXC.";
 
 /// A credential store as fields, as the status and the doctor state it:
 /// `store=<vendor> persistence=<how long a credential is kept>`, or
-/// `store=none`.
+/// `store=none`. A vendor's name is a store's own and may hold spaces: it
+/// is then written in double quotes, as logfmt writes such a value, so
+/// the line stays one field per `key=value`.
 pub(crate) fn store_fields(store: Option<(&str, CredentialPersistence)>) -> String {
     match store {
+        Some((vendor, kept)) if vendor.contains(char::is_whitespace) => format!(
+            "store=\"{}\" persistence={}",
+            vendor.replace('\\', "\\\\").replace('"', "\\\""),
+            persistence(kept)
+        ),
         Some((vendor, kept)) => format!("store={vendor} persistence={}", persistence(kept)),
         None => "store=none".to_owned(),
     }
@@ -294,6 +300,22 @@ mod tests {
             KekState::of(Err(CredentialError::Unavailable("no bus".into()))),
             KekState::StoreUnavailable
         );
+    }
+
+    /// A store is one field per `key=value`: a vendor name with a space
+    /// is quoted, and one without is written as it is.
+    #[test]
+    fn a_store_is_fields_whatever_its_vendors_name_holds() {
+        let kept = CredentialPersistence::UntilDelete;
+        assert_eq!(
+            store_fields(Some(("freedesktop Secret Service (oo7)", kept))),
+            "store=\"freedesktop Secret Service (oo7)\" persistence=until-delete"
+        );
+        assert_eq!(
+            store_fields(Some(("Keychain", kept))),
+            "store=Keychain persistence=until-delete"
+        );
+        assert_eq!(store_fields(None), "store=none");
     }
 
     #[test]

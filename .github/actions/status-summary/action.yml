@@ -1,0 +1,26 @@
+name: Status summary
+description: >
+  Append to the job summary what an installed Open Sesame runs under: every
+  status block of a log, as scripts/common/status-summary.sh prints them. A
+  block holds the kernel, the service manager, `sesame status` and the whole
+  doctor report. The step that installs the package writes the log; this
+  one runs whether that step succeeded or not, so a failed install's status
+  is in the summary too.
+
+inputs:
+  title:
+    description: What was installed, as the summary's heading names it
+    required: true
+  log:
+    description: The log the installing step wrote
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Status of the installed package
+      shell: bash
+      run: ./scripts/common/status-summary.sh "$TITLE" "$LOG" >> "$GITHUB_STEP_SUMMARY"
+      env:
+        TITLE: ${{ inputs.title }}
+        LOG: ${{ inputs.log }}

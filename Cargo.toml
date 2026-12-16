@@ -2,6 +2,7 @@
 members = [
   "crates/sesame-arch-tests",
   "crates/sesame-memory",
+  "crates/sesame-logging",
   "crates/sesame-workspace-types",
   "crates/sesame-product-identity",
   "crates/sesame-types",
@@ -65,6 +66,9 @@ publish = false
 
 # -- Internal crates --
 sesame-memory = { path = "crates/sesame-memory" }
+# The one tracing subscriber: every process installs it. Members whose
+# command line states the format opt into `clap`.
+sesame-logging = { path = "crates/sesame-logging" }
 sesame-product-identity = { path = "crates/sesame-product-identity" }
 sesame-types = { path = "crates/sesame-types" }
 sesame-platform-unix = { path = "crates/sesame-platform-unix" }
@@ -188,7 +192,6 @@ clap_complete_nushell = "4"
 clap_mangen = { version = "0.3", features = ["env"] }
 comfy-table = "8"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
-owo-colors = "4"
 
 # -- Linux platform --
 wayland-client = "0.31"

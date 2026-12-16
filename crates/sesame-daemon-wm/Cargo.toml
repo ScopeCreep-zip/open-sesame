@@ -19,6 +19,7 @@ sesame-types = { workspace = true }
 sesame-config = { workspace = true }
 sesame-daemon = { workspace = true }
 sesame-layout = { workspace = true }
+sesame-logging = { workspace = true, features = ["clap"] }
 sesame-bus = { workspace = true }
 sesame-crypto = { workspace = true }
 sesame-auth = { workspace = true }

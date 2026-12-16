@@ -1,5 +1,8 @@
 //! Network checks: the environment proxy policy every git and forge
 //! transport resolves through.
+//!
+//! A proxy and its exemptions are the deployment's own, so each is a
+//! measurement. The one verdict is a proxy with no exemption stated.
 
 use sesame_workspace::v1::net::ProxyPolicy;
 
@@ -10,12 +13,10 @@ const CATEGORY: &str = "network";
 pub fn checks() -> Vec<Check> {
     match ProxyPolicy::from_env() {
         Ok(policy) => policy_checks(&policy),
-        Err(e) => vec![Check::new(
+        Err(e) => vec![Check::probe_failed(
             "network.proxy",
             CATEGORY,
-            Status::Fail,
-            e.to_string(),
-            "the proxy environment cannot be read",
+            &anyhow::anyhow!("the proxy environment is not read: {e}"),
         )],
     }
 }
@@ -25,16 +26,17 @@ fn policy_checks(policy: &ProxyPolicy) -> Vec<Check> {
         Some(endpoint) => Check::new(
             "network.proxy",
             CATEGORY,
-            Status::Pass,
-            endpoint.to_string(),
-            "HTTP proxy from the environment",
+            Status::Info,
+            format!("proxy={endpoint}"),
+            "Measures: the HTTP proxy the environment states for git and forge transports.",
         ),
         None => Check::new(
             "network.proxy",
             CATEGORY,
-            Status::Pass,
-            "direct (no environment proxy)",
-            "git configuration http.proxy may still supply a proxy",
+            Status::Info,
+            "proxy=none",
+            "Measures: the HTTP proxy the environment states for git and forge transports. \
+             Git's http.proxy setting applies where the environment states none.",
         ),
     }];
 
@@ -44,16 +46,17 @@ fn policy_checks(policy: &ProxyPolicy) -> Vec<Check> {
             "network.no_proxy",
             CATEGORY,
             Status::Warn,
-            "not set",
-            "NO_PROXY is not set while a proxy is active; local hosts go through the proxy",
+            "no-proxy-entries=0",
+            "Expected: NO_PROXY set where a proxy is active. Impact: requests to local hosts \
+             go through the proxy. Remediation: Set NO_PROXY to the hosts reached directly.",
         ));
     } else if no_proxy > 0 {
         results.push(Check::new(
             "network.no_proxy",
             CATEGORY,
-            Status::Pass,
-            format!("{no_proxy} entries"),
-            "",
+            Status::Info,
+            format!("no-proxy-entries={no_proxy}"),
+            "Measures: the hosts NO_PROXY exempts from the proxy.",
         ));
     }
 
@@ -61,9 +64,10 @@ fn policy_checks(policy: &ProxyPolicy) -> Vec<Check> {
         results.push(Check::new(
             "network.proxy_schemes",
             CATEGORY,
-            Status::Pass,
-            "scheme-specific proxies configured",
-            "HTTP and HTTPS targets use different proxy endpoints",
+            Status::Info,
+            "proxy-schemes=distinct",
+            "Measures: whether HTTP and HTTPS targets use one proxy endpoint. Here each has \
+             its own.",
         ));
     }
     results

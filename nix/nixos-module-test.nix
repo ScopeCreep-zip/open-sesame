@@ -15,8 +15,8 @@
 #   - keyring: gnome-keyring in the user's session, its login keyring
 #     unlocked. `sesame init` enrolls the audit history in the storage
 #     helper's custody under the package's polkit actions and no rule of
-#     the host's, `platform.credential_store` passes, and the platform
-#     keyring factor is enrolled and reported ready.
+#     the host's, `platform.credential_store` reports the store, and the
+#     platform keyring factor is enrolled and reported ready.
 #   - restricted: the storage helper, and a polkit rule of the host's that
 #     requires an administrator for the audit enrollment action and for
 #     the service action. The helper runs no daemon: the user's manager
@@ -40,7 +40,7 @@
 #   - The directories the user units grant exist, belong to the user and have
 #     mode 0700.
 #   - `sesame status --output json`, run in the user's manager, reports every
-#     service's daemon in session with the process posture the machine sets:
+#     service's daemon in session with the process state the machine sets:
 #     the initial user namespace, the transport's I/O, the custody home,
 #     no process protection missing (no process of the user attaches to a
 #     daemon), and the namespace protections not in effect: every one
@@ -54,15 +54,16 @@
 #     stands for it.
 #   - No unit of the package states a setting for which a user's service
 #     manager makes a user namespace.
-#   - `sesame status --doctor sandbox,platform --output json` passes
-#     `platform.user_namespaces`, and each process check warns exactly
-#     where the daemon's kernel sandbox leaves open what a namespace would
-#     close.
+#   - `sesame status --doctor sandbox,platform --output json` reports
+#     `platform.user_namespaces` as `info`. Each process check warns
+#     exactly where neither the daemon's kernel sandbox nor a unit
+#     protection of its service is enforced, is `info` where a helper
+#     protection alone is not enforced, and passes otherwise.
 #   - `sesame status --doctor audit --output json` reports `audit.custody`
 #     with the holder, the witness and the floor the machine sets.
 #   - `sesame status --doctor --output json`, every category, is printed to
 #     the test log whole, each check that does not pass on a line of its own.
-#     Its `mem.lock_limit` passes at the locked memory the configuration
+#     Its `memory.lock_limit` passes at the locked memory the configuration
 #     asks for by default. The user's journal follows it: what each daemon
 #     logged from its start.
 #
@@ -195,8 +196,9 @@ testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
 
-    user = "${user}"
+    user ="${user}"
     units = ${pyList ([ shipped.target ] ++ shipped.services)}
     services = ${pyList shipped.services}
     directories = [
@@ -230,12 +232,14 @@ testers.runNixOSTest {
     def account_unit(daemon):
         return f"{domain}.{daemon}.${toString uid}.service"
 
-    # The unit protections that cover a kernel protection which is off for a
-    # daemon, as the doctor's covers states them from Condition::covered_by.
+    # The unit protections of a daemon's service that cover a kernel
+    # protection which is not enforced for it, as the doctor's covers states
+    # them from Condition::covered_by and Daemon::unit_protections.
     def covers(daemon):
+        stated = set(every_protection) - set(not_stated[daemon["daemon"]])
         sandbox = daemon["sandbox"]
         if sandbox is None:
-            return {"system", "home", "network"}
+            return {"system", "home", "session-bus", "network"} & stated
         open_in_kernel = set(sandbox["kernel"]["unenforced"])
         sole = set()
         if "filesystem" in open_in_kernel:
@@ -244,7 +248,16 @@ testers.runNixOSTest {
             sole.add("session-bus")
         if "io-uring-operations" in open_in_kernel and daemon["process"]["transport_io"] == "Ring":
             sole.add("network")
-        return sole
+        return sole & stated
+
+    # The doctor's status of a daemon's process check: a warning where
+    # neither layer is enforced, `info` where a helper protection alone is
+    # not enforced, a pass otherwise.
+    def process_status(daemon):
+        process = daemon["process"]
+        if covers(daemon) & set(process["unit_unenforced"]):
+            return "warn"
+        return "info" if process["helper_unenforced"] else "pass"
 
     defaults = {
         "transport_io": "Ring",
@@ -252,11 +265,12 @@ testers.runNixOSTest {
         # The system's service manager runs each daemon.
         "service": True,
         "floor": "prefer",
-        # A session without a Secret Service is a condition, not a verdict.
+        # The session's credential store is a measurement, with or without
+        # a Secret Service.
         "credential_store": ("info", "store=none"),
     }
 
-    # The posture each machine sets, and the doctor's verdicts on it.
+    # What each machine sets, and the doctor's verdicts on it.
     expected = {
         baseline: defaults,
         noUserNamespaces: defaults,
@@ -264,7 +278,7 @@ testers.runNixOSTest {
         floored: defaults,
         helperless: defaults | {"helper": False, "service": False},
         keyring: defaults | {
-            "credential_store": ("pass", "store=freedesktop Secret Service (oo7) persistence=until-delete"),
+            "credential_store": ("info", 'store="freedesktop Secret Service (oo7)" persistence=until-delete'),
         },
         helperlessRequire: defaults | {
             "helper": False,
@@ -278,18 +292,41 @@ testers.runNixOSTest {
     def as_user(command):
         return f"systemctl --user --machine={user}@ {command}"
 
+    # `truncate:` empties the output file as the unit opens it. `file:`
+    # opens it without truncating (systemd.exec(5)): a run that prints less
+    # than the run before it to the same path leaves the earlier run's
+    # tail after its own output.
     def run(arguments, output, stdin=None, properties=()):
         source = f"--property=StandardInput=file:{stdin} " if stdin else ""
         source += "".join(f"--property={each} " for each in properties)
         return (
             f"systemd-run --user --machine={user}@ --wait --collect --quiet {source}"
-            f"--property=StandardOutput=file:{output} --property=StandardError=file:{output} "
+            f"--property=StandardOutput=truncate:{output} --property=StandardError=truncate:{output} "
             f"${sesame} {arguments}"
         )
 
-    def sesame(machine, arguments, output):
+    # What `sesame {arguments}` printed.
+    def text(machine, arguments, output):
         machine.succeed(run(arguments, output))
-        return json.loads(machine.succeed(f"cat {output}"))
+        return machine.succeed(f"cat {output}")
+
+    def sesame(machine, arguments, output):
+        return json.loads(text(machine, arguments, output))
+
+    # What the machine's installation runs under, between the two markers
+    # scripts/common/status-summary.sh reads from a log: the kernel, the
+    # service manager, `sesame status`, and the whole doctor report in
+    # text, as scripts/docker/post-install.sh prints it for a package.
+    def print_status(machine):
+        kernel = machine.succeed("uname -r").strip()
+        manager = machine.succeed("systemctl --version | sed -n 1p").strip()
+        status = text(machine, "status", "/tmp/status.txt")
+        report = text(machine, "status --doctor", "/tmp/doctor.txt")
+        print(
+            f"=== Status: NixOS, machine {machine.name} ===\n"
+            f"kernel: {kernel}\nservice manager: {manager}\n\n{status}\n{report}"
+            "=== End status ==="
+        )
 
     # Run `sesame {arguments}` and return what it printed, which is in the
     # test log whether the command ends as `succeeds` states or not.
@@ -320,9 +357,9 @@ testers.runNixOSTest {
     # allows a machine 300 seconds from that command to its root shell,
     # which seven machines booting at once on an emulated processor do not
     # each meet.
-    for machine, posture in expected.items():
+    for machine, sets in expected.items():
         machine.wait_for_unit("multi-user.target")
-        if posture["helper"]:
+        if sets["helper"]:
             machine.wait_for_unit(helper_socket)
         else:
             machine.fail(f"systemctl is-active {helper_socket}")
@@ -357,7 +394,7 @@ testers.runNixOSTest {
                 owner_mode = machine.succeed(f"stat -c '%U %a' {directory}").strip()
                 assert owner_mode == f"{user} 700", f"{directory} is {owner_mode}"
 
-        with subtest(f"{machine.name}: every daemon reports the process posture the machine sets"):
+        with subtest(f"{machine.name}: every daemon reports the process state the machine sets"):
             status = sesame(machine, "status --output json", "/tmp/status.json")
             connected = [d for d in status["daemons"] if d["connected"]]
             assert len(connected) == len(services), f"in session: {[d['daemon'] for d in connected]}, services: {services}"
@@ -368,17 +405,17 @@ testers.runNixOSTest {
                 assert process["process_unenforced"] == [], f"{name}: {process}"
                 io = process["transport_io"]
                 kind = io if isinstance(io, str) else next(iter(io))
-                assert kind == posture["transport_io"], f"{name}: {process}"
+                assert kind == sets["transport_io"], f"{name}: {process}"
                 assert process["custody_home"] == f"/home/{user}", f"{name}: {process}"
                 # The user's session bus is at %t/bus on every machine. No
                 # user unit asks for a namespace; the service the system's
                 # manager runs has those its daemon states.
-                unenforced = not_stated[name] if posture["service"] else every_protection
+                unenforced = not_stated[name] if sets["service"] else every_protection
                 assert process["unit_unenforced"] == unenforced, f"{name}: {process}"
                 # A daemon the helper started states `serving` in effect,
                 # and one the user's manager runs states it off.
                 served = "serving" not in process["helper_unenforced"]
-                assert served == posture["service"], f"{name}: {process}"
+                assert served == sets["service"], f"{name}: {process}"
                 unit = name.replace("sesame-daemon-", "open-sesame-") + ".service"
                 lines = machine.succeed(f"cat ${headlessPkg}/lib/systemd/user/{unit}").splitlines()
                 stated = [line for line in lines if line.split("=")[0] in namespace_settings]
@@ -391,7 +428,7 @@ testers.runNixOSTest {
         with subtest(f"{machine.name}: the system's service manager runs each daemon where the helper serves it"):
             for daemon in connected:
                 unit = account_unit(daemon["daemon"])
-                if not posture["service"]:
+                if not sets["service"]:
                     machine.fail(f"systemctl is-active {unit}")
                     continue
                 machine.succeed(f"systemctl is-active {unit}")
@@ -407,7 +444,7 @@ testers.runNixOSTest {
                 # other processes read none of its namespace links.
                 machine.fail(f"test \"$(readlink /proc/{pid}/ns/mnt)\" = \"$(readlink /proc/1/ns/mnt)\"")
                 machine.fail(f"runuser -u {user} -- readlink /proc/{pid}/ns/mnt")
-            if posture["service"]:
+            if sets["service"]:
                 stopped = "sesame-daemon-snippets"
                 machine.succeed(as_user("stop open-sesame-snippets.service"))
                 machine.wait_until_fails(f"systemctl is-active {account_unit(stopped)}", timeout=30)
@@ -425,35 +462,46 @@ testers.runNixOSTest {
                 machine.succeed(f"systemctl is-active {reloaded}")
                 machine.succeed(as_user("is-active open-sesame-profile.service"))
 
-        with subtest(f"{machine.name}: the doctor's verdicts match the machine's posture"):
+        with subtest(f"{machine.name}: the doctor's verdicts match what the machine sets"):
             doctor = sesame(machine, "status --doctor sandbox,platform --output json", "/tmp/doctor.json")
             verdicts = {check["id"]: check["status"] for check in doctor["checks"]}
-            # Settings of the host are reported as conditions.
+            # Settings of the host are measurements.
             assert verdicts["platform.user_namespaces"] == "info", verdicts
             assert verdicts["platform.ptrace_scope"] == "info", verdicts
-            # No helper installed is a condition. An installed helper serves:
-            # it passes with every helper protection on, and is a condition
-            # where this kernel or service manager leaves one off.
-            helper_states = ("pass", "info") if posture["helper"] else ("info",)
+            # No helper installed is the deployment's own state. An installed
+            # helper serves: it passes with every helper protection enforced,
+            # and is `info` where this kernel or service manager enforces
+            # one less.
+            helper_states = ("pass", "info") if sets["helper"] else ("info",)
             assert verdicts["platform.storage_helper"] in helper_states, verdicts
+            # The launcher applies no in-process sandbox by design, which is
+            # no warning.
+            assert verdicts["sandbox.launcher.confinement"] == "info", verdicts
             processes = {i: s for i, s in verdicts.items() if i.startswith("sandbox.") and i.endswith(".process")}
             assert len(processes) == len(services), processes
             for daemon in connected:
                 short = daemon["daemon"].replace("sesame-daemon-", "")
-                both_off = bool(covers(daemon) & set(daemon["process"]["unit_unenforced"]))
                 verdict = processes[f"sandbox.{short}.process"]
-                assert verdict == ("warn" if both_off else "pass"), f"{short}: {verdict}, {daemon}"
+                assert verdict == process_status(daemon), f"{short}: {verdict}, {daemon}"
+            # Every value is `key=value` fields, a value that holds a space
+            # in quotes, and every check states its description.
+            for check in doctor["checks"]:
+                fields = shlex.split(check["value"])
+                assert fields and all("=" in field for field in fields), check
+                assert check["description"], check
             store = [c for c in doctor["checks"] if c["id"] == "platform.credential_store"]
-            assert [(c["status"], c["value"]) for c in store] == [posture["credential_store"]], store
+            assert [(c["status"], c["value"]) for c in store] == [sets["credential_store"]], store
 
         with subtest(f"{machine.name}: the whole doctor report is in the log, and every daemon holds the locked memory asked for"):
+            print_status(machine)
             report = sesame(machine, "status --doctor --output json", "/tmp/doctor-all.json")
             print(f"{machine.name}: doctor report\n{json.dumps(report, indent=2)}")
             for check in report["checks"]:
                 if check["status"] != "pass":
                     print(f"{machine.name}: {check['status']} {check['id']}: {check['value']} ({check['description']})")
-            locked = [check for check in report["checks"] if check["id"] == "mem.lock_limit"]
-            assert [(c["status"], c["value"]) for c in locked] == [("pass", "locked=64M floor=0 below=none")], locked
+            locked = [check for check in report["checks"] if check["id"] == "memory.lock_limit"]
+            held = f"asked=64M floor=unset daemons={len(services)}/{len(services)}"
+            assert [(c["status"], c["value"]) for c in locked] == [("pass", held)], locked
             # What each daemon logged from its start: its limits, its secure
             # memory, its sandbox, and each connection's setup.
             print(f"{machine.name}: the user's journal\n" + machine.succeed(
@@ -463,7 +511,7 @@ testers.runNixOSTest {
         with subtest(f"{machine.name}: before sesame init no custody is recorded, under the machine's floor"):
             check = custody(machine)
             assert check["status"] == "warn", check
-            assert check["value"] == f"holder=none witness=journal floor={posture['floor']}", check
+            assert check["value"] == f"holder=none witness=journal floor={sets['floor']}", check
 
         if machine not in kept:
             machine.shutdown()
@@ -472,7 +520,7 @@ testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@${toString uid}.service")
 
-    # The profile daemon reads its posture and the floor before its sandbox
+    # The profile daemon reads its unit protections and the floor before its sandbox
     # and refuses; every other service requires it.
     with subtest("unitFloor: below the unit floor no daemon starts, naming the protection and the policy"):
         machine.wait_until_succeeds(
@@ -481,8 +529,8 @@ testers.runNixOSTest {
         )
         said = machine.succeed("journalctl --no-pager --quiet _UID=${toString uid}")
         print(f"unitFloor: the user's journal\n{said}")
-        assert f"Policy [global.sandbox] require_unit names system. Source: {policy_file}." in said, said
-        assert "The user service manager runs the daemon." in said, said
+        assert f"Policy: [global.sandbox] require_unit includes system. Source: {policy_file}." in said, said
+        assert "Cause: The user service manager runs the daemon." in said, said
         assert "Run the daemon as a system service with ProtectSystem=strict." in said, said
         for service in services:
             machine.fail(as_user(f"is-active {service}"))
@@ -521,7 +569,7 @@ testers.runNixOSTest {
         )
         said = machine.succeed("cat /tmp/verify.out")
         assert "entries verified against the retained checkpoint" in said, said
-        assert "With the storage helper, a rewrite of records the journal has yet to witness is detected." in said, said
+        assert "A process of the account rewrites the audit records the system journal has not yet witnessed, undetected." in said, said
 
     # The account's own files rewritten by the account: the last checkpoint
     # is removed from its journal, which the account's custody alone does
@@ -629,6 +677,34 @@ testers.runNixOSTest {
         said = said_by(machine, "secret set -p default vm-probe", "/tmp/stored.out", stdin="/tmp/value")
         assert "Secret 'vm-probe' stored in profile 'default'." in said, said
 
+    # The profile daemon does not start without its audit trust. Its start
+    # as a service of the system's manager fails, and the unit of that
+    # failed start is not left loaded: with the trust back, the next start
+    # of the same unit name is accepted and the daemon runs. A reference
+    # the helper kept on the failed unit would have the manager refuse that
+    # start with UnitExists until the helper was restarted.
+    with subtest("keyring: a daemon whose start failed starts again once its cause is gone"):
+        trust = f"/home/{user}/.config/pds/audit.installation.json"
+        served = account_unit("sesame-daemon-profile")
+        machine.succeed(as_user("stop ${shipped.target} " + " ".join(services)))
+        machine.wait_until_fails(f"systemctl is-active {served}", timeout=30)
+        machine.succeed(f"mv {trust} {trust}.aside")
+        machine.fail(as_user("start open-sesame-profile.service"))
+        machine.wait_until_succeeds(
+            f"journalctl --no-pager --quiet --unit={served} | grep -F 'the audit installation trust is not provisioned'",
+            timeout=30,
+        )
+        machine.succeed(f"mv {trust}.aside {trust}")
+        machine.succeed(as_user("stop open-sesame-profile.service"))
+        machine.succeed(as_user("reset-failed open-sesame-profile.service"))
+        status, _ = machine.execute(as_user("start ${shipped.target} " + " ".join(services)))
+        print("keyring: the helper's journal after the failed start\n" + machine.succeed(
+            f"journalctl --no-pager --quiet --unit={helper_service}"
+        ))
+        assert status == 0, "the daemons did not start after a failed start"
+        machine.succeed(f"systemctl is-active {served}")
+        machine.fail(f"journalctl --no-pager --quiet --unit={helper_service} | grep -F 'UnitExists'")
+
     machine = helperlessRequire
     password_file(machine)
 
@@ -642,7 +718,7 @@ testers.runNixOSTest {
         check = custody(machine)
         assert check["status"] == "warn", check
         said = said_by(machine, "init --no-keybinding", "/tmp/init.out", stdin="/tmp/password", succeeds=False)
-        assert f"Policy [global.audit] custody is require. Source: {policy_file}." in said, said
+        assert f"Policy: [global.audit] custody=require. Source: {policy_file}." in said, said
         assert "sesame audit adopt-helper" in said, said
         machine.fail(f"test -e /home/{user}/.config/pds/audit.installation.json")
         machine.fail(f"test -e /home/{user}/.config/pds/audit.custody.seed")

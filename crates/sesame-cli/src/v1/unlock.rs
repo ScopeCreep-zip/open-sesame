@@ -1,8 +1,8 @@
 //! `sesame unlock` and `sesame lock`: a vault's factors submitted to the
 //! secrets daemon, and its key material locked away.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_auth::v1::{AuthInteraction, FactorProgress, VaultAuthBackend, VaultKeying};
 use sesame_bus::v1::dialler::Dialler;
 use sesame_layout::v1::Layout;

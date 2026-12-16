@@ -13,7 +13,7 @@ Request: `HubRequest::Status`, asked of sesame-daemon-profile by the user's sess
 | `default_profile` | `TrustProfileName` | Default profile for unscoped launches |
 | `daemon_uptimes_ms` | `Vec<(DaemonId, u64)>` | sesame-daemon-profile's uptime |
 | `vaults` | `VaultsObserved` | The secrets daemon's account of its vaults, or `Unknown { reason }` |
-| `posture` | `Vec<(Daemon, DaemonPosture)>` | Confinement and process posture per daemon in session |
+| `enforcement` | `Vec<(Daemon, DaemonEnforcement)>` | Confinement and process enforcement per daemon in session |
 
 `VaultsObserved::Observed` fields:
 
@@ -38,36 +38,70 @@ Account lifecycle (`crates/sesame-daemon-profile/src/v1/dispatch.rs`):
   stored reason.
 - A secrets daemon restart discards the account: `Unknown`, "the secrets daemon started again and
   has given no account of its vaults yet".
-`posture` holds sesame-daemon-profile's own entry first, then one per daemon in session with the
+`enforcement` holds sesame-daemon-profile's own entry first, then one per daemon in session with the
 hub (`Hub::connected`, `Daemon::ALL` order), from the daemon's `DaemonStarted` announcement. A
 daemon in session that announced nothing is absent.
 
-| `DaemonPosture` field | Values |
+| `DaemonEnforcement` field | Values |
 | --- | --- |
-| `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, configured floor, seccomp allowlist. `UnitOnly`: no in-process sandbox declared (sesame-daemon-launcher). `Unsupported`: no in-process sandbox on the platform |
+| `confinement` | `Sandboxed(SandboxEnforcement)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, configured floor, seccomp allowlist. `UnitOnly`: no in-process sandbox declared (sesame-daemon-launcher). `Unsupported`: no in-process sandbox on the platform |
 | `process.transport_io` | `Ring`, or `Blocking { cause }` with the kernel's refusal of `io_uring` |
 | `process.user_namespace` | `Initial` (inode of `/proc/self/ns/user` is the initial namespace's), `Private { mapped }` (uids in `/proc/self/uid_map`), `Unread` (the daemon is refused `/proc/self/ns/user` and its uid map is the initial namespace's or is refused too; its journal names the refusal; a refused link with any other uid map is `Private`), `Unsupported` |
 | `process.custody_home` | Home directory from the account database that bounds custody's user policy; `None` |
-| `process.unit_unenforced` | The unit protections that are off for the daemon: `system`, `home`, `session-bus`, `network`. Each is read by its effect, whatever the unit states. Every one under a user's service manager, whose units ask for no namespace. Where the storage helper has the system's service manager run the daemon, those its service does not state. See [Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager) |
-| `process.process_unenforced` | The process protections that are off. `untraceable` is on where the kernel blocks other processes of the user from attaching a debugger to the daemon |
-| `process.helper_unenforced` | The helper protections that are off for the daemon: `serving`, `listener-options`, `descriptor-refusal`. Every one where the user's service manager runs the daemon. Where the storage helper started it, those the helper stated to it |
+| `process.unit_unenforced` | The unit protections not enforced for the daemon: `system`, `home`, `session-bus`, `network`. Each is read by its effect, whatever the unit states. Every one under a user's service manager, whose units ask for no namespace. Where the storage helper has the system's service manager run the daemon, those its service does not state. See [Sandbox Model](../architecture/sandbox-model.md#a-daemon-as-a-service-of-the-systems-service-manager) |
+| `process.process_unenforced` | The process protections not enforced. `untraceable` is enforced where the kernel blocks other processes of the user from attaching a debugger to the daemon |
+| `process.helper_unenforced` | The helper protections not enforced for the daemon: `serving`, `listener-options`, `descriptor-refusal`. Every one where the user's service manager runs the daemon. Where the storage helper started it, those the helper stated to it |
 
-The process posture is read once, before the sandbox applies.
+The `process` fields are read once, before the sandbox applies.
 
-Every protection that is off is reported in one form, in this order: its name and state, what it
-requires, what it does when on, and the change that turns it on. The measured fact on the host
-comes first: the kernel release, the user namespace, or which service manager runs the daemon.
+### Report Vocabulary
+
+`sesame status` and `sesame status --doctor` state every check the same way.
+
+The **value** is the measured state: space-separated `key=value` fields. A kind of protection is
+two fields. `<kind>-enforced=<n>/<m>` counts the protections enforced over the protections
+expected. `<kind>-not-enforced=<names>` lists the rest and is present only where there is one. The
+words are the mechanisms' own: Landlock reports a ruleset fully, partially or not enforced,
+AppArmor reports confinement and profiles in enforce mode, and proc(5) names the seccomp modes
+`disabled`, `strict` and `filter`.
+
+The **description** is labelled statements. Each label has one meaning in every check:
+
+| Label | States |
+| --- | --- |
+| `Measures:` | What a measurement with no expected state reads |
+| `Expected:` | The state that passes |
+| `Warn:`, `Fail:` | The states that warn and fail |
+| `Cause:` | The measured fact behind a state that does not pass |
+| `Impact:` | What that state exposes |
+| `Control:` | What the mechanism enforces |
+| `Rationale:` | Why a state that is by design is no finding |
+| `Remediation:` | The action that clears the finding |
+| `Mitigation:` | The action that reduces exposure while the finding stands |
+| `See:` | The check that states the detail |
+| `Policy:` | The configuration key of a floor that is not met, with what it states |
+| `Source:` | The configuration files that set that floor, or `default` |
+
+A protection that is not enforced is stated in one form, after the measured fact on the host: the
+kernel release, the user namespace, or which service manager runs the daemon.
 
 ```text
-Host runs Linux 6.8.12. pathname-sockets is off. Requires Linux 7.1. When on: Landlock limits the
-daemon to the Unix sockets its rules grant. Run Linux 7.1 or later, or run the daemon as a system
-service with InaccessiblePaths=%t/bus.
+Cause: Host runs Linux 6.8.12. pathname-sockets: not enforced. Control: Landlock limits the daemon
+to the Unix sockets its rules grant. Remediation: Run Linux 7.1 or later. Mitigation: Run the
+daemon as a system service with InaccessiblePaths=%t/bus.
 ```
 
-A floor that names a protection which is off fails with the policy key and its source before that
-line: `Policy [global.sandbox] require names pathname-sockets. Source: /etc/pds/policy.toml.`
+A floor that includes a protection which is not enforced fails with the policy key and its source
+before that statement: `Policy: [global.sandbox] require includes pathname-sockets. Source:
+/etc/pds/policy.toml.`
 
-Example output, from a desktop session on Linux 7.2 (x86_64) with every daemon running:
+Styling follows the output: color and weight on a terminal, plain text where standard output is a
+pipe or a file, and plain text everywhere with `NO_COLOR` set.
+
+### Example
+
+From a desktop session on Linux 7.2 with the storage helper serving on systemd 255 and the window
+manager stopped:
 
 ```text
 Vaults:
@@ -76,67 +110,80 @@ Default profile: default
 Active profiles:
   - default (default)
 Sandbox:
-  ✓ sesame-daemon-profile    sandboxed architecture=x86_64 landlock=fully-enforced unenforced=none required=none seccomp-calls=… capabilities=…
-                             io=ring namespace=initial custody-home=/home/alice unit-unenforced=system,home,session-bus,network process-unenforced=none helper-unenforced=serving,listener-options,descriptor-refusal
-  ⚠ sesame-daemon-launcher   unit-only
-                             io=ring namespace=initial custody-home=/home/alice unit-unenforced=system,home,session-bus,network process-unenforced=none helper-unenforced=serving,listener-options,descriptor-refusal
-  ✗ sesame-daemon-wm         not-connected
+  • sesame-daemon-profile    confinement=sandboxed landlock=fully-enforced kernel-enforced=9/9
+                             io=ring user-namespace=initial custody-home=/home/alice unit-enforced=3/3 process-enforced=1/1 helper-enforced=2/3 helper-not-enforced=listener-options
+  • sesame-daemon-launcher   confinement=unit-only
+                             io=ring user-namespace=initial custody-home=/home/alice unit-enforced=2/2 process-enforced=1/1 helper-enforced=2/3 helper-not-enforced=listener-options
+  ✗ sesame-daemon-wm         confinement=not-connected
+  Expected states and remediation: `sesame status --doctor sandbox`.
 Storage helper:
-  • state=not-installed
-    The storage helper is not installed. serving is off. When on: The storage helper holds the audit checkpoints and runs the daemons as system services. …
+  • state=serving version=1.29.1 capabilities=… helper-enforced=2/3 helper-not-enforced=listener-options
+    Expected: state=serving with every helper protection enforced. … Cause: Storage helper 1.29.1 is serving. listener-options: not enforced. Control: … Remediation: Run systemd 258 or later.
 ```
+
+The storage helper's description is elided above. In full, the control reads `The service manager
+sets the peer identity options on the helper's socket.`
 
 The storage helper is reported whether or not the hub answers. Where the hub is unreachable the
 first line is `Hub: unreachable: <cause>` and the command exits with a failure.
 
-`seccomp-calls` and `capabilities` values are elided above, and the storage helper's line ends
-with the change: `Install the storage helper on a kernel with peer-pidfd, pidfs and
-pidfd-information.` A line's mark is the more severe of
-`sandbox.<daemon>.confinement` and `sandbox.<daemon>.process`. The indented line is the process
-posture.
+A daemon's first line is its confinement's summary and its second its process. The line's mark is
+the more severe of that daemon's confinement and process checks in the doctor's sandbox category,
+which state the rest: the configured floor, the seccomp allowlist's size and the capabilities.
+`unit-enforced` counts the unit protections the daemon's service states
+(`Daemon::unit_protections`): two for the launcher, three for most, four for the secrets daemon.
 
 ### What a Mark Means
 
 `sesame status` and `sesame status --doctor` mark every line with one of four statuses. The glyph
-alone carries the status, without its color.
+alone carries the status, without its color. Text and JSON name each status the same.
 
-| Mark | Status | JSON | Meaning | `--exit-code` |
-| --- | --- | --- | --- | --- |
-| `✓` | pass | `pass` | The check holds | 0 |
-| `•` | condition | `info` | A fact about the host or the deployment that is valid either way. No verdict is given | 0 |
-| `⚠` | warning | `warn` | A protection the host could give is off | 2 |
-| `✗` | failure | `fail` | The check does not hold, or a floor in the configuration names something that is off | 1 |
+| Mark | Status | Meaning | `--exit-code` |
+| --- | --- | --- | --- |
+| `✓` | `pass` | The state is the expected one | 0 |
+| `•` | `info` | A measurement with no expected state, or a state that is by design or the deployment's own. No verdict is given | 0 |
+| `⚠` | `warn` | A protection the host could enforce is not enforced | 2 |
+| `✗` | `fail` | The state is not the expected one, or a floor in the configuration names a protection that is not enforced | 1 |
 
-A condition is how a deployment choice is shown. A server has no Wayland session, a host may run
-without the storage helper, a session may have no credential store. None of these is judged. The
-line states the value, what depends on it, and the change that alters it. Policy is what turns a
-condition into a failure: a floor in `[global.sandbox]`, `[global.audit]` or `[global.memory]` that
-names it.
+A check is a verdict only where its description states `Expected:`. A daemon's uptime and a unit's
+memory with no `MemoryMax` are measurements. A server has no Wayland session, a host may run
+without the storage helper, a session may have no credential store, and the launcher applies no
+in-process sandbox by design: none of these is judged. Policy is what turns such a state into a
+failure: a floor in `[global.sandbox]`, `[global.audit]` or `[global.memory]` that names it. A host
+on which every daemon runs as designed therefore exits 0 under `--exit-code`.
 
-The description is printed under every line but a pass. The summary line counts each status:
-`12 passed, 6 reported, 1 warnings, 0 failures`.
+The description is printed under every line. The summary line counts each status:
+`41 pass, 22 info, 0 warn, 0 fail`.
 
-| Condition | Verdict | Check |
+The sandbox category has two checks per daemon, a confinement check and a process check, named
+`sandbox.` then the daemon's short name then `.confinement` or `.process`:
+
+| State | Status | Check |
 | --- | --- | --- |
-| Sandboxed, every declared protection enforced | pass | `sandbox.<daemon>.confinement` |
-| Sandboxed, a kernel protection off. `platform.kernel` states each | warn | `sandbox.<daemon>.confinement` |
-| `unit-only`: sesame-daemon-launcher runs without an in-process sandbox by declaration | warn | `sandbox.<daemon>.confinement` |
-| Confinement kind differs from the declared kind | fail | `sandbox.<daemon>.confinement` |
-| `not-connected`. The description states the `systemctl --user start` command | fail | `sandbox.<daemon>.confinement` |
-| `process-unenforced=untraceable`. The description states the daemon's user namespace first | warn | `sandbox.<daemon>.process` |
-| `unit-unenforced=` names a protection whose covered kernel protection is off too: `session-bus` with `pathname-sockets`, `network` with `io-uring-operations`, `system` or `home` with `filesystem` | warn | `sandbox.<daemon>.process` |
-| `unit-unenforced=` names only protections whose covered kernel protection is on | pass | `sandbox.<daemon>.process` |
-| `helper-unenforced=` names any protection, with no floor that names it | pass | `sandbox.<daemon>.process` |
-| A floor of `[global.sandbox]` names a protection that is off: `require_process`, `require_unit` or `require_helper`. A daemon started under that floor fails its start with the same line | fail | `sandbox.<daemon>.process` |
-| `custody-home=none` on Unix | warn | `sandbox.<daemon>.process` |
-| `io=blocking`. The cause is in the description | pass | `sandbox.<daemon>.process` |
+| `confinement=sandboxed`, every kernel protection enforced | pass | confinement |
+| `confinement=sandboxed` with `kernel-not-enforced=`. `platform.kernel` states each | warn | confinement |
+| `confinement=unit-only`: sesame-daemon-launcher applies no in-process sandbox by design | info | confinement |
+| Confinement kind differs from the kind the daemon applies | fail | confinement |
+| `confinement=not-connected`. The description states the `systemctl --user start` command | fail | confinement |
+| Every field at its full count | pass | process |
+| `process-not-enforced=untraceable`. The description states the daemon's user namespace first | warn | process |
+| `unit-not-enforced=` names a protection whose covered kernel protection is not enforced either: `session-bus` with `pathname-sockets`, `network` with `io-uring-operations`, `system` or `home` with `filesystem` | warn | process |
+| `unit-not-enforced=` names only protections whose covered kernel protection is enforced | pass | process |
+| `helper-not-enforced=` names any protection, with no floor that names it | info | process |
+| A floor of `[global.sandbox]` names a protection that is not enforced: `require_process`, `require_unit` or `require_helper`. A daemon started under that floor fails its start with the same line | fail | process |
+| `custody-home=unbounded` on Unix | warn | process |
+| `io=blocking`. The cause is in the description | pass | process |
+
+`sandbox.seccomp` and `sandbox.no_new_privs` read every running daemon's `/proc/<pid>/status`:
+`seccomp=filter daemons=<n>/<m>` and `no-new-privs=set daemons=<n>/<m>`, with
+`lacking=<daemon>:<its value>` where a daemon holds another value.
 
 `platform.user_namespaces` value: `max_user_namespaces=<n|absent>
 apparmor_restrict_unprivileged_userns=<0|1|absent>`. `platform.ptrace_scope` value:
-`ptrace_scope=<0|1|2|3|absent>`, and its description states what that scope does. Both are
-conditions on every host. They are settings of the host, and each daemon's own state is its
-`sandbox.<daemon>.process`. The shipped units ask a user's service manager for no namespace, so no
-user-namespace control changes how they run. Scope 3 blocks every attach.
+`ptrace_scope=<0|1|2|3|absent>`, and its description states what that scope controls. Both are
+`info` on every host. They are settings of the host, and each daemon's own state is its process
+check. The shipped units ask a user's service manager for no namespace, so no user-namespace
+control changes how they run. Scope 3 blocks every attach.
 
 `platform.storage_helper` states the storage helper's state on the host. `sesame status` prints the
 same check under `Storage helper:`, and its JSON form carries it as `storage_helper`. Where the
@@ -145,40 +192,45 @@ over the helper's own connection. The helper admits a connection within 30 secon
 
 | Value | Status |
 | --- | --- |
-| `state=serving version=<v> capabilities=<list> unenforced=none` | pass |
-| `state=serving ... unenforced=<names>`. The description states each protection that is off, what it requires and the change | condition |
-| `state=not-installed`. The description states what the helper provides and how to get it | condition |
-| `state=unsupported lacks=<names>`. The kernel lacks an interface the helper requires. The description states the running kernel and what each requires | condition |
-| `state=not-started`. The helper is installed and its socket is not bound. The RPM package enables the socket and starts no unit, and the Arch package leaves both to the administrator. The description states the `sudo systemctl enable --now` command for the socket | condition |
+| `state=serving version=<v> capabilities=<list> helper-enforced=3/3` | pass |
+| `state=serving ... helper-not-enforced=<names>`. The description states each protection's control and remediation | info |
+| `state=not-installed`. The description states the helper's control and its remediation | info |
+| `state=unsupported lacks=<names>`. The kernel lacks an interface the helper requires. The description states the running kernel and each interface's remediation | info |
+| `state=not-started`. The helper is installed and its socket is not bound. The RPM package enables the socket and starts no unit, and the Arch package leaves both to the administrator. The remediation is the `sudo systemctl enable --now` command for the socket | info |
 | `state=failed`. The helper's socket is bound and the helper does not serve. The description states the cause, then the `systemctl status` and `journalctl -u` commands for the helper's own units | fail |
-| A floor `[global.sandbox] require_helper` names a protection that is off | fail |
+| A floor `[global.sandbox] require_helper` names a protection that is not enforced | fail |
 
 No state but `failed` is a verdict. Each is a valid deployment, and only the floor decides
 otherwise. The interfaces are `peer-pidfd` from Linux 6.5, `pidfs` from Linux 6.9,
 `pidfd-information` from Linux 6.13 and `descriptor-refusal` from Linux 6.16. The helper serves
-without the last one and states it in `unenforced`. `listener-options` requires systemd 258.
+without the last one and states it in `helper-not-enforced`. `listener-options` requires systemd
+258: the helper reads the manager's version, and on an earlier one states the protection as not
+enforced and sets the options on each connection itself.
 
 `platform.credential_store` connects to the session's credential store as `sesame keyring` does and
-reads nothing in it. It passes with `store=<vendor> persistence=<until-logout|until-reboot|until-delete>`.
-With no Secret Service on the session bus it is a condition, `store=none`. The description states
-that the platform keyring factor requires a credential store, the providers to start, and that the
-password and SSH agent factors work without one.
+reads nothing in it. It is `info` with `store=<vendor>
+persistence=<until-logout|until-reboot|until-delete>`, and with `store=none` where no Secret
+Service is on the session bus. The description then states that the platform keyring factor
+requires a credential store, the providers to start, and that the password and SSH agent factors
+work without one.
 
-Two checks report settings that only the desktop daemons depend on. Both are conditions on every
-host: a headless server and a desktop are both valid deployments. `platform.architecture` is a
-condition too, with the architecture as its value.
+Two checks report settings that only the desktop daemons depend on. Both are `info` on every
+host: a headless server and a desktop are both valid deployments. `platform.architecture` is
+`info` too, `architecture=<name>`: the one place the architecture is reported.
 
 | Check | Value | Description |
 | --- | --- | --- |
-| `platform.wayland` | `XDG_SESSION_TYPE=<wayland\|x11\|tty\|unset>` | The window manager, clipboard and input daemons require `wayland`. The other daemons run in any session |
-| `platform.input_group` | `input_group=<member\|not-member\|absent>` | The input daemon requires the `input` group to read `/dev/input`. For `not-member` and `absent`, the commands that add the account |
+| `platform.session_type` | `XDG_SESSION_TYPE=<wayland\|x11\|tty\|unset>` | The window manager, clipboard and input daemons require `wayland`. The other daemons run in any session |
+| `platform.input_group` | `input_group=<member\|not-member\|absent>` | The input daemon requires the `input` group to read `/dev/input`. For `not-member` and `absent`, the remediation is the commands that add the account |
+
+`platform.kernel` value: `release=<release> landlock=<fully-enforced|partially-enforced|not-enforced>`.
 
 A successful empty inventory displays `none found`. An unavailable inventory displays `unknown` with
-its cause, including before installation initialization. Each sandbox line is the confinement's
-kind, then space-separated `key=value` fields. `sesame status --output json` gives the same as one
+its cause, including before installation initialization. Each sandbox line is space-separated
+`key=value` fields. `sesame status --output json` gives the same as one
 document: every daemon of the registry with `connected`, its `confinement` kind (`sandboxed`,
-`unit-only`, `unsupported`, or `null` when not connected), its full `sandbox` posture, the complete
-seccomp allowlist included, and its `process` posture (`null` when not connected).
+`unit-only`, `unsupported`, or `null` when not connected), its `sandbox` object, the complete
+seccomp allowlist included, and its `process` object (`null` when not connected).
 
 ### Audit Custody
 
@@ -190,16 +242,20 @@ One check, `audit.custody`, read from the recorded audit trust, the host and the
 needs no daemon. Its value is `holder=<helper|account|none> witness=<journal|none>
 floor=<prefer|witnessed|require>`.
 
-| Condition | Verdict |
+| State | Status |
 | --- | --- |
 | The storage helper holds the checkpoints | pass |
-| The account holds the checkpoints and the floor accepts that. The description states what the storage helper detects in addition, and the command that moves the checkpoints to it | warn |
-| `holder=none`. The description states `sesame init` | warn |
+| The account holds the checkpoints and the floor accepts that. The description states the impact, and as remediation the command that moves the checkpoints to the helper | warn |
+| `holder=none`. The remediation is `sesame init` | warn |
 | The holder does not meet the floor. The profile daemon does not open the audit log | fail |
 
-A failure reads `Policy [global.audit] custody is require. Source: /etc/pds/policy.toml. The account
-holds the audit checkpoints. The account is their only witness. Install the storage helper and run
-sesame audit adopt-helper.`
+A failure reads `Policy: [global.audit] custody=require. Source: /etc/pds/policy.toml. Cause: The
+account holds the audit checkpoints. The account is their only witness. Remediation: Install the
+storage helper and run sesame audit adopt-helper.`
+
+`sesame init --wipe-reset-destroy-all-data` removes the account's files and not the history the
+storage helper holds. It prints the history's path, `<state>/audit/<uid>/<installation>` under the
+helper's state directory, and the `sudo rm -r` command that removes it.
 
 `witness=journal` means the host's journal has its socket and persistent storage. What the journal
 actually holds of a log is `sesame audit verify`'s to report
@@ -211,20 +267,20 @@ actually holds of a log is `sesame audit verify`'s to report
 sesame status --doctor memory --output json
 ```
 
-`mem.lock_limit` reads each running daemon's soft locked-memory limit (`Max locked memory` in
+`memory.lock_limit` reads each running daemon's soft locked-memory limit (`Max locked memory` in
 `/proc/<pid>/limits`) and holds it to the configuration's `[global.memory]`
 ([Memory Protection](../architecture/memory-protection.md)). It needs no session with a daemon.
 
-| Condition | Verdict | Value |
+| State | Status | Value |
 | --- | --- | --- |
-| Every daemon holds what `locked` and `require_locked` ask for, or has no limit | pass | `locked=<size> floor=<size> below=none` |
-| A daemon holds less than is asked for, and the floor or more | warn | `locked=<size> floor=<size> below=<daemon>:<bytes>,...` |
-| A daemon holds less than the floor `require_locked` | fail | `locked=<size> floor=<size> below=<daemon>:<bytes>,...` |
+| Every daemon holds what `locked` and `require_locked` ask for, or has no limit | pass | `asked=<size> floor=<size\|unset> daemons=<n>/<n>` |
+| A daemon holds less than is asked for, and the floor or more | warn | `asked=<size> floor=<size\|unset> daemons=<n>/<m> below-asked=<daemon>:<bytes>,...` |
+| A daemon holds less than the floor `require_locked` | fail | `asked=<size> floor=<size> daemons=<n>/<m> below-floor=<daemon>:<bytes>,...` |
 
-The description states, for each daemon in `below`, the bytes it holds and the key-sized secure
-allocations it has room for, then the change with its value: `Set LimitMEMLOCK=64M or more in the
-system's user@.service.` A failure begins with `Policy [global.memory] require_locked is <size>.
-Source: <files|default>.`
+The description states, for each daemon below a bound, the bytes it holds and the key-sized secure
+allocations it has room for, then the remediation with its value: `Set LimitMEMLOCK=64M or more in
+the system's user@.service.` A failure begins with `Policy: [global.memory]
+require_locked=<size>. Source: <files|default>.`
 
 A daemon below the floor fails its start with the same line, so the doctor shows the failure for a
 daemon started before the floor was raised. A daemon below what is asked for runs. A process raises
@@ -233,10 +289,29 @@ systemd sets from `DefaultLimitMEMLOCK`.
 
 The other checks of the category, each with its value:
 
-- `mem.backend`: `backend=<memfd_secret|mmap|none>`.
-- `mem.config_secretmem`: `CONFIG_SECRETMEM=<y|unset|unread>`.
-- `mem.core_limit`: `core=0 off=<none|daemon:soft/hard,...>`.
-- `mem.swap_usage`: `swap=<n>kB daemons=<none|names>`.
+- `memory.backend`: `backend=<memfd_secret|mmap|none>`.
+- `memory.config_secretmem`: `CONFIG_SECRETMEM=<y|unset|unread>`.
+- `memory.core_limit`: `core-limit=0 daemons=<n>/<m>`, with `exceeding=<daemon>:<soft>/<hard>,...`
+  where a daemon's limit is above 0.
+- `memory.swap_usage`: `swapped=<n>kB`, with `daemons=<names>` where a daemon has pages in swap.
+
+### Daemons
+
+```sh
+sesame status --doctor daemon --output json
+```
+
+Per daemon: `running` (`state=<ActiveState>`, expected `active`), `restarts` (`restarts=<n>`,
+expected 0, warn to 3, fail above), `memory` and `uptime`. `memory` is
+`resident=<n>M limit=<n>M` and a verdict against the unit's `MemoryMax`: pass below half of it,
+warn from half, fail at it. A unit with no `MemoryMax` reports `limit=none` as `info`. `uptime` is
+`info`: a measurement, `uptime=<n>h<n>m`.
+
+### Network
+
+`network.proxy` is `info`: `proxy=<endpoint|none>`, the proxy the environment states for git and
+forge transports. `network.no_proxy` warns with `no-proxy-entries=0` where a proxy is active and
+`NO_PROXY` is unset, and is `info` with the count otherwise.
 
 ### Configuration Convergence
 
@@ -257,10 +332,12 @@ failure.
 Source acceptance and consumer application are independent. Each response reports the last accepted
 revision, last applied revision, latest observation result, watcher health, and application outcome.
 Pending application, rejected or unreadable observations, failed resource application, and
-restart-required changes fail convergence. A daemon with no session (`Refusal::ServerAbsent`)
-fails with value `not connected` and description `systemctl --user status <unit>`. An applied current revision
-with degraded native watches is a warning: timer reconciliation continues. Native watches with
-accepted, applied current sources pass.
+restart-required changes fail convergence with `state=not-converged` and the cause. Applied
+sources that differ from the sources on disk fail with `state=stale`. A daemon with no session
+(`Refusal::ServerAbsent`) fails with `state=not-connected` and the remediation `systemctl --user
+status <unit>`. An applied current revision with degraded native watches is a warning,
+`state=converged watch=timer`: timer reconciliation continues. Native watches with accepted,
+applied current sources pass with `state=converged watch=native`.
 
 Only a consumer acknowledgement emits `ConfigReloaded`. Source acceptance alone emits no application
 success. The WM waits for renderer settings adoption; the launcher prepares replacement portal
@@ -294,7 +371,7 @@ Before `sesame init` (no `installation.toml`), sesame-daemon-profile answers:
 
 | Request | Answer |
 | --- | --- |
-| `HubRequest::Status` | `vaults: Unknown` ("installation is not initialized: no vault exists yet"), `posture` of the daemons in session |
+| `HubRequest::Status` | `vaults: Unknown` ("installation is not initialized: no vault exists yet"), `enforcement` of the daemons in session |
 | `DaemonRequest::ConfigStatus` | The configuration's status |
 | Any other `HubRequest` | Configuration reconciled from disk (`ConfigWatch::reconcile`). Installation present: full mode answers the request. Absent: `Refusal::Failed`, "installation is not initialized: run `sesame init`" |
 

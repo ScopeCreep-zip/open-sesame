@@ -26,7 +26,7 @@ log's account of every read.
 
 | Risk | Closed by | Where that is absent |
 | --- | --- | --- |
-| A1 attaches to a daemon (ptrace(2)) | the kernel, for a process that is not dumpable in the initial user namespace; `kernel.yama.ptrace_scope = 3` on any | nothing else closes it: reported `process-unenforced=untraceable` |
+| A1 attaches to a daemon (ptrace(2)) | the kernel, for a process that is not dumpable in the initial user namespace; `kernel.yama.ptrace_scope = 3` on any | nothing else closes it: reported `process-not-enforced=untraceable` |
 | A2 reaches the session D-Bus bus and has the user's service manager run a command | Landlock `PathnameSockets` (Linux 7.1) | a mount namespace hiding the socket (`session-bus`) |
 | A2 creates a network socket through an `io_uring` ring | the `io_uring` restriction (Linux 7.0); a process on blocking I/O has no ring | a network namespace (`network`) |
 | A2 creates a network socket by `socket(2)` | seccomp, every kernel | — |
@@ -124,34 +124,36 @@ A daemon on a kernel where a protection is off logs `landlock: partially enforce
 with the running kernel and the names of the protections that are off, and continues. Without
 Landlock it logs `landlock: not enforced` and continues under seccomp and its unit.
 `sesame status --doctor platform` reports the kernel's coverage. `platform.kernel` carries the
-release and the enforcement, as in `7.2.15, Landlock fully-enforced`. It passes with every
-protection on. Otherwise it warns with the running kernel and, for each protection that is off,
-what it requires, what it does when on, and the change that turns it on. That change names the
-unit protection that covers the same access, where one does: `system` and `home` for `Filesystem`,
-`session-bus` for `PathnameSockets`, `network` for `IoUringOperations`. `platform.architecture`
-names the system call table.
+release and the enforcement as fields, `release=7.2.15 landlock=fully-enforced`. It passes with
+every protection enforced. Otherwise it warns with the running kernel as the cause and, for each
+protection not enforced, its control, its remediation, and its mitigation: the unit protection
+that covers the same access, where one does. `system` and `home` cover `Filesystem`, `session-bus`
+covers `PathnameSockets`, and `network` covers `IoUringOperations`. `platform.architecture` names
+the system call table.
 
-### Reported Posture
+### Reported Enforcement
 
 Each daemon's `DaemonAnnouncement` (in `DaemonStarted`, sent again after each key rotation) carries:
 
 | Field | Content |
 | --- | --- |
-| `confinement` | `Sandboxed(SandboxPosture)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, floor, seccomp allowlist. `UnitOnly`: sesame-daemon-launcher. `Unsupported`: no in-process sandbox on the platform |
-| `process` | `ProcessPosture`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unread`, `Unsupported`), `custody_home`, `unit_unenforced` (the `UnitProtection`s that are off, whatever its unit states), `process_unenforced` (the `ProcessProtection`s that are off), `helper_unenforced` (the `HelperProtection`s that are off for the daemon) |
+| `confinement` | `Sandboxed(SandboxEnforcement)`: architecture, declared capabilities, Landlock enforcement, unenforced protections, floor, seccomp allowlist. `UnitOnly`: sesame-daemon-launcher. `Unsupported`: no in-process sandbox on the platform |
+| `process` | `ProcessEnforcement`, read before the sandbox applies: `transport_io` (`Ring`, `Blocking { cause }`), `user_namespace` (`Initial`, `Private { mapped }`, `Unread`, `Unsupported`), `custody_home`, `unit_unenforced` (the `UnitProtection`s not enforced, whatever its unit states), `process_unenforced` (the `ProcessProtection`s not enforced), `helper_unenforced` (the `HelperProtection`s not enforced for the daemon) |
 
 sesame-daemon-profile keeps each under the name the hub admitted the daemon by and reports a
-`DaemonPosture` per daemon in session (`sesame status`, `--output json`).
+`DaemonEnforcement` per daemon in session (`sesame status`, `--output json`).
 
-| Doctor check | Fail | Warn |
-| --- | --- | --- |
-| `sandbox.<daemon>.confinement` | Not connected. Confinement kind differs from the declared kind | A kernel protection off, each stated by `platform.kernel`. `UnitOnly` |
-| `sandbox.<daemon>.process` | A floor `require_process`, `require_unit` or `require_helper` names a protection that is off | `untraceable` off. A unit protection off where the kernel protection it covers is off too. A custody home absent on Unix |
-| `platform.user_namespaces`, `platform.ptrace_scope` | — | — |
+| Doctor check | Fail | Warn | Info |
+| --- | --- | --- | --- |
+| `sandbox.<daemon>.confinement` | Not connected. Confinement kind differs from the kind the daemon applies | A kernel protection not enforced, each stated by `platform.kernel` | `UnitOnly`: the launcher applies no in-process sandbox by design |
+| `sandbox.<daemon>.process` | A floor `require_process`, `require_unit` or `require_helper` names a protection that is not enforced | `untraceable` not enforced. A unit protection of the daemon's service not enforced where the kernel protection it covers is not enforced either. Custody unbounded on Unix | A helper protection not enforced, with no floor that names it |
+| `platform.user_namespaces`, `platform.ptrace_scope` | — | — | Always |
 
-A unit protection that is off is no finding where the kernel protection it covers is on. On Linux
-7.1 or later a sandboxed daemon under a user's service manager passes with
-`unit-unenforced=system,home,session-bus,network`.
+A unit protection that is not enforced is no finding where the kernel protection it covers is
+enforced. The process check counts the unit protections the daemon's service states
+(`Daemon::unit_protections`), so a protection the service does not state is no part of it. On
+Linux 7.1 or later a sandboxed daemon under a user's service manager has no warning with
+`unit-enforced=0/3 unit-not-enforced=system,home,session-bus`.
 
 The lifecycle harness, `tests/protocol_validation.sh`, checks both on a running system. It requires
 every daemon's announced confinement to be the one it declares, under the enforcement the kernel
@@ -172,7 +174,7 @@ require = ["filesystem", "scopes", "pathname-sockets"]
 
 On a kernel where one is off, every sandboxed daemon fails its start before anything is restricted,
 and `platform.kernel` fails with the same line: the policy key and its source, the running kernel,
-and for each protection what it requires, what it does when on, and the change that turns it on.
+and for each protection its control, its remediation and its mitigation.
 
 On a kernel that meets it, the floor's rights are requested as `CompatLevel::HardRequirement` and
 every other right best-effort, the landlock crate's pattern for a minimum with opportunistic
@@ -410,13 +412,15 @@ own test of a user manager's units reads them:
 | `session-bus` | `InaccessiblePaths=` on the session bus socket | `%t/bus` has mode 0, or is not there |
 | `network` | `PrivateNetwork=yes` | the process's interfaces are the loopback and the kernel's fallback tunnels alone |
 
-An effect that cannot be read is reported off. `sesame status` prints what is off. Under a user's
-service manager a daemon prints `unit-unenforced=system,home,session-bus,network
-process-unenforced=none helper-unenforced=serving,listener-options,descriptor-refusal`. As a
-service of the system's, sesame-daemon-secrets prints `unit-unenforced=none`. A daemon with
-`untraceable` off logs `Process protections off` at warning level with its user namespace, and
-`sandbox.<daemon>.process` warns. A unit protection that is off warns only where the kernel
-protection it covers is off too ([Threat Model and Controls](#threat-model-and-controls)).
+An effect that cannot be read is reported not enforced. `sesame status` prints, for each kind, the
+count enforced over the count the daemon's service states, and the names of the rest. Under a
+user's service manager sesame-daemon-secrets prints `unit-enforced=0/4
+unit-not-enforced=system,home,session-bus,network process-enforced=1/1 helper-enforced=0/3
+helper-not-enforced=serving,listener-options,descriptor-refusal`. As a service of the system's it
+prints `unit-enforced=4/4`. A daemon with `untraceable` not enforced logs `process protections not
+enforced` at warning level with its user namespace, and `sandbox.<daemon>.process` warns. A unit
+protection that is not enforced warns only where the kernel protection it covers is not enforced
+either ([Threat Model and Controls](#threat-model-and-controls)).
 
 Each is a floor where a configuration layer names it:
 
@@ -430,10 +434,10 @@ A daemon with a protection of a floor off fails its start before its sandbox, an
 `sandbox.<daemon>.process` fails with the same line:
 
 ```text
-Failed to start sesame-daemon-profile. Policy [global.sandbox] require_unit names system. Source:
-/etc/pds/policy.toml. The user service manager runs the daemon. system is off. When on: The root
-file system is read-only for the daemon. Run the daemon as a system service with
-ProtectSystem=strict.
+Failed to start sesame-daemon-profile. Policy: [global.sandbox] require_unit includes system.
+Source: /etc/pds/policy.toml. Cause: The user service manager runs the daemon. system: not
+enforced. Control: The root file system is read-only for the daemon. Remediation: Run the daemon
+as a system service with ProtectSystem=strict.
 ```
 
 Each floor is every protection any configuration layer names, as `require` is, and is read when a
@@ -485,14 +489,16 @@ and does not start it fails the user's unit.
 The helper holds its own socket options: each record carries its sender's pidfd, and no descriptor,
 credential or security label is passed. The helper protections are three:
 
-| Protection | When on | Requires |
+| Protection | Control | Requires |
 | --- | --- | --- |
 | `serving` | The storage helper holds the audit checkpoints and runs the daemons as system services | an installed helper on a kernel with `peer-pidfd` from Linux 6.5, `pidfs` from Linux 6.9 and `pidfd-information` from Linux 6.13 |
 | `listener-options` | The service manager sets the peer identity options on the helper's socket | systemd 258, for `PassPIDFD=` and `AcceptFileDescriptors=` |
 | `descriptor-refusal` | The kernel blocks file descriptors sent to the helper's socket | Linux 6.16 |
 
-With `listener-options` off the helper sets the options on the listener and on every connection
-itself. With `descriptor-refusal` off the helper closes a received descriptor and refuses its
+The helper reads the service manager's version: on one before systemd 258 the socket unit's
+`PassPIDFD=` and `AcceptFileDescriptors=` are ignored, and the helper states `listener-options` as
+not enforced. With `listener-options` not enforced the helper sets the options on the listener and
+on every connection itself. With `descriptor-refusal` off the helper closes a received descriptor and refuses its
 record. On a kernel that lacks an interface `serving` requires, the helper's units do not start,
 and the daemons run under the user's service manager. The helper states what is off in its hello,
 which `sesame status` prints ([Health Checks](../observability/health-checks.md)). A floor makes

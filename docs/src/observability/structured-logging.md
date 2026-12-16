@@ -1,26 +1,40 @@
 # Structured Logging
 
-All Open Sesame daemons use the `tracing` crate for structured, leveled logging. Log output is
-configurable between JSON and human-readable formats, with journald integration on Linux.
+Every Open Sesame process logs through the `tracing` crate, and every one installs the same
+subscriber: `sesame_logging::v1::install` (`crates/sesame-logging`). The crate holds the one
+statement of each process's stream, format and default level, and of the filter.
 
-## Tracing Integration
+## The Subscriber
 
-Every daemon initializes a `tracing-subscriber` stack at startup. The two supported output formats
-are:
+| Process | Stream | Format | Level when `RUST_LOG` is unset |
+| --- | --- | --- | --- |
+| A daemon | standard output | `--log-format`, `json` by default | `info` |
+| The `sesame` command line | standard error | `pretty` | `off` |
+| The storage helper | standard error | `json` | `warn` |
+| The storage mounter | standard error | `json` | `info` |
 
-- **JSON** (`--log-format json`, default for daemon-profile): machine-parseable structured JSON, one
-  object per line. Enabled via `tracing_subscriber::fmt().json().init()`.
-- **Pretty** (`--log-format pretty`): human-readable colored output via
-  `tracing_subscriber::fmt().init()`.
+The two formats:
 
-The format is selected via the `--log-format` CLI flag or the `PDS_LOG_FORMAT` environment variable.
-The implementation is in `daemon-profile/src/sandbox.rs` (`init_logging`).
+- **`json`**: one JSON object per event, for a journal or a log shipper.
+- **`pretty`**: one line per event. Terminal color is written to a terminal alone, so a journal or a
+  file holds no escape sequence.
+
+A daemon's format is `--log-format` or the `PDS_LOG_FORMAT` environment variable
+(`sesame_logging::v1::DaemonArguments`, which every daemon's command line flattens). The daemons
+and the storage helper log `json` under their units, so one journal query reads both the same way.
 
 ## RUST_LOG and Log Levels
 
-All daemons read the `RUST_LOG` environment variable via
-`tracing_subscriber::EnvFilter::try_from_default_env()`. If `RUST_LOG` is not set, the default
-filter is `info`.
+`RUST_LOG` states the filter, in `tracing_subscriber::EnvFilter`'s syntax. A directive the filter
+does not read is an error at startup that names it.
+
+The bus transport, `rekindle_transport_ipc`, logs each connection's state changes at `info`. It is
+held to `warn` under any general level, and logs at the level `RUST_LOG` states for it by name:
+
+```sh
+RUST_LOG=debug                                  # every target at debug, the transport at warn
+RUST_LOG=debug,rekindle_transport_ipc=debug     # the transport's own lines too
+```
 
 Standard tracing levels are used throughout:
 
@@ -31,16 +45,29 @@ Standard tracing levels are used throughout:
 | `info` | Daemon lifecycle (starting, ready, shutting down), launch execution, watchdog ticks, config reloads, key rotation, audit chain verification on startup. |
 | `debug` | Context engine debounce suppression, activation token requests. |
 
-## journald Integration
+## Journals
 
-The `tracing-journald` crate is a Linux dependency of daemon-launcher and other daemons. When
-running under systemd, structured log fields are forwarded to the journal as journal fields,
-enabling filtering with `journalctl`:
+A unit's output is its journal. A daemon the user's service manager runs is in the user's journal
+under its unit:
 
 ```bash
-journalctl --user -u daemon-launcher.service
-journalctl --user -u daemon-profile.service
+journalctl --user -u open-sesame-launcher.service
+journalctl --user -u open-sesame-profile.service
 ```
+
+Where the storage helper has the system's service manager run the daemons, the daemon's own lines
+are in the system journal under its account unit, `<domain>.<daemon>.<uid>.service`, and the
+helper's under its service unit. The user's unit then holds the lines of the process that stands
+for the service. `sesame init` names all of them when a start fails.
+
+```bash
+journalctl -u zip.scopecreep.open-sesame.sesame-daemon-profile.1000.service
+journalctl -u zip.scopecreep.open-sesame.workspace-helper.service
+```
+
+The helper logs a refused service request once, and a refusal that repeats for the same account
+and daemon once every ten minutes with the count it stands for (`repeats`): a unit that restarts
+every few seconds while its start fails writes one line, not one per attempt.
 
 ## Structured Fields
 
@@ -61,7 +88,9 @@ Tracing spans and events use structured key-value fields throughout the codebase
 
 Daemon-profile follows this startup sequence (other daemons follow a similar pattern):
 
-1. `"daemon-profile starting"` -- logged immediately after CLI parsing.
+1. `"starting"` with the `daemon` field -- logged once, by the process that runs the daemon. Where
+   the storage helper runs it as a system service, the process that stands for the service in the
+   user's manager logs `"Started as a system service"` instead.
 2. `harden_process()`, then, with the configuration loaded, `prepare_resources()` -- the platform
    layer hardens the process and sets `RLIMIT_NOFILE` and the `RLIMIT_MEMLOCK` of
    `[global.memory]`.

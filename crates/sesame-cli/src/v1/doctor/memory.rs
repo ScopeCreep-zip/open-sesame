@@ -1,5 +1,6 @@
-//! Memory protection checks — `memfd_secret`, kernel support, core limits,
-//! swap exposure.
+//! Memory protection checks: the secure allocation backend, the kernel's
+//! `memfd_secret` support, and each running daemon's core file limit,
+//! locked-memory limit and pages in swap.
 
 use std::io::Read;
 
@@ -26,39 +27,42 @@ fn over_daemons(layout: &Layout, id: &str, check: DaemonCheck) -> Check {
 pub fn checks(layout: &Layout) -> Vec<Check> {
     vec![
         backend_check(),
-        secretmem_check(layout)
-            .unwrap_or_else(|e| Check::probe_failed("mem.config_secretmem", CATEGORY, &e)),
-        over_daemons(layout, "mem.core_limit", core_limit_check),
-        over_daemons(layout, "mem.lock_limit", lock_limit_check),
-        over_daemons(layout, "mem.swap_usage", swap_check),
+        secretmem_check(layout).unwrap_or_else(|e| Check::probe_failed(SECRETMEM_ID, CATEGORY, &e)),
+        over_daemons(layout, CORE_LIMIT_ID, core_limit_check),
+        over_daemons(layout, LOCK_LIMIT_ID, lock_limit_check),
+        over_daemons(layout, SWAP_ID, swap_check),
     ]
 }
 
+const BACKEND_ID: &str = "memory.backend";
+const SECRETMEM_ID: &str = "memory.config_secretmem";
+const CORE_LIMIT_ID: &str = "memory.core_limit";
+const LOCK_LIMIT_ID: &str = "memory.lock_limit";
+const SWAP_ID: &str = "memory.swap_usage";
+
 /// Whether this process obtains `memfd_secret` pages.
 fn backend_check() -> Check {
-    const ENFORCES: &str = "When on: the kernel keeps secret pages out of its direct map.";
+    const STATED: &str = "Control: the kernel keeps secret pages out of its direct map. \
+                          Expected: backend=memfd_secret.";
     let (status, value, description) = match sesame_memory::v1::ProtectedAlloc::new(1) {
         Ok(alloc) if alloc.is_secret_mem() => {
-            (Status::Pass, "backend=memfd_secret", ENFORCES.to_owned())
+            (Status::Pass, "backend=memfd_secret", STATED.to_owned())
         }
         Ok(_) => (
             Status::Fail,
             "backend=mmap",
             format!(
-                "memfd_secret is off. Requires a kernel built with CONFIG_SECRETMEM=y. \
-                 {ENFORCES} mem.config_secretmem states the kernel's setting."
+                "{STATED} Cause: memfd_secret(2) is unavailable. Remediation: Run a kernel \
+                 built with CONFIG_SECRETMEM=y. See: {SECRETMEM_ID}."
             ),
         ),
         Err(e) => (
             Status::Fail,
             "backend=none",
-            format!(
-                "Secure allocation failed: {e}. mem.lock_limit states each daemon's \
-                 locked-memory limit."
-            ),
+            format!("{STATED} Cause: secure allocation failed: {e}. See: {LOCK_LIMIT_ID}."),
         ),
     };
-    Check::new("mem.backend", CATEGORY, status, value, description)
+    Check::new(BACKEND_ID, CATEGORY, status, value, description)
 }
 
 /// The value of option `key` in kernel build configuration `config`:
@@ -94,35 +98,37 @@ fn kernel_config(layout: &Layout) -> anyhow::Result<Option<String>> {
 }
 
 fn secretmem_check(layout: &Layout) -> anyhow::Result<Check> {
-    const ID: &str = "mem.config_secretmem";
-    const ENFORCES: &str = "When on: the kernel provides memfd_secret(2), which keeps secret \
-                            pages out of its direct map.";
-    const ACTION: &str = "Run a kernel built with CONFIG_SECRETMEM=y.";
+    const ID: &str = SECRETMEM_ID;
+    const STATED: &str = "Control: the kernel provides memfd_secret(2), which keeps secret \
+                          pages out of its direct map. Expected: CONFIG_SECRETMEM=y.";
+    const REMEDIATION: &str = "Remediation: Run a kernel built with CONFIG_SECRETMEM=y.";
     let Some(config) = kernel_config(layout)? else {
         return Ok(Check::new(
             ID,
             CATEGORY,
             Status::Warn,
             "CONFIG_SECRETMEM=unread",
-            "The kernel configuration is unread: /proc/config.gz and the boot configuration \
-             are absent. mem.backend states the backend in use.",
+            format!(
+                "{STATED} Cause: /proc/config.gz and the boot configuration are absent. See: \
+                 {BACKEND_ID}."
+            ),
         ));
     };
     Ok(match kernel_option(&config, "CONFIG_SECRETMEM") {
-        Some("y") => Check::new(ID, CATEGORY, Status::Pass, "CONFIG_SECRETMEM=y", ENFORCES),
+        Some("y") => Check::new(ID, CATEGORY, Status::Pass, "CONFIG_SECRETMEM=y", STATED),
         Some(other) => Check::new(
             ID,
             CATEGORY,
             Status::Fail,
             format!("CONFIG_SECRETMEM={other}"),
-            format!("{ENFORCES} {ACTION}"),
+            format!("{STATED} {REMEDIATION}"),
         ),
         None => Check::new(
             ID,
             CATEGORY,
             Status::Fail,
             "CONFIG_SECRETMEM=unset",
-            format!("{ENFORCES} {ACTION}"),
+            format!("{STATED} {REMEDIATION}"),
         ),
     })
 }
@@ -137,34 +143,42 @@ fn limit_values<'t>(table: &'t str, name: &str) -> Option<(&'t str, &'t str)> {
 }
 
 fn core_limit_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Result<Check> {
+    const STATED: &str = "Control: a core file size limit of 0 keeps daemon memory out of core \
+                          dumps. Expected: every running daemon at core-limit=0.";
     let mut dumping = Vec::new();
+    let mut read = 0_usize;
     for &(name, pid) in pids {
         let Some(table) = probe::proc_file(layout, &format!("{pid}/limits"))? else {
             continue;
         };
+        read += 1;
         let (soft, hard) = limit_values(&table, "Max core file size")
             .ok_or_else(|| anyhow::anyhow!("process {pid} limits have no core file size"))?;
         if soft != "0" {
             dumping.push(format!("{name}:{soft}/{hard}"));
         }
     }
-    // The value is `core=0 off=<daemon>:<soft>/<hard>,...`.
-    let enforces = "When on: a core file size of 0 keeps the daemons' memory out of core dumps.";
+    // The value is `core-limit=0 daemons=<at it>/<read>`, and
+    // `exceeding=<daemon>:<soft>/<hard>,...` where a daemon exceeds it.
     Ok(if dumping.is_empty() {
         Check::new(
-            "mem.core_limit",
+            CORE_LIMIT_ID,
             CATEGORY,
             Status::Pass,
-            "core=0 off=none",
-            enforces,
+            format!("core-limit=0 daemons={read}/{read}"),
+            STATED,
         )
     } else {
         Check::new(
-            "mem.core_limit",
+            CORE_LIMIT_ID,
             CATEGORY,
             Status::Fail,
-            format!("core=0 off={}", dumping.join(",")),
-            format!("{enforces} Set LimitCORE=0 in the daemon's unit."),
+            format!(
+                "core-limit=0 daemons={}/{read} exceeding={}",
+                read - dumping.len(),
+                dumping.join(",")
+            ),
+            format!("{STATED} Remediation: Set LimitCORE=0 in the daemon's unit."),
         )
     })
 }
@@ -202,8 +216,10 @@ fn lock_limit_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Re
 /// The verdict on the soft locked-memory limits `held`, one for each
 /// daemon, under `memory`. A limit of `None` is unlimited.
 ///
-/// The value is `key=value` fields: `locked`, what the daemons ask for,
-/// `floor`, and `below`, each daemon under the lesser bound it misses with
+/// The value is `key=value` fields: `asked`, the limit the daemons ask
+/// for; `floor`, the configured floor, `unset` for none; `daemons`, how
+/// many hold what is asked over how many were read; and, where a daemon is
+/// below a bound, `below-floor` or `below-asked` with each such daemon and
 /// the bytes it holds. A daemon below the floor fails with the line
 /// `Minimum::unmet` returns. One below what the daemons ask for warns. The
 /// description states the key-sized secure allocations each has room for.
@@ -212,7 +228,10 @@ fn lock_limit(
     held: &[(&'static str, Option<u64>)],
 ) -> Check {
     use sesame_types::v1::Level;
-    const ID: &str = "mem.lock_limit";
+    const ID: &str = LOCK_LIMIT_ID;
+    const STATED: &str = "Control: locked memory keeps secrets out of swap. Expected: the soft \
+                          locked-memory limit of every running daemon at or above asked. Warn: \
+                          below asked. Fail: below the [global.memory] require_locked floor.";
     let floor = &memory.require_locked;
     let asked = memory.asked();
     let each = u64::try_from(sesame_memory::v1::locked_cost(KEY_BYTES)).ok();
@@ -221,20 +240,25 @@ fn lock_limit(
             .filter_map(|&(name, soft)| Some((name, soft.filter(|soft| *soft < least)?)))
             .collect()
     };
-    let fields = |below: &[(&'static str, u64)]| {
+    let fields = |bound: &str, below: &[(&'static str, u64)]| {
+        let floor = if floor.level().bytes() == 0 {
+            "unset".to_owned()
+        } else {
+            floor.level().to_string()
+        };
+        let counted = format!(
+            "asked={asked} floor={floor} daemons={}/{}",
+            held.len() - under(asked.bytes()).len(),
+            held.len()
+        );
+        if below.is_empty() {
+            return counted;
+        }
         let below = below
             .iter()
             .map(|(name, soft)| format!("{name}:{soft}"))
             .collect::<Vec<_>>();
-        format!(
-            "locked={asked} floor={} below={}",
-            floor.level(),
-            if below.is_empty() {
-                "none".to_owned()
-            } else {
-                below.join(",")
-            }
-        )
+        format!("{counted} below-{bound}={}", below.join(","))
     };
     let room = |below: &[(&'static str, u64)]| {
         below
@@ -257,7 +281,7 @@ fn lock_limit(
             ID,
             CATEGORY,
             Status::Fail,
-            fields(&below_floor),
+            fields("floor", &below_floor),
             floor.unmet(&room(&below_floor)),
         );
     }
@@ -267,18 +291,19 @@ fn lock_limit(
             ID,
             CATEGORY,
             Status::Warn,
-            fields(&below_asked),
+            fields("asked", &below_asked),
             format!(
-                "Daemons ask for {asked}. {} {}",
+                "{STATED} Cause: {} Remediation: {}",
                 room(&below_asked),
                 asked.remedy()
             ),
         );
     }
-    Check::new(ID, CATEGORY, Status::Pass, fields(&[]), "")
+    Check::new(ID, CATEGORY, Status::Pass, fields("asked", &[]), STATED)
 }
 
 fn swap_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Result<Check> {
+    const STATED: &str = "Expected: swapped=0kB for every running daemon.";
     let mut swapped = Vec::new();
     let mut total = 0;
     for &(name, pid) in pids {
@@ -292,20 +317,17 @@ fn swap_check(layout: &Layout, pids: &[(&'static str, u32)]) -> anyhow::Result<C
         }
     }
     Ok(if swapped.is_empty() {
-        Check::new(
-            "mem.swap_usage",
-            CATEGORY,
-            Status::Pass,
-            "swap=0kB daemons=none",
-            "",
-        )
+        Check::new(SWAP_ID, CATEGORY, Status::Pass, "swapped=0kB", STATED)
     } else {
         Check::new(
-            "mem.swap_usage",
+            SWAP_ID,
             CATEGORY,
             Status::Warn,
-            format!("swap={total}kB daemons={}", swapped.join(",")),
-            "Pages of these daemons are in swap. Use encrypted swap, or run `swapoff -a`.",
+            format!("swapped={total}kB daemons={}", swapped.join(",")),
+            format!(
+                "{STATED} Impact: daemon pages in swap persist on disk. Remediation: Use \
+                 encrypted swap, or run `swapoff -a`."
+            ),
         )
     })
 }
@@ -365,7 +387,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(below.status, Status::Warn);
-        assert_eq!(below.value, "locked=64M floor=0 below=secrets:8388608");
+        assert_eq!(
+            below.value,
+            "asked=64M floor=unset daemons=2/3 below-asked=secrets:8388608"
+        );
 
         // The configuration's floor makes the same limit a failure that
         // names the layer that set it.
@@ -374,10 +399,13 @@ mod tests {
         std::fs::write(&user, "[global.memory]\nrequire_locked = \"32M\"\n").unwrap();
         let refused = lock_limit_check(&layout, &[("secrets", 41), ("profile", 42)]).unwrap();
         assert_eq!(refused.status, Status::Fail, "{}", refused.value);
-        assert_eq!(refused.value, "locked=64M floor=32M below=secrets:8388608");
+        assert_eq!(
+            refused.value,
+            "asked=64M floor=32M daemons=1/2 below-floor=secrets:8388608"
+        );
         assert!(
             refused.description.starts_with(&format!(
-                "Policy [global.memory] require_locked is 32M. Source: {}. secrets holds \
+                "Policy: [global.memory] require_locked=32M. Source: {}. Cause: secrets holds \
                  8388608 bytes",
                 user.display()
             )),
@@ -410,30 +438,50 @@ mod tests {
 
         let warned = lock_limit(&memory(64, 0), &held);
         assert_eq!(warned.status, Status::Warn);
-        assert_eq!(warned.value, "locked=64M floor=0 below=secrets:8388608");
         assert_eq!(
-            warned.description,
-            format!(
-                "Daemons ask for 64M. {room} Set LimitMEMLOCK=64M or more in the system's \
+            warned.value,
+            "asked=64M floor=unset daemons=2/3 below-asked=secrets:8388608"
+        );
+        assert!(
+            warned.description.starts_with(
+                "Control: locked memory keeps secrets out of swap. Expected: the soft \
+                 locked-memory limit of every running daemon at or above asked."
+            ),
+            "{}",
+            warned.description
+        );
+        assert!(
+            warned.description.ends_with(&format!(
+                " Cause: {room} Remediation: Set LimitMEMLOCK=64M or more in the system's \
                  user@.service."
-            )
+            )),
+            "{}",
+            warned.description
         );
 
         let failed = lock_limit(&memory(64, 16), &held);
         assert_eq!(failed.status, Status::Fail);
-        assert_eq!(failed.value, "locked=64M floor=16M below=secrets:8388608");
+        assert_eq!(
+            failed.value,
+            "asked=64M floor=16M daemons=2/3 below-floor=secrets:8388608"
+        );
         assert_eq!(
             failed.description,
             format!(
-                "Policy [global.memory] require_locked is 16M. Source: default. {room} Set \
-                 LimitMEMLOCK=16M or more in the system's user@.service."
+                "Policy: [global.memory] require_locked=16M. Source: default. Cause: {room} \
+                 Remediation: Set LimitMEMLOCK=16M or more in the system's user@.service."
             )
         );
 
         let met = lock_limit(&memory(8, 8), &held);
         assert_eq!(
-            (met.status, met.value.as_str(), met.description.as_str()),
-            (Status::Pass, "locked=8M floor=8M below=none", "")
+            (met.status, met.value.as_str()),
+            (Status::Pass, "asked=8M floor=8M daemons=3/3")
+        );
+        assert!(
+            met.description.contains("Expected: ") && !met.description.contains("Cause: "),
+            "{}",
+            met.description
         );
         // A floor above what is asked for is what the daemons ask for.
         assert_eq!(lock_limit(&memory(8, 64), &held).status, Status::Fail);

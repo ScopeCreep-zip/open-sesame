@@ -24,6 +24,8 @@ fn verdict(
     witnessed: bool,
     floor: &Minimum<AuditCustodyFloor>,
 ) -> Check {
+    const EXPECTED: &str = "Expected: holder=helper. Warn: holder=account or holder=none. \
+                            Fail: custody below the [global.audit] custody floor.";
     let witness = if witnessed { "journal" } else { "none" };
     let level = floor.level();
     let Some(holder) = holder else {
@@ -32,7 +34,7 @@ fn verdict(
             CATEGORY,
             Status::Warn,
             format!("holder=none witness={witness} floor={level}"),
-            "No audit log is provisioned. Run `sesame init`.",
+            format!("{EXPECTED} Cause: no audit log is provisioned. Remediation: `sesame init`."),
         );
     };
     let standing = AuditCustody { holder, witnessed };
@@ -41,14 +43,20 @@ fn verdict(
         return Check::new(ID, CATEGORY, Status::Fail, value, below);
     }
     match standing.undetected() {
-        None => Check::new(ID, CATEGORY, Status::Pass, value, standing.held()),
+        None => Check::new(
+            ID,
+            CATEGORY,
+            Status::Pass,
+            value,
+            format!("{EXPECTED} {}", standing.held()),
+        ),
         Some(undetected) => Check::new(
             ID,
             CATEGORY,
             Status::Warn,
             value,
             format!(
-                "{} {undetected} {}",
+                "{EXPECTED} Cause: {} Impact: {undetected} Remediation: {}",
                 standing.held(),
                 AuditCustodyFloor::Require.remedy()
             ),
@@ -108,16 +116,18 @@ mod tests {
         assert_eq!(refused.value, "holder=account witness=none floor=require");
         assert_eq!(
             refused.description,
-            "Policy [global.audit] custody is require. Source: /etc/pds/policy.toml. The account \
-             holds the audit checkpoints. The account is their only witness. Install the \
-             storage helper and run `sesame audit adopt-helper`."
+            "Policy: [global.audit] custody=require. Source: /etc/pds/policy.toml. Cause: The \
+             account holds the audit checkpoints. The account is their only witness. \
+             Remediation: Install the storage helper and run `sesame audit adopt-helper`."
         );
         let kept = verdict(Some(Account), true, &Minimum::from(Prefer));
         assert_eq!(
             kept.description,
-            "The account holds the audit checkpoints. The system journal witnesses each. With \
-             the storage helper, a rewrite of records the journal has yet to witness is \
-             detected. Install the storage helper and run `sesame audit adopt-helper`."
+            "Expected: holder=helper. Warn: holder=account or holder=none. Fail: custody below \
+             the [global.audit] custody floor. Cause: The account holds the audit checkpoints. \
+             The system journal witnesses each. Impact: A process of the account rewrites the \
+             audit records the system journal has not yet witnessed, undetected. Remediation: \
+             Install the storage helper and run `sesame audit adopt-helper`."
         );
     }
 

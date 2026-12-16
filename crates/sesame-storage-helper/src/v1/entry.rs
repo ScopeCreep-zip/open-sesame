@@ -21,18 +21,18 @@ use super::packaging;
 use super::transport;
 use sesame_types::v1::IDENTITY_MANIFEST_JSON;
 
-/// The helper's own subscriber: events to stderr (the journal or launchd's
-/// log), filtered by `RUST_LOG`, `warn` when unset. The helper links none
-/// of the user daemons' lifecycle (`sesame-daemon`: the bus, its sandbox),
-/// which a root process has no use for.
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+/// Install the helper's subscriber, the one every process of the product
+/// installs: `sesame_logging::v1::Process::Helper` states its stream, its
+/// format and its level. `false`, with the reason on standard error, where
+/// none is installed: the helper serves nothing it cannot log.
+fn logging_installed() -> bool {
+    match sesame_logging::v1::install(sesame_logging::v1::Process::Helper) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("sesame-storage-helper: {error}");
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -56,7 +56,9 @@ pub fn run() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            init_tracing();
+            if !logging_installed() {
+                return ExitCode::FAILURE;
+            }
             match transport::run(activation) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -99,7 +101,9 @@ const USAGE: &str = "usage: sesame-storage-helper serve | install | uninstall | 
 
 #[cfg(target_os = "macos")]
 pub fn run() -> ExitCode {
-    init_tracing();
+    if !logging_installed() {
+        return ExitCode::FAILURE;
+    }
     let mut arguments = std::env::args_os().skip(1);
     let command = arguments.next();
     if arguments.next().is_some() {

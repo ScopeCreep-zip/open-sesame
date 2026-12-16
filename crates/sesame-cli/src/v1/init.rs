@@ -1,7 +1,7 @@
 //! `sesame init` — first-run setup and factory reset.
 
+use crate::v1::style::Paint as _;
 use anyhow::Context;
-use owo_colors::OwoColorize;
 use sesame_auth::v1::FactorProgress;
 use sesame_auth::v1::VaultAuthBackend as _;
 use sesame_bus::v1::dialler::Dialler;
@@ -51,16 +51,39 @@ fn run_output(program: &str, args: &[&str]) -> anyhow::Result<std::process::Outp
         .with_context(|| format!("Failed to run {program} {}", args.join(" ")))
 }
 
+/// How `program args` ended without success, as one statement with no
+/// final period: the command, its exit status or the signal that ended it,
+/// and what it wrote to standard error on one line. ``Cause: `systemctl
+/// --user start a.service` exited with status 1: Job for a.service
+/// failed``.
+fn failure(program: &str, args: &[&str], out: &std::process::Output) -> String {
+    let ended = match out.status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => "was ended by a signal".to_owned(),
+    };
+    let stated = String::from_utf8_lossy(&out.stderr);
+    let stated = stated.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stated = stated.trim_end_matches('.');
+    let command = std::iter::once(program)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if stated.is_empty() {
+        format!("Cause: `{command}` {ended}")
+    } else {
+        format!("Cause: `{command}` {ended}: {stated}")
+    }
+}
+
 /// Run a command whose failure must stop `sesame init`.
+///
+/// # Errors
+///
+/// The command did not run, or ended without success, as [`failure`]
+/// states it.
 fn run_required(program: &str, args: &[&str]) -> anyhow::Result<()> {
     let out = run_output(program, args)?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{program} {} exited {}: {}",
-        args.join(" "),
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
+    anyhow::ensure!(out.status.success(), "{}", failure(program, args, &out));
     Ok(())
 }
 
@@ -70,14 +93,58 @@ fn run_required(program: &str, args: &[&str]) -> anyhow::Result<()> {
 fn run_reported(program: &str, args: &[&str]) -> anyhow::Result<()> {
     let out = run_output(program, args)?;
     if !out.status.success() {
-        step_warn(&format!(
-            "{program} {} exited {}: {}",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        step_warn(&failure(program, args, &out));
     }
     Ok(())
+}
+
+/// The journals that state why `daemons` did not start or did not answer,
+/// as a remediation statement: each daemon's user unit, and, where the
+/// storage helper is installed and so has the system service manager run
+/// the daemons, each daemon's system unit and the helper's own.
+fn journals(layout: &Layout, daemons: &[sesame_types::v1::Daemon]) -> String {
+    let units = |named: Vec<String>| {
+        named
+            .iter()
+            .map(|unit| format!("-u {unit}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let user = units(daemons.iter().map(|daemon| daemon.unit()).collect());
+    let system = system_units(layout, daemons);
+    if system.is_empty() {
+        format!("Remediation: `journalctl --user {user}` states the failure.")
+    } else {
+        format!(
+            "Remediation: `journalctl --user {user}` and `journalctl {}` state the failure.",
+            units(system)
+        )
+    }
+}
+
+/// The system units `daemons` run as for this account where the storage
+/// helper is installed, then the helper's own; none where it is not. A
+/// helper whose installation is not read is taken as installed: its
+/// journal is then one of those that state the failure.
+#[cfg(target_os = "linux")]
+fn system_units(layout: &Layout, daemons: &[sesame_types::v1::Daemon]) -> Vec<String> {
+    use sesame_profile::v1::audit::remote::helper_installed;
+    if matches!(helper_installed(layout), Ok(false)) {
+        return Vec::new();
+    }
+    let uid = sesame_platform_unix::v1::process::effective_uid();
+    daemons
+        .iter()
+        .map(|daemon| daemon.account_unit(uid))
+        .chain(std::iter::once(
+            sesame_types::v1::LINUX_HELPER_SERVICE_UNIT.to_owned(),
+        ))
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_units(_layout: &Layout, _daemons: &[sesame_types::v1::Daemon]) -> Vec<String> {
+    Vec::new()
 }
 
 /// The vault factors `sesame init` enrolls.
@@ -141,7 +208,7 @@ pub(crate) async fn cmd_init(
     }
 
     step_header(4, total_steps, "Services");
-    init_services()?;
+    init_services(layout)?;
 
     step_header(5, total_steps, "Vault");
     let ssh_fingerprint = match ssh_key {
@@ -372,7 +439,26 @@ fn init_audit(
 /// installation this command has written, once the audit log is opened.
 /// Naming that unit in the start is the wait for the bus; nothing is
 /// polled.
-fn init_services() -> anyhow::Result<()> {
+///
+/// # Errors
+///
+/// A start that fails, as three statements: what did not start, the cause
+/// as [`failure`] states it, and the journals that state the failure, as
+/// [`journals`] names them for `layout`.
+fn init_services(layout: &Layout) -> anyhow::Result<()> {
+    use sesame_types::v1::Daemon;
+    let started = |what: &str, daemons: &[Daemon], units: &[&str]| -> anyhow::Result<()> {
+        let arguments: Vec<&str> = ["--user", "start"]
+            .into_iter()
+            .chain(units.iter().copied())
+            .collect();
+        run_required("systemctl", &arguments).map_err(|cause| {
+            anyhow::anyhow!(
+                "The {what} daemons did not start. {cause}. {}",
+                journals(layout, daemons)
+            )
+        })
+    };
     // `is-active` exits non-zero for an inactive unit.
     let active = |unit: &str| -> anyhow::Result<bool> {
         Ok(
@@ -381,7 +467,7 @@ fn init_services() -> anyhow::Result<()> {
                 .success(),
         )
     };
-    if active("open-sesame-headless.target")? && active("open-sesame-profile.service")? {
+    if active(Daemon::target_of(false))? && active(&Daemon::Profile.unit())? {
         step_skip("Daemons running");
         return Ok(());
     }
@@ -395,58 +481,49 @@ fn init_services() -> anyhow::Result<()> {
         &[
             "--user",
             "list-unit-files",
-            "open-sesame-desktop.target",
+            Daemon::target_of(true),
             "--no-pager",
             "--no-legend",
         ],
     )?;
     let desktop_installed = !listing.stdout.is_empty();
 
-    // Reset any failed units from prior crash-loops. The start below
-    // verifies the outcome, so a reset failure is reported, not fatal.
-    let mut reset_units = vec![
-        "open-sesame-headless.target",
-        "open-sesame-profile",
-        "open-sesame-secrets",
-        "open-sesame-launcher",
-        "open-sesame-snippets",
-    ];
-    if desktop_installed {
-        reset_units.extend([
-            "open-sesame-desktop.target",
-            "open-sesame-wm",
-            "open-sesame-clipboard",
-            "open-sesame-input",
-        ]);
-    }
+    // The failed state of each installed target and of each of its
+    // daemons' units is reset: a unit that reached its start limit is not
+    // started again until then. The start below verifies the outcome, so a
+    // reset that fails is reported and is not fatal.
+    let installed = |desktop: bool| desktop_installed || !desktop;
+    let reset_units = [false, true]
+        .into_iter()
+        .filter(|desktop| installed(*desktop))
+        .map(|desktop| Daemon::target_of(desktop).to_owned())
+        .chain(
+            Daemon::ALL
+                .into_iter()
+                .filter(|daemon| installed(daemon.desktop()))
+                .map(Daemon::unit),
+        );
     for unit in reset_units {
-        run_reported("systemctl", &["--user", "reset-failed", unit])?;
+        run_reported("systemctl", &["--user", "reset-failed", &unit])?;
     }
 
-    run_required(
-        "systemctl",
-        &[
-            "--user",
-            "start",
-            "open-sesame-headless.target",
-            "open-sesame-profile.service",
-        ],
-    )
-    .context(
-        "Failed to start headless daemons. Run `journalctl --user -u open-sesame-profile` for \
-         the cause.",
+    let headless: Vec<Daemon> = Daemon::ALL
+        .into_iter()
+        .filter(|daemon| !daemon.desktop())
+        .collect();
+    started(
+        "headless",
+        &headless,
+        &[Daemon::target_of(false), &Daemon::Profile.unit()],
     )?;
     step_done("Headless daemons started");
 
     if desktop_installed {
-        run_required(
-            "systemctl",
-            &["--user", "start", "open-sesame-desktop.target"],
-        )
-        .context(
-            "Failed to start desktop daemons. Run `journalctl --user -u open-sesame-wm` for the \
-             cause.",
-        )?;
+        let desktop: Vec<Daemon> = Daemon::ALL
+            .into_iter()
+            .filter(|daemon| daemon.desktop())
+            .collect();
+        started("desktop", &desktop, &[Daemon::target_of(true)])?;
         step_done("Desktop daemons started");
     }
     Ok(())
@@ -560,8 +637,8 @@ async fn create_vault(
     }
     anyhow::ensure!(
         progress.is_unlocked(),
-        "Failed to unlock the new vault with its enrolled factors. Run `journalctl --user -u \
-         open-sesame-secrets` for the cause."
+        "The new vault did not unlock with its enrolled factors. {}",
+        journals(layout, &[sesame_types::v1::Daemon::Secrets])
     );
     Ok(())
 }
@@ -607,8 +684,14 @@ async fn init_vault(
         .await
         .with_context(|| {
             format!(
-                "Failed to activate profile '{profile}'. Run `journalctl --user -u \
-                 open-sesame-profile -u open-sesame-secrets` for the cause."
+                "Profile '{profile}' did not activate. {}",
+                journals(
+                    layout,
+                    &[
+                        sesame_types::v1::Daemon::Profile,
+                        sesame_types::v1::Daemon::Secrets
+                    ]
+                )
             )
         })?;
     step_done("Default profile activated");
@@ -653,8 +736,42 @@ fn files_in(dir: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
     Ok(files)
 }
 
+/// Where the storage helper keeps the audit history of this installation,
+/// which a wipe of the account's files does not reach: `Some` where the
+/// installation's recorded trust names the helper as the custodian.
+///
+/// # Errors
+///
+/// The recorded trust is not read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn helper_held_history(layout: &Layout) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use sesame_profile::v1::audit::provisioned;
+    use sesame_types::v1::CustodyHolder;
+    #[cfg(target_os = "linux")]
+    let state = sesame_types::v1::LINUX_HELPER_STATE_DIR;
+    #[cfg(target_os = "macos")]
+    let state = sesame_types::v1::MACOS_HELPER_STATE_DIR;
+    let directory = provisioned::directory(layout)?;
+    Ok(provisioned::trust(&directory)?
+        .filter(|trust| trust.custodian == CustodyHolder::Helper)
+        .map(|trust| {
+            sesame_types::v1::helper_audit_history(
+                std::path::Path::new(state),
+                sesame_platform_unix::v1::process::effective_uid(),
+                trust.installation_id,
+            )
+        }))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn helper_held_history(_layout: &Layout) -> anyhow::Result<Option<std::path::PathBuf>> {
+    Ok(None)
+}
+
 pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
     let config_dir = layout.config_dir()?;
+    // Read before the trust that names it is removed.
+    let helper_held = helper_held_history(layout);
     let audit_path = layout.audit_file(sesame_layout::v1::AuditFile::Log)?;
     let vaults_dir = layout.vaults_dir()?;
     // No session runtime directory means no runtime state to wipe.
@@ -739,11 +856,27 @@ pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
 
     println!();
     println!("  {}", "All data destroyed.".green().bold());
-    println!("  Run `sesame init` to start fresh.");
-    println!(
-        "  The storage helper keeps the audit checkpoints of the destroyed installation under\n  \
-         root. A new installation is enrolled under its own identity."
-    );
+    println!("  Next: `sesame init`.");
+    match helper_held {
+        Ok(Some(history)) => {
+            println!(
+                "  Retained: the storage helper holds the audit checkpoints of the destroyed \
+                 installation at {}, readable by root alone.",
+                history.display()
+            );
+            println!("  Impact: none on a new installation, which enrolls under its own identity.");
+            println!(
+                "  Remediation: `sudo rm -r {}` once no audit of the destroyed installation is \
+                 needed.",
+                history.display()
+            );
+        }
+        Ok(None) => {}
+        Err(error) => println!(
+            "  Retained: unknown. Cause: the audit trust was not read before the wipe: \
+             {error:#}."
+        ),
+    }
     println!();
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! `sesame snippet`: list, expand and add the snippets daemon's snippets.
 
-use owo_colors::OwoColorize;
+use crate::v1::style::Paint as _;
 use sesame_types::v1::{Reply, SecurityLevel, SnippetsRequest, TrustProfileName};
 
 use super::helpers::{table, unexpected};

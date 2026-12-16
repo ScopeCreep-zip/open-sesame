@@ -15,24 +15,46 @@ use crate::v1::ipc::Bus;
 
 const CATEGORY: &str = "config";
 
-/// The check of a daemon reporting `status` while the sources on disk are
-/// `expected` (`ConfigConsumerStatus::converged`).
-fn convergence(status: &ConfigConsumerStatus, expected: ConfigRevision) -> (Status, String) {
+/// What every convergence check states is expected, and what warns and
+/// fails.
+const EXPECTED: &str = "Expected: the daemon applied the sources on disk and watches them \
+                        natively. Warn: timer reconciliation in place of the native watch. \
+                        Fail: sources not accepted, not applied, or stale.";
+
+/// The verdict on the daemon of `unit` reporting `status` while the
+/// sources on disk are `expected`, as `ConfigConsumerStatus::converged`
+/// judges it: the status, the value and the description.
+fn convergence(
+    status: &ConfigConsumerStatus,
+    expected: ConfigRevision,
+    unit: &str,
+) -> (Status, String, String) {
     match status.converged() {
-        Err(reason) => (Status::Fail, reason),
+        Err(reason) => (
+            Status::Fail,
+            "state=not-converged".to_owned(),
+            format!("{EXPECTED} Cause: {reason}."),
+        ),
         Ok(revision) if revision != expected => (
             Status::Fail,
-            "applied sources differ from the sources on disk".into(),
+            "state=stale".to_owned(),
+            format!(
+                "{EXPECTED} Cause: the applied sources differ from the sources on disk. \
+                 Remediation: `systemctl --user restart {unit}`."
+            ),
         ),
         Ok(_) => match &status.observation.watch {
             WatchStatus::Native => (
                 Status::Pass,
-                "accepted and applied the sources on disk".into(),
+                "state=converged watch=native".to_owned(),
+                EXPECTED.to_owned(),
             ),
             WatchStatus::Degraded(errors) => (
                 Status::Warn,
+                "state=converged watch=timer".to_owned(),
                 format!(
-                    "converged; timer reconciliation only: {}",
+                    "{EXPECTED} Cause: {}. Impact: a change applies at the next timer \
+                     reconciliation.",
                     errors.join("; ")
                 ),
             ),
@@ -97,23 +119,18 @@ pub(super) async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
                 daemon: responder,
                 status,
             }) if responder == daemon => {
-                let (severity, value) = convergence(&status, expected);
-                Check::new(
-                    id,
-                    CATEGORY,
-                    severity,
-                    value,
-                    "source acceptance, consumer acknowledgement, and native watch health",
-                )
+                let (status, value, description) = convergence(&status, expected, &daemon.unit());
+                Check::new(id, CATEGORY, status, value, description)
             }
             Ok(other) => Check::probe_failed(id, CATEGORY, &crate::v1::helpers::unexpected(&other)),
             Err(error) if server_absent(&error) => Check::new(
                 id,
                 CATEGORY,
                 Status::Fail,
-                "not connected",
+                "state=not-connected",
                 format!(
-                    "no session with the hub: systemctl --user status {}",
+                    "{EXPECTED} Cause: {daemon} holds no hub session. Remediation: `systemctl \
+                     --user status {}`.",
                     daemon.unit()
                 ),
             ),
@@ -126,8 +143,9 @@ pub(super) async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
             "config.sources",
             CATEGORY,
             Status::Fail,
-            "sources changed during the probe",
-            "repeat the convergence check",
+            "state=changed",
+            "Expected: sources unchanged for the length of the probe. Cause: the sources \
+             changed during the probe. Remediation: `sesame status --doctor config`.",
         )),
         Err(error) => checks.extend(sources_failed(error)),
     }
@@ -152,17 +170,41 @@ mod tests {
         }
     }
 
+    const UNIT: &str = "open-sesame-secrets.service";
+
+    /// Each state is one field, and every description states what is
+    /// expected before the cause of a state that does not pass.
     #[test]
     fn native_convergence_passes_and_timer_fallback_warns() {
         let mut status = current();
         let revision = status.accepted.unwrap();
-        assert!(matches!(convergence(&status, revision).0, Status::Pass));
+        assert_eq!(
+            convergence(&status, revision, UNIT),
+            (
+                Status::Pass,
+                "state=converged watch=native".to_owned(),
+                EXPECTED.to_owned()
+            )
+        );
         status.observation.watch = WatchStatus::Degraded(vec!["watch limit".into()]);
-        assert!(matches!(convergence(&status, revision).0, Status::Warn));
-        assert!(matches!(
-            convergence(&status, ConfigRevision([2; 32])).0,
-            Status::Fail
-        ));
+        let (warned, value, description) = convergence(&status, revision, UNIT);
+        assert_eq!(
+            (warned, value.as_str()),
+            (Status::Warn, "state=converged watch=timer")
+        );
+        assert_eq!(
+            description,
+            format!(
+                "{EXPECTED} Cause: watch limit. Impact: a change applies at the next timer \
+                 reconciliation."
+            )
+        );
+        let (stale, value, description) = convergence(&status, ConfigRevision([2; 32]), UNIT);
+        assert_eq!((stale, value.as_str()), (Status::Fail, "state=stale"));
+        assert!(
+            description.ends_with(&format!("Remediation: `systemctl --user restart {UNIT}`.")),
+            "{description}"
+        );
     }
 
     /// The hub's refusal of a request whose daemon holds no session is a
@@ -191,7 +233,11 @@ mod tests {
         ] {
             let mut status = current();
             status.observation.reconciliation = observation;
-            assert!(matches!(convergence(&status, revision).0, Status::Fail));
+            let (failed, value, _) = convergence(&status, revision, UNIT);
+            assert_eq!(
+                (failed, value.as_str()),
+                (Status::Fail, "state=not-converged")
+            );
         }
         for application in [
             ConfigApplication::Pending,
@@ -210,7 +256,7 @@ mod tests {
         ] {
             let mut status = current();
             status.application = application;
-            assert!(matches!(convergence(&status, revision).0, Status::Fail));
+            assert_eq!(convergence(&status, revision, UNIT).0, Status::Fail);
         }
     }
 }

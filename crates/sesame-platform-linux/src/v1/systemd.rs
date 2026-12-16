@@ -147,10 +147,26 @@ trait Unit {
     fn active_state(&self) -> zbus::Result<String>;
 }
 
+/// What a service manager's bus failure states: for a method the manager
+/// refused, its own sentence and then the D-Bus error it answered with,
+/// `Unit a.service was already loaded or has a fragment file. D-Bus error
+/// org.freedesktop.systemd1.UnitExists`; for any other failure, the bus's
+/// own account.
+fn refusal(error: &zbus::Error) -> String {
+    match error {
+        zbus::Error::MethodError(name, Some(stated), _) => {
+            let stated = stated.trim_end_matches('.');
+            format!("{stated}. D-Bus error {}", name.as_str())
+        }
+        zbus::Error::MethodError(name, None, _) => format!("D-Bus error {}", name.as_str()),
+        other => other.to_string(),
+    }
+}
+
 /// A failure of a systemd service manager, the user's or the system's.
 #[derive(Debug, thiserror::Error)]
 pub enum UnitError {
-    #[error("systemd service manager: {0}")]
+    #[error("{}", refusal(.0))]
     Bus(#[from] zbus::Error),
     #[error("the job of unit {unit} ended with result '{result}'")]
     JobFailed { unit: String, result: String },
@@ -317,10 +333,17 @@ impl UserManager {
     }
 }
 
+/// The first systemd version whose socket units state the peer identity
+/// options of a listener (`PassPIDFD=`, `AcceptFileDescriptors=`,
+/// systemd.socket(5)). An earlier manager ignores both keys and hands the
+/// listener over with the kernel's defaults.
+pub const SOCKET_PEER_OPTIONS_VERSION: u32 = 258;
+
 /// The system's service manager on a system bus connection.
 #[derive(Clone)]
 pub struct SystemManager {
     manager: ManagerProxy<'static>,
+    version: u32,
 }
 
 /// A transient scope around one existing process.
@@ -340,8 +363,15 @@ impl SystemManager {
     /// [`UnitError::Bus`]: no service manager answers on `system`.
     pub async fn connect(system: &zbus::Connection) -> Result<Self, UnitError> {
         let manager = ManagerProxy::new(system).await?;
+        let version = parse_version(&manager.manager_version().await?);
         manager.subscribe().await?;
-        Ok(Self { manager })
+        Ok(Self { manager, version })
+    }
+
+    /// The manager's major version; 0 when it reports none.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     /// Start `unit` as a transient scope holding the process `process`
@@ -582,17 +612,26 @@ async fn stopped(manager: &ManagerProxy<'_>, name: &str) -> Result<(), UnitError
     }
 }
 
-/// Release this connection's reference on unit `name`; a unit that does
-/// not exist has none.
+/// Release this connection's reference on unit `name`. A unit that does
+/// not exist has none, and neither has one the manager refused before it
+/// took the reference: both are released.
 async fn released(manager: &ManagerProxy<'_>, name: &str) -> Result<(), UnitError> {
     match manager.unref_unit(name).await {
-        Err(zbus::Error::MethodError(error, ..)) if error.as_str() == NO_SUCH_UNIT => Ok(()),
+        Err(zbus::Error::MethodError(error, ..))
+            if matches!(error.as_str(), NO_SUCH_UNIT | NOT_REFERENCED) =>
+        {
+            Ok(())
+        }
         result => result.map_err(Into::into),
     }
 }
 
 /// The manager's error for a unit it does not hold.
 const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
+
+/// The manager's error for a unit this connection holds no reference on
+/// (`BUS_ERROR_NOT_REFERENCED`, systemd `src/core/dbus-unit.c`).
+const NOT_REFERENCED: &str = "org.freedesktop.systemd1.NotReferenced";
 
 impl UnitError {
     /// Whether the manager holds no unit of the name asked.

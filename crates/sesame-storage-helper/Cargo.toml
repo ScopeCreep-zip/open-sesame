@@ -31,7 +31,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+sesame-logging = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 zeroize = { workspace = true }
 getrandom = { workspace = true }
