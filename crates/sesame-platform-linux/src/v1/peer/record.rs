@@ -53,6 +53,11 @@ pub enum Received<'buffer> {
     Record(AuthenticatedRecord<'buffer>),
     /// Orderly peer shutdown.
     Closed,
+    /// No record arrived within the socket's receive timeout
+    /// (`SO_RCVTIMEO`, socket(7): a receive that transfers nothing by then
+    /// fails with `EAGAIN`). The connector sent nothing for that long. A
+    /// socket with no receive timeout never yields this.
+    Idle,
 }
 
 /// Why a record was rejected. The connection must be closed without
@@ -85,17 +90,26 @@ pub enum RecordError {
 /// `buffer` must be sized to the protocol maximum; a larger record is
 /// rejected as truncated.
 ///
+/// A receive timeout that passes with no record is [`Received::Idle`], an
+/// outcome and no rejection: nothing was received to reject.
+///
 /// # Errors
 ///
-/// Any receive failure, truncation, ancillary deviation, or continuity
-/// mismatch. Every received descriptor visible in the returned control
-/// data is closed on every path.
+/// Any other receive failure, truncation, ancillary deviation, or
+/// continuity mismatch. Every received descriptor visible in the returned
+/// control data is closed on every path.
 pub fn receive<'buffer>(
     socket: BorrowedFd<'_>,
     buffer: &'buffer mut [u8],
     connector: &PeerIdentity,
 ) -> Result<Received<'buffer>, RecordError> {
-    let received = sys::recv_record(socket, buffer)?;
+    let received = match sys::recv_record(socket, buffer) {
+        Ok(received) => received,
+        Err(PeerError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(Received::Idle);
+        }
+        Err(error) => return Err(error.into()),
+    };
     match authenticate(received, buffer.len(), connector.pidfs_inode())? {
         Decision::Closed => Ok(Received::Closed),
         Decision::Record(len) => {
@@ -299,8 +313,33 @@ mod tests {
     fn record_bytes(received: Received<'_>) -> Vec<u8> {
         match received {
             Received::Record(record) => record.as_bytes().to_vec(),
-            Received::Closed => panic!("expected a record"),
+            Received::Closed | Received::Idle => panic!("expected a record"),
         }
+    }
+
+    /// A connector that sends nothing within the socket's receive timeout
+    /// is idle, which is an outcome and no rejected record. A record sent
+    /// afterwards is received.
+    #[test]
+    fn a_connector_that_sends_nothing_within_the_timeout_is_idle() {
+        let (server, client) = seqpacket_pair();
+        let connector = credentials::capture(server.as_fd()).unwrap();
+        rustix::net::sockopt::set_socket_timeout(
+            &server,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(std::time::Duration::from_millis(50)),
+        )
+        .unwrap();
+        let mut buffer = [0_u8; 64];
+        assert_eq!(
+            receive(server.as_fd(), &mut buffer, &connector).unwrap(),
+            Received::Idle
+        );
+        send(client.as_fd(), b"late").unwrap();
+        assert_eq!(
+            record_bytes(receive(server.as_fd(), &mut buffer, &connector).unwrap()),
+            b"late"
+        );
     }
 
     #[test]

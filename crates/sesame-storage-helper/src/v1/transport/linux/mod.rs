@@ -35,11 +35,12 @@
 //! There is no fallback: no stdio, `pkexec`, `sudo`, stream framing, or
 //! PID-number identity.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sesame_platform_linux::v1::boot;
@@ -53,8 +54,9 @@ use sesame_storage_backend::v1::BackendError;
 use super::SystemAccounts;
 use sesame_storage_protocol::v1::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
 use sesame_types::v1::{
-    HelperProtection, JOURNAL_FILENAME, LINUX_HELPER_FD_NAME, LINUX_HELPER_RUNTIME_DIR,
-    LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, PRODUCT_DOMAIN,
+    HelperMeasured, HelperProtection, JOURNAL_FILENAME, LINUX_HELPER_FD_NAME,
+    LINUX_HELPER_RUNTIME_DIR, LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, ListenerMeasured,
+    PRODUCT_DOMAIN,
 };
 
 use super::frame::AuthenticatedFrame;
@@ -96,10 +98,79 @@ compile_error!("the workspace helper requires 64-bit Linux on x86_64 or aarch64"
 
 /// Concurrent admitted connections. Excess connections are closed
 /// before admission.
-const MAX_CONNECTIONS: usize = 32;
+const MAX_CONNECTIONS: u64 = 32;
 
-/// A connection idle this long between records is closed.
+/// The listener's count of its connections since the helper started. The
+/// slots are every account's, as their limit is, and are stated to none.
+/// What a hello states ([`ListenerMeasured`]) is counted per account, and
+/// an account is stated its own alone: another unprivileged user learns
+/// nothing of an account's connections from the helper.
+#[derive(Debug, Default)]
+struct Listener {
+    /// Connections served now: the slots taken of [`MAX_CONNECTIONS`].
+    serving: AtomicU64,
+    accounts: Mutex<BTreeMap<u32, AccountConnections>>,
+}
+
+/// One account's admitted connections: those served now, and what the
+/// others came to.
+#[derive(Debug, Default, Clone, Copy)]
+struct AccountConnections {
+    serving: u64,
+    admitted: u64,
+    idle_closed: u64,
+    failed: u64,
+}
+
+impl Listener {
+    /// Count `event` for the account of `uid`. A table another thread left
+    /// poisoned is counted in as it stands.
+    fn count(&self, uid: u32, event: impl FnOnce(&mut AccountConnections)) {
+        let mut accounts = self.accounts.lock().unwrap_or_else(PoisonError::into_inner);
+        event(accounts.entry(uid).or_default());
+    }
+
+    /// The listener as the account of `uid` is stated it.
+    fn measured(&self, uid: u32) -> ListenerMeasured {
+        let own = self
+            .accounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&uid)
+            .copied()
+            .unwrap_or_default();
+        ListenerMeasured {
+            connections: own.serving,
+            limit: MAX_CONNECTIONS,
+            idle_bound_secs: IDLE_TIMEOUT.as_secs(),
+            admitted: own.admitted,
+            idle_closed: own.idle_closed,
+            failed: own.failed,
+        }
+    }
+}
+
+/// A connection idle at least this long between records is closed: a
+/// connection holds one of [`MAX_CONNECTIONS`] slots and a thread, which
+/// a peer that asks nothing does not keep. It is the socket's receive
+/// timeout, which the kernel counts for each receive
+/// (`net/core/sock.c` `sock_set_timeout`, `net/core/datagram.c`
+/// `__skb_wait_for_more_packets`): a receive a signal interrupts is made
+/// again with the whole timeout, and the close has been seen tens of
+/// seconds past the bound. A client that keeps a connection across
+/// requests finds it closed at its next one
+/// (`sesame_platform_linux::v1::seqpacket::ClientError::ClosedBeforeSend`)
+/// and connects again.
 const IDLE_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// How a served connection ended without a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// Its peer closed it.
+    ByPeer,
+    /// Its peer sent nothing for the idle bound, and the helper closed it.
+    Idle,
+}
 
 /// A response that cannot be delivered within this time closes the
 /// connection.
@@ -265,6 +336,7 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
         }),
         authorizer,
         unenforced,
+        listener: Arc::new(Listener::default()),
     };
     serve(&listener, &service, &audit, &native)
 }
@@ -294,13 +366,15 @@ fn unenforced_of(held: &listener::HeldOptions, manager: u32) -> Vec<HelperProtec
 
 /// What a connection's native services are built on: the lease keeper,
 /// the system's service manager with the runtime its calls run on, the
-/// helper's one authority, and the helper protections not in effect.
+/// helper's one authority, the helper protections not in effect, and the
+/// listener's count, which every hello states.
 #[derive(Clone)]
 struct Native {
     keeper: Arc<Keeper>,
     units: Arc<Units>,
     authorizer: Arc<dyn OperationAuthorizer>,
     unenforced: Vec<HelperProtection>,
+    listener: Arc<Listener>,
 }
 
 /// Lease custody: records under the helper's state, holds under its
@@ -368,7 +442,7 @@ fn serve(
     audit: &Arc<AuditCustodian>,
     native: &Native,
 ) -> Result<(), ServiceError> {
-    let active = Arc::new(AtomicUsize::new(0));
+    let counted = &native.listener;
     loop {
         let mut ready = [rustix::event::PollFd::new(
             listener,
@@ -395,7 +469,7 @@ fn serve(
             }
             Err(errno) => return Err(ServiceError::Accept(errno.into())),
         };
-        let Some(slot) = ConnectionSlot::acquire(&active) else {
+        let Some(slot) = ConnectionSlot::acquire(counted) else {
             tracing::warn!("connection limit reached; closing new connection before admission");
             continue;
         };
@@ -406,8 +480,12 @@ fn serve(
             .name("workspace-connection".to_owned())
             .spawn(move || {
                 let _slot = slot;
-                if let Err(error) = serve_connection(&stream, service, Some(audit), Some(native)) {
-                    tracing::warn!(%error, "connection closed");
+                match serve_connection(&stream, service, Some(audit), Some(native), IDLE_TIMEOUT) {
+                    Ok(Ended::ByPeer) => {}
+                    Ok(Ended::Idle) => {
+                        tracing::info!(idle = ?IDLE_TIMEOUT, "idle connection closed");
+                    }
+                    Err(error) => tracing::warn!(%error, "connection closed"),
                 }
             });
         if let Err(error) = spawned {
@@ -451,13 +529,15 @@ fn reply_capacity(stream: &OwnedFd) -> Result<usize, ConnectionError> {
     Ok(capacity)
 }
 
-/// Admit one connection and serve its records until orderly close.
+/// Admit one connection and serve its records until its peer closes it or
+/// sends nothing for `idle`.
 fn serve_connection(
     stream: &OwnedFd,
     service: Arc<dyn WorkspaceHelperService>,
     audit: Option<Arc<AuditCustodian>>,
     native: Option<Native>,
-) -> Result<(), ConnectionError> {
+    idle: Duration,
+) -> Result<Ended, ConnectionError> {
     // Before any byte is read: the connection held to the listener's
     // options, which one queued before the listener was held lacks, and
     // the identity captured.
@@ -468,11 +548,44 @@ fn serve_connection(
     let identity = credentials::capture(stream.as_fd())?;
     let client = admitted_client(&identity)?;
     tracing::info!(identity = %client.audit(), "connection admitted");
+    // From here the connection is an account's: what it comes to is
+    // counted for that account.
+    let uid = identity.effective_uid();
+    let counted = native.as_ref().map(|native| Arc::clone(&native.listener));
+    let count = |event: fn(&mut AccountConnections)| {
+        if let Some(listener) = &counted {
+            listener.count(uid, event);
+        }
+    };
+    count(|account| {
+        account.admitted += 1;
+        account.serving += 1;
+    });
+    let ended = serve_admitted(stream, service, audit, native, &identity, client, idle);
+    count(|account| account.serving = account.serving.saturating_sub(1));
+    match &ended {
+        Ok(Ended::ByPeer) => {}
+        Ok(Ended::Idle) => count(|account| account.idle_closed += 1),
+        Err(_) => count(|account| account.failed += 1),
+    }
+    ended
+}
 
+/// Serve the records of an admitted connection, whose peer is `identity`
+/// and `client`, until its peer closes it or sends nothing for `idle`.
+fn serve_admitted(
+    stream: &OwnedFd,
+    service: Arc<dyn WorkspaceHelperService>,
+    audit: Option<Arc<AuditCustodian>>,
+    native: Option<Native>,
+    identity: &PeerIdentity,
+    client: AuthenticatedClient,
+    idle: Duration,
+) -> Result<Ended, ConnectionError> {
     rustix::net::sockopt::set_socket_timeout(
         stream,
         rustix::net::sockopt::Timeout::Recv,
-        Some(IDLE_TIMEOUT),
+        Some(idle),
     )
     .map_err(|errno| ConnectionError::Timeout(errno.into()))?;
     rustix::net::sockopt::set_socket_timeout(
@@ -492,9 +605,17 @@ fn serve_connection(
         units,
         authorizer,
         unenforced,
+        listener,
     }) = native
     {
-        session = session.with_unenforced(unenforced.clone());
+        let manager = units.manager.version();
+        let uid = identity.effective_uid();
+        session = session
+            .with_unenforced(unenforced.clone())
+            .with_measures(Arc::new(move || HelperMeasured {
+                listener: listener.measured(uid),
+                service_manager: services::measured(manager, uid),
+            }));
         let attachment =
             LinuxAttachment::new(identity.clone(), Arc::clone(&keeper), Arc::clone(&units));
         let services = LinuxServices::new(identity.clone(), units, authorizer, unenforced);
@@ -513,8 +634,9 @@ fn serve_connection(
     )?;
     let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
     loop {
-        let frame = match record::receive(stream.as_fd(), &mut buffer, &identity)? {
-            Received::Closed => return Ok(()),
+        let frame = match record::receive(stream.as_fd(), &mut buffer, identity)? {
+            Received::Closed => return Ok(Ended::ByPeer),
+            Received::Idle => return Ok(Ended::Idle),
             Received::Record(record) => {
                 AuthenticatedFrame::from_authenticated(record.as_bytes().to_vec())
             }
@@ -547,25 +669,26 @@ fn admitted_client(identity: &PeerIdentity) -> Result<AuthenticatedClient, Admis
 
 /// One counted connection slot; released on drop.
 struct ConnectionSlot {
-    active: Arc<AtomicUsize>,
+    listener: Arc<Listener>,
 }
 
 impl ConnectionSlot {
-    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active
+    fn acquire(listener: &Arc<Listener>) -> Option<Self> {
+        listener
+            .serving
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_CONNECTIONS).then_some(current + 1)
             })
             .ok()
             .map(|_| Self {
-                active: Arc::clone(active),
+                listener: Arc::clone(listener),
             })
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.listener.serving.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -709,7 +832,9 @@ mod tests {
             principals: Mutex::new(Vec::new()),
         });
         let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
-        let handle = std::thread::spawn(move || serve_connection(&server, dyn_service, None, None));
+        let handle = std::thread::spawn(move || {
+            serve_connection(&server, dyn_service, None, None, IDLE_TIMEOUT)
+        });
 
         admitted(&client);
         let negotiated = exchange(
@@ -730,7 +855,7 @@ mod tests {
         );
         assert!(matches!(inspected.result, HelperResult::Inspected(_)));
         drop(client);
-        handle.join().unwrap().unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Ended::ByPeer);
 
         let principals = service.principals.lock().unwrap();
         assert_eq!(principals.len(), 1);
@@ -755,7 +880,9 @@ mod tests {
             principals: Mutex::new(Vec::new()),
         });
         let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
-        let handle = std::thread::spawn(move || serve_connection(&server, dyn_service, None, None));
+        let handle = std::thread::spawn(move || {
+            serve_connection(&server, dyn_service, None, None, IDLE_TIMEOUT)
+        });
         admitted(&client);
         let negotiated = exchange(
             &client,
@@ -766,7 +893,49 @@ mod tests {
         );
         assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
         drop(client);
-        handle.join().unwrap().unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Ended::ByPeer);
+    }
+
+    /// A connection whose peer asks nothing for the idle bound is closed
+    /// by the helper, as an idle close and no rejected record. Its peer
+    /// served a request before the bound, and its next send finds the
+    /// connection closed, with nothing delivered.
+    #[test]
+    fn a_connection_idle_for_the_bound_is_closed_and_its_peers_next_send_is_refused() {
+        let (server, client) = connected_pair();
+        let service = Arc::new(RecordingService {
+            principals: Mutex::new(Vec::new()),
+        });
+        let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
+        let idle = Duration::from_millis(100);
+        let handle =
+            std::thread::spawn(move || serve_connection(&server, dyn_service, None, None, idle));
+        admitted(&client);
+        let negotiated = exchange(
+            &client,
+            HelperOperation::Negotiate(ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "test".into(),
+            }),
+        );
+        assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
+        // The serving thread owns the helper's end and closes it as it
+        // ends.
+        assert_eq!(handle.join().unwrap().unwrap(), Ended::Idle);
+        let refused = record::send(
+            client.as_fd(),
+            &request(HelperOperation::Negotiate(ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                client_version: "test".into(),
+            })),
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(RecordError::Send(error)) if error.kind() == io::ErrorKind::BrokenPipe
+            ),
+            "{refused:?}"
+        );
     }
 
     /// A peer that sends before it is admitted sent to a socket that was
@@ -789,7 +958,7 @@ mod tests {
             principals: Mutex::new(Vec::new()),
         });
         let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
-        let outcome = serve_connection(&server, dyn_service, None, None);
+        let outcome = serve_connection(&server, dyn_service, None, None, IDLE_TIMEOUT);
         assert!(
             matches!(
                 outcome,
@@ -863,14 +1032,50 @@ mod tests {
 
     #[test]
     fn connection_slots_are_bounded_and_released() {
-        let active = Arc::new(AtomicUsize::new(0));
+        let listener = Arc::new(Listener::default());
         let slots: Vec<ConnectionSlot> = (0..MAX_CONNECTIONS)
-            .map(|_| ConnectionSlot::acquire(&active).unwrap())
+            .map(|_| ConnectionSlot::acquire(&listener).unwrap())
             .collect();
-        assert!(ConnectionSlot::acquire(&active).is_none());
+        assert!(ConnectionSlot::acquire(&listener).is_none());
         drop(slots);
-        assert_eq!(active.load(Ordering::Acquire), 0);
-        assert!(ConnectionSlot::acquire(&active).is_some());
+        assert_eq!(listener.serving.load(Ordering::Acquire), 0);
+        assert!(ConnectionSlot::acquire(&listener).is_some());
+    }
+
+    /// An account is stated its own connections and what they came to,
+    /// and nothing of another account's: another unprivileged user learns
+    /// no account's use of the helper from a hello.
+    #[test]
+    fn an_account_is_stated_its_own_connections_and_no_other_accounts() {
+        let listener = Listener::default();
+        listener.count(1000, |account| {
+            account.admitted += 3;
+            account.serving += 1;
+            account.idle_closed += 1;
+            account.failed += 1;
+        });
+        assert_eq!(
+            listener.measured(1000),
+            ListenerMeasured {
+                connections: 1,
+                limit: MAX_CONNECTIONS,
+                idle_bound_secs: IDLE_TIMEOUT.as_secs(),
+                admitted: 3,
+                idle_closed: 1,
+                failed: 1,
+            }
+        );
+        assert_eq!(
+            listener.measured(1001),
+            ListenerMeasured {
+                connections: 0,
+                limit: MAX_CONNECTIONS,
+                idle_bound_secs: IDLE_TIMEOUT.as_secs(),
+                admitted: 0,
+                idle_closed: 0,
+                failed: 0,
+            }
+        );
     }
 
     #[test]

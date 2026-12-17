@@ -11,7 +11,9 @@ use sesame_profile::v1::audit::attestation::AuditAuthority;
 use sesame_profile::v1::audit::installed::InstalledCustody;
 use sesame_profile::v1::audit::provisioned::{self, MAX_TRUST_BYTES};
 use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWriter};
-use sesame_types::v1::{AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditSigner, Minimum};
+use sesame_types::v1::{
+    AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditMeters, AuditSigner, Minimum,
+};
 use uuid::Uuid;
 
 /// The audit writer the daemon records with.
@@ -19,7 +21,8 @@ pub(crate) type ProductionAudit = AuthenticatedAuditWriter<File, InstalledCustod
 
 /// Open the audit log of `installation_id` where `layout` places it,
 /// recording under `agent`, its history hashed under `hash`, its custody
-/// held to the configured `floor`.
+/// held to the configured `floor`. With it, the meters of the custody's
+/// connections, which the daemon's status reports.
 ///
 /// The signing seed and the installation trust are read, never made: a
 /// missing one is an error, so a history is never begun again over one
@@ -41,7 +44,7 @@ pub(crate) fn open(
     installation_id: Uuid,
     hash: AuditHash,
     floor: &Minimum<AuditCustodyFloor>,
-) -> anyhow::Result<ProductionAudit> {
+) -> anyhow::Result<(ProductionAudit, AuditMeters)> {
     let directory = provisioned::directory(layout)?;
     let provisioned = provisioned::trust(&directory)?
         .context("the audit installation trust is not provisioned: run `sesame init`")?;
@@ -98,9 +101,11 @@ pub(crate) fn open(
         .context("the custody's retained genesis is not this installation's")?;
     publish_genesis(&directory, &genesis)?;
     let tail = custody.unattended_tail();
-    custody
+    let meters = custody.meters();
+    let writer = custody
         .writer(&directory, authority, installation, Some(agent), tail)
-        .context("the audit log is not recovered")
+        .context("the audit log is not recovered")?;
+    Ok((writer, meters))
 }
 
 /// Publish `genesis`, which the caller has held to the provisioned trust,

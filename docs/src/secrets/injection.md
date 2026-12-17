@@ -34,8 +34,8 @@ sesame env -p "default,work" -- my-application
 
 Secrets are fetched from each profile in order and merged with left-wins collision resolution:
 if the same secret key name exists in multiple profiles, the value from the first profile in
-the list is used. This is implemented in `fetch_multi_profile_secrets()` in
-`open-sesame/src/ipc.rs`, which uses a `HashSet` to track seen key names.
+the list is used. This is `fetch_multi_profile_secrets()` in
+`crates/sesame-cli/src/v1/ipc.rs`.
 
 ### Prefix
 
@@ -89,13 +89,13 @@ Output:
 {"API_KEY":"the-secret-value","DB_PASSWORD":"another-value"}
 ```
 
-After output, all intermediate string copies are zeroized via unsafe
-`as_bytes_mut().zeroize()`.
+The document and each quoted value are held in `Zeroizing` strings, wiped when the command has
+printed them.
 
 ## Secret Name to Environment Variable Conversion
 
-The `secret_key_to_env_var()` function in `open-sesame/src/env.rs` converts secret key names
-to environment variable names using the following rules:
+`env_var_name()` in `crates/sesame-types/src/v1/secret_env.rs` converts secret key names to
+environment variable names using the following rules:
 
 | Input character | Output |
 | --- | --- |
@@ -108,7 +108,7 @@ to environment variable names using the following rules:
 The entire result is uppercased. If a prefix is provided, it is prepended with an underscore
 separator.
 
-**Examples** (from tests in `open-sesame/src/env.rs`):
+**Examples** (from the tests beside it):
 
 | Secret key | Prefix | Environment variable |
 | --- | --- | --- |
@@ -118,13 +118,14 @@ separator.
 
 ## Environment Variable Denylist
 
-The `DENIED_ENV_VARS` constant in `open-sesame/src/env.rs` defines environment variable names
-that must never be overwritten by secret injection. The `is_denied_env_var()` function checks
-against this list using case-insensitive comparison. The `BASH_FUNC_` prefix is matched as a
-prefix (any variable starting with `BASH_FUNC_` is denied).
+`is_protected_env_var()` in `crates/sesame-types/src/v1/secret_env.rs` names the environment
+variables no secret may set, compared without regard to case. Two prefixes are protected whole:
+`BASH_FUNC_`, and Open Sesame's own `SESAME_`.
 
-If a secret's converted name matches a denied variable, the secret is skipped with a warning
-printed to stderr. It is not injected into the child process or emitted in export output.
+If a secret's converted name is protected, the secret is skipped with a warning printed to
+stderr and is not fetched. It is not injected into the child process or emitted in export
+output. `sesame workspace shell` holds the `env` entries of a workspace's `.sesame.toml` to the
+same list.
 
 ### Full Denylist
 
@@ -209,34 +210,15 @@ printed to stderr. It is not injected into the child process or emitted in expor
 
 **Open Sesame namespace:**
 
-- `SESAME_PROFILE`
+- every name that starts with `SESAME_`
 
-## Shell Escaping
+## Export Quoting
 
-The `shell_escape()` function in `open-sesame/src/env.rs` produces output safe for embedding
-in double-quoted `export` statements. The following transformations are applied:
+`render_export()` in `crates/sesame-cli/src/v1/env.rs` writes each format. A value that is not
+UTF-8, or that holds a NUL byte, is an error in every format: no format carries it.
 
-| Character | Output | Reason |
-| --- | --- | --- |
-| `\0` (null) | Stripped | C string truncation risk |
-| `"` | `\"` | Shell metacharacter |
-| `\` | `\\` | Shell metacharacter |
-| `$` | `\$` | Variable expansion |
-| `` ` `` | `` \` `` | Command substitution |
-| `!` | `\!` | History expansion |
-| `\n` | `\n` (literal backslash-n) | Newline |
-| `\r` | `\r` (literal backslash-r) | Carriage return |
-
-## JSON Escaping
-
-The `json_escape()` function produces output safe for embedding in JSON string values:
-
-| Character | Output |
+| Format | Quoting |
 | --- | --- |
-| `\0` (null) | Stripped |
-| `"` | `\"` |
-| `\` | `\\` |
-| `\n` | `\n` |
-| `\r` | `\r` |
-| `\t` | `\t` |
-| Other control characters | `\uXXXX` (Unicode escape) |
+| `shell` | `export NAME='value'`: a POSIX single-quoted word, every byte literal, `'` written as `'\''` |
+| `dotenv` | `NAME="value"`: `\`, `"`, newline and carriage return escaped |
+| `json` | one object, written by `serde_json` |

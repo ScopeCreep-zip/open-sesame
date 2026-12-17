@@ -1287,6 +1287,25 @@ fn shell_profiles(
     }
 }
 
+/// The variables of a workspace's `.sesame.toml` files its shell is given,
+/// and the names it is refused.
+///
+/// A `.sesame.toml` is a file of the workspace's repository, which its
+/// user did not write, and the shell it names variables for holds the
+/// profiles' secrets. A variable no secret may set
+/// (`secret_env::is_protected_env_var`: the dynamic linker's, the shell's
+/// startup, the search path, Open Sesame's own) is one the file may not
+/// set either.
+fn workspace_variables(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (Vec<(&str, &str)>, Vec<&str>) {
+    let (refused, set): (Vec<_>, Vec<_>) = env
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .partition(|(name, _)| sesame_types::v1::secret_env::is_protected_env_var(name));
+    (set, refused.into_iter().map(|(name, _)| name).collect())
+}
+
 /// Run the workspace's shell, or `req.command`, with its profiles' secrets
 /// in the environment. The session with the hub is left before the child
 /// starts: the child holds nothing of it.
@@ -1323,12 +1342,19 @@ async fn run_shell(bus: &mut Bus, req: ShellRequest) -> anyhow::Result<ExitCode>
     bus.leave().await;
 
     let mut child = std::process::Command::new(&program);
+    let (set, refused) = workspace_variables(&effective.env);
+    for name in refused {
+        eprintln!(
+            "{}: .sesame.toml sets protected variable '{name}', skipped",
+            "warning".yellow().bold()
+        );
+    }
     child
         .args(&args)
         .current_dir(&path)
+        .envs(set)
         .env("SESAME_PROFILES", specs.to_string())
-        .env("SESAME_WORKSPACE", &path)
-        .envs(&effective.env);
+        .env("SESAME_WORKSPACE", &path);
     if interactive {
         println!(
             "Entering workspace shell (profiles: {specs}, {} secrets injected)",
@@ -1599,6 +1625,36 @@ mod tests {
             specs(sesame_types::v1::DEFAULT_PROFILE_NAME)
         );
         assert!(shell_profiles(None, Some("../bad"), None).is_err());
+    }
+
+    /// A repository's `.sesame.toml` sets its own variables and none that
+    /// would direct the shell that holds the secrets: the dynamic linker's,
+    /// the shell's startup, the search path, or Open Sesame's own.
+    #[test]
+    fn a_workspace_file_sets_no_variable_a_secret_may_not() {
+        let env: std::collections::BTreeMap<String, String> = [
+            ("RUST_LOG", "debug"),
+            ("LD_PRELOAD", "./evil.so"),
+            ("BASH_ENV", "./run"),
+            ("PATH", "."),
+            ("SESAME_PROFILES", "work"),
+            ("sesame_workspace", "/elsewhere"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        let (set, refused) = workspace_variables(&env);
+        assert_eq!(set, [("RUST_LOG", "debug")]);
+        assert_eq!(
+            refused,
+            [
+                "BASH_ENV",
+                "LD_PRELOAD",
+                "PATH",
+                "SESAME_PROFILES",
+                "sesame_workspace"
+            ]
+        );
     }
 
     #[test]

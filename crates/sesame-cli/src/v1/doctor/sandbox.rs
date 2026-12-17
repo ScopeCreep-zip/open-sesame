@@ -11,13 +11,12 @@
 
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    Confinement, Daemon, DaemonEnforcement, HubRequest, KernelEnforcement, Reply, SecurityLevel,
-    TransportIo, UnitProtection,
+    Confinement, Daemon, DaemonEnforcement, KernelEnforcement, TransportIo, UnitProtection,
 };
 
 use super::probe;
 use super::{Check, Status};
-use crate::v1::ipc::Bus;
+use crate::v1::status::{HubStatus, enforcement_of};
 
 const CATEGORY: &str = "sandbox";
 
@@ -268,7 +267,7 @@ pub(crate) fn process_verdict(
 /// A `sandbox.<daemon>.confinement` and a `sandbox.<daemon>.process` check
 /// per expected daemon, from what the hub reports in `Reply::Status`, the
 /// process judged under the configured floor.
-async fn confinement_checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
+fn confinement_checks(hub: Result<&HubStatus, &anyhow::Error>, layout: &Layout) -> Vec<Check> {
     let daemons = match probe::expected_daemons() {
         Ok(daemons) => daemons,
         Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, &error)],
@@ -277,30 +276,14 @@ async fn confinement_checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
         Ok(floor) => floor,
         Err(error) => return vec![Check::probe_failed("sandbox.floor", CATEGORY, &error)],
     };
-    let client = match bus.joined().await {
-        Ok(client) => client,
-        Err(error) => return vec![Check::probe_failed("sandbox.bus", CATEGORY, &error)],
-    };
-    let report = match crate::v1::ipc::rpc(client, HubRequest::Status, SecurityLevel::Internal)
-        .await
-    {
-        Ok(Reply::Status { enforcement, .. }) => enforcement,
-        Ok(other) => {
-            return vec![Check::probe_failed(
-                "sandbox.confinement",
-                CATEGORY,
-                &crate::v1::helpers::unexpected(&other),
-            )];
-        }
-        Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, &error)],
+    let report = match hub {
+        Ok(hub) => &hub.enforcement,
+        Err(error) => return vec![Check::probe_failed("sandbox.bus", CATEGORY, error)],
     };
     daemons
         .into_iter()
         .flat_map(|daemon| {
-            let reported: Option<&DaemonEnforcement> = report
-                .iter()
-                .find(|(reporter, _)| *reporter == daemon)
-                .map(|(_, enforcement)| enforcement);
+            let reported = enforcement_of(report, daemon);
             let (status, value, description) =
                 confinement_verdict(daemon, reported.map(|enforcement| &enforcement.confinement));
             let confinement = Check::new(
@@ -442,8 +425,8 @@ fn property_check(layout: &Layout, pids: &[(&'static str, u32)], property: &Prop
     }
 }
 
-pub async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
-    let mut checks = confinement_checks(bus, layout).await;
+pub fn checks(hub: Result<&HubStatus, &anyhow::Error>, layout: &Layout) -> Vec<Check> {
+    let mut checks = confinement_checks(hub, layout);
     checks.extend(PROPERTIES.iter().map(|property| {
         match probe::inspectable_daemons(property.id, CATEGORY) {
             Err(check) => check,

@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rekindle_transport_ipc::v4::client::RequestReplyError;
@@ -49,8 +49,8 @@ use rekindle_transport_ipc::v4::wire::failure::FailureCode;
 use rekindle_transport_ipc::v4::wire::outbound::OutboundFrame;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    Daemon, DaemonId, DaemonRequest, Event, HubRequest, NoiseCipher, NoiseHash, Reply, Request,
-    SecurityLevel,
+    AuditConnections, Connections, Daemon, DaemonId, DaemonRequest, Event, HubRequest, NoiseCipher,
+    NoiseHash, Reply, Request, SecurityLevel, SessionMeasured,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -129,6 +129,9 @@ struct Sessions {
     /// The session of each daemon admitted under its name: the one a
     /// request it serves is carried to.
     daemons: Mutex<HashMap<Daemon, ConnectionHandle>>,
+    /// Each daemon's admissions since the hub started
+    /// ([`Hub::sessions`]).
+    admissions: Mutex<HashMap<Daemon, Admissions>>,
     /// Every live session that has a principal, including the user's.
     /// `daemons` holds only the newest session per daemon; a daemon whose
     /// key is in rotation also holds the session under its key before.
@@ -144,6 +147,13 @@ struct Sessions {
     /// [`Hub::in_session`] watches it, so a wait for a daemon ends at its
     /// admission and at nothing else.
     joins: watch::Sender<u64>,
+}
+
+/// The sessions of one daemon the hub has admitted.
+struct Admissions {
+    count: u64,
+    /// When the latest was admitted.
+    latest: Instant,
 }
 
 /// A live session that has a principal.
@@ -274,6 +284,18 @@ impl Sessions {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(daemon, handle.clone());
+            let now = Instant::now();
+            let mut admissions = self
+                .admissions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let admitted = admissions.entry(daemon).or_insert(Admissions {
+                count: 0,
+                latest: now,
+            });
+            admitted.count += 1;
+            admitted.latest = now;
+            drop(admissions);
             // After the insert: a waiter woken by this finds the daemon.
             self.joins
                 .send_modify(|joins| *joins = joins.wrapping_add(1));
@@ -952,6 +974,7 @@ impl Hub {
         let (refused_tx, refused) = mpsc::channel(inboxes.refused);
         let sessions = Arc::new(Sessions {
             daemons: Mutex::new(HashMap::new()),
+            admissions: Mutex::new(HashMap::new()),
             named: Mutex::new(Vec::new()),
             asked: asked_tx,
             told: told_tx,
@@ -1128,6 +1151,47 @@ impl Hub {
             .into_iter()
             .filter(|daemon| daemons.contains_key(daemon))
             .collect()
+    }
+
+    /// The connections the hub's daemon measures, as its status reports
+    /// them: the session of each daemon [`connected`](Self::connected),
+    /// with how long ago it was admitted and how many sessions of that
+    /// daemon the hub has admitted since the hub started; how many
+    /// sessions the user holds, one per running command; and `audit`, the
+    /// audit log's connections, which the hub does not hold.
+    #[must_use]
+    pub fn connections(&self, audit: Option<AuditConnections>) -> Connections {
+        let connected = self.connected();
+        let admissions = self
+            .sessions
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sessions = connected
+            .into_iter()
+            .filter_map(|daemon| {
+                admissions.get(&daemon).map(|admitted| SessionMeasured {
+                    daemon,
+                    age_ms: u64::try_from(admitted.latest.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    admissions: admitted.count,
+                })
+            })
+            .collect();
+        drop(admissions);
+        let users = self
+            .sessions
+            .named
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|held| held.handle.principal.as_deref() == Some(Principal::User.name()))
+            .count();
+        Connections {
+            sessions,
+            user_sessions: u64::try_from(users).unwrap_or(u64::MAX),
+            audit: audit.map(Box::new),
+        }
     }
 
     /// Completes once `daemon` holds a session: at once when it does now,

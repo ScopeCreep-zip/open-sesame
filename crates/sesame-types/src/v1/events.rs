@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use super::auth::{AuthCombineMode, AuthFactorId};
 use super::config::{ConfigConsumerStatus, ConfigRevision};
+use super::connection::Connections;
 use super::constants::Timestamp;
 use super::daemon::{Daemon, DaemonAnnouncement};
 use super::default_apps::ResolvedApps;
@@ -415,6 +416,9 @@ pub enum Reply {
         /// ([`Event::DaemonStarted`]), in `Daemon::ALL` order. A daemon
         /// absent from it is not in session.
         enforcement: Vec<(Daemon, DaemonEnforcement)>,
+        /// The connections the profile daemon measures: each daemon's
+        /// session with the hub, and the audit log's connections.
+        connections: Connections,
     },
 
     // -- Unlock and lock --
@@ -985,7 +989,7 @@ named_and_redacted! {
         ProfileReceipt { operation_id, result },
         ProfileList { profiles },
         SetDefaultProfile { success },
-        Status { default_profile, daemon_uptimes_ms, vaults, enforcement },
+        Status { default_profile, daemon_uptimes_ms, vaults, enforcement, connections },
         UnlockRejected { reason, profile },
         Lock { success, profiles_locked },
         Factor { accepted, unlock_complete, remaining_factors, remaining_additional, profile, error },

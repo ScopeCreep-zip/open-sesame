@@ -43,7 +43,7 @@ use sesame_storage_protocol::v1::service::{
     ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse, ServiceEnd,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
-use sesame_types::v1::{Daemon, HelperProtection, WritableDirectory};
+use sesame_types::v1::{Daemon, HelperProtection, ServiceManagerMeasured, WritableDirectory};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::attachment::Units;
@@ -161,6 +161,11 @@ impl ServiceRunner for LinuxServices {
         self.authorize(client, daemon, &authorization)
             .and_then(|()| self.started(daemon))
             .inspect(|(running, _)| {
+                *STARTED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(client.effective_uid().as_raw())
+                    .or_default() += 1;
                 if let Ok(mut refusals) = REFUSALS.lock() {
                     refusals.served((client.effective_uid().as_raw(), daemon));
                 }
@@ -253,6 +258,37 @@ impl Refusals {
 /// The one table of every connection's runner.
 static REFUSALS: std::sync::Mutex<Refusals> =
     std::sync::Mutex::new(Refusals(std::collections::BTreeMap::new()));
+
+/// The services every connection's runner has started, by account.
+static STARTED: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The helper's use of the system's service manager, of major version
+/// `version`, for the account of `uid`, as a hello states it to that
+/// account: its services started, and its daemons whose last request
+/// stands refused in the [`Refusals`] table. No account is stated
+/// another's.
+pub(super) fn measured(version: u32, uid: u32) -> ServiceManagerMeasured {
+    // A table another thread left poisoned is read as it stands.
+    let refused = REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0
+        .keys()
+        .filter(|(account, _)| *account == uid)
+        .count();
+    let started = STARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&uid)
+        .copied()
+        .unwrap_or(0);
+    ServiceManagerMeasured {
+        version,
+        started,
+        refused: u64::try_from(refused).unwrap_or(u64::MAX),
+    }
+}
 
 /// `error` logged with who asked, and as its wire answer. An account or a
 /// daemon the helper does not serve is its ordinary answer on an

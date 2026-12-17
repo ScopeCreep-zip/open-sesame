@@ -16,9 +16,10 @@ use sesame_bus::v1::serve::Served;
 use sesame_daemon::v1::{ConfigApplicationState, Reload};
 use sesame_profile::v1::{AuditAction, ContextEngine, ContextSignal};
 use sesame_types::v1::{
-    Daemon, DaemonAnnouncement, DaemonEnforcement, DaemonId, DaemonRequest, Event, HubRequest,
-    ProfileAvailability, ProfileId, ProfileSummary, Reply, SecretsRequest, SecurityLevel,
-    TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName, VaultsObserved,
+    AuditMeters, Daemon, DaemonAnnouncement, DaemonEnforcement, DaemonId, DaemonRequest, Event,
+    HubRequest, ProfileAvailability, ProfileId, ProfileSummary, Reply, SecretsRequest,
+    SecurityLevel, TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName,
+    VaultsObserved,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -259,6 +260,8 @@ pub(crate) struct Orchestrator {
     /// When the hub opened: the profile daemon's uptime in `status`.
     pub(crate) started: Instant,
     pub(crate) audit: ProductionAudit,
+    /// The meters of the audit log's connections, reported by `status`.
+    pub(crate) audit_meters: AuditMeters,
     /// What the secrets daemon last said of its vaults, and when.
     pub(crate) vaults: Vaults,
     pub(crate) default_profile_name: TrustProfileName,
@@ -829,6 +832,7 @@ impl Orchestrator {
             daemon_uptimes_ms: vec![(self.hub.daemon_id(), uptime_ms)],
             vaults: self.vaults.report(Instant::now()),
             enforcement: self.enforcements.report(&self.hub.connected()),
+            connections: self.hub.connections(Some(self.audit_meters.measured())),
         }
     }
 
