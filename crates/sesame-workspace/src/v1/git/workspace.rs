@@ -347,7 +347,8 @@ pub(crate) fn is_unborn(org_dir: &Path) -> Result<bool, WorkspaceError> {
 ///
 /// # Errors
 ///
-/// The `ProxyPolicy::from_env` errors.
+/// The `ProxyPolicy::from_env` errors, and `WorkspaceError::GitError` when
+/// libgit2 refuses the proxy URL the policy returned.
 fn proxy_aware_fetch_options<'cb>(
     remote_url: &str,
 ) -> Result<git2::FetchOptions<'cb>, WorkspaceError> {
@@ -359,7 +360,9 @@ fn proxy_aware_fetch_options<'cb>(
     match policy.for_target(remote_url) {
         crate::v1::net::ProxyDecision::Proxy(ref endpoint) => {
             tracing::debug!(proxy = %endpoint, "git2 fetch using proxy");
-            proxy_opts.url(endpoint.url());
+            proxy_opts.url(endpoint.url()).map_err(|e| {
+                WorkspaceError::GitError(format!("proxy {endpoint}: libgit2 refuses the URL: {e}"))
+            })?;
         }
         crate::v1::net::ProxyDecision::Direct => {
             tracing::debug!("git2 fetch direct (host in NO_PROXY)");

@@ -78,14 +78,14 @@ in
     outputHashes = {
       "atomicwrites-0.4.2" = "sha256-QZSuGPrJXh+svMeFWqAXoqZQxLq/WfIiamqvjJNVhxA=";
       "cosmic-text-0.19.0" = "sha256-1CA6i1HCk403aDe8afNa0mbp21a4SVkj8RdeOlXAIvY=";
-      "cosmic-theme-1.0.0" = "sha256-y5/z8vlMjFTDdEtTfXuOh/xbkVhBN5ULq395cyxn3N4=";
+      "cosmic-theme-1.0.0" = "sha256-QgZqsfHpg7+JwV7IT1Fa/nBanm2JVI4ohN0yBFGt6/E=";
       "smithay-clipboard-0.8.0" = "sha256-GojAFRbhJcP0Rpr+v9WOivgW9x38PZdeBWTbMhkDB3A=";
       "window_clipboard-0.4.1" = "sha256-WO3JFbE+6ESRAfkxrnEFeZyGuhUHLOKOVHcGQyHwoK0=";
       # The bus transport (one revision of the Rekindle repository serves
       # rekindle-aead, rekindle-transport-buff and rekindle-transport-ipc)
       # and its io_uring binding.
-      "rekindle-transport-ipc-0.1.0" = "sha256-QsOXMhNPfxDY0MJqEWvIXvJHXLikAzdMrif9WCLYmDI=";
-      "io-uring-0.7.12" = "sha256-lr+dmCwXny+NU413w0fh5Fn7AFcZbFe+NZB7YWBBRv4=";
+      "rekindle-transport-ipc-0.1.0" = "sha256-ZQxXg6Vmb2nCcPxWJXBY504owik7m6f1peA/q6h9oww=";
+      "io-uring-0.7.12" = "sha256-TFchTfdvuF+PWfHrGHgwe2Q9d9ibvaF8zOvov+YoIJM=";
     };
   };
 

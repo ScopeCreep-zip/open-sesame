@@ -107,30 +107,39 @@ const fn session(name: &'static str) -> Call {
     )
 }
 
-/// What a session with the hub calls beyond the runtime's: the shared
-/// arena (`memfd_create`), the I/O threads' placement
-/// (`sched_setaffinity`), `io_uring` for the session's socket with the
-/// `poll` and `pipe2` the transport states beside it, the blocking I/O's
-/// vectored write where the kernel refuses a ring (`writev`), descriptors
-/// passed over the sidechannel, the socket's buffers, and the processor
-/// topology read for the workers.
-const BUS_CLIENT: &[Call] = &[
-    session("memfd_create"),
-    session("sched_setaffinity"),
-    session("io_uring_setup"),
-    session("io_uring_register"),
-    session("io_uring_enter"),
-    session("writev"),
-    session("poll"),
-    session("pipe2"),
-    session("sendmsg"),
-    session("recvmsg"),
-    session("setsockopt"),
-    session("newfstatat"),
-];
+/// A table of the calls given, then what a session with the hub calls
+/// beyond the runtime's: the shared arena (`memfd_create`), the I/O
+/// threads' placement (`sched_setaffinity`), `io_uring` for the session's
+/// socket with the `poll` and `pipe2` the transport states beside it, the
+/// blocking I/O's vectored write where the kernel refuses a ring
+/// (`writev`), descriptors passed over the sidechannel, the socket's
+/// buffers, and the processor topology read for the workers. The
+/// session's calls are stated here once, for the client and the hub.
+macro_rules! with_session {
+    ($($before:expr,)*) => {
+        &[
+            $($before,)*
+            session("memfd_create"),
+            session("sched_setaffinity"),
+            session("io_uring_setup"),
+            session("io_uring_register"),
+            session("io_uring_enter"),
+            session("writev"),
+            session("poll"),
+            session("pipe2"),
+            session("sendmsg"),
+            session("recvmsg"),
+            session("setsockopt"),
+            session("newfstatat"),
+        ]
+    };
+}
+
+/// The bus client: a session with the hub.
+const BUS_CLIENT: &[Call] = with_session![];
 
 /// The hub: its listener, and each session as [`BUS_CLIENT`] has it.
-const BUS_SERVER: &[Call] = &[
+const BUS_SERVER: &[Call] = with_session![
     probe("bind"),
     probe("listen"),
     probe("accept4"),
@@ -146,21 +155,13 @@ const BUS_SERVER: &[Call] = &[
         "mkdir",
         "the transport's listener creates the directory its socket is bound in when it is absent (rekindle_transport_ipc::v4::syscalls::UNCOUNTED; server/mod.rs prepare_socket_path)",
     ),
-    session("memfd_create"),
-    session("sched_setaffinity"),
-    session("io_uring_setup"),
-    session("io_uring_register"),
-    session("io_uring_enter"),
-    session("writev"),
-    session("poll"),
-    session("pipe2"),
-    session("sendmsg"),
-    session("recvmsg"),
-    session("setsockopt"),
-    session("newfstatat"),
 ];
 
-const SYSTEM_BUS: &[Call] = &[probe("sendmsg"), probe("recvmsg"), probe("geteuid")];
+/// A system bus connection (zbus over zocket). It sends each message
+/// with send(3), the runtime's `sendto`: zocket makes `sendmsg` for a
+/// message that carries file descriptors or a write of several messages
+/// (`Connection::send_all`), and no daemon sends either.
+const SYSTEM_BUS: &[Call] = &[probe("recvmsg"), probe("geteuid")];
 
 const WAYLAND: &[Call] = &[probe("sendmsg"), probe("recvmsg"), probe("ppoll")];
 

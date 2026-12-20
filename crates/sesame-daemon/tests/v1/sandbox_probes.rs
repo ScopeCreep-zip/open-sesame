@@ -374,8 +374,9 @@ mod linux {
         let _ = conn.roundtrip();
     }
 
-    /// A system bus connection: the D-Bus EXTERNAL authentication and
-    /// `Hello`.
+    /// A system bus connection as a daemon makes it
+    /// (`sesame_platform_linux::v1::dbus::connect_system_bus`): the D-Bus
+    /// EXTERNAL authentication and `Hello`.
     fn system_bus(layout: &Layout) {
         let socket = layout.system_bus_socket().expect("system bus address");
         tokio::runtime::Builder::new_current_thread()
@@ -383,12 +384,9 @@ mod linux {
             .build()
             .expect("runtime")
             .block_on(async {
-                let connection = zbus::connection::Builder::address(
-                    format!("unix:path={}", socket.display()).as_str(),
-                )
-                .build()
-                .await
-                .expect("system bus connection");
+                let connection = sesame_platform_linux::v1::dbus::connect_system_bus(&socket)
+                    .await
+                    .expect("system bus connection");
                 drop(connection);
             });
     }
