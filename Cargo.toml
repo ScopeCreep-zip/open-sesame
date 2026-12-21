@@ -102,7 +102,7 @@ sesame-cli = { path = "crates/sesame-cli", default-features = false }
 # Tip of rekindle's branch feat/transport-ipc-v4-open-sesame. Pinned by rev
 # for nix build reproducibility: without it builtins.fetchGit resolves to
 # HEAD at fetch time.
-rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "c2ae18ea1036b857d7ec23fe6697f11c74627285" }
+rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "b7a2b982a12c2365db77825767479192931d43e6" }
 # A delivery's payload as the transport hands it to a router.
 # >= 1.11.1 required: RUSTSEC-2026-0007.
 bytes = "1.11.1"
@@ -210,12 +210,13 @@ wl-clipboard-rs = "0.9.5"
 smithay-client-toolkit = { version = "0.21.1", features = ["xkbcommon"] }
 cosmic-client-toolkit = "0.2.0"
 cosmic-protocols = "0.2.0"
-# libcosmic publishes neither crate to a registry. Pinned by rev for nix
-# build reproducibility: without it builtins.fetchGit resolves to HEAD at
-# fetch time. A changed rev changes the cosmic-theme hash in
-# nix/common.nix.
-cosmic-theme = { git = "https://github.com/pop-os/libcosmic", rev = "3df407f4", package = "cosmic-theme", default-features = false }
-cosmic-config = { git = "https://github.com/pop-os/libcosmic", rev = "3df407f4", package = "cosmic-config", default-features = false, features = ["macro"] }
+# libcosmic publishes neither crate to a registry and tags no releases. The
+# rev is the one the COSMIC release locks: cosmic-settings' Cargo.lock at the
+# newest pop-os/cosmic-epoch tag (epoch-1.12.0). Pinned by rev for nix build
+# reproducibility: without it builtins.fetchGit resolves to HEAD at fetch
+# time. A changed rev changes the cosmic-theme hash in nix/common.nix.
+cosmic-theme = { git = "https://github.com/pop-os/libcosmic", rev = "be7937d5", package = "cosmic-theme", default-features = false }
+cosmic-config = { git = "https://github.com/pop-os/libcosmic", rev = "be7937d5", package = "cosmic-config", default-features = false, features = ["macro"] }
 # tokio: connections run on the daemons' runtime; proxy: Proxy and #[proxy].
 zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy"] }
 # The GlobalShortcuts portal (sesame_platform_linux::v1::global_shortcuts), on the same
@@ -275,7 +276,7 @@ predicates = "3"
 
 # -- Git (pure-Rust + bundled libgit2) --
 gix = { version = "0.91", default-features = false, features = ["sha1", "blocking-network-client", "blocking-http-transport-curl-openssl", "worktree-mutation", "status"] }
-git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "vendored-openssl", "https"] }
+git2 = { version = "0.22.0", default-features = false, features = ["vendored-libgit2", "vendored-openssl", "https"] }
 
 # -- HTTP client (forge API calls) --
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }

@@ -115,6 +115,10 @@ skip = [
   { crate = "untrusted@0.7.1", reason = "aws-lc-rs; rustls-webpki is on 0.9" },
   { crate = "windows-link@0.2.1", reason = "windows-sys 0.61, jiff, libloading and parking_lot_core" },
   { crate = "windows-sys@0.61.2", reason = "the release most of the graph is on; console and generator are on 0.101" },
+  # libsqlite3-sys 0.41.0, the newest release (rusqlite 0.44.0), requires
+  # sqlcipher-src =421.0.0. Its wasm32-unknown dependency sqlite-wasm-rs is
+  # on 422 from 0.7.1; no target this workspace builds compiles it.
+  { crate = "sqlcipher-src@421.0.0", reason = "libsqlite3-sys 0.41.0 requires =421.0.0; sqlite-wasm-rs 0.7.1 is on 422" },
 ]
 skip-tree = [
   # Each brings its own windows-targets and windows_* family, used by

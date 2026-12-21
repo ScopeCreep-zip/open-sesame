@@ -40,10 +40,8 @@ sesame-platform-unix = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# sandbox probes: a database written under the SQLite capability, a
-# system bus connection under SystemBus.
+# sandbox probes: a database written under the SQLite capability.
 rusqlite = { workspace = true }
-zbus = { workspace = true }
 # The runtime probe runs the multi-threaded runtime the daemons run, and
 # contends the lock that runtime is built on. test-util: the watchdog's
 # keepalive test runs on a paused clock.
@@ -51,7 +49,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 parking_lot = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# sandbox probes: a Wayland connection (wayland::connect) under Wayland.
+# sandbox probes: a Wayland connection (wayland::connect) under Wayland, and
+# a system bus connection (dbus::connect_system_bus) under SystemBus.
 sesame-platform-linux = { workspace = true, features = ["desktop"] }
 
 # The capability probes: each probe's work on the main thread of a child

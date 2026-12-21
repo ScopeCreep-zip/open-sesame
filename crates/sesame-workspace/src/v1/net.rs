@@ -30,6 +30,14 @@ pub struct ProxyEndpoint {
 }
 
 impl ProxyEndpoint {
+    /// The endpoint at `url`, for the tests of the transport adapters.
+    #[cfg(test)]
+    pub(crate) fn new(url: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+        }
+    }
+
     /// The raw URL for transport configuration.
     /// Callers that pass this to a transport must handle credential
     /// security at the transport level.

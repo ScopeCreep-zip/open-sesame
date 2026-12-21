@@ -347,19 +347,32 @@ pub(crate) fn is_unborn(org_dir: &Path) -> Result<bool, WorkspaceError> {
 ///
 /// # Errors
 ///
-/// The `ProxyPolicy::from_env` errors.
+/// The `ProxyPolicy::from_env` and [`fetch_options_for`] errors.
 fn proxy_aware_fetch_options<'cb>(
     remote_url: &str,
+) -> Result<git2::FetchOptions<'cb>, WorkspaceError> {
+    let policy = crate::v1::net::ProxyPolicy::from_env()?;
+    fetch_options_for(&policy.for_target(remote_url))
+}
+
+/// `FetchOptions` that carry out `decision`.
+///
+/// # Errors
+///
+/// `WorkspaceError::GitError` when libgit2 refuses the proxy URL (one
+/// with a NUL byte), naming the proxy with its credentials redacted.
+fn fetch_options_for<'cb>(
+    decision: &crate::v1::net::ProxyDecision,
 ) -> Result<git2::FetchOptions<'cb>, WorkspaceError> {
     let mut fetch_opts = git2::FetchOptions::new();
     let mut proxy_opts = git2::ProxyOptions::new();
 
-    let policy = crate::v1::net::ProxyPolicy::from_env()?;
-
-    match policy.for_target(remote_url) {
-        crate::v1::net::ProxyDecision::Proxy(ref endpoint) => {
+    match decision {
+        crate::v1::net::ProxyDecision::Proxy(endpoint) => {
             tracing::debug!(proxy = %endpoint, "git2 fetch using proxy");
-            proxy_opts.url(endpoint.url());
+            proxy_opts.url(endpoint.url()).map_err(|e| {
+                WorkspaceError::GitError(format!("proxy {endpoint}: libgit2 refuses the URL: {e}"))
+            })?;
         }
         crate::v1::net::ProxyDecision::Direct => {
             tracing::debug!("git2 fetch direct (host in NO_PROXY)");
@@ -397,14 +410,28 @@ fn repo_has_changes(repo: &git2::Repository) -> Result<bool, WorkspaceError> {
         .map_err(|e| WorkspaceError::GitError(format!("cannot read working tree status: {e}")))
 }
 
-// Proxy tests are in crate::v1::net::tests. The proxy_aware_fetch_options
-// function consumes the shared ProxyPolicy and does not contain
-// independently testable logic beyond adapter wiring.
+// The proxy decision's tests are in crate::v1::net::tests; the test here
+// holds what the adapter adds to it, the error of a URL libgit2 refuses.
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::v1::git::marker::test_repos;
+
+    /// libgit2 takes the proxy URL as a C string, so one with a NUL byte
+    /// is refused. The error names the proxy as every log line does: its
+    /// credentials redacted.
+    #[test]
+    fn a_proxy_url_libgit2_refuses_is_an_error_without_its_credentials() {
+        let endpoint = crate::v1::net::ProxyEndpoint::new("http://user:secret@proxy\0:8080");
+        let Err(WorkspaceError::GitError(message)) =
+            fetch_options_for(&crate::v1::net::ProxyDecision::Proxy(endpoint))
+        else {
+            panic!("a proxy URL with a NUL byte is refused with a git error");
+        };
+        assert!(message.contains("http://***@proxy"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
 
     fn tree_of(files: &[&str]) -> (tempfile::TempDir, git2::Repository, git2::Oid) {
         let dir = tempfile::tempdir().unwrap();
