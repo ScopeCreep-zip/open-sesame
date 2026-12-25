@@ -739,17 +739,170 @@ mod tests {
         }
     }
 
+    fn script_failure(script: &std::path::Path, error: &io::Error) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let report = format!(
+            "execute script {script:?} (test pid={}): {error:?}",
+            std::process::id()
+        );
+        let metadata = match script.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) => return format!("{report}; stat failed: {e}"),
+        };
+        let identity = (metadata.dev(), metadata.ino());
+        let mut report = format!(
+            "{report}; dev={} ino={} mode={:#o}",
+            identity.0,
+            identity.1,
+            metadata.mode()
+        );
+        if error.raw_os_error() == Some(libc::ETXTBSY) {
+            report.push_str("; ETXTBSY: check for a writer inherited across fork before exec");
+            #[cfg(target_os = "linux")]
+            report.push_str(&writer_snapshot(identity));
+        }
+        report
+    }
+
+    // Only inspect access flags for this inode. Never print argv, the
+    // environment, or the targets of unrelated descriptors.
+    #[cfg(target_os = "linux")]
+    fn writer_snapshot(identity: (u64, u64)) -> String {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        let processes = match fs::read_dir("/proc") {
+            Ok(entries) => entries,
+            Err(e) => return format!("; cannot inspect writers: /proc: {e}"),
+        };
+        let mut writers = Vec::new();
+        let mut missed = std::collections::BTreeMap::new();
+        let mut record = |error: io::Error| {
+            *missed.entry(error.kind()).or_insert(0_usize) += 1;
+        };
+        for entry in processes {
+            let process = match entry {
+                Ok(process) => process,
+                Err(e) => {
+                    record(e);
+                    continue;
+                }
+            };
+            let Ok(pid) = process.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let root = process.path();
+            let descriptors = match fs::read_dir(root.join("fd")) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    record(e);
+                    continue;
+                }
+            };
+            for entry in descriptors {
+                let inspect = || -> io::Result<Option<String>> {
+                    let descriptor = entry?;
+                    let matches = || -> io::Result<bool> {
+                        let stat = fs::metadata(descriptor.path())?;
+                        Ok((stat.dev(), stat.ino()) == identity)
+                    };
+                    if !matches()? {
+                        return Ok(None);
+                    }
+                    let fd = descriptor.file_name();
+                    let info = fs::read_to_string(root.join("fdinfo").join(&fd))?;
+                    let flags = info
+                        .lines()
+                        .find_map(|line| line.strip_prefix("flags:"))
+                        .and_then(|s| i32::from_str_radix(s.trim(), 8).ok())
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    let access = match flags & libc::O_ACCMODE {
+                        libc::O_WRONLY => "write-only",
+                        libc::O_RDWR => "read-write",
+                        _ => return Ok(None),
+                    };
+                    let comm = fs::read_to_string(root.join("comm"));
+                    if !matches()? {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    Ok(Some(format!(
+                        "pid={pid} fd={} access={access} flags={flags:#o} comm={:?}",
+                        fd.display(),
+                        comm.as_deref().map(str::trim_end)
+                    )))
+                };
+                match inspect() {
+                    Ok(Some(writer)) => writers.push(writer),
+                    Ok(None) => {}
+                    Err(e) => record(e),
+                }
+            }
+        }
+        if writers.is_empty() {
+            writers.push(
+                "no visible writer at inspection time; it may have closed or be inaccessible"
+                    .into(),
+            );
+        }
+        format!(
+            "; /proc snapshot: {}; inspection errors by kind: {missed:?}",
+            writers.join("; ")
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_script_reports_the_writer_and_excludes_readers() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("busy-script");
+        let writer = std::fs::File::create(&script).unwrap();
+        writer
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let reader = std::fs::File::open(&script).unwrap();
+        let command = prepare(
+            OsStr::new("busy-script"),
+            &[] as &[&str],
+            Some(root.path()),
+            std::iter::once((OsStr::new("PATH"), Some(OsStr::new("missing:.")))),
+            std::iter::empty(),
+        )
+        .unwrap();
+        let error = command.status().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+        let report = script_failure(&script, &error);
+        let pid = std::process::id();
+        assert!(
+            report.contains(&format!(
+                "pid={pid} fd={} access=write-only",
+                writer.as_raw_fd()
+            )),
+            "{report}"
+        );
+        assert!(
+            !report.contains(&format!("pid={pid} fd={} ", reader.as_raw_fd())),
+            "{report}"
+        );
+    }
+
     #[test]
     fn guarded_environment_survives_path_search_and_script_execution() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("test-script");
-        std::fs::write(
-            &script,
-            "test \"$V:$1:${REMOVED-unset}\" = 'a=b:two words:unset'",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Open the script for writing only in a separate process. A parallel
+        // fork in the test harness could otherwise inherit the writer and
+        // cause ETXTBSY even after the writing thread closes its descriptor.
+        let writer = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s\n' "$1" > "$2""#, "write-script"])
+            .arg(r#"test "$V:$1:${REMOVED-unset}" = 'a=b:two words:unset'"#)
+            .arg(&script)
+            .status()
+            .unwrap_or_else(|e| panic!("start /bin/sh to write {script:?}: {e}"));
+        assert!(writer.success(), "write {script:?}: {writer}");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("chmod 0755 {script:?}: {e}"));
         let command = prepare(
             OsStr::new("test-script"),
             &["two words"],
@@ -764,7 +917,13 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{command:?}").contains("a=b"));
-        assert!(command.status().unwrap().success());
+        let status = command
+            .status()
+            .unwrap_or_else(|e| panic!("{}", script_failure(&script, &e)));
+        assert!(
+            status.success(),
+            "guarded script {script:?} exited with {status}; check argument and environment overrides"
+        );
     }
 
     #[test]
