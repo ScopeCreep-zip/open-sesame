@@ -36,7 +36,8 @@ use std::time::{Duration, Instant};
 
 use sesame_platform_linux::v1::sandbox::{Refused, Supervisor, Violation};
 
-use super::{Capability, Need, allowed_calls, apply_capabilities, runtime_calls};
+use super::{Grants, Need, allowed_calls, apply_capabilities, runtime_calls};
+use sesame_types::v1::DaemonCapability;
 
 /// The child's exit status when its work completed inside the sandbox.
 pub const COMPLETED: i32 = 42;
@@ -78,8 +79,8 @@ pub const WAYLAND_DISPLAY: &str = "probe-wayland";
 pub enum Proves {
     /// The runtime's calls ([`runtime_calls`]).
     Runtime,
-    /// One capability's calls ([`Capability::calls`]).
-    Capability(Capability),
+    /// One capability's calls ([`Grants::calls`]).
+    Capability(DaemonCapability),
 }
 
 impl Proves {
@@ -104,7 +105,7 @@ pub struct Probe {
     /// that selects it.
     pub name: &'static str,
     /// The capabilities the child is granted.
-    pub capabilities: &'static [Capability],
+    pub capabilities: &'static [DaemonCapability],
     /// The table entries its removal runs prove.
     pub proves: Proves,
     /// In the parent, before each run: set up the run's fresh directory

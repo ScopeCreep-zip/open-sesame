@@ -1,0 +1,12 @@
+error: negotiation cannot require a capability
+ --> tests/ui/../../src/v1/helper_calls.rs
+  |
+  |     (@gate Negotiate [$cap:ident]) => { compile_error!("negotiation cannot require a capability") };
+  |                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+ ::: tests/ui/gated_negotiation.rs:7:39
+  |
+7 |     let _: Option<HelperCapability> = helper_calls!(@gate Negotiate [Inspect]);
+  |                                       ---------------------------------------- in this macro invocation
+  |
+  = note: this error originates in the macro `helper_calls` (in Nightly builds, run with -Z macro-backtrace for more info)

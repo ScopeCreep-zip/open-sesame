@@ -29,13 +29,14 @@ use sesame_config::v1::Config;
 use sesame_crypto::v1::SecureVec;
 use sesame_daemon::v1::{Build, DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_types::v1::WindowManagerRequest;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
+
+use sesame_types::v1::BusCapability;
 
 const IDENTITY: DaemonIdentity = DaemonIdentity {
     daemon: sesame_types::v1::Daemon::Wm,
     version: env!("CARGO_PKG_VERSION"),
-    capabilities: &["wm", "window-switcher"],
+    capabilities: &[BusCapability::Wm, BusCapability::WindowSwitcher],
 };
 
 /// Window manager daemon.
@@ -54,11 +55,12 @@ struct Cli {
 /// store, the sandbox, the runtime, the bus, the overlay thread), when the
 /// session with the hub or the compositor connection ends, or when the
 /// overlay keeps dying. systemd restarts it.
-pub fn main() -> anyhow::Result<()> {
+pub fn main(owner: sesame_types::v1::exact::driver::Governance) -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     cli.logging.install()?;
-    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
+    let owner = Arc::new(owner);
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon, &owner)?;
     sesame_daemon::v1::prepare_resources(&config, 4096)?;
     let mru_store = MruStore::from_layout(&layout)?;
 
@@ -71,7 +73,7 @@ pub fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, config, mru_store, confinement))
+        .block_on(run(layout, config, mru_store, confinement, owner))
 }
 
 /// Track the compositor's windows in `windows`, the order their apps opened
@@ -95,7 +97,7 @@ async fn track_windows(
 ) -> anyhow::Result<(super::commands::Backend, Option<Refresh>)> {
     let (activations, reported) = tokio::sync::mpsc::unbounded_channel();
     let socket = layout.wayland_socket()?;
-    let backend = match sesame_platform_linux::v1::compositor::detect_compositor(
+    let backend = match sesame_platform_linux_bus::v1::compositor::detect_compositor(
         &socket,
         &activations,
     ) {
@@ -111,7 +113,7 @@ async fn track_windows(
     };
     tracing::info!(backend = backend.name(), "compositor backend detected");
     winlist::record_activations(reported, mru.clone());
-    let backend: Arc<dyn sesame_platform_linux::v1::compositor::CompositorBackend> =
+    let backend: Arc<dyn sesame_platform_linux_bus::v1::compositor::CompositorBackend> =
         Arc::from(backend);
     match backend.list_windows() {
         Ok(list) => winlist::publish(list, windows, opened).await,
@@ -130,6 +132,7 @@ async fn run(
     config: Config,
     mru_store: MruStore,
     confinement: sesame_types::v1::Confinement,
+    owner: Arc<sesame_types::v1::exact::driver::Governance>,
 ) -> anyhow::Result<()> {
     let wm_config = wm_config_of(&config);
     tracing::info!(
@@ -143,7 +146,7 @@ async fn run(
         Shutdown::register()?,
         sesame_daemon::v1::watch_config(&layout, config)?,
     );
-    let client = sesame_daemon::v1::connect_bus(&layout, &IDENTITY).await?;
+    let client = sesame_daemon::v1::connect_bus(&owner, &layout, &IDENTITY).await?;
     sesame_daemon::v1::announce_started(&client, &IDENTITY, confinement).await;
 
     let windows = Windows::default();
@@ -156,6 +159,7 @@ async fn run(
     let (overlay_cmd_tx, overlay_event_rx) =
         wayland::spawn_overlay(&wm_config).context("failed to spawn the overlay thread")?;
     let mut rt = Runtime {
+        owner,
         layout,
         mru: mru_store.clone(),
         overlay_cmd_tx,
@@ -184,7 +188,7 @@ async fn run(
         Ok(reload) => match rt.reconfigure(reload).await {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
-                sesame_platform_linux::v1::systemd::notify_ready();
+                sesame_platform_linux::v1::notify::notify_ready();
                 tracing::info!(daemon = %IDENTITY.daemon, "ready, entering event loop");
                 serve(&mut events, rt, &client).await
             }
@@ -240,7 +244,7 @@ async fn serve(events: &mut EventLoop, mut rt: Runtime, client: &Dialler) -> any
             Err(error) => break Err(error),
         };
         match wake {
-            Wake::Asked { request, owed, .. } => rt.serve(request, owed).await,
+            Wake::Asked(asked) => rt.serve(asked).await,
             Wake::Own(Local::Overlay(Some(event))) => rt.overlay_event(event).await,
             Wake::Own(Local::Overlay(None)) => {
                 if let Err(error) = rt.overlay_died(&mut respawns) {
@@ -272,7 +276,7 @@ async fn serve(events: &mut EventLoop, mut rt: Runtime, client: &Dialler) -> any
             Wake::Own(Local::Defaults(resolved)) => rt.adopt_defaults(resolved),
             Wake::ConfigReloaded(reload) => {
                 if respawns.pending() {
-                    reload.reject("overlay recovery is pending".into());
+                    reload.reject(sesame_types::v1::ApplicationFailure::RendererPending, None);
                 } else if let Err(error) = rt.reconfigure(*reload).await {
                     break Err(error);
                 }

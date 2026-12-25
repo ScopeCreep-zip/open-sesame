@@ -7,6 +7,12 @@ use std::io::Error as IoError;
 
 use super::VaultState;
 
+pub(super) async fn close(vault: &super::JitDelivery<super::SqlCipherStore>) -> Result<()> {
+    let result = vault.store().shutdown().await;
+    vault.flush().await;
+    result
+}
+
 impl VaultState {
     pub(crate) async fn close_vault(&mut self, profile: &TrustProfileName) -> Result<()> {
         self.active_profiles.remove(profile);
@@ -15,8 +21,7 @@ impl VaultState {
         };
         // Cancellation leaves the connection, cache and retained worker evidence
         // in service custody. Removal follows checked joining and cache wiping.
-        let result = vault.store().shutdown().await;
-        vault.flush().await;
+        let result = close(vault).await;
         self.vaults.remove(profile);
         result
     }

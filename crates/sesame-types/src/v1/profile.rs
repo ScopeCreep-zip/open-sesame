@@ -26,37 +26,61 @@ use super::security::InstallationId;
 pub struct TrustProfileName(String);
 
 impl TrustProfileName {
-    /// Validate a trust profile name. Returns a human-readable error on failure.
-    fn validate(name: &str) -> std::result::Result<(), String> {
-        if name.is_empty() {
-            return Err("trust profile name must not be empty".into());
+    const MIN_BYTES: usize = 1;
+    const MAX_BYTES: usize = 64;
+    const FIRST: [(u8, u8); 3] = [(b'0', b'9'), (b'A', b'Z'), (b'a', b'z')];
+    const REST: [(u8, u8); 5] = [
+        (b'-', b'-'),
+        Self::FIRST[0],
+        Self::FIRST[1],
+        (b'_', b'_'),
+        Self::FIRST[2],
+    ];
+
+    /// Retain an admitted list in its original order.
+    ///
+    /// # Errors
+    /// Refuses the list or any name reservation without publishing a prefix.
+    pub fn retain_all<'a>(
+        names: impl ExactSizeIterator<Item = &'a Self>,
+    ) -> Result<Vec<Self>, std::collections::TryReserveError> {
+        let mut retained = super::reserved(names.len())?;
+        for name in names {
+            retained.try_reserve(1)?;
+            retained.push(Self::try_from(name)?);
         }
-        if name.len() > 64 {
-            return Err(format!(
-                "trust profile name exceeds 64 bytes (got {}): '{name}'",
-                name.len()
-            ));
+        Ok(retained)
+    }
+
+    pub(super) fn validate(name: &str) -> Result<(), Error> {
+        if !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&name.len()) {
+            return Err(Error::Validation(format!(
+                "trust profile name must contain {} to {} bytes",
+                Self::MIN_BYTES,
+                Self::MAX_BYTES
+            )));
         }
-        if name == "." || name == ".." {
-            return Err(format!(
-                "trust profile name '{name}' is a path traversal component"
-            ));
-        }
-        if !name.as_bytes()[0].is_ascii_alphanumeric() {
-            return Err(format!(
-                "trust profile name must start with alphanumeric, got '{}'",
-                name.chars().next().unwrap_or('?')
-            ));
-        }
-        for (i, b) in name.bytes().enumerate() {
-            if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-                return Err(format!(
-                    "trust profile name contains invalid byte 0x{b:02x} at position {i}: \
-                     must contain only [a-zA-Z0-9_-]"
-                ));
+        for (index, byte) in name.bytes().enumerate() {
+            let ranges: &[_] = if index == 0 {
+                &Self::FIRST
+            } else {
+                &Self::REST
+            };
+            if !ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&byte)) {
+                return Err(Error::Validation(format!(
+                    "invalid trust profile name at byte {index}"
+                )));
             }
         }
         Ok(())
+    }
+}
+
+impl TryFrom<&TrustProfileName> for TrustProfileName {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(name: &TrustProfileName) -> Result<Self, Self::Error> {
+        super::own_text(name.as_ref()).map(Self)
     }
 }
 
@@ -64,7 +88,7 @@ impl TryFrom<String> for TrustProfileName {
     type Error = Error;
 
     fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        Self::validate(&value).map_err(Error::Validation)?;
+        Self::validate(&value)?;
         Ok(Self(value))
     }
 }
@@ -73,8 +97,10 @@ impl TryFrom<&str> for TrustProfileName {
     type Error = Error;
 
     fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
-        Self::validate(value).map_err(Error::Validation)?;
-        Ok(Self(value.to_owned()))
+        Self::validate(value)?;
+        super::own_text(value)
+            .map(Self)
+            .map_err(Error::GuardedAllocation)
     }
 }
 
@@ -83,10 +109,42 @@ impl<'de> Deserialize<'de> for TrustProfileName {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        Self::validate(&s).map_err(serde::de::Error::custom)?;
-        Ok(Self(s))
+        deserializer.deserialize_str(super::exact::Text {
+            description: "a trust profile name",
+            admit: Self::validate,
+            construct: |value| Ok::<_, std::convert::Infallible>(Self(value)),
+        })
     }
+}
+
+#[test]
+fn profile_fields_and_map_keys_share_the_positional_rule() {
+    use super::{archive, exact};
+    use std::collections::BTreeMap;
+    for (name, valid) in [
+        ("a-b", true),
+        ("0_A", true),
+        ("-ab", false),
+        ("_ab", false),
+        ("", false),
+        ("é", false),
+        (&"a".repeat(64), true),
+        (&"a".repeat(65), false),
+    ] {
+        assert_eq!(TrustProfileName::try_from(name).is_ok(), valid);
+        assert_eq!(TrustProfileName::try_from(name.to_owned()).is_ok(), valid);
+        let map = format!("{{\"{name}\":true}}");
+        assert_eq!(
+            archive::decode::<BTreeMap<TrustProfileName, bool>>(map.as_bytes()).is_ok(),
+            valid
+        );
+        let mut wire = vec![u8::try_from(name.len()).unwrap()];
+        wire.extend_from_slice(name.as_bytes());
+        assert_eq!(exact::decode::<TrustProfileName>(&wire).is_ok(), valid);
+    }
+    let error =
+        TrustProfileName::try_from(&*format!("private-marker{}", "a".repeat(65))).unwrap_err();
+    assert!(!format!("{error} {error:?}").contains("private-marker"));
 }
 
 impl Deref for TrustProfileName {
@@ -120,10 +178,12 @@ impl From<TrustProfileName> for String {
 // ============================================================================
 
 /// Fully-qualified profile reference combining name, ID, and installation.
+/// Wire keys: 0 `name` (ruled profile), 1 `id`, 2 `installation`.
 ///
 /// Used in federation contexts where a profile must be unambiguously identified
 /// across installations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileRef {
     pub name: TrustProfileName,
     pub id: ProfileId,
@@ -140,15 +200,13 @@ pub struct ProfileRef {
 /// means the process gets secrets from all three, with precedence determined
 /// by list ordering (last = highest priority).
 ///
-/// Not fully implemented yet — currently used as single `TrustProfileName`
-/// via `LaunchProfile::single()`. The struct exists so trust profile stacking
-/// is an additive change, not a rewrite.
+/// Wire keys: 0 `trust_profiles` (ordered ruled names), 1 `conflict_policy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchProfile {
     /// Trust profiles to compose. Ordered by precedence: last = highest priority.
     pub trust_profiles: Vec<TrustProfileName>,
     /// How to handle secret key conflicts across stacked profiles.
-    #[serde(default)]
     pub conflict_policy: ConflictPolicy,
 }
 
@@ -164,14 +222,21 @@ impl LaunchProfile {
 }
 
 /// How to resolve secret key conflicts when multiple trust profiles are stacked.
+/// Wire variants: 0 `Strict`, 1 `Warn`, 2 `Last`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[repr(u8)]
 pub enum ConflictPolicy {
     /// Abort with actionable error, no secret leakage.
     #[default]
-    Strict,
+    Strict = 0,
     /// Log warning, higher-precedence (later in list) wins.
-    Warn,
+    Warn = 1,
     /// Silently use higher-precedence value.
-    Last,
+    Last = 2,
 }
+
+configuration_names!(ConflictPolicy {
+    Strict => "strict",
+    Warn => "warn",
+    Last => "last",
+});

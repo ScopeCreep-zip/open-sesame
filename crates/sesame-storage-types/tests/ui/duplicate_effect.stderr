@@ -1,0 +1,25 @@
+error: unreachable pattern
+  --> tests/ui/../../src/v1/authorization/effects/classifications.rs
+   |
+   |                 $(StorageEffect::$effect => AuthorizationRequirement::$class),+
+   |                   ^^^^^^^^^^^^^^^^^^^^^^
+   |                   |
+   |                   no value can reach this
+   |                   matches all the relevant values
+   |
+  ::: tests/ui/duplicate_effect.rs:13:1
+   |
+13 | classifications! { Mount => Administrative, Mount => None }
+   | ----------------------------------------------------------- in this macro invocation
+   |
+note: the lint level is defined here
+  --> tests/ui/../../src/v1/authorization/effects/classifications.rs
+   |
+   |         #[deny(unreachable_patterns)]
+   |                ^^^^^^^^^^^^^^^^^^^^
+   |
+  ::: tests/ui/duplicate_effect.rs:13:1
+   |
+13 | classifications! { Mount => Administrative, Mount => None }
+   | ----------------------------------------------------------- in this macro invocation
+   = note: this error originates in the macro `classifications` (in Nightly builds, run with -Z macro-backtrace for more info)

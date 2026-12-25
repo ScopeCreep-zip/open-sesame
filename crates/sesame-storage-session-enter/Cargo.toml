@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.sesame]
+runtime = "none"
+
 [lints]
 workspace = true
 
@@ -18,9 +21,7 @@ path = "src/main.rs"
 sesame-storage-protocol = { workspace = true }
 sesame-storage-types = { workspace = true }
 sesame-types = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
-zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
@@ -33,6 +34,7 @@ sesame-platform-linux = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

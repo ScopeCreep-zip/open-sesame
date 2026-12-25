@@ -114,16 +114,16 @@ async fn select_agent_key(layout: &Layout) -> anyhow::Result<String> {
 }
 
 pub(crate) async fn cmd_ssh_enroll(
-    layout: &Layout,
+    bus: &super::Bus,
     specs: &ProfileSpecs,
     ssh_key: Option<&str>,
 ) -> anyhow::Result<()> {
-    let fingerprint = resolve_ssh_key(layout, ssh_key.into()).await?;
+    let fingerprint = resolve_ssh_key(bus.layout(), ssh_key.into()).await?;
     let backend = sesame_auth::v1::SshAgentBackend::new();
     for spec in specs {
         let profile = &spec.vault;
         crate::v1::enrollment::enroll(
-            layout,
+            bus,
             profile,
             &backend,
             Some(&fingerprint),
@@ -177,11 +177,11 @@ pub(crate) async fn cmd_ssh_list(layout: &Layout, specs: &ProfileSpecs) -> anyho
     Ok(())
 }
 
-pub(crate) async fn cmd_ssh_revoke(layout: &Layout, specs: &ProfileSpecs) -> anyhow::Result<()> {
+pub(crate) async fn cmd_ssh_revoke(bus: &super::Bus, specs: &ProfileSpecs) -> anyhow::Result<()> {
     let backend = sesame_auth::v1::SshAgentBackend::new();
     for spec in specs {
         let profile = &spec.vault;
-        if crate::v1::enrollment::revoke(layout, profile, &backend).await? {
+        if crate::v1::enrollment::revoke(bus, profile, &backend).await? {
             println!(
                 "{}",
                 format!("SSH enrollment revoked for vault '{profile}'.").green()

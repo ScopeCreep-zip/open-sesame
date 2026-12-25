@@ -33,15 +33,84 @@
 //! nothing is [`ClientError::NotAdmitted`], told apart from an exchange
 //! that timed out.
 
+use sesame_types::v1::GuardedRecord;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::Duration;
+use zeroize::Zeroizing;
+
+/// Reserve a guarded receive buffer before admitting a peer or sending a request.
+///
+/// # Errors
+/// The complete record capacity cannot be reserved locally.
+pub fn receive_buffer(
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, std::collections::TryReserveError> {
+    let mut buffer = Zeroizing::new(Vec::new());
+    buffer.try_reserve_exact(limit)?;
+    buffer.resize(limit, 0);
+    Ok(buffer)
+}
 
 /// Bytes a record costs beyond its payload in the sender's budget:
 /// `unix_dgram_sendmsg` rejects `len > sk_sndbuf - 32` with `EMSGSIZE`
 /// (`net/unix/af_unix.c`).
-pub const RECORD_OVERHEAD: usize = 32;
+const RECORD_OVERHEAD: usize = 32;
+
+/// Send budget read back from a Linux seqpacket socket.
+#[derive(Debug)]
+pub struct SendBuffer {
+    granted: usize,
+    largest_record: usize,
+}
+
+/// The socket option operation that failed and its local cause.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}")]
+pub struct SendBufferError {
+    what: &'static str,
+    #[source]
+    cause: io::Error,
+}
+
+impl SendBuffer {
+    /// Request room for the protocol maximum. Linux clamps and doubles
+    /// `SO_SNDBUF`, so the readback determines the actual send budget.
+    ///
+    /// # Errors
+    /// Setting or querying the socket option failed.
+    pub fn configure(socket: &OwnedFd, largest_record: usize) -> Result<Self, SendBufferError> {
+        let failure = |what| {
+            move |errno: rustix::io::Errno| SendBufferError {
+                what,
+                cause: errno.into(),
+            }
+        };
+        rustix::net::sockopt::set_socket_send_buffer_size(socket, largest_record)
+            .map_err(failure("sizing send buffer"))?;
+        let granted = rustix::net::sockopt::socket_send_buffer_size(socket)
+            .map_err(failure("reading send buffer"))?;
+        Ok(Self {
+            granted,
+            largest_record,
+        })
+    }
+
+    /// Kernel buffer size including record overhead, for diagnostics.
+    #[must_use]
+    pub const fn granted(&self) -> usize {
+        self.granted
+    }
+
+    /// Largest complete payload permitted by both socket and protocol.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.granted
+            .saturating_sub(RECORD_OVERHEAD)
+            .min(self.largest_record)
+    }
+}
 
 /// The record a service sends first on every connection it admits, and
 /// the only one it sends unasked.
@@ -58,15 +127,14 @@ pub struct Bounds {
     pub exchange: Duration,
 }
 
-/// Why a connection was not made or an exchange not completed. Each says
-/// its cause in its own text and names no `source`: printed by itself or
-/// down a chain of causes, the cause is read once.
+/// Why a connection was not made or an exchange not completed. Native errors
+/// remain available through the source chain for local diagnosis.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// The listener is bound and its service admitted no connection within
     /// the bound: the service is not running, or does not start. Nothing
     /// was sent.
-    #[error("admission timed out after {waited:?}")]
+    #[error("admission timed out after {}ms", .waited.as_millis())]
     NotAdmitted { waited: Duration },
     /// A bound of zero, which the kernel reads as no bound. Nothing was
     /// connected.
@@ -77,9 +145,10 @@ pub enum ClientError {
     #[error("protocol error: first record is not an admission")]
     NotAnAdmission,
     /// The endpoint could not be reached or prepared.
-    #[error("{what}: {cause}")]
+    #[error("{what}")]
     Unavailable {
         what: &'static str,
+        #[source]
         cause: io::Error,
     },
     /// The listener is not the required user's. Nothing was sent.
@@ -98,14 +167,19 @@ pub enum ClientError {
     #[error("{what} timed out")]
     Timeout { what: &'static str },
     /// The exchange was cut short.
-    #[error("{what}: {cause}")]
+    #[error("{what}")]
     Interrupted {
         what: &'static str,
+        #[source]
         cause: io::Error,
     },
     /// The service closed the connection instead of replying.
     #[error("the service closed the connection")]
     Closed,
+    /// Local refusal to reuse a failed exchange. Only the original failure
+    /// can establish whether the previous request was delivered.
+    #[error("connection retired after a failed exchange; previous delivery cannot be inferred")]
+    RetiredDeliveryUnknown,
     /// The service had closed the connection before the request was sent.
     /// The kernel refuses that send with `EPIPE` before it queues the
     /// record (`net/unix/af_unix.c` `unix_dgram_sendmsg`, which a
@@ -132,7 +206,9 @@ const REPLY_DESCRIPTOR_ROOM: usize = 2;
 /// admitted it.
 #[derive(Debug)]
 pub struct Connection {
-    socket: OwnedFd,
+    // A failed exchange can leave a late reply in flight. Only a complete
+    // exchange returns the socket to the next caller.
+    socket: Option<OwnedFd>,
     /// Largest request the send buffer admits.
     capacity: usize,
     /// Largest record of the protocol spoken: a reply's bound.
@@ -195,25 +271,20 @@ pub fn connect(
     bound(rustix::net::sockopt::Timeout::Send, bounds.exchange)?;
     bound(rustix::net::sockopt::Timeout::Recv, bounds.admission)?;
 
-    // The kernel doubles the requested value and clamps it to
-    // `net.core.wmem_max`; read back what was actually granted.
-    rustix::net::sockopt::set_socket_send_buffer_size(&socket, largest_record)
-        .map_err(unavailable("sizing send buffer"))?;
-    let granted = rustix::net::sockopt::socket_send_buffer_size(&socket)
-        .map_err(unavailable("reading send buffer"))?;
-    let connection = Connection {
-        socket,
-        capacity: granted.saturating_sub(RECORD_OVERHEAD).min(largest_record),
-        largest_record,
-    };
-    connection.admitted(bounds.admission)?;
+    let send = SendBuffer::configure(&socket, largest_record)
+        .map_err(|SendBufferError { what, cause }| ClientError::Unavailable { what, cause })?;
+    Connection::admitted(&socket, bounds.admission)?;
     rustix::net::sockopt::set_socket_timeout(
-        &connection.socket,
+        &socket,
         rustix::net::sockopt::Timeout::Recv,
         Some(bounds.exchange),
     )
     .map_err(unavailable("setting socket timeout"))?;
-    Ok(connection)
+    Ok(Connection {
+        socket: Some(socket),
+        capacity: send.capacity(),
+        largest_record,
+    })
 }
 
 /// [`connect`] to the storage helper's listener at `path`: the listener
@@ -307,14 +378,26 @@ impl Connection {
 
     /// Read the service's admission, the first record of the connection,
     /// within the receive bound `waited`, which its caller set.
-    fn admitted(&self, waited: Duration) -> Result<(), ClientError> {
-        let (record, descriptors) =
-            self.receive("receiving admission")
-                .map_err(|error| match error {
-                    ClientError::Timeout { .. } => ClientError::NotAdmitted { waited },
-                    other => other,
-                })?;
-        if descriptors.is_empty() && record == ADMITTED {
+    fn admitted(socket: &OwnedFd, waited: Duration) -> Result<(), ClientError> {
+        let mut record = Zeroizing::new([0_u8; ADMITTED.len()]);
+        let (length, descriptor) = Self::receive(socket, "receiving admission", &mut record[..], 0)
+            .map_err(|error| match error {
+                ClientError::Timeout { .. } => ClientError::NotAdmitted { waited },
+                ClientError::Framing { .. } | ClientError::Descriptors { .. } => {
+                    ClientError::NotAnAdmission
+                }
+                ClientError::NotAdmitted { .. }
+                | ClientError::Unbounded { .. }
+                | ClientError::NotAnAdmission
+                | ClientError::Unavailable { .. }
+                | ClientError::ForeignListener { .. }
+                | ClientError::OverCapacity { .. }
+                | ClientError::Interrupted { .. }
+                | ClientError::Closed
+                | ClientError::RetiredDeliveryUnknown
+                | ClientError::ClosedBeforeSend => error,
+            })?;
+        if descriptor.is_none() && record.get(..length) == Some(ADMITTED) {
             Ok(())
         } else {
             Err(ClientError::NotAnAdmission)
@@ -329,16 +412,8 @@ impl Connection {
     /// A request over [`Self::capacity`] (nothing is sent), a record not
     /// carried whole, a timeout, an interruption, the service closing the
     /// connection, or a reply carrying a descriptor.
-    pub fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, ClientError> {
-        self.send(request)?;
-        let (reply, descriptors) = self.receive(REPLY)?;
-        if !descriptors.is_empty() {
-            return Err(ClientError::Descriptors {
-                actual: descriptors.len(),
-                expected: 0,
-            });
-        }
-        Ok(reply)
+    pub fn exchange(&mut self, request: &[u8]) -> Result<GuardedRecord, ClientError> {
+        self.transact(request, 0).map(|(reply, _)| reply)
     }
 
     /// Send `request` as one record and receive one record in reply, which
@@ -351,27 +426,35 @@ impl Connection {
     pub fn exchange_holding(
         &mut self,
         request: &[u8],
-    ) -> Result<(Vec<u8>, Option<OwnedFd>), ClientError> {
-        self.send(request)?;
-        let (reply, mut descriptors) = self.receive(REPLY)?;
-        if descriptors.len() > 1 {
-            return Err(ClientError::Descriptors {
-                actual: descriptors.len(),
-                expected: 1,
-            });
-        }
-        Ok((reply, descriptors.pop()))
+    ) -> Result<(GuardedRecord, Option<OwnedFd>), ClientError> {
+        self.transact(request, 1)
     }
 
-    fn send(&self, request: &[u8]) -> Result<(), ClientError> {
+    fn transact(
+        &mut self,
+        request: &[u8],
+        descriptor_limit: usize,
+    ) -> Result<(GuardedRecord, Option<OwnedFd>), ClientError> {
+        if self.socket.is_none() {
+            return Err(ClientError::RetiredDeliveryUnknown);
+        }
         if request.len() > self.capacity {
             return Err(ClientError::OverCapacity {
                 len: request.len(),
                 capacity: self.capacity,
             });
         }
+        let mut reply =
+            receive_buffer(self.largest_record).map_err(|_| ClientError::Unavailable {
+                what: "reserving reply before send",
+                cause: io::ErrorKind::OutOfMemory.into(),
+            })?;
+        let socket = self
+            .socket
+            .take()
+            .ok_or(ClientError::RetiredDeliveryUnknown)?;
         let sent = loop {
-            match rustix::net::send(&self.socket, request, rustix::net::SendFlags::NOSIGNAL) {
+            match rustix::net::send(&socket, request, rustix::net::SendFlags::NOSIGNAL) {
                 Ok(sent) => break sent,
                 Err(rustix::io::Errno::INTR) => {}
                 Err(rustix::io::Errno::PIPE) => return Err(ClientError::ClosedBeforeSend),
@@ -383,7 +466,10 @@ impl Connection {
                 what: "sending request",
             });
         }
-        Ok(())
+        let (length, hold) = Self::receive(&socket, REPLY, &mut reply, descriptor_limit)?;
+        self.socket = Some(socket);
+        reply.truncate(length);
+        Ok((reply.into(), hold))
     }
 
     /// One record of the service's and every descriptor it carries, each
@@ -396,15 +482,19 @@ impl Connection {
     /// kernel cut (`MSG_CTRUNC`) is refused: a descriptor it held is not
     /// accounted for. Descriptors received with a refused record are closed
     /// when the error is returned.
-    fn receive(&self, what: &'static str) -> Result<(Vec<u8>, Vec<OwnedFd>), ClientError> {
-        let mut reply = vec![0_u8; self.largest_record];
+    fn receive(
+        socket: &OwnedFd,
+        what: &'static str,
+        reply: &mut [u8],
+        expected: usize,
+    ) -> Result<(usize, Option<OwnedFd>), ClientError> {
         let mut space = [std::mem::MaybeUninit::uninit();
             rustix::cmsg_space!(ScmRights(REPLY_DESCRIPTOR_ROOM))];
         let mut control = rustix::net::RecvAncillaryBuffer::new(&mut space);
         let received = loop {
-            let mut buffers = [std::io::IoSliceMut::new(&mut reply)];
+            let mut buffers = [std::io::IoSliceMut::new(reply)];
             match rustix::net::recvmsg(
-                &self.socket,
+                socket,
                 &mut buffers,
                 &mut control,
                 rustix::net::RecvFlags::TRUNC | rustix::net::RecvFlags::CMSG_CLOEXEC,
@@ -414,23 +504,34 @@ impl Connection {
                 Err(errno) => return Err(io_failure(what, errno)),
             }
         };
-        let mut descriptors = Vec::new();
+        let mut hold = None;
+        let mut actual = 0;
+        let mut unexpected = false;
         for message in control.drain() {
             if let rustix::net::RecvAncillaryMessage::ScmRights(received) = message {
-                descriptors.extend(received);
+                for descriptor in received {
+                    actual += 1;
+                    hold = Some(descriptor);
+                }
+            } else {
+                unexpected = true;
             }
         }
         // A cut control buffer and a cut record are each the record not
         // carried whole.
-        if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) || received.bytes > reply.len()
+        if unexpected
+            || received.flags.contains(rustix::net::ReturnFlags::CTRUNC)
+            || received.bytes > reply.len()
         {
             return Err(ClientError::Framing { what });
         }
         if received.bytes == 0 {
             return Err(ClientError::Closed);
         }
-        reply.truncate(received.bytes);
-        Ok((reply, descriptors))
+        if actual > expected {
+            return Err(ClientError::Descriptors { actual, expected });
+        }
+        Ok((received.bytes, hold))
     }
 }
 
@@ -584,7 +685,9 @@ mod tests {
             rustix::net::send(accepted.as_fd(), b"reply", rustix::net::SendFlags::empty()).unwrap();
         });
         let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
-        assert_eq!(connection.exchange(b"request").unwrap(), b"reply");
+        let reply = connection.exchange(b"request").unwrap();
+        assert_eq!(format!("{reply:?}"), "GuardedRecord([REDACTED])");
+        assert_eq!(reply.as_ref(), b"reply");
         server.join().unwrap();
     }
 
@@ -594,10 +697,52 @@ mod tests {
         let (listener, path) = listening(directory.path());
         let _service = admitting_service(listener);
         let connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
-        let granted = rustix::net::sockopt::socket_send_buffer_size(&connection.socket).unwrap();
+        let granted =
+            rustix::net::sockopt::socket_send_buffer_size(connection.socket.as_ref().unwrap())
+                .unwrap();
         assert_eq!(
             connection.capacity(),
-            granted.saturating_sub(RECORD_OVERHEAD).min(LARGEST)
+            granted.saturating_sub(32).min(LARGEST)
+        );
+    }
+
+    #[test]
+    fn send_capacity_accounts_for_overhead_before_applying_the_record_limit() {
+        for (granted, expected) in [(0, 0), (31, 0), (32, 0), (33, 1), (96, 64), (97, 64)] {
+            let send = SendBuffer {
+                granted,
+                largest_record: 64,
+            };
+            assert_eq!(send.granted(), granted);
+            assert_eq!(send.capacity(), expected);
+        }
+    }
+
+    #[test]
+    fn send_buffer_configuration_keeps_the_native_failure() {
+        let (pipe, _writer) = pipe();
+        let failure = SendBuffer::configure(&pipe, LARGEST).unwrap_err();
+        assert_eq!(failure.what, "sizing send buffer");
+        assert_eq!(failure.cause.raw_os_error(), Some(libc::ENOTSOCK));
+    }
+
+    #[test]
+    fn reply_allocation_refusal_precedes_request_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, path) = listening(directory.path());
+        let server = admitting_service(listener);
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
+        let accepted = server.join().unwrap();
+        connection.largest_record = usize::MAX;
+        assert!(matches!(
+            connection.exchange(b"request"),
+            Err(ClientError::Unavailable { cause, .. }) if cause.kind() == io::ErrorKind::OutOfMemory
+        ));
+        drop(connection);
+        assert_eq!(
+            rustix::net::recv(&accepted, &mut [0_u8; 1], rustix::net::RecvFlags::empty())
+                .map(|(_, len)| len),
+            Ok(0)
         );
     }
 
@@ -631,7 +776,7 @@ mod tests {
         });
         let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         let request = vec![b'x'; connection.capacity()];
-        assert_eq!(connection.exchange(&request).unwrap(), b"ok");
+        assert_eq!(connection.exchange(&request).unwrap().as_ref(), b"ok");
         assert_eq!(server.join().unwrap(), connection.capacity());
     }
 
@@ -670,7 +815,7 @@ mod tests {
             let mut buffer = [0_u8; 64];
             rustix::net::recv(&accepted, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
             let borrowed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
-            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
             let mut ancillary = rustix::net::SendAncillaryBuffer::new(&mut space);
             if !borrowed.is_empty() {
                 assert!(ancillary.push(rustix::net::SendAncillaryMessage::ScmRights(&borrowed)));
@@ -701,7 +846,7 @@ mod tests {
         let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
         let (reply, held) = connection.exchange_holding(b"issue").unwrap();
         server.join().unwrap();
-        assert_eq!(reply, b"issued");
+        assert_eq!(reply.as_ref(), b"issued");
         let held = held.expect("the reply carries its descriptor");
         assert_eq!(
             rustix::io::read(&read, &mut [0_u8; 1]),
@@ -758,6 +903,62 @@ mod tests {
     }
 
     #[test]
+    fn truncated_control_closes_installed_and_excess_descriptors() {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, path) = listening(directory.path());
+        let (readers, writers): (Vec<_>, Vec<_>) = (0..8).map(|_| pipe()).unzip();
+        let server = answering_with(listener, b"reply", writers);
+        let mut connection = connect(&path, me(), BOUNDS, LARGEST).unwrap();
+        assert!(matches!(
+            connection.exchange_holding(b"request"),
+            Err(ClientError::Framing { what: REPLY })
+        ));
+        server.join().unwrap();
+        for reader in readers {
+            assert_eq!(read_after_last_close(&reader), Ok(0));
+        }
+    }
+
+    #[test]
+    fn uncertain_delivery_retires_the_socket_without_resending() {
+        let directory = tempfile::tempdir().unwrap();
+        let (listener, path) = listening(directory.path());
+        let server = admitting_service(listener);
+        let mut connection = connect(
+            &path,
+            me(),
+            Bounds {
+                exchange: Duration::from_millis(50),
+                ..BOUNDS
+            },
+            LARGEST,
+        )
+        .unwrap();
+        let accepted = server.join().unwrap();
+        assert!(matches!(
+            connection.exchange(b"effect"),
+            Err(ClientError::Timeout { what: REPLY })
+        ));
+        connection.largest_record = usize::MAX;
+        assert!(matches!(
+            connection.exchange(b"effect"),
+            Err(ClientError::RetiredDeliveryUnknown)
+        ));
+        assert!(matches!(
+            connection.exchange_holding(b"effect"),
+            Err(ClientError::RetiredDeliveryUnknown)
+        ));
+        let mut record = [0_u8; 16];
+        let receive = |bytes: &mut [u8]| {
+            rustix::net::recv(&accepted, bytes, rustix::net::RecvFlags::DONTWAIT)
+                .map(|(_, len)| len)
+        };
+        assert_eq!(receive(&mut record), Ok(6));
+        assert_eq!(&record[..6], b"effect");
+        assert_eq!(receive(&mut record), Ok(0));
+    }
+
+    #[test]
     fn a_service_that_closes_is_closed_and_not_an_empty_reply() {
         let directory = tempfile::tempdir().unwrap();
         let (listener, path) = listening(directory.path());
@@ -806,7 +1007,7 @@ mod tests {
             "sending request: the service had closed the connection"
         );
         let mut anew = connect(&path, me(), BOUNDS, LARGEST).unwrap();
-        assert_eq!(anew.exchange(b"request").unwrap(), b"reply");
+        assert_eq!(anew.exchange(b"request").unwrap().as_ref(), b"reply");
         assert_eq!(server.join().unwrap(), b"request");
     }
 }

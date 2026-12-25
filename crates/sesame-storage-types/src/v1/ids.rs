@@ -9,68 +9,12 @@ pub use super::plan::{OperationId, PlanId};
 #[error("identifier must not be the nil UUID")]
 pub struct NilIdentifier;
 
-macro_rules! identifier {
-    ($name:ident) => {
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-        )]
-        #[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
-        pub struct $name(uuid::Uuid);
+use sesame_types::v1_uuid_identifier;
 
-        impl $name {
-            /// Construct a non-nil identifier.
-            ///
-            /// # Errors
-            /// Returns `NilIdentifier` if `value` is nil.
-            pub fn new(value: uuid::Uuid) -> Result<Self, NilIdentifier> {
-                Self::try_from(value)
-            }
-
-            #[must_use]
-            pub const fn as_uuid(&self) -> &uuid::Uuid {
-                &self.0
-            }
-
-            /// A random identifier from 16 bytes of entropy, which the
-            /// caller draws from its entropy source. The version and
-            /// variant bits are set (UUID version 4), so it is never nil.
-            #[must_use]
-            pub const fn from_random_bytes(bytes: [u8; 16]) -> Self {
-                Self(uuid::Builder::from_random_bytes(bytes).into_uuid())
-            }
-        }
-
-        impl TryFrom<uuid::Uuid> for $name {
-            type Error = NilIdentifier;
-
-            fn try_from(value: uuid::Uuid) -> Result<Self, Self::Error> {
-                if value.is_nil() {
-                    Err(NilIdentifier)
-                } else {
-                    Ok(Self(value))
-                }
-            }
-        }
-
-        impl From<$name> for uuid::Uuid {
-            fn from(value: $name) -> Self {
-                value.0
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                self.0.fmt(formatter)
-            }
-        }
-    };
-}
-
-identifier!(IdempotencyKey);
-identifier!(SessionId);
-identifier!(LeaseId);
-identifier!(ActivationAttemptId);
-identifier!(BootId);
+v1_uuid_identifier!(IdempotencyKey, reject(NilIdentifier), random_v4, bare);
+v1_uuid_identifier!(SessionId, reject(NilIdentifier), random_v4, bare);
+v1_uuid_identifier!(LeaseId, reject(NilIdentifier), random_v4, bare);
+v1_uuid_identifier!(BootId, reject(NilIdentifier), random_v4, bare);
 
 /// A lease is named by the key it was issued under: one issuance per key
 /// (the caller's name for what it creates, CSI `CreateVolume`).
@@ -84,6 +28,13 @@ impl From<IdempotencyKey> for LeaseId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Generation(u64);
+
+#[cfg(test)]
+const _: fn(u64) -> Generation = Generation;
+#[cfg(test)]
+const _: fn(uuid::Uuid) -> LeaseId = LeaseId;
+#[cfg(test)]
+const _: fn(uuid::Uuid) -> IdempotencyKey = IdempotencyKey;
 
 impl Generation {
     pub const INITIAL: Self = Self(0);

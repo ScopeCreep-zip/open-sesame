@@ -24,7 +24,7 @@ pub const fn clearance(level: SecurityLevel) -> Clearance {
 
 /// A clearance that is none of open-sesame's four levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("clearance {0:?} is not a security level of open-sesame's")]
+#[error("the transport clearance has no Open Sesame security level")]
 pub struct NotALevel(pub Clearance);
 
 /// The level a peer stated a message at.
@@ -79,6 +79,10 @@ mod tests {
             Clearance::TopSecret,
         ] {
             assert_eq!(level(other), Err(NotALevel(other)));
+            assert_eq!(
+                NotALevel(other).to_string(),
+                "the transport clearance has no Open Sesame security level"
+            );
         }
     }
 }

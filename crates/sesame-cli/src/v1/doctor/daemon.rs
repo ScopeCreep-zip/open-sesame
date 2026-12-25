@@ -12,16 +12,12 @@ use super::{Check, Status};
 
 const CATEGORY: &str = "daemon";
 
-pub fn checks(layout: &Layout) -> Vec<Check> {
+pub(super) fn checks(layout: &Layout, expected: probe::Expected<'_>) -> Vec<Check> {
     let mut results = Vec::new();
-    let daemons = match probe::expected_daemons() {
+    let daemons = match expected {
         Ok(daemons) => daemons,
         Err(error) => {
-            return vec![Check::probe_failed(
-                "daemon.applicability",
-                CATEGORY,
-                &error,
-            )];
+            return vec![Check::probe_failed("daemon.applicability", CATEGORY, error)];
         }
     };
     for daemon in daemons {

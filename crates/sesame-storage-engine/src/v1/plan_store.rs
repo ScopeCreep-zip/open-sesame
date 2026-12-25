@@ -1,26 +1,25 @@
 //! Ephemeral, single-owner prepared-plan authority.
 //!
-//! [`PreparedPlanRecord`] is the sole prepared authority: principal,
-//! canonical specification, helper-private payload, effects, the
-//! authorization requirement derived from them, evidence and effect
-//! digests, storage identity, expiry, and a token hash. Prepared
+//! The store retains owner, token hash and expiry for replay checks.
+//! The ready slot owns the only [`PreparedPlanRecord`]. Reservation moves
+//! it to the caller; release returns a live plan. Observed expiry drops
+//! the payload and leaves an owner-checked tombstone until the next prepare. Prepared
 //! authority is lost on helper restart; started operations are
 //! recoverable from the journal.
 //!
 //! Reservation is a typestate: [`PlanStore::reserve`] atomically
 //! validates and moves `Ready → Reserved`, returning a
-//! [`ReservedPlan`] whose only exits are `release` (`→ Ready`),
+//! [`ReservedPlan`] whose only exits are `release` (`→ Ready` or `→ Expired`),
 //! `cancel` (`→ Cancelled`), and `consume` (`→ Consumed`). Dropping a
 //! `ReservedPlan` performs no transition: the record stays `Reserved`
 //! and unusable (fail-closed quarantine).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use sesame_storage_types::v1::plan::{
-    AuthorizationRequirement, Digest, PLAN_TOKEN_LENGTH, PLAN_TOKEN_LIFETIME_SECS, PlanId,
-    PlanToken, StorageEffect,
+    AuthorizationRequirement, Digest, PLAN_TOKEN_LIFETIME_SECS, PlanId, PlanToken, StorageEffect,
 };
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 
@@ -33,12 +32,18 @@ use sesame_storage_types::v1::identity::StorageIdentity;
 /// Lifetime of a prepared plan.
 pub const PLAN_LIFETIME: Duration = Duration::from_secs(PLAN_TOKEN_LIFETIME_SECS);
 
-/// Server-side aggregate containing all prepared authority.
-#[derive(Debug, Clone)]
+pub(super) fn retain_effects(
+    source: &[StorageEffect],
+) -> Result<Vec<StorageEffect>, TryReserveError> {
+    let mut effects = Vec::new();
+    effects.try_reserve_exact(source.len())?;
+    effects.extend_from_slice(source);
+    Ok(effects)
+}
+
+/// Immutable plan data held by the ready slot or its single reservation.
 pub struct PreparedPlanRecord<P> {
     pub plan_id: PlanId,
-    token_hash: [u8; 32],
-    pub client: std::sync::Arc<dyn AuthenticatedClient>,
     pub canonical_spec: WorkspaceStorageSpec,
     pub payload: P,
     pub spec_digest: Digest,
@@ -50,15 +55,32 @@ pub struct PreparedPlanRecord<P> {
     pub storage_identity: Option<StorageIdentity>,
     pub protocol_version: u32,
     pub backend_version: String,
-    pub created_at: Instant,
-    pub expires_at: Instant,
-    state: PlanState,
 }
 
-impl<P> PreparedPlanRecord<P> {
-    #[must_use]
-    pub const fn state(&self) -> PlanState {
-        self.state
+struct Entry<P> {
+    token_hash: [u8; 32],
+    client: std::sync::Arc<dyn AuthenticatedClient>,
+    expires_at: Instant,
+    slot: Slot<P>,
+}
+
+enum Slot<P> {
+    Ready(Box<PreparedPlanRecord<P>>),
+    Expired,
+    Reserved,
+    Consumed,
+    Cancelled,
+}
+
+impl<P> Slot<P> {
+    fn state(&self) -> PlanState {
+        match self {
+            Self::Ready(_) => PlanState::Ready,
+            Self::Expired => PlanState::Expired,
+            Self::Reserved => PlanState::Reserved,
+            Self::Consumed => PlanState::Consumed,
+            Self::Cancelled => PlanState::Cancelled,
+        }
     }
 }
 
@@ -66,9 +88,22 @@ impl<P> PreparedPlanRecord<P> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanState {
     Ready,
+    Expired,
     Reserved,
     Consumed,
     Cancelled,
+}
+
+impl PlanState {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Expired => "expired",
+            Self::Reserved => "reserved",
+            Self::Consumed => "consumed",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Inputs whose ownership moves atomically into a prepared record.
@@ -86,7 +121,6 @@ pub struct PreparePlan<P> {
 }
 
 /// Values returned to the client for a prepared plan.
-#[derive(Debug)]
 pub struct PreparedPlan {
     pub plan_id: PlanId,
     pub token: PlanToken,
@@ -96,9 +130,23 @@ pub struct PreparedPlan {
     pub wall_expiry: SystemTime,
 }
 
+impl std::fmt::Debug for PreparedPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedPlan")
+            .field("plan_id", &self.plan_id)
+            .field("effects", &self.effects)
+            .field("authorization", &self.authorization)
+            .field("monotonic_expiry", &self.monotonic_expiry)
+            .field("wall_expiry", &self.wall_expiry)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Plan store failure.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanStoreError {
+    #[error("plan storage unavailable")]
+    Storage(#[from] TryReserveError),
     #[error(transparent)]
     Entropy(#[from] EntropyError),
     #[error("generated plan token collided")]
@@ -119,7 +167,7 @@ pub enum PlanStoreError {
     AlreadyReserved,
     #[error("plan expired")]
     Expired,
-    #[error("illegal plan transition {from:?} -> {to:?}")]
+    #[error("illegal plan transition {} -> {}", .from.name(), .to.name())]
     InvalidTransition { from: PlanState, to: PlanState },
     #[error("plan store lock poisoned")]
     Poisoned,
@@ -129,10 +177,10 @@ pub enum PlanStoreError {
 pub struct PlanStore<P> {
     clock: std::sync::Arc<dyn Clock>,
     entropy: Box<dyn Entropy>,
-    records: Mutex<HashMap<PlanId, PreparedPlanRecord<P>>>,
+    records: Mutex<HashMap<PlanId, Entry<P>>>,
 }
 
-impl<P: Clone> PlanStore<P> {
+impl<P> PlanStore<P> {
     pub fn new(clock: std::sync::Arc<dyn Clock>, entropy: Box<dyn Entropy>) -> Self {
         Self {
             clock,
@@ -141,9 +189,7 @@ impl<P: Clone> PlanStore<P> {
         }
     }
 
-    fn lock(
-        &self,
-    ) -> Result<MutexGuard<'_, HashMap<PlanId, PreparedPlanRecord<P>>>, PlanStoreError> {
+    fn lock(&self) -> Result<MutexGuard<'_, HashMap<PlanId, Entry<P>>>, PlanStoreError> {
         self.records.lock().map_err(|_| PlanStoreError::Poisoned)
     }
 
@@ -152,23 +198,23 @@ impl<P: Clone> PlanStore<P> {
     ///
     /// # Errors
     ///
-    /// Entropy failure and collisions.
+    /// Entropy failure, collisions, unavailable storage or a poisoned store.
     pub fn prepare(
         &self,
         client: &dyn AuthenticatedClient,
         prepared: PreparePlan<P>,
     ) -> Result<PreparedPlan, PlanStoreError> {
-        let mut token = [0_u8; PLAN_TOKEN_LENGTH];
-        self.entropy.fill(&mut token)?;
-        let token_hash = *blake3::hash(&token).as_bytes();
+        let token = PlanToken::try_generate(|bytes| self.entropy.fill(bytes))?;
+        let token_hash = *blake3::hash(token.as_bytes()).as_bytes();
         let plan_id = PlanId::generate();
+        let authorization = requirement_for_effects(&prepared.effects);
+        let mut records = self.lock()?;
         let now = self.clock.monotonic_now();
         let wall_now = self.clock.wall_now();
         let expires_at = now + PLAN_LIFETIME;
-        let authorization = requirement_for_effects(&prepared.effects);
 
-        let mut records = self.lock()?;
-        records.retain(|_, record| record.state == PlanState::Reserved || now < record.expires_at);
+        records
+            .retain(|_, record| matches!(record.slot, Slot::Reserved) || now < record.expires_at);
         if records.contains_key(&plan_id) {
             return Err(PlanStoreError::PlanIdCollision);
         }
@@ -178,31 +224,32 @@ impl<P: Clone> PlanStore<P> {
         {
             return Err(PlanStoreError::TokenCollision);
         }
-        let effects = prepared.effects.clone();
+        let effects = retain_effects(&prepared.effects)?;
+        records.try_reserve(1)?;
         records.insert(
             plan_id,
-            PreparedPlanRecord {
-                plan_id,
+            Entry {
                 token_hash,
                 client: client.retained(),
-                canonical_spec: prepared.canonical_spec,
-                payload: prepared.payload,
-                spec_digest: prepared.spec_digest,
-                evidence_digest: prepared.evidence_digest,
-                effect_digest: prepared.effect_digest,
-                effects: prepared.effects,
-                authorization,
-                storage_identity: prepared.storage_identity,
-                protocol_version: prepared.protocol_version,
-                backend_version: prepared.backend_version,
-                created_at: now,
                 expires_at,
-                state: PlanState::Ready,
+                slot: Slot::Ready(Box::new(PreparedPlanRecord {
+                    plan_id,
+                    canonical_spec: prepared.canonical_spec,
+                    payload: prepared.payload,
+                    spec_digest: prepared.spec_digest,
+                    evidence_digest: prepared.evidence_digest,
+                    effect_digest: prepared.effect_digest,
+                    effects: prepared.effects,
+                    authorization,
+                    storage_identity: prepared.storage_identity,
+                    protocol_version: prepared.protocol_version,
+                    backend_version: prepared.backend_version,
+                })),
             },
         );
         Ok(PreparedPlan {
             plan_id,
-            token: PlanToken::from_entropy(token),
+            token,
             effects,
             authorization,
             monotonic_expiry: expires_at,
@@ -225,17 +272,11 @@ impl<P: Clone> PlanStore<P> {
         token: &PlanToken,
         client: &dyn AuthenticatedClient,
     ) -> Result<ReservedPlan<'_, P>, PlanStoreError> {
-        let now = self.clock.monotonic_now();
-        let mut records = self.lock()?;
-        let record = records
-            .get_mut(plan_id)
-            .ok_or(PlanStoreError::UnknownPlan)?;
-        check_owner(record, token, client)?;
-        check_ready(record, now)?;
-        record.state = PlanState::Reserved;
+        let (record, expires_at) = self.take_ready(plan_id, token, client, Slot::Reserved)?;
         Ok(ReservedPlan {
             store: self,
-            record: record.clone(),
+            record,
+            expires_at,
         })
     }
 
@@ -250,39 +291,63 @@ impl<P: Clone> PlanStore<P> {
         token: &PlanToken,
         client: &dyn AuthenticatedClient,
     ) -> Result<(), PlanStoreError> {
-        let now = self.clock.monotonic_now();
+        self.take_ready(plan_id, token, client, Slot::Cancelled)?;
+        Ok(())
+    }
+
+    fn take_ready(
+        &self,
+        plan_id: &PlanId,
+        token: &PlanToken,
+        client: &dyn AuthenticatedClient,
+        destination: Slot<P>,
+    ) -> Result<(Box<PreparedPlanRecord<P>>, Instant), PlanStoreError> {
         let mut records = self.lock()?;
         let record = records
             .get_mut(plan_id)
             .ok_or(PlanStoreError::UnknownPlan)?;
         check_owner(record, token, client)?;
-        check_ready(record, now)?;
-        record.state = PlanState::Cancelled;
-        Ok(())
+        let previous = std::mem::replace(&mut record.slot, destination);
+        let refusal = match previous {
+            Slot::Ready(plan) => {
+                if self.clock.monotonic_now() >= record.expires_at {
+                    record.slot = Slot::Expired;
+                    drop(records);
+                    return Err(PlanStoreError::Expired);
+                }
+                return Ok((plan, record.expires_at));
+            }
+            Slot::Expired => PlanStoreError::Expired,
+            Slot::Reserved => PlanStoreError::AlreadyReserved,
+            Slot::Consumed => PlanStoreError::AlreadyConsumed,
+            Slot::Cancelled => PlanStoreError::Cancelled,
+        };
+        record.slot = previous;
+        Err(refusal)
     }
 
-    fn transition(
-        &self,
-        plan_id: &PlanId,
-        to: PlanState,
-    ) -> Result<PreparedPlanRecord<P>, PlanStoreError> {
+    fn transition(&self, plan_id: &PlanId, to: Slot<P>) -> Result<(), PlanStoreError> {
         let mut records = self.lock()?;
         let record = records
             .get_mut(plan_id)
             .ok_or(PlanStoreError::UnknownPlan)?;
-        if record.state != PlanState::Reserved {
+        if !matches!(record.slot, Slot::Reserved) {
             return Err(PlanStoreError::InvalidTransition {
-                from: record.state,
-                to,
+                from: record.slot.state(),
+                to: to.state(),
             });
         }
-        record.state = to;
-        Ok(record.clone())
+        if matches!(to, Slot::Ready(_)) && self.clock.monotonic_now() >= record.expires_at {
+            record.slot = Slot::Expired;
+        } else {
+            record.slot = to;
+        }
+        Ok(())
     }
 }
 
 fn check_owner<P>(
-    record: &PreparedPlanRecord<P>,
+    record: &Entry<P>,
     token: &PlanToken,
     client: &dyn AuthenticatedClient,
 ) -> Result<(), PlanStoreError> {
@@ -294,19 +359,6 @@ fn check_owner<P>(
         .client
         .matches_prepared_plan_owner(client)
         .map_err(PlanStoreError::PrincipalMismatch)
-}
-
-fn check_ready<P>(record: &PreparedPlanRecord<P>, now: Instant) -> Result<(), PlanStoreError> {
-    match record.state {
-        PlanState::Ready => {}
-        PlanState::Reserved => return Err(PlanStoreError::AlreadyReserved),
-        PlanState::Consumed => return Err(PlanStoreError::AlreadyConsumed),
-        PlanState::Cancelled => return Err(PlanStoreError::Cancelled),
-    }
-    if now >= record.expires_at {
-        return Err(PlanStoreError::Expired);
-    }
-    Ok(())
 }
 
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
@@ -321,13 +373,29 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 /// A plan held in `Reserved`. Every exit is an explicit, fallible
 /// transition; dropping leaves the plan quarantined in `Reserved`.
 #[must_use = "a reservation must be released, cancelled, or consumed"]
-pub struct ReservedPlan<'a, P: Clone> {
+pub struct ReservedPlan<'a, P> {
     store: &'a PlanStore<P>,
-    record: PreparedPlanRecord<P>,
+    record: Box<PreparedPlanRecord<P>>,
+    expires_at: Instant,
 }
 
-impl<P: Clone> ReservedPlan<'_, P> {
-    /// Snapshot of the reserved record.
+impl<P> ReservedPlan<'_, P> {
+    /// Only for retryable work before intent publication. Drift and uncertain
+    /// durability require a different exit and must stay outside this path.
+    pub(super) fn retryable<T, E: From<PlanStoreError>>(
+        self,
+        work: impl FnOnce(&PreparedPlanRecord<P>) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        match work(self.record()) {
+            Ok(value) => Ok((self, value)),
+            Err(error) => {
+                self.release()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Borrow the reserved record until the reservation exits.
     #[must_use]
     pub const fn record(&self) -> &PreparedPlanRecord<P> {
         &self.record
@@ -336,18 +404,17 @@ impl<P: Clone> ReservedPlan<'_, P> {
     /// Whether the plan expired, per the store's monotonic clock.
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.store.clock.monotonic_now() >= self.record.expires_at
+        self.store.clock.monotonic_now() >= self.expires_at
     }
 
-    /// `Reserved → Ready`: the plan remains usable.
+    /// Return a live plan to `Ready` or discard its payload at expiry.
     ///
     /// # Errors
     ///
     /// The store is poisoned or the record is no longer `Reserved`.
     pub fn release(self) -> Result<(), PlanStoreError> {
-        self.store
-            .transition(&self.record.plan_id, PlanState::Ready)
-            .map(|_| ())
+        let id = self.record.plan_id;
+        self.store.transition(&id, Slot::Ready(self.record))
     }
 
     /// `Reserved → Cancelled`: the plan can never be used.
@@ -356,9 +423,7 @@ impl<P: Clone> ReservedPlan<'_, P> {
     ///
     /// The store is poisoned or the record is no longer `Reserved`.
     pub fn cancel(self) -> Result<(), PlanStoreError> {
-        self.store
-            .transition(&self.record.plan_id, PlanState::Cancelled)
-            .map(|_| ())
+        self.store.transition(&self.record.plan_id, Slot::Cancelled)
     }
 
     /// `Reserved → Consumed`: authority is spent exactly once.
@@ -366,16 +431,15 @@ impl<P: Clone> ReservedPlan<'_, P> {
     /// # Errors
     ///
     /// The store is poisoned or the record is no longer `Reserved`.
-    pub fn consume(self) -> Result<PreparedPlanRecord<P>, PlanStoreError> {
-        self.store
-            .transition(&self.record.plan_id, PlanState::Consumed)
+    pub fn consume(self) -> Result<(), PlanStoreError> {
+        self.store.transition(&self.record.plan_id, Slot::Consumed)
     }
 }
 
 #[cfg(test)]
-impl<P: Clone> PlanStore<P> {
+impl<P> PlanStore<P> {
     pub(crate) fn state_for_test(&self, plan_id: &PlanId) -> PlanState {
-        self.lock().unwrap().get(plan_id).unwrap().state
+        self.lock().unwrap().get(plan_id).unwrap().slot.state()
     }
 
     /// Simulate an internal inconsistency between the stored
@@ -385,7 +449,11 @@ impl<P: Clone> PlanStore<P> {
         plan_id: &PlanId,
         requirement: AuthorizationRequirement,
     ) {
-        self.lock().unwrap().get_mut(plan_id).unwrap().authorization = requirement;
+        let mut records = self.lock().unwrap();
+        let Slot::Ready(plan) = &mut records.get_mut(plan_id).unwrap().slot else {
+            panic!("fixture requires a ready plan");
+        };
+        plan.authorization = requirement;
     }
 }
 
@@ -435,6 +503,39 @@ mod tests {
     }
 
     #[test]
+    fn transition_diagnostics_name_both_states() {
+        let states = [
+            PlanState::Ready,
+            PlanState::Expired,
+            PlanState::Reserved,
+            PlanState::Consumed,
+            PlanState::Cancelled,
+        ];
+        assert_eq!(
+            states.map(PlanState::name),
+            ["ready", "expired", "reserved", "consumed", "cancelled"]
+        );
+        let error = PlanStoreError::InvalidTransition {
+            from: PlanState::Consumed,
+            to: PlanState::Ready,
+        };
+        assert_eq!(
+            error.to_string(),
+            "illegal plan transition consumed -> ready"
+        );
+    }
+
+    #[test]
+    fn prepared_diagnostics_omit_the_token_field() {
+        let plan = prepared(&store(&FakeClock::new(), &[[93; 32]]));
+        for text in [format!("{plan:?}"), format!("{plan:#?}")] {
+            assert!(text.contains("CreateStorage"));
+            assert!(!text.contains("token"));
+            assert!(!text.contains("PlanToken"));
+        }
+    }
+
+    #[test]
     fn prepare_derives_authorization_from_effects() {
         let clock = FakeClock::new();
         let store = store(&clock, &[[1; 32], [2; 32]]);
@@ -478,6 +579,54 @@ mod tests {
             store.prepare(&AuthenticatedClient::test_default(), input(vec![])),
             Err(PlanStoreError::TokenCollision)
         ));
+    }
+
+    #[test]
+    fn release_transfers_the_same_nonclone_payload_and_terminal_exits_drop_it() {
+        struct Payload(Arc<()>);
+        for exit in [
+            PlanState::Consumed,
+            PlanState::Cancelled,
+            PlanState::Reserved,
+        ] {
+            let entropy = FakeEntropy::new();
+            entropy.push(vec![9; 32]);
+            let store = PlanStore::new(Arc::new(FakeClock::new()), Box::new(entropy));
+            let client = AuthenticatedClient::test_default();
+            let owner = Arc::new(());
+            let fields = input(vec![StorageEffect::Mount]);
+            let plan = store
+                .prepare(
+                    &client,
+                    PreparePlan {
+                        payload: Payload(Arc::clone(&owner)),
+                        canonical_spec: fields.canonical_spec,
+                        spec_digest: fields.spec_digest,
+                        evidence_digest: fields.evidence_digest,
+                        effect_digest: fields.effect_digest,
+                        effects: fields.effects,
+                        storage_identity: fields.storage_identity,
+                        protocol_version: fields.protocol_version,
+                        backend_version: fields.backend_version,
+                    },
+                )
+                .unwrap();
+            let reserve = || store.reserve(&plan.plan_id, &plan.token, &client).unwrap();
+            let first = reserve();
+            let address = std::ptr::from_ref(first.record());
+            assert!(Arc::ptr_eq(&first.record().payload.0, &owner));
+            first.release().unwrap();
+            let second = reserve();
+            assert_eq!(address, std::ptr::from_ref(second.record()));
+            match exit {
+                PlanState::Consumed => second.consume().unwrap(),
+                PlanState::Cancelled => second.cancel().unwrap(),
+                PlanState::Reserved => drop(second),
+                PlanState::Ready | PlanState::Expired => unreachable!(),
+            }
+            assert_eq!(store.state_for_test(&plan.plan_id), exit);
+            assert_eq!(Arc::strong_count(&owner), 1);
+        }
     }
 
     #[test]
@@ -625,6 +774,34 @@ mod tests {
             store.reserve(&plan.plan_id, &plan.token, &client),
             Err(PlanStoreError::Expired)
         ));
+    }
+
+    #[test]
+    fn expiry_discards_the_payload_and_preserves_owner_checks() {
+        for reserved_at_expiry in [false, true] {
+            let clock = FakeClock::new();
+            let store = store(&clock, &[[15; 32]]);
+            let plan = prepared(&store);
+            let client = AuthenticatedClient::test_default();
+            let reserve = || store.reserve(&plan.plan_id, &plan.token, &client);
+            let held = reserved_at_expiry.then(|| reserve().unwrap());
+            clock.advance(PLAN_LIFETIME);
+            if let Some(held) = held {
+                held.release().unwrap();
+            } else {
+                assert!(matches!(
+                    store.cancel_prepared(&plan.plan_id, &plan.token, &client),
+                    Err(PlanStoreError::Expired)
+                ));
+            }
+            assert_eq!(store.state_for_test(&plan.plan_id), PlanState::Expired);
+            assert!(matches!(reserve(), Err(PlanStoreError::Expired)));
+            assert!(matches!(
+                store.cancel_prepared(&plan.plan_id, &plan.token, &client.clone().with_uid(0)),
+                Err(PlanStoreError::PrincipalMismatch(_))
+            ));
+            assert_eq!(store.state_for_test(&plan.plan_id), PlanState::Expired);
+        }
     }
 
     #[test]

@@ -234,11 +234,33 @@ pub const INSTALLATION_DETAIL: &str = "installation";
 
 /// Authorization context assembled exclusively from helper-owned state,
 /// the admitted principal and the request's evidence.
-#[derive(Debug, Clone, Copy)]
 pub struct OperationAuthorization<'a> {
     pub principal: &'a AuthenticatedClient,
     pub asked: AuthorizationAsk,
     pub evidence: &'a AuthorizationEvidence,
+}
+
+impl fmt::Debug for OperationAuthorization<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperationAuthorization")
+            .field("right", &self.asked.right())
+            .finish_non_exhaustive()
+    }
+}
+
+#[test]
+fn policy_diagnostics_exclude_subject_principal_and_evidence() {
+    let request = OperationAuthorization {
+        principal: &AuthenticatedClient::unix_peer(1000, 1000, &[], 41),
+        asked: AuthorizationAsk::AuditEnrollment {
+            installation: Uuid::nil(),
+        },
+        evidence: &AuthorizationEvidence::default(),
+    };
+    assert_eq!(
+        format!("{request:?}"),
+        "OperationAuthorization { right: Some(AuditEnrollment), .. }"
+    );
 }
 
 /// Platform authorization policy. No implementation accepts all.

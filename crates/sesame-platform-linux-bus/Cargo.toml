@@ -1,0 +1,63 @@
+[package]
+name = "sesame-platform-linux-bus"
+description = "Linux D-Bus, service manager and Wayland adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+desktop = [
+  "dep:rustix",
+  "dep:zeroize",
+  "dep:wayland-client",
+  "dep:wayland-backend",
+  "dep:wayland-sys",
+  "dep:wayland-protocols",
+  "dep:wayland-protocols-wlr",
+  "dep:wl-clipboard-rs",
+]
+cosmic = [
+  "desktop",
+  "dep:uuid",
+  "dep:cosmic-client-toolkit",
+  "dep:cosmic-protocols",
+  "dep:cosmic-theme",
+  "dep:cosmic-config",
+]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sesame-types = { workspace = true }
+sesame-platform-linux = { workspace = true }
+zbus = { workspace = true }
+ashpd = { workspace = true }
+oo7 = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+rustix = { workspace = true, optional = true, features = ["event"] }
+zeroize = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+wayland-client = { workspace = true, optional = true }
+# Resolve the shared client library before the daemon enters its sandbox.
+wayland-backend = { workspace = true, optional = true, features = ["client_system", "dlopen"] }
+wayland-sys = { workspace = true, optional = true, features = ["client", "dlopen"] }
+wayland-protocols = { workspace = true, optional = true }
+wayland-protocols-wlr = { workspace = true, optional = true }
+wl-clipboard-rs = { workspace = true, optional = true }
+
+# GPL-3.0 gated: feature-flagged to isolate license obligation
+cosmic-client-toolkit = { workspace = true, optional = true }
+cosmic-protocols = { workspace = true, optional = true }
+cosmic-theme = { workspace = true, optional = true }
+cosmic-config = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = { workspace = true }
+oo7-daemon = { workspace = true }

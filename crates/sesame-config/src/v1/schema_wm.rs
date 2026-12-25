@@ -79,8 +79,7 @@ mod launch_field {
 
 /// `role` in configuration: an [`AppRole`] name, or `"none"`.
 mod role_field {
-    use serde::de::IntoDeserializer;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
     use sesame_types::v1::AppRole;
 
     /// The configuration name of no role.
@@ -92,10 +91,7 @@ mod role_field {
         reason = "serde's `with` passes the field by reference"
     )]
     pub fn serialize<S: Serializer>(role: &Option<AppRole>, s: S) -> Result<S::Ok, S::Error> {
-        match role {
-            Some(role) => role.serialize(s),
-            None => s.serialize_str(NONE),
-        }
+        s.serialize_str(role.map_or(NONE, AppRole::name))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AppRole>, D::Error> {
@@ -103,7 +99,12 @@ mod role_field {
         if name == NONE {
             return Ok(None);
         }
-        AppRole::deserialize(name.as_str().into_deserializer()).map(Some)
+        AppRole::named(&name).map(Some).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown desktop role '{name}'; expected {NONE} or {}",
+                AppRole::ALL.map(AppRole::name).join(", ")
+            ))
+        })
     }
 }
 
@@ -430,7 +431,7 @@ mod tests {
     fn launch_profile_defaults_empty() {
         let lp = LaunchProfile::default();
         assert!(lp.env.is_empty());
-        assert!(lp.secrets.is_empty());
+        assert_eq!(lp.secrets.len(), 0);
         assert!(lp.devshell.is_none());
     }
 
@@ -452,7 +453,7 @@ mod tests {
             launch = "firefox"
         "#;
         let kb: WmKeyBinding = toml::from_str(toml_str).unwrap();
-        assert!(kb.tags.is_empty());
+        assert_eq!(kb.tags, Vec::<String>::new());
         assert_eq!(kb.role, None);
         assert!(kb.enabled, "a binding is enabled unless it says otherwise");
     }
@@ -475,7 +476,21 @@ mod tests {
     fn a_binding_names_its_role_by_kebab_case() {
         let kb: WmKeyBinding = toml::from_str("role = \"text-editor\"\n").unwrap();
         assert_eq!(kb.role, Some(AppRole::TextEditor));
-        assert!(toml::from_str::<WmKeyBinding>("role = \"editor\"\n").is_err());
+        let error = toml::from_str::<WmKeyBinding>("role = \"editor\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("none"));
+        for role in AppRole::ALL {
+            assert!(error.contains(role.name()));
+            let field = format!("role = \"{role}\"");
+            let binding: WmKeyBinding = toml::from_str(&field).unwrap();
+            assert_eq!(binding.role, Some(role));
+            assert!(toml::to_string(&binding).unwrap().contains(&field));
+            assert_eq!(
+                bindings(&format!("[key_bindings.w]\n{field}"))["w"].role,
+                Some(role)
+            );
+        }
     }
 
     /// The clearing values read as no role and no launch, and a binding

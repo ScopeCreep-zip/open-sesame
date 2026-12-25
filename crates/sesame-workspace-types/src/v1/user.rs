@@ -17,7 +17,7 @@ use crate::v1::error::{LeadingDotPolicy, ValidationError, validate_component};
 /// `{root}/{user}/{server}/{namespace}/{repo}`. Validated on
 /// construction to prevent directory traversal and path injection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(into = "String")]
+#[serde(transparent)]
 pub struct WorkspaceUser {
     name: String,
 }
@@ -34,11 +34,15 @@ impl<'de> serde::Deserialize<'de> for WorkspaceUser {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        WorkspaceUser::new(&s).map_err(serde::de::Error::custom)
+        let name = super::placement::parse_canonical(Self::KIND, &s, LeadingDotPolicy::Reject)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self { name })
     }
 }
 
 impl WorkspaceUser {
+    const KIND: &'static str = "workspace user";
+
     /// Construct from a username string.
     ///
     /// Validates as a single ASCII path component (no slashes, no
@@ -50,7 +54,7 @@ impl WorkspaceUser {
     /// Returns `ValidationError` for empty, malformed, non-ASCII, or
     /// unsafe input.
     pub fn new(input: &str) -> Result<Self, ValidationError> {
-        validate_component("workspace user", input, LeadingDotPolicy::Reject)?;
+        validate_component(Self::KIND, input, LeadingDotPolicy::Reject)?;
         Ok(Self {
             name: input.to_ascii_lowercase(),
         })
@@ -93,9 +97,8 @@ mod tests {
     }
 
     #[test]
-    fn serde_normalizes_to_lowercase() {
-        let parsed: WorkspaceUser = serde_json::from_str("\"Alice\"").unwrap();
-        assert_eq!(parsed.as_str(), "alice");
+    fn serialized_placement_must_already_be_lowercase() {
+        assert!(sesame_types::v1::archive::decode::<WorkspaceUser>(br#""Alice""#).is_err());
     }
 
     #[test]
@@ -136,13 +139,13 @@ mod tests {
         let original = WorkspaceUser::new("alice").unwrap();
         let json = serde_json::to_string(&original).unwrap();
         assert_eq!(json, "\"alice\"");
-        let parsed: WorkspaceUser = serde_json::from_str(&json).unwrap();
+        let parsed: WorkspaceUser = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
         assert_eq!(original, parsed);
     }
 
     #[test]
     fn serde_rejects_invalid() {
-        let result: Result<WorkspaceUser, _> = serde_json::from_str("\"..\"");
+        let result: Result<WorkspaceUser, _> = sesame_types::v1::archive::decode(br#""..""#);
         assert!(result.is_err());
     }
 }

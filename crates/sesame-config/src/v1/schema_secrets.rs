@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 /// Determines how enrolled authentication factors combine to unlock the
 /// vault. Stored in `[profiles.<name>.auth]` in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
     /// How factors combine: "any", "all", or "policy".
     pub mode: String,
@@ -46,7 +46,11 @@ impl AuthConfig {
             "policy" => {
                 let mut required = Vec::with_capacity(self.required.len());
                 for name in &self.required {
-                    let factor = sesame_types::v1::AuthFactorId::from_config_str(name)?;
+                    let factor = sesame_types::v1::AuthFactorId::named(name).ok_or_else(|| {
+                        sesame_types::v1::Error::Config(
+                            format!("unknown auth factor: {name}").into(),
+                        )
+                    })?;
                     required.push(factor);
                 }
                 Ok(sesame_types::v1::AuthCombineMode::Policy(
@@ -56,21 +60,59 @@ impl AuthConfig {
                     },
                 ))
             }
-            other => Err(sesame_types::v1::Error::Config(format!(
-                "unknown auth mode: {other}"
-            ))),
+            other => Err(sesame_types::v1::Error::Config(
+                format!("unknown auth mode: {other}").into(),
+            )),
         }
+    }
+}
+
+/// A single provider key selects the TOML representation unambiguously.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum SecretSource {
+    #[serde(rename = "secret")]
+    Keyring(String),
+    #[serde(rename = "op")]
+    OnePassword(String),
+    #[serde(rename = "env")]
+    Env(String),
+}
+
+impl std::fmt::Debug for SecretSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Keyring(_) => "Keyring",
+            Self::OnePassword(_) => "OnePassword",
+            Self::Env(_) => "Env",
+        })
+    }
+}
+
+impl TryFrom<SecretSource> for SecretRef {
+    type Error = sesame_types::v1::Error;
+
+    fn try_from(source: SecretSource) -> Result<Self, Self::Error> {
+        let (SecretSource::Keyring(value)
+        | SecretSource::OnePassword(value)
+        | SecretSource::Env(value)) = &source;
+        sesame_types::v1::exact::identifier::admit(value)
+            .map_err(|_| Self::Error::Config("invalid secret reference".into()))?;
+        Ok(match source {
+            SecretSource::Keyring(secret) => Self::Keyring { secret },
+            SecretSource::OnePassword(op) => Self::OnePassword { op },
+            SecretSource::Env(env) => Self::Env { env },
+        })
     }
 }
 
 /// Secrets configuration for a profile.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecretsConfig {
     /// Default secret provider for this profile.
     pub provider: Option<String>,
     /// Pre-resolved secrets for this profile.
-    pub secrets: BTreeMap<String, SecretRef>,
+    pub secrets: BTreeMap<String, SecretSource>,
     /// Access to this profile's secrets: a principal's name (a daemon's
     /// `Daemon::name`, or `user`) mapped to the secret keys it may use.
     /// The secrets daemon's access check decides each request from it (its
@@ -85,10 +127,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exactly_one_secret_provider_selects_the_domain_variant() {
+        for (key, value) in [
+            ("secret", "work/token"),
+            ("op", "op://vault/item"),
+            ("env", "TOKEN"),
+        ] {
+            let input = format!("secrets.item = {{ {key} = \"{value}\" }}");
+            let config: SecretsConfig = toml::from_str(&input).unwrap();
+            let output = toml::to_string(&config).unwrap();
+            let mut parsed: SecretsConfig = toml::from_str(&output).unwrap();
+            let source = parsed.secrets.remove("item").unwrap();
+            assert!(!format!("{source:?}").contains(value));
+            match SecretRef::try_from(source).unwrap() {
+                SecretRef::Keyring { secret } => {
+                    assert_eq!(("secret", secret.as_str()), (key, value));
+                }
+                SecretRef::OnePassword { op } => assert_eq!(("op", op.as_str()), (key, value)),
+                SecretRef::Env { env } => assert_eq!(("env", env.as_str()), (key, value)),
+            }
+        }
+        for bad in ["{}", "{ unknown = 'a' }", "{ env = 'A', secret = 'b' }"] {
+            assert!(toml::from_str::<SecretsConfig>(&format!("secrets.item = {bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn auth_config_default_is_any() {
         let ac = AuthConfig::default();
         assert_eq!(ac.mode, "any");
-        assert!(ac.required.is_empty());
+        assert_eq!(ac.required, Vec::<String>::new());
         assert_eq!(ac.additional_required, 0);
     }
 

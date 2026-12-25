@@ -1,21 +1,30 @@
 //! Minimal executable composition. FD 3 carries a length-prefixed stage request;
 //! argv carries only the locally executed workload and its arguments.
 
+#[cfg(target_os = "linux")]
+use sesame_storage_protocol::v1::session::StageRequest;
+use sesame_types::v1::exact::driver::Governance;
+#[cfg(target_os = "linux")]
+use sesame_types::v1::exact::driver::Scope;
 use std::process::ExitCode;
 
-pub(crate) fn run() -> ExitCode {
+pub(crate) fn run(owner: Governance) -> ExitCode {
     #[cfg(target_os = "linux")]
     {
-        match run_linux() {
+        match run_linux(owner) {
             Ok(never) => match never {},
             Err(error) => {
-                eprintln!("sesame-storage-session-enter: {error}");
+                eprintln!(
+                    "sesame-storage-session-enter: {}",
+                    sesame_types::v1::Diagnostic(error.as_ref())
+                );
                 ExitCode::FAILURE
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = owner;
         eprintln!(
             "sesame-storage-session-enter: native attachment is unavailable on this platform"
         );
@@ -24,12 +33,9 @@ pub(crate) fn run() -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
-    use sesame_storage_protocol::v1::PROTOCOL_VERSION;
-    use sesame_storage_protocol::v1::session::{MAX_ATTACH_MESSAGE_SIZE, StageRequest};
-    use std::io::{self, Read};
+fn run_linux(owner: Governance) -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
+    use std::io;
     use std::process::Command;
-    use zeroize::{Zeroize, Zeroizing};
 
     let mut arguments = std::env::args_os().skip(1);
     let executable = arguments.next().ok_or_else(|| {
@@ -41,31 +47,44 @@ fn run_linux() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
     let mut workload = Command::new(executable);
     workload.args(arguments);
 
-    let mut handoff = take_handoff()?;
+    let attach = read_handoff(&owner.scope(), take_handoff()?)?;
+    let connection = sesame_storage_session_enter::v1::linux::LinuxConnection::installed(owner)?;
+    sesame_storage_session_enter::v1::enter(connection, attach, workload).map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+enum HandoffError {
+    #[error("stage handoff read failed")]
+    Read(#[from] std::io::Error),
+    #[error("invalid handoff length")]
+    Length,
+    #[error("stage handoff allocation failed")]
+    Allocation(#[from] std::collections::TryReserveError),
+    #[error("invalid stage handoff")]
+    Record(#[from] sesame_storage_protocol::v1::RecordError),
+}
+
+/// Consume the descriptor and wipe its record before opening a helper session.
+#[cfg(target_os = "linux")]
+fn read_handoff(
+    scope: &Scope<'_, StageRequest>,
+    mut handoff: impl std::io::Read,
+) -> Result<sesame_storage_protocol::v1::session::AttachRequest, HandoffError> {
+    use sesame_types::v1::GuardedRecord;
+
     let mut header = [0; 4];
     handoff.read_exact(&mut header)?;
-    let length = usize::try_from(u32::from_be_bytes(header))?;
-    if length == 0 || length > MAX_ATTACH_MESSAGE_SIZE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid handoff length").into());
+    let length = usize::try_from(u32::from_be_bytes(header)).map_err(|_| HandoffError::Length)?;
+    if length == 0 || length > scope.bytes() {
+        return Err(HandoffError::Length);
     }
-    let mut bytes = Zeroizing::new(vec![0; length]);
-    let read = handoff.read_exact(&mut bytes);
+    let bytes = GuardedRecord::fill_exact::<HandoffError>(length, |buffer| {
+        handoff.read_exact(buffer)?;
+        Ok(())
+    })?;
     drop(handoff);
-    if let Err(error) = read {
-        return Err(error.into());
-    }
-    let decoded = serde_json::from_slice::<StageRequest>(&bytes);
-    bytes.zeroize();
-    let request =
-        decoded.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stage handoff"))?;
-    if request.protocol_version != PROTOCOL_VERSION {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidData, "incompatible stage handoff").into(),
-        );
-    }
-    let connection = sesame_storage_session_enter::v1::linux::LinuxConnection::installed()?;
-    sesame_storage_session_enter::v1::enter(connection, request.attach, workload)
-        .map_err(Into::into)
+    StageRequest::decode(scope, bytes.as_ref()).map_err(Into::into)
 }
 
 /// This function is called once by the single-threaded stage entry point.
@@ -88,4 +107,81 @@ fn take_handoff() -> std::io::Result<std::fs::File> {
     let file = unsafe { std::fs::File::from_raw_fd(3) };
     rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::CLOEXEC)?;
     Ok(file)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{Governance, HandoffError, read_handoff};
+    use std::io::ErrorKind;
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn invalid_lengths_are_refused_before_reading_a_body() {
+        let owner = Governance::start();
+        for length in [0_u32, 16_385, u32::MAX] {
+            let header = length.to_be_bytes();
+            assert!(matches!(
+                read_handoff(&owner.scope(), header.as_slice()),
+                Err(HandoffError::Length)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_a_complete_current_handoff_releases_the_attachment() {
+        use sesame_storage_protocol::v1::PROTOCOL_VERSION;
+        use sesame_types::v1::exact::DecodeError;
+
+        let owner = Governance::start();
+        let scope = owner.scope();
+        let payload = |version| {
+            format!(
+                r#"{{"protocol_version":{version},"attach":{{"lease":{{"lease_id":"0190a5d8-0000-7000-8000-000000000001","generation":0}},"token":[{}]}}}}"#,
+                ["7"; 32].join(",")
+            )
+        };
+        let valid = payload(PROTOCOL_VERSION);
+        let bytes = frame(valid.as_bytes());
+        for end in 0..bytes.len() {
+            assert!(matches!(
+                read_handoff(&scope, &bytes[..end]),
+                Err(HandoffError::Read(error)) if error.kind() == ErrorKind::UnexpectedEof
+            ));
+        }
+        for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            assert!(matches!(
+                read_handoff(&scope, frame(payload(version).as_bytes()).as_slice()),
+                Err(HandoffError::Record(error)) if error.codec_class() == DecodeError::Unsupported
+            ));
+        }
+        for (invalid, expected) in [
+            (
+                format!("{valid}{{}}"),
+                "invalid stage handoff: trailing data after record",
+            ),
+            (
+                "private-marker".into(),
+                "invalid stage handoff: malformed record",
+            ),
+        ] {
+            let error = read_handoff(&scope, frame(invalid.as_bytes()).as_slice()).unwrap_err();
+            assert_eq!(sesame_types::v1::Diagnostic(&error).to_string(), expected);
+        }
+        let refused = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        let allocation = HandoffError::from(refused);
+        assert!(
+            std::error::Error::source(&allocation)
+                .unwrap()
+                .is::<std::collections::TryReserveError>()
+        );
+        let mut exact = valid.into_bytes();
+        exact.resize(16_384, b' ');
+        let request = read_handoff(&scope, frame(&exact).as_slice()).unwrap();
+        assert_eq!(request.token.as_bytes(), &[7; 32]);
+    }
 }

@@ -1,7 +1,7 @@
 //! Starting an application's process.
 //!
 //! Every launch starts a transient service of the user's service manager
-//! (`sesame_platform_linux::v1::systemd::UserManager::start_service`): the manager
+//! (`sesame_platform_linux_bus::v1::systemd::UserManager::start_service`): the manager
 //! forks it in its own cgroup in `app.slice`, from the session's
 //! environment and limits and none of the launcher's unit. A session
 //! without such a manager starts no applications
@@ -12,8 +12,8 @@
 //! The service runs `sesame-daemon-launcher exec <report>`, the helper
 //! ([`run_helper`]). The helper connects to the launch's report socket,
 //! receives a `Spec` (a command line, variables to set, a working
-//! directory), applies the spec to its own environment, and executes the
-//! command line: it becomes that program. A step that fails is written to
+//! directory), prepares the guarded kernel tables and wipes the input
+//! before calling `execvpe`. A step that fails is written to
 //! the socket ([`LaunchFailure`]); a successful execution closes the socket
 //! (close-on-exec) with nothing written.
 //!
@@ -71,18 +71,23 @@
 
 use crate::v1::environment;
 use crate::v1::exec;
-use serde::{Deserialize, Serialize};
-use sesame_platform_linux::v1::systemd::{ServiceUnit, UserManager};
-use sesame_types::v1::{LaunchDenial, LaunchFailure};
-use std::collections::{BTreeMap, BTreeSet};
+mod borrowed;
+use crate::v1::environment::Variables;
+use borrowed::{Spec, Text, Variable};
+use sesame_platform_linux::v1::process::Replacement;
+use sesame_platform_linux_bus::v1::systemd::{ServiceUnit, UserManager, settle_units};
+use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::{
+    GuardedRecord, HelperReport, LaunchDenial, LaunchFailure, LaunchFault, LaunchUnconfirmed,
+    ReportFailure, StopFailure, exact,
+};
 use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
-use zeroize::{Zeroize, Zeroizing};
 
 /// The subcommand that runs the helper.
 pub const HELPER_COMMAND: &str = "exec";
@@ -94,13 +99,15 @@ const UNIT_LAUNCHER: &str = "sesame";
 /// The format of [`Spec`]: its first byte. The helper is the binary at the
 /// launcher's path, which a package upgrade replaces before it restarts
 /// the launcher; a helper refuses a spec of another format.
-const SPEC_VERSION: u8 = 1;
+const SPEC_VERSION: u8 = 2;
 
 /// The most a spec may hold.
-const SPEC_LIMIT: u32 = 16 * 1024 * 1024;
+const SPEC_LIMIT: usize = Spec::BYTES + 1;
 
-/// The most a helper's failure report may hold.
-const REPORT_LIMIT: u64 = 64 * 1024;
+impl Contract for Spec<'_> {
+    // The version occupies one byte inside the length; the length itself is outside.
+    const BYTES: usize = 16 * 1024 * 1024 - 1;
+}
 
 /// How long the manager may take to release a unit's reference.
 const RELEASE_DEADLINE: Duration = Duration::from_secs(1);
@@ -113,76 +120,99 @@ const QUEUED_GRACE: Duration = Duration::from_millis(100);
 /// requester's wait allows for it (`sesame_types::v1::LAUNCH_REPLY_TIMEOUT`).
 const STOP_DEADLINE: Duration = sesame_types::v1::LAUNCH_STOP_DEADLINE;
 
-/// What a helper becomes.
-#[derive(Serialize, Deserialize)]
-struct Spec {
-    /// The program as written (a name or a path), then its arguments.
-    argv: Vec<String>,
-    /// The variables to set.
-    set: Vec<(String, String)>,
-    /// Whether `GIO_LAUNCHED_DESKTOP_FILE_PID` is this process's id: for
-    /// the application, not for a wrapper.
-    application: bool,
-    working_dir: Option<String>,
-}
-
-impl Drop for Spec {
-    fn drop(&mut self) {
-        for (_, value) in &mut self.set {
-            value.zeroize();
-        }
-    }
-}
-
-impl std::fmt::Debug for Spec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<&str> = self.set.iter().map(|(name, _)| name.as_str()).collect();
-        f.debug_struct("Spec")
-            .field("argv", &self.argv)
-            .field("set", &names)
-            .field("application", &self.application)
-            .field("working_dir", &self.working_dir)
-            .finish()
-    }
-}
-
 /// `spec` framed for the helper: its length, [`SPEC_VERSION`], postcard.
 /// The frame is allocated once at its size, so no copy of a secret is
 /// left in memory a reallocation freed.
-fn encode(spec: &Spec) -> Result<Zeroizing<Vec<u8>>, String> {
-    let unencodable = |e: postcard::Error| format!("launch spec does not encode: {e}");
-    let size = postcard::experimental::serialized_size(spec).map_err(unencodable)?;
-    let length = u32::try_from(size + 1)
-        .ok()
-        .filter(|length| *length <= SPEC_LIMIT)
-        .ok_or("launch spec too large")?;
-    let mut frame = Zeroizing::new(vec![0_u8; 5 + size]);
-    frame[..4].copy_from_slice(&length.to_le_bytes());
-    frame[4] = SPEC_VERSION;
-    postcard::to_slice(spec, &mut frame[5..]).map_err(unencodable)?;
-    Ok(frame)
+fn encode(scope: &Scope<'_, Spec<'_>>, spec: &Spec<'_>) -> Result<GuardedRecord, LaunchFault> {
+    exact::encode_framed(scope, spec, |size| {
+        let length = u32::try_from(size)
+            .ok()
+            .and_then(|size| size.checked_add(1))
+            .ok_or(exact::EncodeError::TooLarge)?;
+        let [a, b, c, d] = length.to_le_bytes();
+        Ok([a, b, c, d, SPEC_VERSION])
+    })
+    .map_err(|error| match error {
+        exact::EncodeError::Allocation(_) => LaunchFault::Storage,
+        exact::EncodeError::TooLarge => LaunchFault::SpecTooLarge,
+        exact::EncodeError::Codec(_) | exact::EncodeError::LengthChanged => {
+            LaunchFault::SpecInvalid
+        }
+    })
 }
 
-/// The spec framed on `stream`.
-fn read_spec(stream: &mut impl Read) -> Result<Spec, String> {
-    let unreadable = |e: std::io::Error| format!("launch spec unreadable: {e}");
-    let mut length = [0_u8; 4];
-    stream.read_exact(&mut length).map_err(unreadable)?;
-    let length = u32::from_le_bytes(length);
-    if length > SPEC_LIMIT {
-        return Err(format!("launch spec of {length} bytes refused"));
+enum FrameError {
+    Allocation(std::collections::TryReserveError),
+    Read(std::io::Error),
+}
+
+impl From<std::collections::TryReserveError> for FrameError {
+    fn from(error: std::collections::TryReserveError) -> Self {
+        Self::Allocation(error)
     }
-    let mut bytes = Zeroizing::new(vec![0_u8; length as usize]);
-    stream.read_exact(&mut bytes).map_err(unreadable)?;
-    match bytes.split_first() {
-        Some((&SPEC_VERSION, spec)) => {
-            postcard::from_bytes(spec).map_err(|e| format!("launch spec does not decode: {e}"))
+}
+
+impl FrameError {
+    fn report(self) -> LaunchFault {
+        match self {
+            Self::Allocation(_cause) => {
+                say(&"launch frame allocation failed");
+                LaunchFault::Storage
+            }
+            Self::Read(error) => {
+                say(&format_args!(
+                    "launch spec read failed: errno={:?}",
+                    error.raw_os_error()
+                ));
+                LaunchFault::SpecRead
+            }
         }
-        Some((version, _)) => Err(format!(
-            "launch spec version {version}, expected {SPEC_VERSION}"
-        )),
-        None => Err("empty launch spec".to_owned()),
     }
+}
+
+fn read_frame(stream: &mut impl Read) -> Result<GuardedRecord, LaunchFault> {
+    let mut length = [0_u8; 4];
+    stream
+        .read_exact(&mut length)
+        .map_err(|error| FrameError::Read(error).report())?;
+    let length = u32::from_le_bytes(length);
+    let size = usize::try_from(length).map_err(|_| LaunchFault::SpecTooLarge)?;
+    if size > SPEC_LIMIT {
+        return Err(LaunchFault::SpecTooLarge);
+    }
+    GuardedRecord::fill_exact(size, |frame| {
+        stream.read_exact(frame).map_err(FrameError::Read)
+    })
+    .map_err(FrameError::report)
+}
+
+/// Only a complete spec reaches `use_spec`. Its fields cannot escape the frame.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consume the frame so it is wiped before the conversion result reaches the caller"
+)]
+fn inspect_frame<T>(
+    owner: &Governance,
+    bytes: GuardedRecord,
+    use_spec: impl FnOnce(&Spec<'_>) -> T,
+) -> Result<T, LaunchFault> {
+    match bytes.as_ref().split_first() {
+        Some((&SPEC_VERSION, spec)) => borrowed::inspect(owner, spec, use_spec).map_err(|error| {
+            if error == exact::DecodeError::LocalResource {
+                LaunchFault::Storage
+            } else {
+                LaunchFault::SpecInvalid
+            }
+        }),
+        Some(_) => Err(LaunchFault::SpecVersion),
+        None => Err(LaunchFault::SpecInvalid),
+    }
+}
+
+fn read_spec(owner: &Governance, stream: &mut impl Read) -> Result<Replacement, LaunchFailure> {
+    let frame = read_frame(stream).map_err(LaunchFailure::Failed)?;
+    inspect_frame(owner, frame, |spec| Replacement::try_from(spec))
+        .map_err(LaunchFailure::Failed)?
 }
 
 /// Run the helper on report socket `report` (see the module
@@ -191,30 +221,52 @@ fn read_spec(stream: &mut impl Read) -> Result<Spec, String> {
 /// installed, `EXIT_CANNOT_INVOKE` for any other failure
 /// (`sesame_types::v1`'s runner statuses).
 #[must_use]
-pub fn run_helper(report: &str) -> u8 {
+pub fn run_helper(owner: &Governance, report: &str) -> u8 {
+    use std::os::fd::AsRawFd;
     let mut stream = match SocketAddr::from_abstract_name(report)
         .and_then(|address| std::os::unix::net::UnixStream::connect_addr(&address))
-    {
+        .and_then(|socket| {
+            // If connect took a vacant standard descriptor, replacing stdin
+            // or writing a diagnostic must not overwrite the report channel.
+            if socket.as_raw_fd() < 3 {
+                Ok(rustix::io::fcntl_dupfd_cloexec(&socket, 3)?.into())
+            } else {
+                Ok(socket)
+            }
+        }) {
         Ok(stream) => stream,
         Err(e) => {
-            say(&format_args!("report socket unreachable: {e}"));
+            say(&format_args!(
+                "report socket unreachable: errno={:?}",
+                e.raw_os_error()
+            ));
             return sesame_types::v1::EXIT_CANNOT_INVOKE;
         }
     };
-    let failure = match read_spec(&mut stream) {
-        Ok(spec) => become_program(&spec),
-        Err(e) => LaunchFailure::Failed(e),
-    };
-    say(&failure);
-    match postcard::to_allocvec(&failure) {
-        // A failure that does not reach the launcher reads there as a
-        // process that ended at once: it then finds no such process.
-        Ok(bytes) => {
-            if let Err(e) = stream.write_all(&bytes) {
-                say(&format_args!("failure not reported: {e}"));
+    let failure = match read_spec(owner, &mut stream) {
+        Err(failure) => failure,
+        Ok(program) => match program.execute() {
+            Ok(never) => match never {},
+            Err((path, error)) => {
+                say(&format_args!(
+                    "execution failed: errno={:?}",
+                    sesame_types::v1::PrivateCause::errno(&error)
+                ));
+                let reason = path
+                    .into_os_string()
+                    .into_string()
+                    .map_or(LaunchFault::ExecutionTable, |path| LaunchFault::Execution {
+                        path,
+                    });
+                LaunchFailure::Failed(reason)
             }
-        }
-        Err(e) => say(&format_args!("failure not reported: {e}")),
+        },
+    };
+    if let Err(e) = write_report(&owner.scope(), &mut stream, &failure) {
+        say(&format_args!(
+            "failure not reported: errno={:?}",
+            e.raw_os_error()
+        ));
     }
     let not_installed = matches!(
         failure,
@@ -237,50 +289,49 @@ fn say(message: &dyn std::fmt::Display) {
     );
 }
 
-/// Apply `spec` to this process and execute its program. It returns only
-/// when the program did not execute, with the reason.
-fn become_program(spec: &Spec) -> LaunchFailure {
-    use std::os::unix::process::CommandExt;
-    let Some((program, args)) = spec.argv.split_first() else {
-        return LaunchFailure::Failed("the launch spec has no program".to_owned());
-    };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the helper is the process the program becomes: the program's environment is this process's own, with the launch applied"
-    )]
-    let mut env: BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os()
-        .filter(|(name, _)| !name.to_str().is_some_and(environment::removes))
-        .collect();
-    for (name, value) in &spec.set {
-        env.insert(name.into(), value.into());
+impl TryFrom<&Spec<'_>> for Replacement {
+    type Error = LaunchFailure;
+
+    fn try_from(spec: &Spec<'_>) -> Result<Self, Self::Error> {
+        use std::ffi::OsStr;
+        let Some(program) = spec.argv.first() else {
+            return Err(LaunchFailure::Failed(LaunchFault::MissingProgram));
+        };
+        let pid = spec.application.then(|| std::process::id().to_string());
+        let env = match sesame_platform_unix::v1::execution::Environment::prepare(
+            |name| name.to_str().is_some_and(environment::removes),
+            spec.set
+                .iter()
+                .map(|entry| (entry.name.as_ref(), Some(entry.value.as_ref()))),
+            pid.iter()
+                .map(|id| (OsStr::new("GIO_LAUNCHED_DESKTOP_FILE_PID"), OsStr::new(id))),
+        ) {
+            Ok(env) => env,
+            Err(error) => {
+                say(&format_args!(
+                    "environment preparation failed: {}",
+                    error.kind()
+                ));
+                return Err(LaunchFailure::Failed(
+                    if error.kind() == std::io::ErrorKind::InvalidInput {
+                        LaunchFault::Environment
+                    } else {
+                        LaunchFault::Storage
+                    },
+                ));
+            }
+        };
+        let working_dir = spec.working_dir.map(|dir| Path::new(dir.0));
+        let resolved = exec::find_program(program.0, env.path(), working_dir)
+            .map_err(LaunchFailure::Denied)?;
+        Self::prepare(resolved, &spec.argv, env, working_dir).map_err(|error| {
+            say(&format_args!(
+                "execution preparation failed: {}",
+                error.kind()
+            ));
+            LaunchFailure::Failed(LaunchFault::ExecutionTable)
+        })
     }
-    if spec.application {
-        env.insert(
-            "GIO_LAUNCHED_DESKTOP_FILE_PID".into(),
-            std::process::id().to_string().into(),
-        );
-    }
-    let working_dir = spec.working_dir.as_deref().map(Path::new);
-    let resolved = match exec::find_program(
-        program,
-        env.get(std::ffi::OsStr::new("PATH")).map(|path| &**path),
-        working_dir,
-    ) {
-        Ok(resolved) => resolved,
-        Err(denial) => return LaunchFailure::Denied(denial),
-    };
-    let mut command = std::process::Command::new(&resolved);
-    command
-        .arg0(program)
-        .args(args)
-        .env_clear()
-        .envs(&env)
-        .stdin(std::process::Stdio::null());
-    if let Some(dir) = working_dir {
-        command.current_dir(dir);
-    }
-    let error = command.exec();
-    LaunchFailure::Failed(format!("{} did not execute: {error}", resolved.display()))
 }
 
 /// A wrapper the application runs inside: a command line the helper's
@@ -290,7 +341,7 @@ pub struct Wrapper<'a> {
     /// run follows.
     pub prefix: &'a [String],
     /// The variables the wrapper itself runs with.
-    pub set: &'a BTreeMap<String, Zeroizing<String>>,
+    pub set: &'a Variables<'a>,
 }
 
 /// One application process to start.
@@ -302,8 +353,8 @@ pub struct Start<'a> {
     pub desktop_file: &'a str,
     /// The application's program as written, then its arguments.
     pub argv: &'a [String],
-    /// The variables the application runs with (`environment::set`).
-    pub set: &'a BTreeMap<String, Zeroizing<String>>,
+    /// The variables the application runs with (`environment::project`).
+    pub set: &'a Variables<'a>,
     pub working_dir: Option<&'a str>,
     pub wrapper: Option<Wrapper<'a>>,
 }
@@ -324,16 +375,154 @@ pub struct Started {
 
 /// The user's service manager, and the helper its services run.
 pub struct Starter {
+    governance: std::sync::Arc<Governance>,
     manager: UserManager,
     /// The helper's executable: this binary.
     helper: String,
     /// The process information filesystem (`Layout::proc_root`).
     proc_root: PathBuf,
-    /// The units started and not yet confirmed or stopped.
-    unconfirmed: Arc<Mutex<BTreeSet<String>>>,
-    /// The units whose reference (`AddRef`) is not yet released: the
-    /// manager keeps an ended unit's result readable while it is held.
-    retained: Mutex<BTreeSet<String>>,
+    units: Tracker,
+}
+
+/// Launches share access through their final manager acknowledgement.
+/// A queued writer excludes new admissions. Only short row edits take
+/// the inner lock; cleanup has exclusive access to the table in place.
+#[derive(Default)]
+struct Tracker(tokio::sync::RwLock<Mutex<Units>>);
+
+struct Launch<'a> {
+    table: tokio::sync::RwLockReadGuard<'a, Mutex<Units>>,
+    unit: &'a str,
+}
+
+impl Tracker {
+    fn admit<'a>(&'a self, unit: &'a str, deadline: Instant) -> Result<Launch<'a>, LaunchFault> {
+        let table = self.0.try_read().map_err(|_| LaunchFault::Deadline)?;
+        {
+            let mut units = table.lock().map_err(|_| LaunchFault::Storage)?;
+            if Instant::now() >= deadline {
+                return Err(LaunchFault::Deadline);
+            }
+            units.track(unit)?;
+        }
+        Ok(Launch { table, unit })
+    }
+
+    async fn settle(
+        &self,
+        stop: impl AsyncFn(&str) -> Result<(), StopFailure>,
+        release: impl AsyncFn(&str) -> bool,
+    ) {
+        let mut table = self.0.write().await;
+        // Poison closes admission. Outstanding obligations still need
+        // cleanup; each flag only clears after a manager acknowledgement.
+        let units = table
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        units.settle(stop, release).await;
+    }
+}
+
+impl Launch<'_> {
+    fn update(&self, change: impl FnOnce(&mut Tracked)) {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(self.unit, change);
+    }
+
+    fn confirm(&self) {
+        self.update(|row| row.unconfirmed = false);
+    }
+
+    fn released(&self) {
+        self.update(|row| row.retained = false);
+    }
+}
+
+/// Stopping an uncertain start and releasing its `AddRef` are independent.
+/// Keep the name until both obligations have been discharged.
+struct Tracked {
+    name: String,
+    unconfirmed: bool,
+    retained: bool,
+}
+
+impl Tracked {
+    fn outstanding(&self) -> bool {
+        self.unconfirmed || self.retained
+    }
+}
+
+#[derive(Default)]
+struct Units(Vec<Tracked>);
+
+impl Units {
+    fn track(&mut self, unit: &str) -> Result<(), LaunchFault> {
+        if self.0.iter().any(|row| row.name == unit) {
+            return Err(LaunchFault::Configuration);
+        }
+        let name = sesame_types::v1::own_text(unit).map_err(|_| LaunchFault::Storage)?;
+        self.0
+            .try_reserve(crate::v1::reservation(1))
+            .map_err(|_| LaunchFault::Storage)?;
+        self.0.push(Tracked {
+            name,
+            unconfirmed: true,
+            retained: true,
+        });
+        Ok(())
+    }
+
+    fn update(&mut self, unit: &str, change: impl FnOnce(&mut Tracked)) {
+        if let Some(index) = self.0.iter().position(|row| row.name == unit) {
+            let row = &mut self.0[index];
+            change(row);
+            if !row.outstanding() {
+                self.0.swap_remove(index);
+            }
+        }
+    }
+
+    async fn settle(
+        &mut self,
+        stop: impl AsyncFn(&str) -> Result<(), StopFailure>,
+        release: impl AsyncFn(&str) -> bool,
+    ) {
+        let stop = &stop;
+        let release = &release;
+        settle_units(
+            self.0
+                .iter_mut()
+                .filter(|row| row.unconfirmed)
+                .map(|row| async move {
+                    let unit = &row.name;
+                    match stop(unit).await {
+                        Ok(()) => {
+                            row.unconfirmed = false;
+                            tracing::warn!(%unit, "unconfirmed start abandoned: unit stopped");
+                        }
+                        Err(unstopped) => {
+                            tracing::error!(%unit, %unstopped, "unconfirmed start abandoned");
+                        }
+                    }
+                    if row.retained {
+                        row.retained = !release(unit).await;
+                    }
+                }),
+        )
+        .await;
+        settle_units(
+            self.0
+                .iter_mut()
+                .filter(|row| row.retained)
+                .map(|row| async move {
+                    row.retained = !release(&row.name).await;
+                }),
+        )
+        .await;
+        self.0.retain(Tracked::outstanding);
+    }
 }
 
 impl std::fmt::Debug for Starter {
@@ -355,24 +544,26 @@ impl Starter {
     /// Why this session starts no applications: no usable user service
     /// manager.
     pub async fn connect(
-        session: &zbus::Connection,
+        session: &sesame_platform_linux_bus::v1::dbus::Session,
         helper: String,
         proc_root: PathBuf,
-    ) -> Result<Self, String> {
+        governance: std::sync::Arc<Governance>,
+    ) -> Result<Self, sesame_types::v1::ManagerFailure> {
         let manager = UserManager::connect(session)
             .await
-            .map_err(|e| e.to_string())?;
+            .inspect_err(|error| error.report("connect user manager", None))
+            .map_err(|_| sesame_types::v1::ManagerFailure::Connection)?;
         tracing::info!(
             version = manager.version(),
             %helper,
             "applications start as transient services"
         );
         Ok(Self {
+            governance,
             manager,
             helper,
             proc_root,
-            unconfirmed: Arc::default(),
-            retained: Mutex::default(),
+            units: Tracker::default(),
         })
     }
 
@@ -387,23 +578,15 @@ impl Starter {
     /// [`sesame_types::v1::LAUNCH_STOP_DEADLINE`] past it. A failure the
     /// application's helper reported inside a wrapper whose unit's stop is
     /// not confirmed is [`LaunchFailure::Failed`], naming both.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a unit-tracking mutex was poisoned by an earlier panic.
     pub async fn start(
         &self,
         start: &Start<'_>,
         deadline: Instant,
     ) -> Result<Started, LaunchFailure> {
-        let failed =
-            |what: &str, e: &dyn std::fmt::Display| LaunchFailure::Failed(format!("{what}: {e}"));
         if Instant::now() >= deadline {
-            return Err(LaunchFailure::Failed(
-                "the launch's deadline passed before this start began".to_owned(),
-            ));
+            return Err(LaunchFailure::Failed(LaunchFault::Deadline));
         }
-        let unit = sesame_platform_linux::v1::systemd::app_service_name(
+        let unit = sesame_platform_linux_bus::v1::systemd::app_service_name(
             UNIT_LAUNCHER,
             start.entry_id,
             &uuid::Uuid::new_v4().simple().to_string(),
@@ -415,90 +598,105 @@ impl Starter {
                 listener.set_nonblocking(true)?;
                 tokio::net::UnixListener::from_std(listener)
             })
-            .map_err(|e| failed("no report socket", &e))?;
-        let helper = [self.helper.clone(), HELPER_COMMAND.to_owned(), report];
-        let specs = specs(start, &helper).map_err(LaunchFailure::Failed)?;
+            .map_err(|error| {
+                tracing::error!(errno = error.raw_os_error(), "report socket unavailable");
+                LaunchFailure::Failed(LaunchFault::ReportSocket)
+            })?;
+        let helper = [
+            sesame_types::v1::own_text(&self.helper).map_err(|_| LaunchFault::Storage)?,
+            sesame_types::v1::own_text(HELPER_COMMAND).map_err(|_| LaunchFault::Storage)?,
+            report,
+        ];
+        let specs = self
+            .governance
+            .scope::<Spec<'_>>()
+            .run(tokio::time::sleep_until(deadline), |scope| {
+                specs(start, &helper, |spec| encode(scope, spec))
+            })
+            .await
+            .map_err(|_| LaunchFault::Deadline)??;
 
-        self.unconfirmed
-            .lock()
-            .expect("lock poisoned")
-            .insert(unit.clone());
-        self.retained
-            .lock()
-            .expect("lock poisoned")
-            .insert(unit.clone());
+        let launch = self.units.admit(&unit, deadline)?;
         let reported = tokio::time::timeout_at(
             deadline,
-            self.reported(start, &unit, &helper, &listener, specs),
+            self.reported(start, &unit, &helper, &listener, specs, deadline),
         )
         .await;
         let unknown = match reported {
             Ok(Ok(pid)) => {
                 let state = process_state(&self.proc_root, pid);
-                self.forget(&unit);
-                self.release(&unit).await;
+                launch.confirm();
+                self.release(launch).await;
                 return Ok(Started { pid, unit, state });
             }
             // The service's own helper reported: it has ended, and no
             // wrapper or application began.
             Ok(Err(Incomplete::Reported(failure))) => {
-                self.forget(&unit);
-                self.release(&unit).await;
-                return Err(failure);
+                launch.confirm();
+                self.release(launch).await;
+                return Err(failure.into());
             }
             // The application's helper reported inside a wrapper that
             // runs: the failure is the start's once the wrapper is stopped.
             Ok(Err(Incomplete::WrapperRan(failure))) => {
-                return Err(match self.stop(&unit).await {
-                    Ok(()) => failure,
-                    Err(unstopped) => LaunchFailure::Failed(format!(
-                        "the application did not execute ({failure}); {unstopped}"
-                    )),
-                });
+                let stopped = self.stop(launch).await;
+                return Err(wrapper_result(failure, unit, stopped));
             }
             Ok(Err(Incomplete::Unknown(reason))) => reason,
-            Err(_) => "no application report by the launch's deadline".to_owned(),
+            Err(_) => ReportFailure::Deadline,
         };
-        let stop = match self.stop(&unit).await {
-            Ok(()) => format!("its unit {unit} is stopped"),
-            Err(unstopped) => unstopped,
-        };
-        Err(LaunchFailure::Unconfirmed(format!(
-            "start not confirmed ({unknown}); {stop}"
-        )))
+        Err(LaunchFailure::Unconfirmed(match self.stop(launch).await {
+            Ok(()) => LaunchUnconfirmed::Stopped {
+                unit,
+                reason: unknown,
+            },
+            Err(stop) => LaunchUnconfirmed::StopUnknown {
+                unit,
+                reason: unknown,
+                stop,
+            },
+        }))
     }
 
     /// Stop `unit`, await the stop job and release the unit's reference.
     /// `Err`: why the stop is not confirmed; the unit stays among the
     /// unconfirmed.
-    async fn stop(&self, unit: &str) -> Result<(), String> {
-        let stopped = match tokio::time::timeout(STOP_DEADLINE, self.manager.stop_unit(unit)).await
-        {
-            Ok(Ok(())) => {
-                self.forget(unit);
-                Ok(())
-            }
-            Ok(Err(e)) => Err(format!(
-                "its unit {unit} could not be stopped and may run: {e}"
-            )),
-            Err(_) => Err(format!(
-                "its unit {unit} was asked to stop and did not confirm within {STOP_DEADLINE:?}"
-            )),
-        };
-        self.release(unit).await;
+    async fn stop(&self, launch: Launch<'_>) -> Result<(), StopFailure> {
+        let stopped = self.stop_unit(launch.unit).await;
+        if stopped.is_ok() {
+            launch.confirm();
+        }
+        self.release(launch).await;
         stopped
+    }
+
+    async fn stop_unit(&self, unit: &str) -> Result<(), StopFailure> {
+        match tokio::time::timeout(STOP_DEADLINE, self.manager.stop_unit(unit)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                error.report("stop application", Some(unit));
+                Err(StopFailure::Manager)
+            }
+            Err(_) => Err(StopFailure::Deadline),
+        }
     }
 
     /// Release the reference the unit was started with. One the manager
     /// does not confirm released stays retained, for
     /// [`stop_unconfirmed`](Self::stop_unconfirmed) to release.
-    async fn release(&self, unit: &str) {
-        match tokio::time::timeout(RELEASE_DEADLINE, self.manager.release_service(unit)).await {
-            Ok(Ok(())) => {
-                self.retained.lock().expect("lock poisoned").remove(unit);
-            }
-            result => tracing::warn!(%unit, ?result, "service reference release unconfirmed"),
+    async fn release(&self, launch: Launch<'_>) {
+        if self.release_unit(launch.unit).await {
+            launch.released();
         }
+    }
+
+    async fn release_unit(&self, unit: &str) -> bool {
+        match tokio::time::timeout(RELEASE_DEADLINE, self.manager.release_service(unit)).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => error.report("release application", Some(unit)),
+            Err(_) => tracing::warn!(%unit, "service reference release timed out"),
+        }
+        false
     }
 
     /// The executable search path the manager starts units with now: what
@@ -508,45 +706,21 @@ impl Starter {
         match self.manager.environment_variable("PATH").await {
             Ok(path) => path.map(Into::into),
             Err(e) => {
-                tracing::warn!(error = %e, "the service manager's PATH is unreadable");
+                e.report("read manager PATH", None);
                 None
             }
         }
     }
 
-    fn forget(&self, unit: &str) {
-        self.unconfirmed.lock().expect("lock poisoned").remove(unit);
-    }
-
-    /// Stop every unit whose start is neither confirmed nor stopped: the
-    /// starts abandoned when the daemon stops.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a unit-tracking mutex was poisoned by an earlier panic.
+    /// Wait for admitted launches to finish or be cancelled, then stop
+    /// abandoned units. Cancellation preserves outstanding work for retry.
     pub async fn stop_unconfirmed(&self) {
-        let units: Vec<String> = self
-            .unconfirmed
-            .lock()
-            .expect("lock poisoned")
-            .iter()
-            .cloned()
-            .collect();
-        futures_util::future::join_all(units.into_iter().map(|unit| async move {
-            match self.stop(&unit).await {
-                Ok(()) => tracing::warn!(%unit, "unconfirmed start abandoned: unit stopped"),
-                Err(unstopped) => tracing::error!(%unit, %unstopped, "unconfirmed start abandoned"),
-            }
-        }))
-        .await;
-        let retained: Vec<_> = self
-            .retained
-            .lock()
-            .expect("lock poisoned")
-            .iter()
-            .cloned()
-            .collect();
-        futures_util::future::join_all(retained.iter().map(|unit| self.release(unit))).await;
+        self.units
+            .settle(
+                async |unit| self.stop_unit(unit).await,
+                async |unit| self.release_unit(unit).await,
+            )
+            .await;
     }
 
     /// Start `unit` running the helper and serve the report socket until
@@ -558,11 +732,10 @@ impl Starter {
         unit: &str,
         helper: &[String],
         listener: &tokio::net::UnixListener,
-        specs: Vec<Zeroizing<Vec<u8>>>,
+        specs: Vec<GuardedRecord>,
+        deadline: Instant,
     ) -> Result<Option<u32>, Incomplete> {
         use tokio::io::AsyncWriteExt;
-        let unknown =
-            |what: &str, e: &dyn std::fmt::Display| Incomplete::Unknown(format!("{what}: {e}"));
         self.manager
             .start_service(&ServiceUnit {
                 name: unit,
@@ -572,13 +745,14 @@ impl Starter {
                 syslog_identifier: start.entry_id,
             })
             .await
-            .map_err(|e| unknown("service manager", &e))?;
+            .inspect_err(|error| error.report("start application", Some(unit)))
+            .map_err(|_| Incomplete::Unknown(ReportFailure::Manager))?;
         // A peer's credentials are its effective ids (`SO_PEERCRED`), so a
         // report from this user's own helper is told by this process's
         // effective uid.
         let own_uid = rustix::process::geteuid().as_raw();
         let mut application = None;
-        for (stage, spec) in specs.iter().enumerate() {
+        for (stage, spec) in specs.into_iter().enumerate() {
             let (mut stream, peer) = loop {
                 let accepted = if stage == 0 {
                     listener.accept().await
@@ -594,7 +768,8 @@ impl Starter {
                         }
                     }
                 };
-                let (stream, _) = accepted.map_err(|e| unknown("report socket", &e))?;
+                let (stream, _) =
+                    accepted.map_err(|e| Incomplete::io(ReportFailure::Socket, &e))?;
                 match stream.peer_cred() {
                     Ok(peer) if peer.uid() == own_uid => {
                         if stage == 0
@@ -611,15 +786,19 @@ impl Starter {
                         "report connection of another user refused"
                     ),
                     Err(e) => {
-                        tracing::warn!(error = %e, "report connection without credentials refused");
+                        tracing::warn!(
+                            errno = e.raw_os_error(),
+                            "report connection without credentials refused"
+                        );
                     }
                 }
             };
             stream
-                .write_all(spec)
+                .write_all(spec.as_ref())
                 .await
-                .map_err(|e| unknown("launch spec not sent", &e))?;
-            match read_report(stream).await {
+                .map_err(|e| Incomplete::io(ReportFailure::Send, &e))?;
+            drop(spec);
+            match read_report(&self.governance.scope(), deadline, stream).await {
                 Ok(()) => {}
                 // Past the first stage the wrapper runs: only its unit's
                 // stop ends it.
@@ -637,12 +816,13 @@ impl Starter {
     /// `success`, or its result cannot be read, with what to report. A
     /// wrapper that ends successfully never resolves it (see the module
     /// documentation).
-    async fn wrapper_failure(&self, unit: &str) -> String {
+    async fn wrapper_failure(&self, unit: &str) -> ReportFailure {
         match self.manager.service_failure(unit).await {
-            Ok(result) => {
-                format!("wrapper service failed ({result}) before an application report")
+            Ok(_) => ReportFailure::Wrapper,
+            Err(error) => {
+                error.report("observe wrapper", Some(unit));
+                ReportFailure::Observation
             }
-            Err(error) => format!("wrapper service result unavailable: {error}"),
         }
     }
 }
@@ -671,28 +851,39 @@ fn in_unit(proc_root: &Path, pid: u32, unit: &str) -> bool {
 /// The specs the helpers of `start` receive, in the order they connect:
 /// the wrapper's (its command line ending in `helper`), then the
 /// application's.
-fn specs(start: &Start<'_>, helper: &[String]) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
-    let variables = |set: &BTreeMap<String, Zeroizing<String>>| {
-        set.iter()
-            .map(|(name, value)| (name.clone(), value.to_string()))
-            .collect()
-    };
-    let working_dir = start.working_dir.map(str::to_owned);
-    let mut specs = Vec::new();
+fn specs(
+    start: &Start<'_>,
+    helper: &[String],
+    mut emit: impl FnMut(&Spec<'_>) -> Result<GuardedRecord, LaunchFault>,
+) -> Result<Vec<GuardedRecord>, LaunchFault> {
+    let mut frame =
+        |prefix: &[String], command: &[String], variables: &Variables<'_>, application| {
+            let count = prefix
+                .len()
+                .checked_add(command.len())
+                .ok_or(LaunchFault::Storage)?;
+            let mut argv = crate::v1::rows(count).map_err(|_| LaunchFault::Storage)?;
+            argv.extend(prefix.iter().chain(command).map(|arg| Text(arg)));
+            let mut set =
+                crate::v1::rows(variables.iter().len()).map_err(|_| LaunchFault::Storage)?;
+            set.extend(
+                variables
+                    .iter()
+                    .map(|(&name, &value)| Variable::from((name, value))),
+            );
+            emit(&Spec {
+                argv,
+                set,
+                application,
+                working_dir: start.working_dir.map(Text),
+            })
+        };
+    let mut specs = crate::v1::rows(1 + usize::from(start.wrapper.is_some()))
+        .map_err(|_| LaunchFault::Storage)?;
     if let Some(wrapper) = &start.wrapper {
-        specs.push(encode(&Spec {
-            argv: wrapper.prefix.iter().chain(helper).cloned().collect(),
-            set: variables(wrapper.set),
-            application: false,
-            working_dir: working_dir.clone(),
-        })?);
+        specs.push(frame(wrapper.prefix, helper, wrapper.set, false)?);
     }
-    specs.push(encode(&Spec {
-        argv: start.argv.to_vec(),
-        set: variables(start.set),
-        application: true,
-        working_dir,
-    })?);
+    specs.push(frame(&[], start.argv, start.set, true)?);
     Ok(specs)
 }
 
@@ -727,42 +918,128 @@ fn state_of(stat: &str) -> Option<char> {
 enum Incomplete {
     /// The service's own helper reported the failure and ended: nothing
     /// of the unit runs.
-    Reported(LaunchFailure),
+    Reported(HelperReport),
     /// The application's helper reported the failure inside a wrapper,
     /// which runs until its unit is stopped.
-    WrapperRan(LaunchFailure),
+    WrapperRan(HelperReport),
     /// The start did not reach a report.
-    Unknown(String),
+    Unknown(ReportFailure),
+}
+
+fn wrapper_result(
+    application: HelperReport,
+    unit: String,
+    stopped: Result<(), StopFailure>,
+) -> LaunchFailure {
+    match stopped {
+        Ok(()) => application.into(),
+        Err(reason) => LaunchFault::WrapperStop {
+            unit,
+            reason,
+            application,
+        }
+        .into(),
+    }
+}
+
+impl Incomplete {
+    fn io(reason: ReportFailure, error: &std::io::Error) -> Self {
+        tracing::warn!(%reason, errno = error.raw_os_error(), "launch report I/O failed");
+        Self::Unknown(reason)
+    }
+}
+
+/// Publish only complete reports. Empty EOF has execution semantics, so
+/// even an oversized diagnostic must produce a nonempty failure.
+/// Only specs carry private arguments and environment values. Reports carry
+/// diagnostics, so a short failure can stay inline and readers grow on demand.
+fn write_report(
+    scope: &Scope<'_, LaunchFailure>,
+    stream: &mut impl Write,
+    failure: &LaunchFailure,
+) -> std::io::Result<()> {
+    write_report_with(scope, stream, failure, Vec::try_reserve_exact)
+}
+
+fn write_report_with(
+    scope: &Scope<'_, LaunchFailure>,
+    stream: &mut impl Write,
+    failure: &LaunchFailure,
+    reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+) -> std::io::Result<()> {
+    let mut inline = [0; 512];
+    let mut storage = Vec::new();
+    let size = exact::encoded_len(scope, failure);
+    let fallback;
+    let (message, buffer) = match size {
+        Ok(len) if len <= inline.len() => (failure, &mut inline[..]),
+        Ok(len) => {
+            if reserve(&mut storage, len).is_err() {
+                fallback = LaunchFailure::Failed(LaunchFault::Storage);
+                (&fallback, &mut inline[..])
+            } else {
+                storage.resize(len, 0);
+                (failure, storage.as_mut_slice())
+            }
+        }
+        Err(_) => {
+            fallback = LaunchFailure::Failed(LaunchFault::ReportTooLarge);
+            (&fallback, &mut inline[..])
+        }
+    };
+    let report =
+        exact::encode_into(scope, message, buffer).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    stream.write_all(report)
 }
 
 /// What a helper's report says: nothing, when it executed its program (or
 /// was killed first), else the failure it wrote.
-fn parse_report(reported: &[u8]) -> Result<(), Incomplete> {
+fn parse_report(scope: &Scope<'_, LaunchFailure>, reported: &[u8]) -> Result<(), Incomplete> {
     if reported.is_empty() {
         return Ok(());
     }
-    Err(match postcard::from_bytes(reported) {
-        Ok(failure) => Incomplete::Reported(failure),
-        Err(e) => Incomplete::Unknown(format!("a helper's failure report is truncated: {e}")),
-    })
+    Err(
+        match scope.inspect(reported, |failure| HelperReport::try_from(failure)) {
+            Ok(Ok(report)) => Incomplete::Reported(report),
+            Ok(Err(reason)) => Incomplete::Unknown(reason),
+            Err(exact::DecodeError::LocalResource) => Incomplete::Unknown(ReportFailure::Storage),
+            Err(_) => Incomplete::Unknown(ReportFailure::Malformed),
+        },
+    )
 }
 
 /// The report on `stream`, read to its end or to one byte past
-/// [`REPORT_LIMIT`]: a longer one is refused without waiting for its end.
-async fn read_report(stream: impl tokio::io::AsyncRead + Unpin) -> Result<(), Incomplete> {
+/// the report ceiling: a longer one is refused without waiting for its end.
+async fn read_report(
+    scope: &Scope<'_, LaunchFailure>,
+    deadline: Instant,
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+) -> Result<(), Incomplete> {
     use tokio::io::AsyncReadExt;
     let mut reported = Vec::new();
-    stream
-        .take(REPORT_LIMIT + 1)
-        .read_to_end(&mut reported)
-        .await
-        .map_err(|error| Incomplete::Unknown(format!("report unreadable: {error}")))?;
-    if reported.len() as u64 > REPORT_LIMIT {
-        return Err(Incomplete::Unknown(
-            "helper report exceeds its size limit".into(),
-        ));
+    let mut chunk = [0; 1024];
+    loop {
+        let available = chunk.len().min(scope.bytes() + 1 - reported.len());
+        let count = stream
+            .read(&mut chunk[..available])
+            .await
+            .map_err(|error| Incomplete::io(ReportFailure::Read, &error))?;
+        if count == 0 {
+            return scope
+                .run(tokio::time::sleep_until(deadline), |admitted| {
+                    parse_report(admitted, &reported)
+                })
+                .await
+                .map_err(|_| Incomplete::Unknown(ReportFailure::Deadline))?;
+        }
+        if count > scope.bytes() - reported.len() {
+            return Err(Incomplete::Unknown(ReportFailure::TooLarge));
+        }
+        reported
+            .try_reserve(count)
+            .map_err(|_| Incomplete::Unknown(ReportFailure::Storage))?;
+        reported.extend_from_slice(&chunk[..count]);
     }
-    parse_report(&reported)
 }
 
 /// The helper's executable: this process's, its path without the
@@ -774,34 +1051,202 @@ async fn read_report(stream: impl tokio::io::AsyncRead + Unpin) -> Result<(), In
 /// # Errors
 ///
 /// The executable's path is unreadable or not UTF-8.
-pub fn helper_path() -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("the launcher's executable is unreadable: {e}"))?;
-    let path = exe.to_str().ok_or_else(|| {
-        format!(
-            "the launcher's executable path {} is not UTF-8",
-            exe.display()
-        )
+pub fn helper_path() -> sesame_types::v1::Result<String> {
+    let exe = std::env::current_exe().inspect_err(|error| {
+        tracing::error!(
+            errno = error.raw_os_error(),
+            "launcher executable unavailable"
+        );
     })?;
-    Ok(path.strip_suffix(" (deleted)").unwrap_or(path).to_owned())
+    let mut path = exe.into_os_string().into_string().map_err(|_| {
+        sesame_types::v1::Error::Validation("launcher executable path is not UTF-8".into())
+    })?;
+    if let Some(original) = path.strip_suffix(" (deleted)") {
+        path.truncate(original.len());
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::REFUSE_AFTER;
+
+    fn report_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    #[tokio::test]
+    async fn poisoned_tracker_refuses_admission_but_keeps_cleanup_authority() {
+        let tracker = Tracker::default();
+        assert_eq!(
+            tracker.admit("expired", Instant::now()).err(),
+            Some(LaunchFault::Deadline)
+        );
+        let launch = tracker.admit("confirmed", report_deadline()).unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = launch.table.lock().unwrap();
+            panic!("interrupted row edit");
+        }));
+        assert!(poisoned.is_err());
+        launch.confirm();
+        drop(launch);
+        assert_eq!(
+            tracker.admit("later", report_deadline()).err(),
+            Some(LaunchFault::Storage)
+        );
+        let released = std::cell::Cell::new(false);
+        tracker
+            .settle(
+                async |_| panic!("confirmed unit"),
+                async |unit| {
+                    assert_eq!(unit, "confirmed");
+                    released.set(true);
+                    true
+                },
+            )
+            .await;
+        assert!(released.get());
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_confirmation_and_cancellation_before_settling() {
+        let tracker = Tracker::default();
+        let finishing = tracker.admit("finishing", report_deadline()).unwrap();
+        let abandoned = tracker.admit("abandoned", report_deadline()).unwrap();
+        let mut cleanup = std::pin::pin!(tracker.settle(
+            async |unit| {
+                assert_eq!(unit, "abandoned");
+                Ok(())
+            },
+            async |unit| {
+                assert_eq!(unit, "abandoned");
+                true
+            },
+        ));
+        tokio::select! {
+            biased;
+            () = &mut cleanup => panic!("cleanup overtook active launches"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            tracker.admit("late", report_deadline()).err(),
+            Some(LaunchFault::Deadline)
+        );
+        finishing.confirm();
+        finishing.released();
+        drop(finishing);
+        drop(abandoned);
+        cleanup.await;
+        assert!(tracker.0.write().await.get_mut().unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracking_refusal_and_cancelled_cleanup_preserve_outstanding_work() {
+        let mut units = Units::default();
+        REFUSE_AFTER.set(Some(0));
+        assert_eq!(units.track("pending"), Err(LaunchFault::Storage));
+        assert_eq!(units.0.capacity(), 0);
+        assert!(units.0.is_empty());
+        units.track("pending").unwrap();
+        assert_eq!(units.track("pending"), Err(LaunchFault::Configuration));
+        assert_eq!(units.0.len(), 1);
+        let address = units.0[0].name.as_ptr();
+        let owner = Tracker(tokio::sync::RwLock::new(Mutex::new(units)));
+        {
+            let cleanup = std::pin::pin!(
+                owner.settle(async |_| Ok(()), async |_| std::future::pending().await)
+            );
+            tokio::select! {
+                biased;
+                () = cleanup => panic!("release is still pending"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        let mut units = owner.0.into_inner().into_inner().unwrap();
+        assert!(!units.0[0].unconfirmed);
+        assert!(units.0[0].retained);
+        assert_eq!(units.0[0].name.as_ptr(), address);
+        units.track("unknown").unwrap();
+        let attempts = std::cell::Cell::new(0);
+        units
+            .settle(
+                async |name| {
+                    assert_eq!(name, "unknown");
+                    Err(StopFailure::Deadline)
+                },
+                async |name| {
+                    if name == "unknown" {
+                        attempts.set(attempts.get() + 1);
+                        return attempts.get() == 2;
+                    }
+                    assert_eq!(name, "pending");
+                    true
+                },
+            )
+            .await;
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(units.0.len(), 1);
+        assert_eq!(units.0[0].name, "unknown");
+        assert!(units.0[0].unconfirmed);
+        assert!(!units.0[0].retained);
+        units
+            .settle(async |_| Ok(()), async |_| panic!("already released"))
+            .await;
+        assert!(units.0.is_empty());
+        units.track("confirmed").unwrap();
+        units.update("confirmed", |row| row.unconfirmed = false);
+        units.update("confirmed", |row| row.retained = false);
+        assert!(units.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_eof_and_complete_failures_remain_distinct_under_memory_pressure() {
+        let owner = Governance::start();
+        let scope = owner.scope();
+        assert_eq!(
+            read_report(&scope, report_deadline(), &[][..]).await,
+            Ok(())
+        );
+        let mut bytes = Vec::new();
+        let short = LaunchFailure::Failed(LaunchFault::SpecRead);
+        write_report_with(&scope, &mut bytes, &short, |_, _| {
+            panic!("short report allocated")
+        })
+        .unwrap();
+        assert_eq!(
+            read_report(&scope, report_deadline(), bytes.as_slice()).await,
+            Err(Incomplete::Reported(HelperReport::SpecRead))
+        );
+        bytes.clear();
+        write_report_with(
+            &scope,
+            &mut bytes,
+            &LaunchFailure::Failed(LaunchFault::Execution {
+                path: "x".repeat(1024),
+            }),
+            |storage, _| storage.try_reserve_exact(usize::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            read_report(&scope, report_deadline(), bytes.as_slice()).await,
+            Err(Incomplete::Reported(HelperReport::Storage))
+        );
+    }
 
     #[tokio::test]
     async fn oversized_report_is_rejected_before_the_peer_closes() {
         use tokio::io::AsyncWriteExt;
-        let length = usize::try_from(REPORT_LIMIT + 1).expect("64 KiB plus one fits usize");
+        let length = LaunchFailure::BYTES + 1;
         let (reader, mut writer) = tokio::io::duplex(length);
         writer.write_all(&vec![0; length]).await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), read_report(reader))
-            .await
-            .expect("oversize is rejected without EOF");
-        assert!(
-            matches!(result, Err(Incomplete::Unknown(reason)) if reason.contains("size limit"))
-        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_report(&Governance::start().scope(), report_deadline(), reader),
+        )
+        .await
+        .expect("oversize is rejected without EOF");
+        assert_eq!(result, Err(Incomplete::Unknown(ReportFailure::TooLarge)));
         drop(writer);
     }
 
@@ -848,9 +1293,219 @@ mod tests {
     }
 
     #[test]
+    fn invalid_environment_is_refused_before_program_lookup_without_reflection() {
+        for set in [
+            vec![("", "secret")],
+            vec![("K=secret", "v")],
+            vec![("K", "secret\0v")],
+            vec![("K", "secret"), ("K", "other")],
+        ] {
+            let spec = Spec {
+                argv: vec![Text("missing-program")],
+                set: set.into_iter().map(Variable::from).collect(),
+                application: true,
+                working_dir: None,
+            };
+            assert_eq!(
+                Replacement::try_from(&spec).err(),
+                Some(LaunchFailure::Failed(LaunchFault::Environment))
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_releases_the_frame_before_execution_or_refusal() {
+        for argument in ["private", "private\0argument"] {
+            let frame = encode(
+                &Governance::start().scope(),
+                &spec(&["/bin/sh", argument], &[("K", "private")], Path::new("/")),
+            )
+            .unwrap();
+            let mut input = read_frame(&mut frame.as_ref()).unwrap();
+            let length = input.as_ref().len();
+            let released = input.observe_release();
+            let result = inspect_frame(&Governance::start(), input, |wire| {
+                Replacement::try_from(wire)
+            })
+            .unwrap();
+            assert_eq!(released.try_recv().unwrap(), (length, true));
+            assert_eq!(result.is_ok(), argument == "private");
+            drop(result);
+        }
+    }
+
+    #[test]
+    fn spec_limit_includes_the_version_and_excludes_the_length() {
+        // Version, argv count, four-byte string length, set count, bool, option.
+        let limit = SPEC_LIMIT;
+        let argument = "x".repeat(limit - 9 + 1);
+        let mut spec = Spec {
+            argv: vec![Text(&argument[..argument.len() - 1])],
+            set: vec![],
+            application: true,
+            working_dir: None,
+        };
+        let owner = Governance::start();
+        let scope = owner.scope();
+        let frame = encode(&scope, &spec).unwrap();
+        assert_eq!(frame.as_ref().len(), limit + 4);
+        inspect_frame(&owner, read_frame(&mut frame.as_ref()).unwrap(), |read| {
+            assert_eq!(read.argv[0].0.len(), limit - 9);
+        })
+        .unwrap();
+        spec.argv[0] = Text(&argument);
+        assert_eq!(
+            encode(&scope, &spec).unwrap_err(),
+            LaunchFault::SpecTooLarge
+        );
+    }
+
+    #[test]
+    fn launch_spec_rejects_a_suffix_inside_the_declared_length() {
+        // Version 2, argv ["a"], no variables, application, no directory.
+        let mut frame = [7, 0, 0, 0, 2, 1, 1, b'a', 0, 1, 0, 0];
+        let owner = Governance::start();
+        inspect_frame(&owner, read_frame(&mut &frame[..11]).unwrap(), |spec| {
+            assert_eq!(spec.argv, [Text("a")]);
+        })
+        .unwrap();
+        frame[0] = 8;
+        assert!(
+            inspect_frame(&owner, read_frame(&mut &frame[..]).unwrap(), |_| panic!(
+                "invalid spec dispatched"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_second_failure_report_makes_the_start_unconfirmed() {
+        let failure = LaunchFailure::Failed(LaunchFault::MissingProgram);
+        let mut report = Vec::new();
+        write_report(&Governance::start().scope(), &mut report, &failure).unwrap();
+        assert_eq!(
+            parse_report(&Governance::start().scope(), &report),
+            Err(Incomplete::Reported(HelperReport::MissingProgram))
+        );
+        report.extend_from_within(..);
+        assert!(matches!(
+            parse_report(&Governance::start().scope(), &report),
+            Err(Incomplete::Unknown(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failure_at_the_limit_fits_and_a_larger_failure_still_reports() {
+        // Two variant codes and a three-byte length precede the path.
+        let execution = |size| {
+            LaunchFailure::Failed(LaunchFault::Execution {
+                path: "x".repeat(size),
+            })
+        };
+        let owner = Governance::start();
+        let scope = owner.scope();
+        let failure = execution(LaunchFailure::BYTES - 5);
+        let mut report = Vec::new();
+        write_report(&scope, &mut report, &failure).unwrap();
+        assert_eq!(report.len(), LaunchFailure::BYTES);
+        assert_eq!(
+            read_report(&scope, report_deadline(), report.as_slice()).await,
+            Err(Incomplete::Reported(HelperReport::Execution {
+                path: "x".repeat(LaunchFailure::BYTES - 5)
+            }))
+        );
+        report.clear();
+        write_report(&scope, &mut report, &execution(LaunchFailure::BYTES - 4)).unwrap();
+        assert_eq!(
+            parse_report(&scope, &report),
+            Err(Incomplete::Reported(HelperReport::ReportTooLarge))
+        );
+    }
+
+    #[test]
+    fn a_helper_can_only_report_its_own_execution() {
+        for (bytes, expected) in [
+            (&[1, 3][..], HelperReport::Storage),
+            (&[1, 4], HelperReport::SpecTooLarge),
+            (&[1, 5], HelperReport::SpecInvalid),
+            (&[1, 6], HelperReport::SpecVersion),
+            (&[1, 7], HelperReport::SpecRead),
+            (&[1, 8], HelperReport::MissingProgram),
+            (&[1, 9], HelperReport::Environment),
+            (&[1, 10], HelperReport::ExecutionTable),
+            (
+                b"\x01\x0b\x02/a",
+                HelperReport::Execution { path: "/a".into() },
+            ),
+            (&[1, 13], HelperReport::ReportTooLarge),
+            (
+                b"\x00\x0d\x01a",
+                HelperReport::ProgramNotFound {
+                    program: "a".into(),
+                },
+            ),
+            (
+                b"\x00\x0e\x02/a",
+                HelperReport::ProgramNotExecutable { path: "/a".into() },
+            ),
+        ] {
+            let mut owned = bytes.to_vec();
+            let result = parse_report(&Governance::start().scope(), &owned);
+            owned.fill(0);
+            drop(owned);
+            let Err(Incomplete::Reported(actual)) = result else {
+                panic!("no report for {bytes:?}");
+            };
+            assert_eq!(actual, expected);
+            let mut encoded = Vec::new();
+            write_report(&Governance::start().scope(), &mut encoded, &actual.into()).unwrap();
+            assert_eq!(encoded, bytes);
+        }
+        for bytes in [
+            b"\x00\x00\x01\x04work".as_slice(),
+            &[1, 0],
+            &[1, 2],
+            &[1, 16],
+            &[2, 0],
+            &[2, 4, 1, b'u', 0],
+            b"\x01\x07private",
+        ] {
+            assert_eq!(
+                parse_report(&Governance::start().scope(), bytes),
+                Err(Incomplete::Unknown(ReportFailure::Malformed))
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_keeps_the_report_and_the_cleanup_failure() {
+        let failed = || HelperReport::Execution {
+            path: "/bin/app".into(),
+        };
+        assert_eq!(
+            wrapper_result(failed(), "app.service".into(), Ok(())),
+            LaunchFailure::Failed(LaunchFault::Execution {
+                path: "/bin/app".into()
+            })
+        );
+        for reason in [StopFailure::Manager, StopFailure::Deadline] {
+            assert_eq!(
+                wrapper_result(failed(), "app.service".into(), Err(reason)),
+                LaunchFailure::Failed(LaunchFault::WrapperStop {
+                    application: failed(),
+                    unit: "app.service".into(),
+                    reason
+                })
+            );
+        }
+    }
+
+    #[test]
     fn reports_are_read_strictly() {
-        assert_eq!(parse_report(&[]), Ok(()));
-        let garbled = parse_report(&[0xff]);
+        let owner = Governance::start();
+        let scope = owner.scope();
+        assert_eq!(parse_report(&scope, &[]), Ok(()));
+        let garbled = parse_report(&scope, &[0xff]);
         assert!(
             matches!(garbled, Err(Incomplete::Unknown(_))),
             "{garbled:?}"
@@ -858,47 +1513,58 @@ mod tests {
         let failure = LaunchFailure::Denied(LaunchDenial::ProgramNotFound {
             program: "absent".into(),
         });
-        let reported = postcard::to_allocvec(&failure).unwrap();
-        assert_eq!(parse_report(&reported), Err(Incomplete::Reported(failure)));
+        let mut reported = Vec::new();
+        write_report(&Governance::start().scope(), &mut reported, &failure).unwrap();
+        assert_eq!(
+            parse_report(&scope, &reported),
+            Err(Incomplete::Reported(HelperReport::ProgramNotFound {
+                program: "absent".into()
+            }))
+        );
     }
 
     #[test]
     fn specs_are_framed_versioned_and_bounded() {
         let spec = Spec {
-            argv: vec!["a".into()],
-            set: vec![("K".into(), "v".into())],
+            argv: vec![Text("a"), Text("e\u{301}")],
+            set: vec![Variable::from(("K", "v\u{301}"))],
             application: true,
             working_dir: None,
         };
-        let frame = encode(&spec).unwrap();
-        let read = read_spec(&mut &frame[..]).unwrap();
-        assert_eq!(
-            (read.argv.as_slice(), read.application),
-            (&["a".to_owned()][..], true)
-        );
-        let mut other = frame.to_vec();
-        other[4] = SPEC_VERSION + 1;
-        assert!(read_spec(&mut &other[..]).is_err(), "another format");
+        let frame = encode(&Governance::start().scope(), &spec).unwrap();
+        let frame = frame.as_ref();
+        let owner = Governance::start();
+        inspect_frame(&owner, read_frame(&mut &frame[..]).unwrap(), |read| {
+            assert_eq!(read.argv, spec.argv);
+            assert_eq!(read.set, spec.set);
+            assert!(read.application);
+        })
+        .unwrap();
         assert!(
-            read_spec(&mut &frame[..frame.len() - 1]).is_err(),
+            read_spec(&owner, &mut &frame[..frame.len() - 1]).is_err(),
             "cut short"
         );
-        let oversized = (SPEC_LIMIT + 1).to_le_bytes();
-        assert!(read_spec(&mut &oversized[..]).is_err());
+        let other = [1, 0, 0, 0, SPEC_VERSION + 1];
+        assert!(
+            read_spec(&owner, &mut &other[..]).is_err(),
+            "another format"
+        );
+        let oversized = u32::try_from(SPEC_LIMIT + 1).unwrap().to_le_bytes();
+        assert!(read_spec(&owner, &mut &oversized[..]).is_err());
     }
 
-    /// A spec's debug form names its variables and holds no value.
+    /// Even a malformed variable name may include a secret assignment.
     #[test]
     fn a_spec_shows_no_variable_value() {
         let spec = Spec {
-            argv: vec!["app".into()],
-            set: vec![("API_TOKEN".into(), "secret value".into())],
+            argv: vec![Text("app"), Text("secret argument")],
+            set: vec![Variable::from(("API_TOKEN", "secret value"))],
             application: true,
             working_dir: None,
         };
         let shown = format!("{spec:?}");
-        assert!(shown.contains("API_TOKEN"), "{shown}");
-        assert!(!shown.contains("secret value"), "{shown}");
+        assert!(!shown.contains("API_TOKEN"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 
     /// A running process runs; one that ended and is not yet reaped, and
@@ -936,22 +1602,45 @@ mod tests {
     )]
     fn the_helper_child() {
         if let Some(report) = std::env::var_os("SESAME_TEST_HELPER_REPORT") {
-            std::process::exit(i32::from(run_helper(report.to_str().unwrap())));
+            std::process::exit(i32::from(run_helper(
+                &Governance::start(),
+                report.to_str().unwrap(),
+            )));
         }
+    }
+
+    fn helper_command() -> [String; 4] {
+        [
+            helper_path().unwrap(),
+            "--exact".into(),
+            "v1::spawn::tests::the_helper_child".into(),
+            "--test-threads=1".into(),
+        ]
     }
 
     /// Run the real helper (the test binary's own child) on `spec`: its
     /// process id, its exit status, the process the kernel names as the
     /// report connection's peer, and what it reported.
     async fn helped(
-        spec: &Spec,
+        spec: &Spec<'_>,
     ) -> (
         u32,
         std::process::ExitStatus,
         Option<u32>,
         Result<(), Incomplete>,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        run_frames(&[encode(&Governance::start().scope(), spec).unwrap()]).await
+    }
+
+    async fn run_frames(
+        frames: &[GuardedRecord],
+    ) -> (
+        u32,
+        std::process::ExitStatus,
+        Option<u32>,
+        Result<(), Incomplete>,
+    ) {
+        use tokio::io::AsyncWriteExt;
         let report = format!("sesame-launch-test-{}", uuid::Uuid::new_v4().simple());
         let listener = std::os::unix::net::UnixListener::bind_addr(
             &SocketAddr::from_abstract_name(&report).unwrap(),
@@ -959,41 +1648,121 @@ mod tests {
         .unwrap();
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::UnixListener::from_std(listener).unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "v1::spawn::tests::the_helper_child",
-                "--test-threads=1",
-            ])
+        let helper = helper_command();
+        let mut child = std::process::Command::new(&helper[0])
+            .args(&helper[1..])
             .env("SESAME_TEST_HELPER_REPORT", &report)
             .env("XDG_ACTIVATION_TOKEN", "stale")
+            .env("DESKTOP_STARTUP_ID", "stale")
             .env("GIO_LAUNCHED_DESKTOP_FILE_PID", "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let peer = seen_pid(&stream.peer_cred().unwrap());
-        stream.write_all(&encode(spec).unwrap()).await.unwrap();
-        let mut reported = Vec::new();
-        stream.read_to_end(&mut reported).await.unwrap();
-        (
-            child.id(),
-            child.wait().unwrap(),
-            peer,
-            parse_report(&reported),
-        )
+        let exchange = async {
+            let mut peer = None;
+            for frame in frames {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                peer = seen_pid(&stream.peer_cred().unwrap());
+                assert_eq!(peer, Some(child.id()));
+                stream.write_all(frame.as_ref()).await.unwrap();
+                if let Err(error) =
+                    read_report(&Governance::start().scope(), report_deadline(), stream).await
+                {
+                    return (peer, Err(error));
+                }
+            }
+            (peer, Ok(()))
+        };
+        let Ok((peer, reported)) = tokio::time::timeout(Duration::from_secs(10), exchange).await
+        else {
+            let _ = child.kill();
+            panic!("helper exchange timed out: {:?}", child.wait());
+        };
+        (child.id(), child.wait().unwrap(), peer, reported)
     }
 
-    fn spec(argv: &[&str], set: &[(&str, &str)], dir: &Path) -> Spec {
+    /// The shell execs the second helper with both of its own activation
+    /// variables still present. Check absence separately from empty values.
+    #[tokio::test]
+    async fn only_the_window_creator_inherits_activation_after_exec() {
+        let mut profile = environment::ProfileEnv::default();
+        profile
+            .set(
+                "XDG_ACTIVATION_TOKEN".into(),
+                zeroize::Zeroizing::new("profile".into()),
+            )
+            .unwrap();
+        let gpu = [("DESKTOP_STARTUP_ID".into(), "gpu".into())];
+        let observe =
+            r#"printf '%s|%s' "${XDG_ACTIVATION_TOKEN-absent}" "${DESKTOP_STARTUP_ID-absent}""#;
+        let prefix = [
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(r#"{observe} > wrapper && exec "$@""#),
+            "wrapper".into(),
+        ];
+        let argv = ["/bin/sh".into(), "-c".into(), format!("{observe} > app")];
+        for (token, terminal, outer, inner) in [
+            (None, false, None, "absent|absent"),
+            (Some("direct"), false, None, "direct|direct"),
+            (None, true, Some("absent|absent"), "absent|absent"),
+            (Some("term"), true, Some("term|term"), "absent|absent"),
+            (Some("dev"), false, Some("absent|absent"), "dev|dev"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let variables = environment::project(
+                environment::Launch {
+                    activation_token: token,
+                    desktop_file: "/app.desktop",
+                    gpu: &gpu,
+                    profile_env: &profile,
+                    sesame_profile: "work",
+                    sesame_app_id: "app",
+                    sesame_socket: "/run/bus.sock",
+                },
+                terminal,
+            )
+            .unwrap();
+            let start = Start {
+                entry_id: "app",
+                description: "App",
+                desktop_file: "/app.desktop",
+                argv: &argv,
+                set: &variables.application,
+                working_dir: Some(dir.path().to_str().unwrap()),
+                wrapper: outer.map(|_| Wrapper {
+                    prefix: &prefix,
+                    set: &variables.wrapper,
+                }),
+            };
+            let owner = Governance::start();
+            let frames = specs(&start, &helper_command(), |spec| {
+                encode(&owner.scope(), spec)
+            })
+            .unwrap();
+            let (_, status, _, reported) = run_frames(&frames).await;
+            assert_eq!(reported, Ok(()));
+            assert!(status.success(), "{status}");
+            if let Some(expected) = outer {
+                assert_eq!(
+                    std::fs::read(dir.path().join("wrapper")).unwrap(),
+                    expected.as_bytes()
+                );
+            }
+            assert_eq!(
+                std::fs::read(dir.path().join("app")).unwrap(),
+                inner.as_bytes()
+            );
+        }
+    }
+
+    fn spec<'a>(argv: &[&'a str], set: &[(&'a str, &'a str)], dir: &'a Path) -> Spec<'a> {
         Spec {
-            argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            set: set
-                .iter()
-                .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-                .collect(),
+            argv: argv.iter().copied().map(Text).collect(),
+            set: set.iter().copied().map(Variable::from).collect(),
             application: true,
-            working_dir: Some(dir.to_str().unwrap().to_owned()),
+            working_dir: Some(Text(dir.to_str().unwrap())),
         }
     }
 
@@ -1016,7 +1785,11 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", dir.path().display());
         let (pid, status, peer, reported) = helped(&spec(
             &["only-in-launch-path"],
-            &[("API_TOKEN", "secret value"), ("PATH", &path)],
+            &[
+                ("API_TOKEN", "secret value"),
+                ("PATH", &path),
+                ("GIO_LAUNCHED_DESKTOP_FILE_PID", "spoofed"),
+            ],
             dir.path(),
         ))
         .await;
@@ -1027,7 +1800,11 @@ mod tests {
         let fields: Vec<&str> = text.split('|').collect();
         assert_eq!(fields[0], pid.to_string(), "the GIO id is its own");
         assert_eq!(fields[1], pid.to_string(), "exec kept the helper's id");
-        assert_eq!(fields[2], "secret value");
+        assert_eq!(
+            Text(fields[2]),
+            Text("secret value"),
+            "application variable mismatch"
+        );
         assert_eq!(fields[3], "unset", "another launch's token is removed");
         assert_eq!(
             Path::new(fields[4]).canonicalize().unwrap(),
@@ -1035,9 +1812,53 @@ mod tests {
         );
     }
 
-    /// A program that is not installed, one whose interpreter is missing,
-    /// and a working directory that is gone are each reported: nothing
-    /// executed.
+    #[tokio::test]
+    async fn invalid_argument_never_reaches_the_program_or_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, status, _, result) = helped(&spec(
+            &["/bin/sh", "-c", "touch started", "secret\0argument"],
+            &[("API_TOKEN", "secret value")],
+            dir.path(),
+        ))
+        .await;
+        assert_eq!(
+            status.code(),
+            Some(i32::from(sesame_types::v1::EXIT_CANNOT_INVOKE))
+        );
+        assert!(!dir.path().join("started").exists());
+        assert_eq!(
+            result,
+            Err(Incomplete::Reported(HelperReport::ExecutionTable))
+        );
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[tokio::test]
+    async fn executable_text_preserves_arguments_environment_and_null_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("script");
+        std::fs::write(
+            &file,
+            "if read -r line; then exit 1; fi\nprintf '%s:%s' \"$1\" \"$TEST\" > result\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, status, _, result) = helped(&spec(
+            &["./script", "two words"],
+            &[("TEST", "a=b")],
+            dir.path(),
+        ))
+        .await;
+        assert_eq!(result, Ok(()));
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read(dir.path().join("result")).unwrap(),
+            b"two words:a=b"
+        );
+    }
+
+    /// Missing programs, interpreters and working directories fail before execution.
     #[tokio::test]
     async fn a_program_that_does_not_execute_is_reported() {
         use std::os::unix::fs::PermissionsExt;
@@ -1054,23 +1875,28 @@ mod tests {
         );
         assert_eq!(
             reported,
-            Err(Incomplete::Reported(LaunchFailure::Denied(
-                LaunchDenial::ProgramNotFound {
-                    program: "absent-program".into()
-                }
-            )))
+            Err(Incomplete::Reported(HelperReport::ProgramNotFound {
+                program: "absent-program".into()
+            }))
         );
         let script = dir.path().join("broken");
         std::fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (_, status, _, reported) = helped(&spec(&["./broken"], &[], dir.path())).await;
+        let (_, status, _, reported) = helped(&spec(
+            &["broken", "private-argument"],
+            &[("PATH", dir.path().to_str().unwrap())],
+            dir.path(),
+        ))
+        .await;
         assert_eq!(
             status.code(),
             Some(i32::from(sesame_types::v1::EXIT_CANNOT_INVOKE))
         );
-        assert!(
-            matches!(&reported, Err(Incomplete::Reported(LaunchFailure::Failed(reason))) if reason.contains("did not execute")),
-            "{reported:?}"
+        assert_eq!(
+            reported,
+            Err(Incomplete::Reported(HelperReport::Execution {
+                path: script.to_str().unwrap().into(),
+            }))
         );
         let (_, status, _, reported) =
             helped(&spec(&["true"], &[], &dir.path().join("gone"))).await;
@@ -1081,7 +1907,7 @@ mod tests {
         assert!(
             matches!(
                 reported,
-                Err(Incomplete::Reported(LaunchFailure::Failed(_)))
+                Err(Incomplete::Reported(HelperReport::Execution { .. }))
             ),
             "{reported:?}"
         );
@@ -1095,10 +1921,10 @@ mod tests {
         let prefix = ["term".to_owned(), "-e".to_owned()];
         let helper = ["/h".to_owned(), "exec".to_owned(), "name".to_owned()];
         let argv = ["app".to_owned()];
-        let (outer, inner) = (
-            BTreeMap::from([("TOKEN".to_owned(), Zeroizing::new("t".to_owned()))]),
-            BTreeMap::from([("SECRET".to_owned(), Zeroizing::new("s".to_owned()))]),
-        );
+        let mut outer = Variables::default();
+        outer.set("TOKEN", "t").unwrap();
+        let mut inner = Variables::default();
+        inner.set("SECRET", "s").unwrap();
         let start = Start {
             entry_id: "a",
             description: "A",
@@ -1111,16 +1937,49 @@ mod tests {
                 set: &outer,
             }),
         };
-        let specs = specs(&start, &helper).unwrap();
-        let read: Vec<Spec> = specs
-            .iter()
-            .map(|s| read_spec(&mut &s[..]).unwrap())
-            .collect();
-        assert_eq!(read[0].argv, ["term", "-e", "/h", "exec", "name"]);
-        assert!(!read[0].application);
-        assert_eq!(read[0].set, [("TOKEN".to_owned(), "t".to_owned())]);
-        assert_eq!(read[1].argv, ["app"]);
-        assert!(read[1].application);
-        assert_eq!(read[1].set, [("SECRET".to_owned(), "s".to_owned())]);
+        let owner = Governance::start();
+        // Refuse the frame list, then argv and variables for each stage.
+        for failure in 0..5 {
+            REFUSE_AFTER.set(Some(failure));
+            let mut released = None;
+            let result = specs(&start, &helper, |wire| {
+                assert!(!wire.application);
+                let mut frame = encode(&owner.scope(), wire)?;
+                released = Some((frame.as_ref().len(), frame.observe_release()));
+                Ok(frame)
+            });
+            assert_eq!(result.unwrap_err(), LaunchFault::Storage);
+            assert_eq!(REFUSE_AFTER.get(), None);
+            assert_eq!(released.is_some(), failure >= 3);
+            if let Some((length, release)) = released {
+                assert_eq!(release.try_recv().unwrap(), (length, true));
+                assert_eq!(
+                    release.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                );
+            }
+        }
+        let specs = specs(&start, &helper, |wire| encode(&owner.scope(), wire)).unwrap();
+        assert_eq!(specs.len(), 2);
+        inspect_frame(
+            &owner,
+            read_frame(&mut specs[0].as_ref()).unwrap(),
+            |read| {
+                assert_eq!(read.argv, ["term", "-e", "/h", "exec", "name"].map(Text));
+                assert!(!read.application);
+                assert_eq!(read.set, [Variable::from(("TOKEN", "t"))]);
+            },
+        )
+        .unwrap();
+        inspect_frame(
+            &owner,
+            read_frame(&mut specs[1].as_ref()).unwrap(),
+            |read| {
+                assert_eq!(read.argv, [Text("app")]);
+                assert!(read.application);
+                assert_eq!(read.set, [Variable::from(("SECRET", "s"))]);
+            },
+        )
+        .unwrap();
     }
 }

@@ -4,6 +4,7 @@
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_profile::v1::audit::installed::JournalWitness;
 use sesame_profile::v1::audit::provisioned;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{AuditCustody, AuditCustodyFloor, CustodyHolder, Level, Minimum};
 
 use super::{Check, Status};
@@ -64,24 +65,37 @@ fn verdict(
     }
 }
 
-fn probe(layout: &Layout) -> anyhow::Result<Check> {
-    let config = sesame_config::v1::load_config(layout)?;
-    let provisioned = layout.audit_file(AuditFile::Installation)?.try_exists()?;
+async fn probe(owner: &Governance, layout: &Layout) -> anyhow::Result<Check> {
+    use super::super::audit::READ;
+    use provisioned::{AuditIo as _, Steps as _};
+    let host = layout.clone();
+    let (config, provisioned, witnessed) = READ
+        .step()
+        .blocking(move || {
+            Ok((
+                sesame_config::v1::load_config(&host)?.global.audit.custody,
+                host.audit_file(AuditFile::Installation)?.try_exists()?,
+                JournalWitness::available(&host)?,
+            ))
+        })
+        .await?;
     let holder = if provisioned {
-        provisioned::trust(&provisioned::directory(layout)?)?.map(|trust| trust.custodian)
+        let directory = READ.step().directory(layout).await?;
+        super::super::audit::files(owner, &directory)
+            .load_trust()
+            .await?
+            .map(|trust| trust.custodian)
     } else {
         None
     };
-    Ok(verdict(
-        holder,
-        JournalWitness::available(layout)?,
-        &config.global.audit.custody,
-    ))
+    Ok(verdict(holder, witnessed, &config))
 }
 
 /// `audit.custody`.
-pub(super) fn check(layout: &Layout) -> Check {
-    probe(layout).unwrap_or_else(|error| Check::probe_failed(ID, CATEGORY, &error))
+pub(super) async fn check(owner: &Governance, layout: &Layout) -> Check {
+    probe(owner, layout)
+        .await
+        .unwrap_or_else(|error| Check::probe_failed(ID, CATEGORY, &error))
 }
 
 #[cfg(test)]
@@ -134,8 +148,8 @@ mod tests {
     /// The probe reads the layout's own files: nothing provisioned, then a
     /// trust recorded from the account's custody, then a floor the policy
     /// raises above it.
-    #[test]
-    fn the_probe_reads_the_recorded_trust_and_the_configured_floor() {
+    #[tokio::test]
+    async fn the_probe_reads_the_recorded_trust_and_the_configured_floor() {
         use sesame_platform_unix::v1::test_seams::CustodyRoot;
         use sesame_profile::v1::audit::installed::enroll_account;
         use sesame_types::v1::AuditHash;
@@ -143,22 +157,29 @@ mod tests {
         let root = CustodyRoot::new();
         let layout = Layout::under(root.path());
         layout.bootstrap().unwrap();
-        let before = check(&layout);
+        let owner = std::sync::Arc::new(Governance::start());
+        let before = check(&owner, &layout).await;
         assert_eq!(before.status, Status::Warn, "{before:?}");
         assert!(before.value.starts_with("holder=none"), "{before:?}");
 
-        let directory = provisioned::directory(&layout).unwrap();
-        let enrollment =
-            provisioned::provision(&directory, AuditHash::Blake3, uuid::Uuid::new_v4()).unwrap();
-        let trust = enroll_account(&directory, &enrollment).unwrap();
-        provisioned::record_trust(&directory, &enrollment, trust).unwrap();
-        let kept = check(&layout);
+        let directory = std::sync::Arc::new(provisioned::directory(&layout).unwrap());
+        let files = crate::v1::audit::files(&owner, &directory);
+        let enrollment = files
+            .provision(AuditHash::Blake3, uuid::Uuid::new_v4())
+            .await
+            .unwrap();
+        let trust = enroll_account(&owner, &files.io, &directory, &enrollment)
+            .await
+            .unwrap();
+        files.record_trust(&enrollment, trust).await.unwrap();
+        let kept = check(&owner, &layout).await;
+        assert_eq!(owner.active(), 0);
         assert_eq!(kept.status, Status::Warn, "{kept:?}");
         assert_eq!(kept.value, "holder=account witness=none floor=prefer");
 
         let policy = layout.system_policy_file().unwrap();
         root.publish_configuration(policy, b"[global.audit]\ncustody = \"require\"\n");
-        let refused = check(&layout);
+        let refused = check(&owner, &layout).await;
         assert_eq!(refused.status, Status::Fail, "{refused:?}");
         assert!(
             refused

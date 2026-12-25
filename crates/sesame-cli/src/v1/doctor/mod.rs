@@ -96,7 +96,7 @@ impl Check {
             category,
             Status::Fail,
             "probe=failed",
-            format!("Cause: {error:#}."),
+            format!("Cause: {}.", super::diagnostic(error)),
         )
     }
 }
@@ -186,29 +186,33 @@ pub async fn cmd_doctor(
     let mut checks = Vec::new();
     // Each is asked once, by the first category that reads it.
     let mut hub = None;
-    let mut helper = None;
+    let helper = tokio::sync::OnceCell::new();
+    let owner = std::sync::Arc::clone(bus.owner());
+    let units = probe::Units::new(&owner);
+    let observe = || platform::observed_storage_helper(&owner, layout);
     for category in expand(categories) {
         checks.extend(match category {
-            DoctorCategory::Daemon => daemon::checks(layout),
-            DoctorCategory::Config => config::checks(bus, layout).await,
-            DoctorCategory::Audit => vec![audit::check(layout)],
-            DoctorCategory::Memory => memory::checks(layout),
+            DoctorCategory::Daemon => daemon::checks(layout, units.expected().await),
+            DoctorCategory::Config => config::checks(bus, layout, units.expected().await).await,
+            DoctorCategory::Audit => vec![audit::check(&owner, layout).await],
+            DoctorCategory::Memory => memory::checks(layout, units.expected().await),
             DoctorCategory::Network => network::checks(),
             DoctorCategory::Connection => {
                 connection::checks(
                     hub_once(&mut hub, bus).await,
                     layout,
-                    helper.get_or_insert_with(|| platform::observed_storage_helper(layout)),
+                    &units,
+                    helper.get_or_init(observe).await,
                 )
                 .await
             }
-            DoctorCategory::Sandbox => sandbox::checks(hub_once(&mut hub, bus).await, layout),
+            DoctorCategory::Sandbox => sandbox::checks(
+                hub_once(&mut hub, bus).await,
+                layout,
+                units.expected().await,
+            ),
             DoctorCategory::Platform => {
-                platform::checks(
-                    layout,
-                    helper.get_or_insert_with(|| platform::observed_storage_helper(layout)),
-                )
-                .await
+                platform::checks(layout, helper.get_or_init(observe).await).await
             }
             DoctorCategory::All => unreachable!("expand resolves All"),
         });
@@ -360,6 +364,23 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_probe_omits_the_private_custody_chain() {
+        let failure = sesame_types::v1::Error::audit_custody("custody unavailable")(
+            std::io::Error::other("private-marker"),
+        );
+        let error = anyhow::Error::new(failure).context("audit");
+        let check = Check::probe_failed("audit.custody", "audit", &error);
+        assert_eq!(check.description, "Cause: audit: custody unavailable.");
+        assert!(
+            !serde_json::to_string(&check)
+                .unwrap()
+                .contains("private-marker")
+        );
+        assert!(error.root_cause().is::<sesame_types::v1::PrivateCause>());
+        assert!(!format!("{error:#} {error:?}").contains("private-marker"));
+    }
 
     #[test]
     fn timestamps_are_rfc3339_utc() {

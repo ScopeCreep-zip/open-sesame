@@ -37,10 +37,12 @@
       ...
     }:
     let
-      supportedSystems = [
-        "x86_64-linux"
-        "aarch64-linux"
-      ];
+      # The architecture gate requires these Linux targets to match the
+      # package matrix. The development shell needs only the toolchain pin.
+      toolchainSpec = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
+      supportedSystems = map (target: "${nixpkgs.lib.removeSuffix "-unknown-linux-gnu" target}-linux") (
+        builtins.filter (nixpkgs.lib.hasSuffix "-unknown-linux-gnu") toolchainSpec.targets
+      );
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
       pkgsFor =
         system:
@@ -61,6 +63,8 @@
           # and objdump for the packaged executables' glibc floor.
           stdenv.cc
           binutils
+          # Independent digest vectors for stored journal and audit records.
+          b3sum
 
           # Build tools
           pkg-config

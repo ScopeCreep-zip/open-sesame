@@ -22,12 +22,7 @@ let
 
   # The desktop daemons, and the command line built with its desktop
   # commands.
-  binaryCrates = [
-    "sesame-cli"
-    "sesame-daemon-wm"
-    "sesame-daemon-clipboard"
-    "sesame-daemon-input"
-  ];
+  selection = common.matrix.desktop;
 
   expectedBinaries = [
     "sesame"
@@ -53,6 +48,8 @@ let
   canRun = stdenv.hostPlatform.emulatorAvailable buildPackages;
   run = stdenv.hostPlatform.emulator buildPackages;
 in
+assert lib.assertMsg (builtins.elem stdenv.hostPlatform.rust.cargoShortTarget common.matrix.targets)
+  "open-sesame-desktop: target missing from nix/packages.toml";
 common.rustPlatform.buildRustPackage {
   pname = "open-sesame-desktop";
   inherit (common) version src cargoLock;
@@ -81,7 +78,7 @@ common.rustPlatform.buildRustPackage {
 
   # Built with default features (desktop enabled), the repository tool
   # beside them.
-  cargoBuildFlags = common.packageFlags (binaryCrates ++ [ "xtask" ]);
+  cargoBuildFlags = common.buildFlags selection;
 
   # Every crate's tests but those the build sandbox cannot run
   # (`common.testsOutsideTheSandbox`, each with why), which the workspace

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use sesame_platform_linux::v1::membership::{CgroupScope, MembershipError, ScopeEvents};
 use sesame_platform_linux::v1::peer::PeerError;
 use sesame_platform_linux::v1::peer::credentials::PeerIdentity;
-use sesame_platform_linux::v1::systemd::{ScopeUnit, SystemManager, UnitError};
+use sesame_platform_linux_bus::v1::systemd::{ScopeUnit, SystemManager, UnitError};
 use sesame_storage_engine::v1::authentication::{AuthorizationError, AuthorizationRefusal};
 use sesame_storage_protocol::v1::HelperError;
 use sesame_storage_protocol::v1::session::{AttachRequest, AttachResponse};
@@ -31,7 +31,7 @@ use sesame_types::v1::PRODUCT_DOMAIN;
 
 use crate::v1::authentication::context::AuthenticatedClient;
 use crate::v1::leases::keeper::Keeper;
-use crate::v1::leases::{Watch, Watched};
+use crate::v1::leases::{LeaseCustodyError, Watch, Watched};
 use crate::v1::session::{AttachmentService, lease_error};
 
 /// What every attachment on this host shares: the system's service
@@ -47,12 +47,14 @@ pub struct Units {
 /// Why native membership was not established.
 #[derive(Debug, thiserror::Error)]
 pub enum AttachmentError {
-    #[error("the workload's scope: {0}")]
+    #[error("workload scope creation failed")]
     Unit(#[from] UnitError),
-    #[error("the stage's process: {0}")]
+    #[error("stage process observation failed")]
     Peer(#[from] PeerError),
-    #[error("the workload's membership: {0}")]
+    #[error("workload membership verification failed")]
     Membership(#[from] MembershipError),
+    #[error("workload membership handle is outside the record limit")]
+    Handle(#[from] sesame_types::v1::exact::InvalidLength),
 }
 
 /// One stage connection's attachment authority.
@@ -99,7 +101,7 @@ impl LinuxAttachment {
             WorkloadScope::LinuxCgroup {
                 boot_id: self.units.boot,
                 handle_type: handle.kind,
-                handle: handle.bytes,
+                handle: handle.bytes.try_into()?,
             },
             events,
         ))
@@ -110,13 +112,13 @@ impl AttachmentService for LinuxAttachment {
     fn attach(
         &self,
         client: &AuthenticatedClient,
-        request: AttachRequest,
+        request: &AttachRequest,
     ) -> Result<AttachResponse, HelperError> {
         let lease = request.lease;
-        let mut events = None;
+        let mut watch = None;
         let attached = self.keeper.custody().attach(
             client,
-            &request,
+            request,
             // The admission's evidence holds now, just before the native
             // action: the same live process, the same credentials.
             || {
@@ -128,24 +130,36 @@ impl AttachmentService for LinuxAttachment {
                     })
             },
             || {
-                let (scope, observed) = self.establish(lease)?;
-                events = Some(observed);
+                let (scope, events) = self.establish(lease)?;
+                watch = Some(Watch {
+                    lease,
+                    watched: Watched::Scope {
+                        scope: scope.clone(),
+                        events,
+                    },
+                });
                 Ok::<_, AttachmentError>(scope)
             },
         );
         let response = attached.map_err(|error| {
-            tracing::warn!(identity = %client.audit(), %error, "stage not attached");
+            // Custody logs the native cause at establishment. A failure to
+            // retain the suspension is a separate operational failure.
+            match &error {
+                LeaseCustodyError::Membership(_) => {}
+                LeaseCustodyError::MembershipRetention { retention, .. } => {
+                    tracing::error!(lease = %lease.lease_id, %retention, "lease suspension failed");
+                }
+                other => tracing::warn!(identity = %client.audit(), %other, "stage not attached"),
+            }
             lease_error(&error)
         })?;
-        if let Some(events) = events
-            && let Err(error) = self.keeper.keep(Watch {
-                lease,
-                watched: Watched::Scope(events),
-            })
+        if let Some(watch) = watch
+            && let Err(error) = self.keeper.keep(watch)
         {
-            // Attached and recorded: a restarted keeper reopens the scope
-            // by its recorded handle.
             tracing::error!(lease = %lease.lease_id, %error, "attached lease not watched until the keeper restarts");
+            // Registration and shutdown share the custody lock. A failed
+            // registration has already closed admission and reconciled leases.
+            return Err(lease_error(&error));
         }
         Ok(response)
     }

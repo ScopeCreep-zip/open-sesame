@@ -6,23 +6,34 @@
 /// The environment variable secret `key` becomes: ASCII letters and digits
 /// uppercased, every other character `_`, after `<prefix>_` when a prefix
 /// is given. `api-key` -> `API_KEY`; with prefix `MYAPP`, `MYAPP_API_KEY`.
-#[must_use]
-pub fn env_var_name(key: &str, prefix: Option<&str>) -> String {
-    let name: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    match prefix {
-        Some(prefix) => format!("{prefix}_{name}"),
-        None => name,
+///
+/// # Errors
+/// Returns the reservation failure before writing the prefix or key.
+pub fn env_var_name(
+    key: &str,
+    prefix: Option<&str>,
+) -> Result<String, std::collections::TryReserveError> {
+    // Each scalar produces one ASCII byte. Two str lengths and one
+    // separator fit usize; try_reserve_exact enforces the allocation limit.
+    let size = key.chars().count() + prefix.map_or(0, |text| text.len() + 1);
+    let mut name = String::new();
+    name.try_reserve_exact(size)?;
+    if let Some(prefix) = prefix {
+        name.push_str(prefix);
+        name.push('_');
     }
+    for c in key.chars() {
+        name.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_uppercase()
+        } else {
+            '_'
+        });
+    }
+    Ok(name)
 }
+
+/// Only the window creator receives these bindings, from the launch request.
+pub const ACTIVATION_VARIABLES: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
 
 /// Variables no secret may set: dynamic linker, shell execution, path
 /// hijack, credential, and privilege escalation vectors.
@@ -116,11 +127,14 @@ const PROTECTED_PREFIXES: &[&str] = &["BASH_FUNC_", "SESAME_"];
 /// Whether no secret may set variable `name` (ASCII case-insensitive).
 #[must_use]
 pub fn is_protected_env_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    PROTECTED.contains(&upper.as_str())
-        || PROTECTED_PREFIXES
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
+    PROTECTED
+        .iter()
+        .chain(&ACTIVATION_VARIABLES)
+        .any(|key| name.eq_ignore_ascii_case(key))
+        || PROTECTED_PREFIXES.iter().any(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
 }
 
 #[cfg(test)]
@@ -129,10 +143,30 @@ mod tests {
 
     #[test]
     fn names_are_uppercase_with_underscores() {
-        assert_eq!(env_var_name("api-key", None), "API_KEY");
-        assert_eq!(env_var_name("api-key", Some("MYAPP")), "MYAPP_API_KEY");
-        assert_eq!(env_var_name("db.host-name", None), "DB_HOST_NAME");
-        assert_eq!(env_var_name("a b/c", None), "A_B_C");
+        for (key, prefix, expected) in [
+            ("api-key", None, "API_KEY"),
+            ("api-key", Some("MYAPP"), "MYAPP_API_KEY"),
+            ("db.host-name", None, "DB_HOST_NAME"),
+            ("a b/c", None, "A_B_C"),
+            ("é🦀a", Some("e\u{301}"), "e\u{301}___A"),
+            ("", Some(""), "_"),
+        ] {
+            assert_eq!(env_var_name(key, prefix).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn activation_protection_uses_the_final_variable_name() {
+        for (key, prefix) in [
+            ("xdg-activation-token", None),
+            ("desktop.startup.id", None),
+            ("activation-token", Some("xdg")),
+            ("startup-id", Some("Desktop")),
+        ] {
+            assert!(is_protected_env_var(&env_var_name(key, prefix).unwrap()));
+        }
+        assert!(!is_protected_env_var("MY_XDG_ACTIVATION_TOKEN"));
+        assert!(!is_protected_env_var("DESKTOP_STARTUP_ID_EXTRA"));
     }
 
     #[test]

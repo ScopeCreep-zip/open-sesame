@@ -20,6 +20,8 @@ async-trait = { workspace = true }
 ssh-key.workspace = true
 signature.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]

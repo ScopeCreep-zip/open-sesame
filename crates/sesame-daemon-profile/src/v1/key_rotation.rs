@@ -16,9 +16,10 @@
 //! in between (a restart) already holds a newer key and is left as it is.
 
 use anyhow::Context;
-use sesame_bus::v1::serve::Principal;
 use sesame_profile::v1::AuditAction;
-use sesame_types::v1::{Event, Reply};
+use sesame_profile::v1::audit::provisioned::{ExchangeClock, Steps};
+use sesame_types::v1::Principal;
+use sesame_types::v1::{Event, Reply, RotationFailure, Unrotated};
 
 use super::dispatch::Orchestrator;
 use super::runtime::KEY_ROTATION_GRACE;
@@ -43,45 +44,68 @@ impl Orchestrator {
     /// `Ok(Err(..))` when a rotation is already between its phases, or
     /// naming every principal whose key was not issued. `Err` when a
     /// rotation's audit record is not committed.
-    pub(crate) async fn begin_key_rotation(&mut self) -> anyhow::Result<Result<(), String>> {
+    pub(crate) async fn begin_key_rotation(
+        &mut self,
+        io: &impl Steps<Io: ExchangeClock>,
+    ) -> anyhow::Result<Result<(), RotationFailure>> {
         if self.pending_rotation.is_some() {
-            return Ok(Err(
-                "a key rotation is between its phases; the next begins after its grace period"
-                    .into(),
-            ));
+            return Ok(Err(RotationFailure::InProgress));
         }
         let mut pending = PendingRotation::default();
-        let mut failed = Vec::new();
+        if pending
+            .generations
+            .try_reserve_exact(Principal::ADMITTED.len())
+            .is_err()
+        {
+            return Ok(Err(RotationFailure::Storage));
+        }
+        let mut failed: Option<Unrotated> = None;
         for principal in Principal::ADMITTED {
             let name = principal.name();
+            let identity = match principal {
+                Principal::User => Unrotated::user(),
+                Principal::Daemon(daemon) => {
+                    Unrotated::daemon(daemon).context("the hub cannot hold a client key")?
+                }
+            };
+            let mut keep = || failed = Some(failed.map_or(identity, |set| set.union(identity)));
             let Some(generation) = self.hub.generation(principal) else {
                 tracing::error!(
                     principal = name,
                     "an admitted principal holds no registered key; not rotated"
                 );
-                failed.push(name);
+                keep();
                 continue;
             };
             let new_pubkey = match self.hub.begin_rotation(principal).await {
                 Ok(public) => public,
                 Err(error) => {
-                    tracing::error!(%error, principal = name, "a rotated key is not issued");
-                    failed.push(name);
+                    tracing::error!(
+                        principal = name,
+                        errno = sesame_types::v1::PrivateCause::errno(&error),
+                        "a rotated key is not issued"
+                    );
+                    keep();
                     continue;
                 }
             };
             pending.generations.push((principal, generation));
-            self.record(AuditAction::KeyRotationStarted {
-                daemon_name: name.into(),
-                generation,
-            })?;
+            self.record(
+                io,
+                AuditAction::KeyRotationStarted {
+                    principal,
+                    generation,
+                },
+            )
+            .await?;
             // Admitted before it is announced, so the dial under the new
             // key is recognised.
             self.announce(&Event::KeyRotationPending {
                 daemon_name: name.into(),
                 new_pubkey,
                 grace_period_s: KEY_ROTATION_GRACE,
-            });
+            })
+            .await;
             tracing::info!(
                 audit = "key-management",
                 event_type = "key-rotation-pending",
@@ -95,13 +119,9 @@ impl Orchestrator {
             self.pending_rotation = Some(pending);
             self.schedule_rotation_phase2();
         }
-        Ok(if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "the keys of {} are not rotated; each keeps the key it has",
-                failed.join(", ")
-            ))
+        Ok(match failed {
+            None => Ok(()),
+            Some(principals) => Err(RotationFailure::NotIssued { principals }),
         })
     }
 
@@ -112,7 +132,7 @@ impl Orchestrator {
     /// # Errors
     ///
     /// When a rotation's audit record is not committed.
-    pub(crate) fn finish_key_rotation(&mut self) -> anyhow::Result<()> {
+    pub(crate) async fn finish_key_rotation(&mut self) -> anyhow::Result<()> {
         let Some(pending) = self.pending_rotation.take() else {
             tracing::warn!("rotation phase 2 signalled with no rotation between its phases");
             return Ok(());
@@ -138,10 +158,14 @@ impl Orchestrator {
             let generation = self.hub.generation(principal).with_context(|| {
                 format!("{name} holds no registered key after its rotation was finalized")
             })?;
-            self.record(AuditAction::KeyRotationCompleted {
-                daemon_name: name.into(),
-                generation,
-            })?;
+            self.record(
+                &super::audit::daemon_io(),
+                AuditAction::KeyRotationCompleted {
+                    principal,
+                    generation,
+                },
+            )
+            .await?;
             tracing::info!(
                 audit = "key-management",
                 event_type = "key-rotation-complete",
@@ -151,7 +175,8 @@ impl Orchestrator {
             );
             self.announce(&Event::KeyRotationComplete {
                 daemon_name: name.into(),
-            });
+            })
+            .await;
         }
         Ok(())
     }
@@ -162,15 +187,15 @@ impl Orchestrator {
     /// # Errors
     ///
     /// As [`Self::begin_key_rotation`].
-    pub(crate) async fn rotate_on_request(&mut self) -> anyhow::Result<Reply> {
+    pub(crate) async fn rotate_on_request(
+        &mut self,
+        io: &impl ExchangeClock,
+    ) -> anyhow::Result<Reply> {
         tracing::info!(audit = "key-management", "key rotation requested");
-        let error = self.begin_key_rotation().await?.err();
+        let error = self.begin_key_rotation(io).await?.err();
         if let Some(error) = &error {
-            tracing::error!(error, "the requested key rotation did not complete phase 1");
+            tracing::error!(%error, "the requested key rotation did not complete phase 1");
         }
-        Ok(Reply::KeyRotation {
-            success: error.is_none(),
-            error,
-        })
+        Ok(Reply::KeyRotation { error })
     }
 }

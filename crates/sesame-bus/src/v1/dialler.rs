@@ -17,8 +17,7 @@ use std::time::Duration;
 use rekindle_transport_ipc::v4::crypto::noise::KEY_LEN;
 
 use rekindle_transport_ipc::v4::client::{
-    ClientError, Event as Published, Inbound, IpcClient, RequestReplyError, SubscribeError,
-    Subscription,
+    Event as Published, Inbound, IpcClient, RequestReplyError, SubscribeError, Subscription,
 };
 use rekindle_transport_ipc::v4::config::SessionConfig;
 use rekindle_transport_ipc::v4::io::read_task::SessionOutcome;
@@ -30,15 +29,18 @@ use rekindle_transport_ipc::v4::wire::capability::CapabilityBits;
 use rekindle_transport_ipc::v4::wire::failure::FailureCode;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    ConfigRevision, DaemonAnnouncement, DaemonId, Event, Reply, Request, SecurityLevel,
+    ConfigRevision, DaemonAnnouncement, DaemonId, Event, ForgetTarget, LaunchExecuteRequest,
+    LauncherRequest, PrivateCause, Reply, Request, SecurityLevel, Serves, TrustProfileName,
 };
 use tokio::sync::watch;
 
-use super::carried::{Asker, Carried, Refusal, daemon_id};
+use super::carried::{Asker, Refusal, daemon_id};
 use super::keys::{self, Endpoint, KeyError};
 use super::level::{NotALevel, clearance, level};
-use super::serve::{Principal, Served, Serves};
+use super::serve::{ReceiveError, Served};
 use super::wire::{self, WireError};
+use sesame_types::v1::Principal;
+use sesame_types::v1::exact::driver::Governance;
 
 /// How often joining is tried and how far apart: a daemon started beside
 /// the hub may find it not yet listening, or its key rotated since it was
@@ -80,9 +82,7 @@ impl Attempts {
 
 /// Why a dialler did not join.
 ///
-/// Each of this crate's errors says its cause in its own text and names no
-/// `source`: whoever prints one, by itself or down a chain of causes, reads
-/// the cause once.
+/// A failed handshake may carry peer-supplied text. Keep it local.
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
     /// The hub's key or this end's could not be read: the hub is not
@@ -91,8 +91,8 @@ pub enum JoinError {
     #[error("bus key not read: {0}")]
     Key(KeyError),
     /// The hub did not admit the key this end read, or was not reached.
-    #[error("no session with the hub: {0}")]
-    Session(ClientError),
+    #[error("no session with the hub")]
+    Session(#[source] PrivateCause),
     /// The key in this end's directory is not the one the hub announced
     /// it rotated to.
     #[error("the key held is not the one the hub announced")]
@@ -105,29 +105,165 @@ impl From<KeyError> for JoinError {
     }
 }
 
+// A transport outcome can contain a peer's message or a native error string.
+// Only the classification is suitable for status, logs and CLI diagnostics.
+pub(super) const fn session_class(outcome: &SessionOutcome) -> &'static str {
+    match outcome {
+        SessionOutcome::Closed {
+            peer_initiated: true,
+        } => "peer closed",
+        SessionOutcome::Closed {
+            peer_initiated: false,
+        } => "locally closed",
+        SessionOutcome::HeartbeatTimeout { .. } => "heartbeat timeout",
+        SessionOutcome::EnvelopeMacFailed { .. } => "envelope authentication failed",
+        SessionOutcome::HeaderMacFailed { .. } => "header authentication failed",
+        SessionOutcome::AeadVerificationFailed { .. } => "payload authentication failed",
+        SessionOutcome::AuditChainDivergence { .. } => "audit chain divergence",
+        SessionOutcome::SubstrateReadFailed { .. } => "read failed",
+        SessionOutcome::SubstrateWriteFailed { .. } => "write failed",
+        SessionOutcome::SendStalled { .. } => "send stalled",
+        SessionOutcome::WorkerPanicked { .. } => "worker panicked",
+        SessionOutcome::ConnectionLost => "connection lost",
+        SessionOutcome::RotationTimeout => "rotation timeout",
+        SessionOutcome::ChannelError { .. } => "channel error",
+        SessionOutcome::HandlerFatal { .. } => "fatal handler error",
+        SessionOutcome::DrainTimeout { .. } => "drain timeout",
+        SessionOutcome::NonceExhausted => "nonce exhausted",
+        SessionOutcome::WireVersionUnsupported { .. } => "unsupported wire version",
+        SessionOutcome::LaneUnknown { .. } => "unknown lane",
+        SessionOutcome::ReservedBitSet { .. } => "reserved bit set",
+        SessionOutcome::SequenceNonMonotonic { .. } => "nonmonotonic sequence",
+        SessionOutcome::FrameTooLarge { .. } => "oversized frame",
+        SessionOutcome::FrameMalformed { .. } => "malformed frame",
+        SessionOutcome::ReplayDetected { .. } => "replay detected",
+    }
+}
+
 /// Why a request was not answered with a reply.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum AskError {
     /// The request or its reply is no message.
     #[error(transparent)]
     Wire(#[from] WireError),
     /// An end of open-sesame's refused it, and why.
-    #[error("refused: {refusal} ({detail})")]
+    #[error("refused: {refusal}")]
     Refused { refusal: Refusal, detail: String },
     /// A session refused it: above the asker's level, larger than a
     /// message, beyond what the end asked had room for.
-    #[error("not carried ({code:?}): {detail}")]
-    NotCarried { code: FailureCode, detail: String },
+    #[error("not carried ({:#010x})", u32::from(*code))]
+    NotCarried {
+        code: FailureCode,
+        #[source]
+        cause: PrivateCause,
+    },
     /// No answer came within the time given. Whether the request was acted
     /// on is not known.
     #[error("unanswered within the time given")]
     Unanswered,
     /// The session with the hub ended before an answer came.
-    #[error("the session with the hub ended: {0:?}")]
+    #[error("the session with the hub ended: {}", .0.as_ref().map_or("unknown outcome", session_class))]
     SessionEnded(Option<SessionOutcome>),
     /// Nothing was sent.
-    #[error("not sent: {0}")]
-    NotSent(RequestReplyError),
+    #[error("request not sent")]
+    NotSent(#[source] PrivateCause),
+}
+
+impl std::fmt::Debug for AskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[test]
+fn session_diagnostics_omit_native_and_peer_messages() {
+    use rekindle_transport_ipc::v4::client::ClientError;
+    use rekindle_transport_ipc::v4::wire::clearance::Clearance;
+    use sesame_types::v1::Diagnostic;
+    use std::error::Error as _;
+
+    let cause = || {
+        PrivateCause::new(ClientError::Connect(std::io::Error::other(
+            "private-marker",
+        )))
+    };
+    let join = JoinError::Session(cause());
+    let tell = TellError::NotSent(cause());
+    let failures: [&(dyn std::error::Error + 'static); 2] = [&join, &tell];
+    for error in failures {
+        assert_eq!(Diagnostic(error).to_string(), error.to_string());
+        assert!(!format!("{error:?} {error}").contains("private-marker"));
+        assert!(
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<PrivateCause>()
+                .unwrap()
+                .inspect::<ClientError>()
+                .is_some()
+        );
+    }
+    for (outcome, class) in [
+        (None, "unknown outcome"),
+        (
+            Some(SessionOutcome::SubstrateReadFailed {
+                detail: "private-marker".into(),
+            }),
+            "read failed",
+        ),
+        (
+            Some(SessionOutcome::ChannelError {
+                code: FailureCode::ConnectionLost,
+                cause: None,
+                message: "private-marker".into(),
+            }),
+            "channel error",
+        ),
+    ] {
+        let error = AskError::SessionEnded(outcome);
+        assert_eq!(
+            error.to_string(),
+            format!("the session with the hub ended: {class}")
+        );
+        assert!(!format!("{error:?}").contains("private-marker"));
+    }
+    let rejected = |reason_code| RequestReplyError::Rejected {
+        reason_code,
+        detail: "private-marker".into(),
+    };
+    let refused = AskError::from(rejected(Refusal::Failed.code()));
+    assert!(!format!("{refused:?} {refused}").contains("private-marker"));
+    for (error, expected) in [
+        (
+            AskError::from(rejected(FailureCode::BackpressureExhausted)),
+            "not carried (0x00050001)",
+        ),
+        (
+            AskError::from(RequestReplyError::AboveClearance {
+                level: Clearance::Secret,
+                session: Clearance::Internal,
+            }),
+            "request not sent",
+        ),
+        (
+            AskError::NotSent(PrivateCause::new(rejected(FailureCode::ConnectionLost))),
+            "request not sent",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(format!("{error:?}"), expected);
+        assert_eq!(Diagnostic(&error).to_string(), expected);
+        let private = error.source().unwrap();
+        assert!(private.is::<PrivateCause>());
+        assert!(private.source().is_none());
+        assert!(
+            private
+                .downcast_ref::<PrivateCause>()
+                .unwrap()
+                .inspect::<RequestReplyError>()
+                .is_some()
+        );
+    }
 }
 
 impl From<RequestReplyError> for AskError {
@@ -146,12 +282,15 @@ impl From<RequestReplyError> for AskError {
                 }
                 None => Self::NotCarried {
                     code: reason_code,
-                    detail,
+                    cause: PrivateCause::new(RequestReplyError::Rejected {
+                        reason_code,
+                        detail,
+                    }),
                 },
             },
             RequestReplyError::SessionEnded(outcome) => Self::SessionEnded(outcome),
             unsent @ (RequestReplyError::NotQueued(_)
-            | RequestReplyError::AboveClearance { .. }) => Self::NotSent(unsent),
+            | RequestReplyError::AboveClearance { .. }) => Self::NotSent(PrivateCause::new(unsent)),
         }
     }
 }
@@ -161,40 +300,169 @@ impl From<RequestReplyError> for AskError {
 pub enum TellError {
     #[error(transparent)]
     Wire(#[from] WireError),
-    #[error("not sent: {0}")]
-    NotSent(ClientError),
+    #[error("event not sent")]
+    NotSent(#[source] PrivateCause),
 }
 
 /// A request this end was asked, with the one way to answer it. The
 /// request is one this end serves (`R`): no other end's reaches it.
+///
+/// ```compile_fail,E0616
+/// use sesame_bus::v1::dialler::Asked;
+/// fn extract<R>(asked: Asked<R>) -> R { asked.request }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use sesame_bus::v1::dialler::Asked;
+/// fn separate<R>(asked: Asked<R>) { drop(asked.owed); }
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Asked<R> {
     /// Who asked, as the hub states it.
-    pub asker: Asker,
-    pub request: R,
+    asker: Asker,
+    /// The admitted domain owner. Its protected fields live through queueing.
+    request: R,
     /// The level the asker sent it at, which its answer is sent at.
-    pub level: SecurityLevel,
-    answer: Answer,
-    /// When the asker stops waiting ([`Owed::deadline`]).
-    deadline: tokio::time::Instant,
+    level: SecurityLevel,
+    /// The single response authority, including the original deadline.
+    owed: Owed,
+}
+
+/// Each branch carries the original session, deadline and single answer.
+/// A public mapping callback would allow extracting the request by side effect.
+pub enum LauncherQuestion {
+    Launch(Asked<LaunchExecuteRequest>),
+    Unlock(Asked<TrustProfileName>),
+    Query(Asked<(String, u32, Option<TrustProfileName>, Vec<String>)>),
+    Choice(Asked<(String, String, Option<TrustProfileName>)>),
+    Usage(Asked<(Option<TrustProfileName>, Option<String>)>),
+    Forget(Asked<(Option<TrustProfileName>, ForgetTarget)>),
+    Defaults(Asked<Vec<String>>),
+}
+
+impl Asked<LauncherRequest> {
+    #[must_use]
+    pub fn launcher(self) -> LauncherQuestion {
+        let Asked {
+            asker,
+            request,
+            level,
+            owed,
+        } = self;
+        let owner = Asked {
+            asker,
+            request: (),
+            level,
+            owed,
+        };
+        match request {
+            LauncherRequest::LaunchExecute { request } => {
+                LauncherQuestion::Launch(owner.bind(request))
+            }
+            LauncherRequest::KeyringUnlock { profile } => {
+                LauncherQuestion::Unlock(owner.bind(profile))
+            }
+            LauncherRequest::LaunchQuery {
+                query,
+                max_results,
+                profile,
+                window_app_ids,
+            } => LauncherQuestion::Query(owner.bind((query, max_results, profile, window_app_ids))),
+            LauncherRequest::LaunchChoice {
+                app_id,
+                query,
+                profile,
+            } => LauncherQuestion::Choice(owner.bind((app_id, query, profile))),
+            LauncherRequest::LaunchUsage { profile, query } => {
+                LauncherQuestion::Usage(owner.bind((profile, query)))
+            }
+            LauncherRequest::LaunchForget { profile, target } => {
+                LauncherQuestion::Forget(owner.bind((profile, target)))
+            }
+            LauncherRequest::LaunchDefaultApps { launch_names } => {
+                LauncherQuestion::Defaults(owner.bind(launch_names))
+            }
+        }
+    }
+}
+
+impl Asked<()> {
+    fn bind<R>(self, request: R) -> Asked<R> {
+        Asked {
+            asker: self.asker,
+            request,
+            level: self.level,
+            owed: self.owed,
+        }
+    }
+}
+
+impl<R> Asked<Served<R>> {
+    /// Narrow the admitted family while retaining the original answer,
+    /// identity, clearance and deadline in either branch.
+    pub fn directed(
+        self,
+    ) -> std::ops::ControlFlow<Asked<sesame_types::v1::DaemonRequest>, Asked<R>> {
+        let Self {
+            asker,
+            request,
+            level,
+            owed,
+        } = self;
+        let owner = Asked {
+            asker,
+            request: (),
+            level,
+            owed,
+        };
+        match request {
+            Served::Own(request) => std::ops::ControlFlow::Continue(owner.bind(request)),
+            Served::OfItself(request) => std::ops::ControlFlow::Break(owner.bind(request)),
+        }
+    }
 }
 
 impl<R> Asked<R> {
+    #[must_use]
+    pub const fn request(&self) -> &R {
+        &self.request
+    }
+
+    #[must_use]
+    pub const fn asker(&self) -> &Asker {
+        &self.asker
+    }
+
+    #[must_use]
+    pub const fn level(&self) -> SecurityLevel {
+        self.level
+    }
+
+    #[must_use]
+    pub const fn deadline(&self) -> tokio::time::Instant {
+        self.owed.deadline
+    }
+
     /// The request `request` of `asker`'s, sent at `level`, answered
-    /// through `answer`, whose asker waits `reply_within` from now.
+    /// through `answer`, under the deadline established at receipt.
     pub(crate) fn new(
+        owner: &Arc<Governance>,
         asker: Asker,
         request: R,
         level: SecurityLevel,
         answer: Answer,
-        reply_within: Duration,
+        deadline: tokio::time::Instant,
     ) -> Self {
         Self {
             asker,
             request,
             level,
-            answer,
-            deadline: tokio::time::Instant::now() + reply_within,
+            owed: Owed {
+                owner: Arc::clone(owner),
+                answer,
+                deadline,
+            },
         }
     }
 
@@ -204,51 +472,30 @@ impl<R> Asked<R> {
         self,
         reason: FailureCode,
     ) -> rekindle_transport_ipc::v4::router::Refused {
-        self.answer.refuse(reason)
+        self.owed.answer.refuse(reason)
     }
 
-    /// Answer with `reply` ([`Owed::reply`]).
+    /// Release the admitted request immediately, before polling the send.
     ///
     /// # Errors
     ///
-    /// As [`Owed::reply`].
-    pub async fn reply(self, reply: &Reply) -> Result<(), AnswerError> {
-        Owed {
-            answer: self.answer,
-            deadline: self.deadline,
-        }
-        .reply(reply)
-        .await
+    /// The reply could not be encoded or the session could not take it.
+    pub fn reply(
+        self,
+        reply: &Reply,
+    ) -> impl std::future::Future<Output = Result<(), AnswerError>> + use<'_, R> {
+        drop(self.request);
+        self.owed.reply(reply)
     }
 
-    /// Refuse the request ([`Owed::refuse`]).
+    /// Refuse once, releasing the request before waiting for room.
     ///
     /// # Errors
     ///
-    /// As [`Owed::refuse`].
+    /// The session could not take the refusal.
     pub async fn refuse(self, refusal: Refusal, detail: &str) -> Result<(), AnswerError> {
-        Owed {
-            answer: self.answer,
-            deadline: self.deadline,
-        }
-        .refuse(refusal, detail)
-        .await
-    }
-
-    /// The request apart from the answer it is owed: for an end that
-    /// keeps the request to work on and answers later, from wherever its
-    /// work ends.
-    #[must_use]
-    pub fn into_parts(self) -> (Asker, R, SecurityLevel, Owed) {
-        (
-            self.asker,
-            self.request,
-            self.level,
-            Owed {
-                answer: self.answer,
-                deadline: self.deadline,
-            },
-        )
+        drop(self.request);
+        self.owed.refuse(refusal, detail).await
     }
 }
 
@@ -256,23 +503,13 @@ impl<R> Asked<R> {
 /// go of without either, the session answers for it and the asker is told
 /// its request went unanswered.
 #[derive(Debug)]
-pub struct Owed {
+struct Owed {
+    owner: Arc<Governance>,
     answer: Answer,
     deadline: tokio::time::Instant,
 }
 
 impl Owed {
-    /// When the asker stops waiting: the time it stated with the request,
-    /// counted from when this end took it. Past it the session tells the
-    /// asker its request is unanswered and an answer given after is not
-    /// sent, so it bounds whatever this end does to answer, an ask of its
-    /// own included. Work that ends on a condition of its own (an answer, a
-    /// user's decision) is bounded by it and by nothing else.
-    #[must_use]
-    pub const fn deadline(&self) -> tokio::time::Instant {
-        self.deadline
-    }
-
     /// Answer with `reply`.
     ///
     /// # Errors
@@ -280,9 +517,12 @@ impl Owed {
     /// `Wire` for a reply that does not encode; `NotAnswered` when the
     /// session did not take the answer (it ended, or the reply is larger
     /// than a message). The asker is told the request went unanswered.
-    pub async fn reply(self, reply: &Reply) -> Result<(), AnswerError> {
-        let payload = wire::encode("reply", reply)?;
-        Ok(self.answer.reply_when_room(wire::REPLIED, &payload).await?)
+    async fn reply(self, reply: &Reply) -> Result<(), AnswerError> {
+        let payload = wire::outgoing(&self.owner, self.deadline, "reply", reply).await?;
+        Ok(self
+            .answer
+            .reply_when_room(wire::REPLIED, payload.as_ref())
+            .await?)
     }
 
     /// Refuse the request, for `refusal`, with `detail` for whoever reads
@@ -291,7 +531,7 @@ impl Owed {
     /// # Errors
     ///
     /// `NotAnswered` when the session did not take the refusal.
-    pub async fn refuse(self, refusal: Refusal, detail: &str) -> Result<(), AnswerError> {
+    async fn refuse(self, refusal: Refusal, detail: &str) -> Result<(), AnswerError> {
         Ok(self.answer.reject_when_room(refusal.code(), detail).await?)
     }
 }
@@ -310,12 +550,30 @@ const ROTATIONS_WITHIN: Duration = Duration::from_secs(5);
 
 /// A session with the hub and the key it was dialled under.
 struct Session {
+    owner: Arc<Governance>,
     client: IpcClient,
     /// Public half of the session key. Compared with the key a
     /// `KeyRotationPending` event announces.
     public: [u8; KEY_LEN],
     /// Daemon id derived from the session key (`carried::daemon_id`).
     id: DaemonId,
+}
+
+impl Session {
+    async fn publish(&self, event: &Event, at: SecurityLevel) -> Result<(), TellError> {
+        let deadline = tokio::time::Instant::now() + wire::Frame::<Event>::TIMEOUT;
+        let payload = wire::outgoing(&self.owner, deadline, "event", event).await?;
+        self.client
+            .send_notify(payload.as_ref(), clearance(at))
+            .await
+            .map_err(|cause| TellError::NotSent(PrivateCause::new(cause)))
+    }
+
+    // The identity and the sending client must come from the same session,
+    // including when another runtime thread installs a rotated key.
+    async fn announce(&self, event: impl FnOnce(DaemonId) -> Event) -> Result<(), TellError> {
+        self.publish(&event(self.id), SecurityLevel::Internal).await
+    }
 }
 
 /// What a dialler and its rotation task share.
@@ -419,13 +677,14 @@ impl Dialler {
     ///
     /// The last attempt's [`JoinError`].
     pub async fn join(
+        owner: &Arc<Governance>,
         layout: &Layout,
         principal: Principal,
         attempts: Attempts,
     ) -> Result<Self, JoinError> {
         let mut left = attempts.most.get();
         loop {
-            match Self::join_once(layout, principal).await {
+            match Self::join_once(owner, layout, principal).await {
                 Ok(joined) => return Ok(joined),
                 Err(error) if left > 1 => {
                     left -= 1;
@@ -437,11 +696,15 @@ impl Dialler {
         }
     }
 
-    async fn join_once(layout: &Layout, principal: Principal) -> Result<Self, JoinError> {
+    async fn join_once(
+        owner: &Arc<Governance>,
+        layout: &Layout,
+        principal: Principal,
+    ) -> Result<Self, JoinError> {
         let socket = layout.bus_socket().map_err(KeyError::from)?;
         let published = layout.clone();
         let hub = keys::off_thread(move || keys::read_endpoint(&published)).await?;
-        let session = Self::dial(layout, principal, &socket, &hub).await?;
+        let session = Self::dial(owner, layout, principal, &socket, &hub).await?;
         let inner = Arc::new(Inner {
             layout: layout.clone(),
             principal,
@@ -466,6 +729,7 @@ impl Dialler {
     /// Dials the hub `hub` names at `socket` as `principal`, under the key
     /// `layout` places for it now and the Noise protocol the hub published.
     async fn dial(
+        owner: &Arc<Governance>,
         layout: &Layout,
         principal: Principal,
         socket: &std::path::Path,
@@ -496,8 +760,13 @@ impl Dialler {
             proposal,
         )
         .await
-        .map_err(JoinError::Session)?;
-        Ok(Session { client, public, id })
+        .map_err(|cause| JoinError::Session(PrivateCause::new(cause)))?;
+        Ok(Session {
+            owner: Arc::clone(owner),
+            client,
+            public,
+            id,
+        })
     }
 }
 
@@ -551,7 +820,14 @@ impl Inner {
             let (layout, name) = (self.layout.clone(), self.principal.name());
             let dialled = match keys::off_thread(move || keys::read_public(&layout, name)).await {
                 Ok(held) if held == announced => {
-                    Dialler::dial(&self.layout, self.principal, &self.socket, &self.hub).await
+                    Dialler::dial(
+                        &self.current().owner,
+                        &self.layout,
+                        self.principal,
+                        &self.socket,
+                        &self.hub,
+                    )
+                    .await
                 }
                 Ok(_) => Err(JoinError::NotTheKeyAnnounced),
                 Err(error) => Err(JoinError::Key(error)),
@@ -588,24 +864,15 @@ impl Inner {
         Ok(true)
     }
 
-    /// Tells the hub `event` at `at`, on the current session.
-    async fn publish(&self, event: &Event, at: SecurityLevel) -> Result<(), TellError> {
-        let payload = wire::encode("event", event)?;
-        self.current()
-            .client
-            .send_notify(&payload, clearance(at))
-            .await
-            .map_err(TellError::NotSent)
-    }
-
     /// Publishes `Event::DaemonStarted` with `announcement` under the
     /// daemon id of the session this end has now, at `Internal`.
     async fn announce(&self, announcement: DaemonAnnouncement) -> Result<(), TellError> {
-        let event = Event::DaemonStarted {
-            daemon_id: self.current().id,
-            announcement,
-        };
-        self.publish(&event, SecurityLevel::Internal).await
+        self.current()
+            .announce(|daemon_id| Event::DaemonStarted {
+                daemon_id,
+                announcement,
+            })
+            .await
     }
 
     /// Announces this end again on the session it took under a rotated
@@ -671,7 +938,7 @@ async fn follow_rotations(inner: Arc<Inner>) {
             return;
         };
         let announced = match subscription.recv().await {
-            Some(published) => read(&published),
+            Some(published) => read(&session.owner, &published).await,
             // The subscription ended with its session.
             None => return,
         };
@@ -711,11 +978,14 @@ async fn follow_rotations(inner: Arc<Inner>) {
 }
 
 /// Decodes a published event.
-fn read(published: &Published) -> Result<Read, WireError> {
-    wire::decode("event", &published.payload).map(|event| Read {
-        event,
-        missed: published.missed,
-    })
+async fn read(owner: &Governance, published: &Published) -> Result<Read, WireError> {
+    let deadline = tokio::time::Instant::now() + wire::Frame::<Event>::TIMEOUT;
+    wire::incoming(owner, deadline, &published.payload, wire::event)
+        .await
+        .map(|event| Read {
+            event,
+            missed: published.missed,
+        })
 }
 
 /// Returns the next event already queued on `subscription`, without
@@ -770,14 +1040,19 @@ impl Dialler {
         at: SecurityLevel,
         within: Duration,
     ) -> Result<Reply, AskError> {
-        let payload = wire::encode("request", request)?;
-        let answered = self
-            .inner
-            .current()
+        let deadline = tokio::time::Instant::now() + within;
+        let session = self.inner.current();
+        let payload = wire::outgoing(&session.owner, deadline, "request", request).await?;
+        let answered = session
             .client
-            .request_reply(&payload, clearance(at), within)
+            .request_reply(
+                payload.as_ref(),
+                clearance(at),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
             .await?;
-        Ok(wire::decode("reply", &answered.payload)?)
+        drop(payload);
+        Ok(wire::incoming(&session.owner, deadline, &answered.payload, wire::reply).await?)
     }
 
     /// Tell the hub `event` at `at`: it carries the event to whoever
@@ -788,7 +1063,7 @@ impl Dialler {
     ///
     /// [`TellError`]: nothing was sent.
     pub async fn publish(&self, event: &Event, at: SecurityLevel) -> Result<(), TellError> {
-        self.inner.publish(event, at).await
+        self.inner.current().publish(event, at).await
     }
 
     /// Publishes `Event::DaemonStarted` for this daemon at `Internal`, and
@@ -822,11 +1097,13 @@ impl Dialler {
     ///
     /// As [`Self::publish`].
     pub async fn announce_reloaded(&self, revision: ConfigRevision) -> Result<(), TellError> {
-        let event = Event::ConfigReloaded {
-            daemon_id: self.daemon_id(),
-            revision,
-        };
-        self.publish(&event, SecurityLevel::Internal).await
+        self.inner
+            .current()
+            .announce(|daemon_id| Event::ConfigReloaded {
+                daemon_id,
+                revision,
+            })
+            .await
     }
 
     /// Publishes `Event::DaemonStopped` for this daemon at `Internal`.
@@ -834,12 +1111,14 @@ impl Dialler {
     /// # Errors
     ///
     /// As [`Self::publish`].
-    pub async fn announce_stopped(&self, reason: &str) -> Result<(), TellError> {
-        let event = Event::DaemonStopped {
-            daemon_id: self.daemon_id(),
-            reason: reason.into(),
-        };
-        self.publish(&event, SecurityLevel::Internal).await
+    pub async fn announce_stopped(&self) -> Result<(), TellError> {
+        self.inner
+            .current()
+            .announce(|daemon_id| Event::DaemonStopped {
+                daemon_id,
+                reason: sesame_types::v1::DaemonStop::Shutdown,
+            })
+            .await
     }
 
     /// Subscribe to the events named `names` (`Event::name`), waiting up
@@ -881,6 +1160,19 @@ impl Dialler {
     /// the hub closes it: a request the hub carried there before the swap
     /// is returned from here and answered on that session. Cancel-safe.
     pub async fn asked<R: Serves>(&self) -> Option<Asked<Served<R>>> {
+        self.asked_with(sesame_types::v1::SensitiveBytes::try_from_slice)
+            .await
+    }
+
+    pub(super) async fn asked_with<R: Serves>(
+        &self,
+        mut acquire: impl FnMut(
+            &[u8],
+        ) -> Result<
+            sesame_types::v1::SensitiveBytes,
+            sesame_types::v1::ProtectedAllocError,
+        >,
+    ) -> Option<Asked<Served<R>>> {
         loop {
             // Before the sessions are read: a swap after this wakes the
             // wait below.
@@ -915,36 +1207,32 @@ impl Dialler {
             };
             match inbound {
                 Inbound::Request(delivered) => {
-                    let read = wire::decode::<Carried>("carried request", &delivered.payload)
-                        .map_err(|error| (Refusal::Malformed, error.to_string()))
-                        .and_then(|carried| {
-                            level(delivered.sender_clearance)
-                                .map(|at| (carried, at))
-                                .map_err(|error| (Refusal::Malformed, error.to_string()))
-                        })
-                        .and_then(|(Carried { asker, request }, at)| {
-                            match Served::<R>::of(request) {
-                                Ok(own) => Ok((asker, own, at)),
-                                Err(anothers) => {
-                                    Err((Refusal::NotServed, anothers.name().to_owned()))
-                                }
-                            }
-                        });
+                    let deadline = tokio::time::Instant::now() + delivered.reply_within;
+                    let read = receive::<R>(
+                        &session.owner,
+                        deadline,
+                        &delivered.payload,
+                        delivered.sender_clearance,
+                        &mut acquire,
+                    )
+                    .await;
+                    drop(delivered.payload);
                     match read {
                         Ok((asker, request, at)) => {
                             return Some(Asked::new(
+                                &session.owner,
                                 asker,
                                 request,
                                 at,
                                 delivered.answer,
-                                delivered.reply_within,
+                                deadline,
                             ));
                         }
-                        Err((refusal, detail)) => {
-                            tracing::warn!(%refusal, detail, served = R::SERVER.name(), "a request refused unserved");
+                        Err(failure) => {
+                            failure.report(R::SERVER);
                             if let Err(error) = delivered
                                 .answer
-                                .reject_when_room(refusal.code(), &detail)
+                                .reject_when_room(failure.refusal().code(), failure.detail())
                                 .await
                             {
                                 tracing::debug!(%error, "a request's refusal not sent");
@@ -959,7 +1247,7 @@ impl Dialler {
                 Inbound::Reject {
                     rejected_message_id,
                     reason_code,
-                    detail,
+                    detail: _,
                 } => {
                     let refusal = Refusal::of(reason_code);
                     tracing::error!(
@@ -967,7 +1255,6 @@ impl Dialler {
                         %rejected_message_id,
                         ?reason_code,
                         ?refusal,
-                        detail,
                         served = R::SERVER.name(),
                         "the hub refused an event this end told it: its subscribers and the hub's record do not have it"
                     );
@@ -1047,6 +1334,25 @@ impl Dialler {
     }
 }
 
+async fn receive<R: Serves>(
+    owner: &Governance,
+    deadline: tokio::time::Instant,
+    payload: &[u8],
+    clearance: rekindle_transport_ipc::v4::wire::clearance::Clearance,
+    acquire: impl FnOnce(
+        &[u8],
+    ) -> Result<
+        sesame_types::v1::SensitiveBytes,
+        sesame_types::v1::ProtectedAllocError,
+    >,
+) -> Result<(Asker, Served<R>, SecurityLevel), ReceiveError> {
+    let at = level(clearance).map_err(|_| ReceiveError::InvalidClearance)?;
+    let envelope = wire::incoming(owner, deadline, payload, wire::carried).await?;
+    let asker = Asker::try_from(&envelope)?;
+    let served = Served::receive(&envelope.request, acquire)?;
+    Ok((asker, served, at))
+}
+
 /// The name of the event the hub announces a rotated key by
 /// (`Event::name`).
 const ROTATION_PENDING: &str = "KeyRotationPending";
@@ -1092,13 +1398,21 @@ enum Next {
 }
 
 /// An event read from a subscription.
-#[derive(Debug)]
 pub struct Read {
     pub event: Event,
     /// How many events on its topic were published since the last this
     /// subscription yielded and were not yielded: this end was not
     /// reading.
     pub missed: u32,
+}
+
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Read")
+            .field("event", &self.event.name())
+            .field("missed", &self.missed)
+            .finish()
+    }
 }
 
 impl Events<'_> {
@@ -1113,7 +1427,7 @@ impl Events<'_> {
     pub async fn next(&mut self) -> Option<Result<Read, WireError>> {
         loop {
             if let Some(published) = self.held.pop_front() {
-                return Some(read(&published));
+                return Some(read(&self.on.owner, &published).await);
             }
             let next = tokio::select! {
                 biased;
@@ -1122,7 +1436,9 @@ impl Events<'_> {
                 _ = self.swapped.changed() => Next::Swapped,
             };
             match next {
-                Next::Published(Some(published)) => return Some(read(&published)),
+                Next::Published(Some(published)) => {
+                    return Some(read(&self.on.owner, &published).await);
+                }
                 // The session the subscription was on ended.
                 Next::Published(None) => {
                     if Arc::ptr_eq(&self.dialler.inner.current(), &self.on) || !self.follow().await

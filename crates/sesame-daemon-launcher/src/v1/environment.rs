@@ -19,18 +19,19 @@
 //!
 //! The activation token belongs to the process that creates the window.
 //! For an entry run in a terminal that is the terminal: the terminal's
-//! process is set the token alone ([`activation`]) and the application
-//! inside it none.
+//! process is set the token alone ([`project`]) and the application
+//! inside it none. Neither GPU nor profile settings supply a token when
+//! the launch has none for that process.
 
-use std::collections::BTreeMap;
+use sesame_types::v1::exact::Ordered;
+use sesame_types::v1::secret_env::ACTIVATION_VARIABLES;
+use std::collections::TryReserveError;
 use zeroize::Zeroizing;
 
-/// The variables that carry an activation token to the process creating
-/// the window: the Wayland one and the X11 startup-notification one.
-pub const ACTIVATION: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+/// Only the composition owns the secret bytes. Both helper projections borrow them.
+pub type Variables<'a> = Ordered<&'a str, &'a str>;
 
-/// Variables removed by name: another launch's activation.
-pub const REMOVED: &[&str] = &ACTIVATION;
+pub type ProfileEnv = Ordered<String, Zeroizing<String>>;
 
 /// Variables removed by name prefix.
 pub const REMOVED_PREFIXES: &[&str] = &["GIO_LAUNCHED_DESKTOP_FILE"];
@@ -39,7 +40,7 @@ pub const REMOVED_PREFIXES: &[&str] = &["GIO_LAUNCHED_DESKTOP_FILE"];
 /// environment.
 #[must_use]
 pub fn removes(name: &str) -> bool {
-    REMOVED.contains(&name)
+    ACTIVATION_VARIABLES.contains(&name)
         || REMOVED_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -54,47 +55,77 @@ pub struct Launch<'a> {
     /// The selected GPU's variables (`PrefersNonDefaultGPU`).
     pub gpu: &'a [(String, String)],
     /// The composed launch profiles' variables and secrets.
-    pub profile_env: &'a BTreeMap<String, Zeroizing<String>>,
+    pub profile_env: &'a ProfileEnv,
     /// `SESAME_PROFILE`, `SESAME_APP_ID`, `SESAME_SOCKET`.
     pub sesame_profile: &'a str,
     pub sesame_app_id: &'a str,
     pub sesame_socket: &'a str,
 }
 
-/// The variables that carry activation `token` to the process creating
-/// the window ([`ACTIVATION`]); none without a token.
-#[must_use]
-pub fn activation(token: Option<&str>) -> BTreeMap<String, Zeroizing<String>> {
-    token
-        .into_iter()
-        .flat_map(|token| {
-            ACTIVATION.map(|name| (name.to_owned(), Zeroizing::new(token.to_owned())))
-        })
-        .collect()
+/// Both projections borrow the same launch. A devshell without a terminal
+/// leaves activation with the application.
+pub struct Projection<'a> {
+    pub application: Variables<'a>,
+    pub wrapper: Variables<'a>,
 }
 
-/// The variables `launch` sets, each once: the last value given for a name
-/// (see the module documentation for the order).
-#[must_use]
-pub fn set(launch: &Launch<'_>) -> BTreeMap<String, Zeroizing<String>> {
-    let mut set: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-    let mut put = |name: &str, value: &str| {
-        set.insert(name.to_owned(), Zeroizing::new(value.to_owned()));
-    };
+/// Assign activation to exactly the process that creates the window.
+///
+/// # Errors
+/// Refuses the entire launch if either projection cannot be reserved.
+pub fn project(
+    mut launch: Launch<'_>,
+    in_terminal: bool,
+) -> Result<Projection<'_>, TryReserveError> {
+    let mut wrapper = Variables::default();
+    if in_terminal {
+        bind_activation(&mut wrapper, launch.activation_token.take())?;
+    }
+    Ok(Projection {
+        application: set(&launch)?,
+        wrapper,
+    })
+}
+
+fn bind_activation<'a>(
+    variables: &mut Variables<'a>,
+    token: Option<&'a str>,
+) -> Result<(), TryReserveError> {
+    if let Some(token) = token {
+        variables.try_reserve(crate::v1::reservation(ACTIVATION_VARIABLES.len()))?;
+        for name in ACTIVATION_VARIABLES {
+            variables.set(name, token)?;
+        }
+    } else {
+        for name in ACTIVATION_VARIABLES {
+            variables.remove(name);
+        }
+    }
+    Ok(())
+}
+
+fn set<'a>(launch: &Launch<'a>) -> Result<Variables<'a>, TryReserveError> {
+    let mut set = Variables::default();
+    set.try_reserve(crate::v1::reservation(launch.gpu.len()))?;
     for (name, value) in launch.gpu {
-        put(name, value);
+        set.set(name, value)?;
     }
-    for (name, value) in launch.profile_env {
-        put(name, value);
+    set.try_reserve(crate::v1::reservation(launch.profile_env.iter().len()))?;
+    for (name, value) in launch.profile_env.iter() {
+        set.set(name, value)?;
     }
-    for (name, value) in activation(launch.activation_token) {
-        put(&name, &value);
+    bind_activation(&mut set, launch.activation_token)?;
+    let fixed = [
+        ("GIO_LAUNCHED_DESKTOP_FILE", launch.desktop_file),
+        ("SESAME_PROFILE", launch.sesame_profile),
+        ("SESAME_APP_ID", launch.sesame_app_id),
+        ("SESAME_SOCKET", launch.sesame_socket),
+    ];
+    set.try_reserve(crate::v1::reservation(fixed.len()))?;
+    for (name, value) in fixed {
+        set.set(name, value)?;
     }
-    put("GIO_LAUNCHED_DESKTOP_FILE", launch.desktop_file);
-    put("SESAME_PROFILE", launch.sesame_profile);
-    put("SESAME_APP_ID", launch.sesame_app_id);
-    put("SESAME_SOCKET", launch.sesame_socket);
-    set
+    Ok(set)
 }
 
 #[cfg(test)]
@@ -117,17 +148,54 @@ mod tests {
     }
 
     #[test]
+    fn absent_activation_clears_both_lower_layers_without_changing_the_profile() {
+        let mut profile = ProfileEnv::default();
+        profile
+            .set(
+                "XDG_ACTIVATION_TOKEN".into(),
+                Zeroizing::new("stale".into()),
+            )
+            .unwrap();
+        let gpu = [("DESKTOP_STARTUP_ID".into(), "stale".into())];
+        let mut launch = Launch {
+            activation_token: None,
+            desktop_file: "/app.desktop",
+            gpu: &gpu,
+            profile_env: &profile,
+            sesame_profile: "work",
+            sesame_app_id: "app",
+            sesame_socket: "/run/bus.sock",
+        };
+        launch.activation_token = Some("direct");
+        let direct = set(&launch).unwrap();
+        launch.activation_token = Some("terminal");
+        let projected = project(launch, true).unwrap();
+        for name in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+            assert_eq!(projected.application.get(name), None);
+            assert_eq!(projected.wrapper.get(name), Some(&"terminal"));
+            assert_eq!(direct.get(name), Some(&"direct"));
+        }
+        assert_eq!(
+            profile.get("XDG_ACTIVATION_TOKEN").unwrap().as_str(),
+            "stale"
+        );
+    }
+
+    #[test]
     fn a_launch_sets_its_variables_with_sesame_ones_last() {
-        let profile: BTreeMap<String, Zeroizing<String>> = [
+        let mut profile = ProfileEnv::default();
+        for (key, value) in [
             ("EDITOR", "hx"),
             ("SESAME_PROFILE", "spoofed"),
             ("DRI_PRIME", "0"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), Zeroizing::new(v.to_owned())))
-        .collect();
+            ("XDG_ACTIVATION_TOKEN", "spoofed"),
+        ] {
+            profile
+                .set(key.into(), Zeroizing::new(value.into()))
+                .unwrap();
+        }
         let gpu = [("DRI_PRIME".to_owned(), "1".to_owned())];
-        let set = set(&Launch {
+        let launch = Launch {
             activation_token: Some("tok"),
             desktop_file: "/usr/share/applications/steam.desktop",
             gpu: &gpu,
@@ -135,8 +203,26 @@ mod tests {
             sesame_profile: "work",
             sesame_app_id: "steam",
             sesame_socket: "/run/bus.sock",
-        });
-        let get = |name: &str| set.get(name).map(|v| v.as_str());
+        };
+        let original = profile.get("EDITOR").unwrap().as_ptr();
+        for before in 0..4 {
+            crate::v1::REFUSE_AFTER.set(Some(before));
+            assert!(set(&launch).is_err());
+            assert_eq!(crate::v1::REFUSE_AFTER.get(), None);
+            assert_eq!(profile.get("EDITOR").unwrap().as_ptr(), original);
+        }
+        let set = set(&launch).unwrap();
+        let get = |name: &str| set.get(name).copied();
+        assert_eq!(
+            get("EDITOR").unwrap().as_ptr(),
+            profile.get("EDITOR").unwrap().as_ptr()
+        );
+        let mut wrapper = Variables::default();
+        crate::v1::REFUSE_AFTER.set(Some(0));
+        assert!(bind_activation(&mut wrapper, Some("outer")).is_err());
+        assert!(wrapper.is_empty());
+        bind_activation(&mut wrapper, Some("outer")).unwrap();
+        assert_eq!(wrapper.iter().len(), 2);
         assert_eq!(get("XDG_ACTIVATION_TOKEN"), Some("tok"));
         assert_eq!(get("DESKTOP_STARTUP_ID"), Some("tok"));
         assert_eq!(

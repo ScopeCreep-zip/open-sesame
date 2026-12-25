@@ -36,26 +36,27 @@
 //!
 //! For the same reason it holds the `GlobalShortcuts` portal session that
 //! binds the overlay shortcuts where the desktop's portal implements it
-//! (`sesame_platform_linux::v1::global_shortcuts`): each activation is asked
+//! (`sesame_platform_linux_bus::v1::global_shortcuts`): each activation is asked
 //! of the window manager as the overlay request it serves
 //! (`WindowManagerRequest::WmActivateOverlay`).
 
+use crate::v1::catalog::ReplyError;
 use crate::v1::{catalog, default_apps, launch, spawn, watch};
 use anyhow::Context;
 use clap::Parser;
-use futures_util::StreamExt;
-use sesame_bus::v1::carried::Asker;
-use sesame_bus::v1::dialler::{Dialler, Owed};
+use sesame_bus::v1::dialler::{Asked, Dialler, LauncherQuestion};
 use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_fuzzy::v1::{FrecencyDb, SearchEngine};
 use sesame_layout::v1::Layout;
+use sesame_platform_linux_bus::v1::dbus::Session;
+use sesame_platform_linux_bus::v1::global_shortcuts::Activations;
 use sesame_types::v1::{
-    FACTOR_REPLY_TIMEOUT, KeyCombo, LaunchExecuteRequest, LaunchOutcome, LauncherRequest,
-    OverlayRequest, REPLY_TIMEOUT, Reply, SecurityLevel, TrustProfileName, WindowManagerRequest,
+    FACTOR_REPLY_TIMEOUT, ForgetResult, KeyCombo, KeyringFailure, LaunchExecuteRequest,
+    LaunchOutcome, LauncherRequest, OverlayRequest, PrivateCause, REPLY_TIMEOUT, Reply,
+    SecurityLevel, TrustProfileName, UsageResult, WindowManagerRequest, own_text,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -85,18 +86,76 @@ const FAULT_RESCANS: u32 = 3;
 
 /// Whether `reply` is the secrets daemon's answer to a `FactorSubmit`,
 /// which a `KeyringUnlock` relays as it is.
-fn is_factor_answer(reply: &Reply) -> bool {
-    matches!(reply, Reply::Factor { .. } | Reply::UnlockRejected { .. })
+fn is_factor_answer(reply: &Reply, expected: &TrustProfileName) -> bool {
+    matches!(reply,
+        Reply::Factor { profile, .. } | Reply::UnlockRejected { profile: Some(profile), .. }
+        if profile == expected
+    )
+}
+
+fn result_count(count: usize) -> Result<u32, ReplyError> {
+    u32::try_from(count).map_err(ReplyError::ResultCount)
+}
+
+fn standing_values(
+    standing: sesame_fuzzy::v1::Standing,
+) -> Result<(sesame_types::v1::FiniteRank, sesame_types::v1::PerMille), ReplyError> {
+    Ok((
+        standing.chosen.try_into().map_err(ReplyError::Rank)?,
+        sesame_types::v1::PerMille::from_fraction(standing.frecency)
+            .map_err(ReplyError::Frecency)?,
+    ))
+}
+
+fn app_standing(
+    app_id: &str,
+    standing: sesame_fuzzy::v1::Standing,
+) -> Result<sesame_types::v1::AppStanding, ReplyError> {
+    let (chosen, frecency) = standing_values(standing)?;
+    Ok(sesame_types::v1::AppStanding {
+        app_id: own_text(app_id)?,
+        chosen,
+        frecency,
+    })
+}
+
+fn usage_entry(
+    usage: sesame_fuzzy::v1::AppUsage,
+) -> Result<sesame_types::v1::UsageEntry, ReplyError> {
+    let (chosen, frecency) = standing_values(usage.standing)?;
+    Ok(sesame_types::v1::UsageEntry {
+        entry_id: usage.entry_id,
+        chosen,
+        frecency,
+    })
+}
+
+async fn answer_prepared<R>(asked: Asked<R>, result: Result<Reply, ReplyError>) {
+    match result {
+        Ok(reply) => sesame_daemon::v1::answer(asked, &reply).await,
+        Err(error) => {
+            tracing::warn!(
+                class = error.class(),
+                errno = PrivateCause::errno(&error),
+                "launcher reply unavailable"
+            );
+            sesame_daemon::v1::refuse(
+                asked,
+                sesame_daemon::v1::Refusal::Failed,
+                "launcher reply unavailable",
+            )
+            .await;
+        }
+    }
 }
 
 /// `profile`, else the default profile.
-fn profile_or_default(
+pub(super) fn profile_or_default(
     profile: Option<&TrustProfileName>,
 ) -> sesame_types::v1::Result<TrustProfileName> {
-    match profile {
-        Some(profile) => Ok(profile.clone()),
-        None => TrustProfileName::try_from(sesame_types::v1::DEFAULT_PROFILE_NAME),
-    }
+    TrustProfileName::try_from(
+        profile.map_or(sesame_types::v1::DEFAULT_PROFILE_NAME, AsRef::as_ref),
+    )
 }
 
 /// How many words a query has: what logs record of it, never its text.
@@ -104,10 +163,27 @@ fn query_words(query: &str) -> usize {
     query.split_whitespace().count()
 }
 
+fn usage_profile(
+    selected: sesame_types::v1::Result<TrustProfileName>,
+) -> Result<Option<TrustProfileName>, ReplyError> {
+    match selected {
+        Ok(profile) => Ok(Some(profile)),
+        Err(error) if error.is_memory_refusal() => {
+            Err(ReplyError::Profile(PrivateCause::new(error)))
+        }
+        Err(error) => {
+            tracing::warn!(class = error.class(), "invalid default usage profile");
+            Ok(None)
+        }
+    }
+}
+
+use sesame_types::v1::BusCapability;
+
 const IDENTITY: DaemonIdentity = DaemonIdentity {
     daemon: sesame_types::v1::Daemon::Launcher,
     version: env!("CARGO_PKG_VERSION"),
-    capabilities: &["launcher", "fuzzy-search"],
+    capabilities: &[BusCapability::Launcher, BusCapability::FuzzySearch],
 };
 
 #[derive(Parser)]
@@ -150,13 +226,41 @@ fn open_frecency(layout: &Layout, profile: &TrustProfileName) -> anyhow::Result<
         .with_context(|| format!("failed to open frecency database {}", path.display()))
 }
 
+fn usage_storage(error: anyhow::Error) -> ReplyError {
+    ReplyError::UsageStorage(PrivateCause::new(error))
+}
+
+fn usage_error(operation: &'static str, error: anyhow::Error) {
+    let failure = usage_storage(error);
+    tracing::warn!(
+        class = failure.class(),
+        operation,
+        errno = PrivateCause::errno(&failure),
+        "launcher usage operation failed"
+    );
+}
+
+// SearchEngine refreshes its rankings after committing the deletion. A
+// failure from that call cannot establish that no records were deleted.
+fn deletion(result: anyhow::Result<usize>) -> ForgetResult {
+    match result {
+        Ok(count) => {
+            u64::try_from(count).map_or(ForgetResult::Unconfirmed, ForgetResult::Forgotten)
+        }
+        Err(error) => {
+            usage_error("forget", error);
+            ForgetResult::Unconfirmed
+        }
+    }
+}
+
 /// The overlay shortcuts bound through the `GlobalShortcuts` portal.
 struct PortalBinding {
     /// The session bus connection the portal session lives on: dropping
     /// it ends the session.
-    _connection: zbus::Connection,
-    _shortcuts: sesame_platform_linux::v1::global_shortcuts::PortalShortcuts,
-    activations: Pin<Box<dyn futures_util::Stream<Item = OverlayRequest>>>,
+    _connection: Session,
+    _shortcuts: sesame_platform_linux_bus::v1::global_shortcuts::PortalShortcuts,
+    activations: Activations,
     /// The launcher key the session was bound with.
     launcher: KeyCombo,
 }
@@ -165,8 +269,8 @@ struct PortalBinding {
 /// `GlobalShortcuts` portal; `None` (logged) without a session bus or a
 /// portal implementing it. Binding and activation-stream failures are errors.
 async fn bind_portal(launcher: &KeyCombo) -> anyhow::Result<Option<PortalBinding>> {
-    use sesame_platform_linux::v1::global_shortcuts::{PortalShortcuts, available};
-    let connection = match zbus::Connection::session().await {
+    use sesame_platform_linux_bus::v1::global_shortcuts::{PortalShortcuts, available};
+    let connection = match Session::connect().await {
         Ok(connection) => connection,
         Err(e) => {
             tracing::info!(error = %e, "no session bus: overlay shortcuts are not bound through a portal");
@@ -190,7 +294,7 @@ async fn bind_portal(launcher: &KeyCombo) -> anyhow::Result<Option<PortalBinding
         Ok(activations) => Ok(Some(PortalBinding {
             _connection: connection,
             _shortcuts: shortcuts,
-            activations: Box::pin(activations),
+            activations,
             launcher: launcher.clone(),
         })),
         Err(e) => {
@@ -204,24 +308,15 @@ async fn bind_portal(launcher: &KeyCombo) -> anyhow::Result<Option<PortalBinding
 /// Without a binding, reconciliation owns recovery.
 async fn next_activation(portal: &mut Option<PortalBinding>) -> Option<OverlayRequest> {
     match portal {
-        Some(binding) => binding.activations.next().await,
+        Some(binding) => binding.activations.receive().await,
         None => std::future::pending().await,
     }
 }
 
-/// What a finished task answers its request with.
-enum Answer {
-    /// A launch.
-    Launch(launch::Completed),
-    /// Any other reply.
-    Reply(Reply),
-}
-
 /// A finished task.
 enum Finished {
-    /// A request's work: the answer the request is owed, and what to give
-    /// (boxed: a reply is several times an activation, which is empty).
-    Request { owed: Owed, answer: Box<Answer> },
+    Launch(Box<(Asked<LaunchExecuteRequest>, launch::Completed)>),
+    Unlock(Box<(Asked<TrustProfileName>, Reply)>),
     /// An overlay activation, asked of the window manager and settled:
     /// nobody is owed an answer.
     Activation,
@@ -239,6 +334,7 @@ enum Own {
 
 /// What request handling draws on.
 struct Daemon {
+    owner: Arc<sesame_types::v1::exact::driver::Governance>,
     engine: SearchEngine,
     launcher: Arc<launch::Launcher>,
     /// The desktop's applications; a launch keeps the catalog it began in.
@@ -277,34 +373,60 @@ async fn next_finished(tasks: &mut JoinSet<Finished>) -> Box<Finished> {
     }
 }
 
+fn keyring_enrollment(error: &sesame_auth::v1::AuthError) -> (KeyringFailure, Option<i32>) {
+    (
+        KeyringFailure::Enrollment(error.enrollment_failure()),
+        PrivateCause::errno(error),
+    )
+}
+
+fn keyring_failure(profile: TrustProfileName, reason: KeyringFailure, errno: Option<i32>) -> Reply {
+    tracing::warn!(
+        audit = "unlock-flow",
+        class = reason.class(),
+        errno,
+        "keyring unlock failed"
+    );
+    Reply::KeyringUnlockFailed { profile, reason }
+}
+
 /// The answer to a `KeyringUnlock` for `profile`: the secrets daemon's
 /// answer to the platform keyring factor, read here and submitted on
-/// `client`'s session, or `KeyringUnlockFailed` naming why the factor could
-/// not be submitted.
+/// `client`'s session, or a closed failure. A lost answer does not prove
+/// that the secrets daemon never received the factor.
 ///
 /// Reading the factor may raise the keyring's own unlock prompt, which ends
 /// when the user completes or dismisses it or the credential store goes
 /// away. `deadline`, the one the asker stated, bounds the read and the
 /// submission together: past it the asker is no longer waiting.
 async fn keyring_unlock(
+    owner: &sesame_types::v1::exact::driver::Governance,
     layout: &Layout,
     client: &Dialler,
     profile: &TrustProfileName,
+    failure_profile: TrustProfileName,
     deadline: tokio::time::Instant,
 ) -> Reply {
-    let failed = |reason: String| {
-        tracing::warn!(%profile, audit = "unlock-flow", %reason, "keyring unlock not submitted");
-        Reply::KeyringUnlockFailed {
-            profile: profile.clone(),
-            reason,
-        }
-    };
+    let failed = |reason, errno| keyring_failure(failure_profile, reason, errno);
     let factor = async {
         let store = sesame_daemon::v1::credential_store()
             .await
-            .ok_or("no platform credential store is reachable")?;
-        let (_, keying) = sesame_auth::v1::VaultMetadata::load_keying(layout, profile)
-            .map_err(|e| format!("vault is unreadable: {e}"))?;
+            .ok_or((KeyringFailure::StoreUnreachable, None))?;
+        let (_, keying) = owner
+            .scope::<sesame_auth::v1::VaultMetadata>()
+            .run(tokio::time::sleep_until(deadline), |scope| {
+                sesame_auth::v1::VaultMetadata::load_keying(scope, layout, profile)
+            })
+            .await
+            .map_err(|stop| match stop {
+                sesame_types::v1::exact::driver::Stopped::Deadline => {
+                    (KeyringFailure::TimedOut, None)
+                }
+                sesame_types::v1::exact::driver::Stopped::Refused => {
+                    (KeyringFailure::StorageUnavailable, None)
+                }
+            })?
+            .map_err(|error| keyring_enrollment(&error))?;
         sesame_auth::v1::VaultAuthBackend::unlock(
             &sesame_auth::v1::PlatformKeyringBackend::new(store),
             profile,
@@ -312,21 +434,26 @@ async fn keyring_unlock(
             &keying,
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|error| (error.keyring_failure(), PrivateCause::errno(&error)))
     };
     let outcome = match tokio::time::timeout_at(deadline, factor).await {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(reason)) => return failed(reason),
-        Err(_) => {
+        Ok(Err((reason, errno))) => return failed(reason, errno),
+        Err(_) => return failed(KeyringFailure::TimedOut, None),
+    };
+    let submission = match outcome.into_factor_submit(profile) {
+        Ok(request) => request.into(),
+        Err(error) => {
             return failed(
-                "the platform credential store gave no factor before the asker stopped waiting; \
-                 a keyring prompt left open is not answered"
-                    .into(),
+                KeyringFailure::StorageUnavailable,
+                PrivateCause::errno(&error),
             );
         }
     };
-    let submission = outcome.into_factor_submit(profile).into();
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return failed(KeyringFailure::TimedOut, None);
+    }
     match client
         .ask(
             &submission,
@@ -335,14 +462,16 @@ async fn keyring_unlock(
         )
         .await
     {
-        Ok(reply) if is_factor_answer(&reply) => {
-            tracing::info!(%profile, audit = "unlock-flow", answer = ?reply, "keyring factor submitted");
+        Ok(reply) if is_factor_answer(&reply, profile) => {
+            tracing::info!(
+                audit = "unlock-flow",
+                answer = reply.name(),
+                "keyring factor submitted"
+            );
             reply
         }
-        Ok(reply) => failed(format!(
-            "the secrets daemon answered the factor with {reply:?}, which is no answer to a factor"
-        )),
-        Err(error) => failed(format!("the factor was not submitted: {error}")),
+        Ok(_) => failed(KeyringFailure::Unconfirmed, None),
+        Err(error) => failed(KeyringFailure::Unconfirmed, PrivateCause::errno(&error)),
     }
 }
 
@@ -361,7 +490,7 @@ async fn activate_overlay(client: &Dialler, activation: OverlayRequest) {
         Ok(Reply::WmActivateOverlay) => {}
         Ok(reply) => tracing::warn!(
             activation = activation.id(),
-            ?reply,
+            reply = reply.name(),
             "the window manager answered an overlay activation with another reply"
         ),
         Err(error) => tracing::warn!(
@@ -372,12 +501,27 @@ async fn activate_overlay(client: &Dialler, activation: OverlayRequest) {
     }
 }
 
+fn select_query_profile(
+    engine: &mut SearchEngine,
+    requested: Option<&TrustProfileName>,
+    open: impl FnOnce(&TrustProfileName) -> anyhow::Result<FrecencyDb>,
+) -> Result<(), ReplyError> {
+    if let Some(profile) = requested.filter(|p| *p != engine.profile()) {
+        let retained = TrustProfileName::try_from(profile)?;
+        let db = open(profile).map_err(usage_storage)?;
+        engine
+            .switch_profile(retained, db)
+            .map_err(|error| usage_storage(error.into()))?;
+    }
+    Ok(())
+}
+
 impl Daemon {
     /// The `LaunchQuery` reply: the best matches of `query`, ranked by
-    /// `profile`'s frecency when one is named (a failed switch keeps the
-    /// current profile), each described by the catalog; and the standing
+    /// `profile`'s frecency when one is named (a failed switch refuses the
+    /// query), each described by the catalog; and the standing
     /// for `query` of the application each of `window_app_ids` resolves
-    /// to ([`Self::resolved_entry`]), so its windows rank by the usage its
+    /// to (`Catalog::resolve`), so its windows rank by the usage its
     /// launch ranks by.
     fn query(
         &mut self,
@@ -385,117 +529,96 @@ impl Daemon {
         max_results: u32,
         profile: Option<&TrustProfileName>,
         window_app_ids: &[String],
-    ) -> Reply {
-        if let Some(p) = profile
-            && p != self.engine.profile()
-            && let Err(e) = open_frecency(&self.launcher.layout, p)
-                .and_then(|db| Ok(self.engine.switch_profile(p.clone(), db)?))
-        {
-            tracing::warn!(profile = %p, error = %format!("{e:#}"), "frecency profile switch failed");
+    ) -> Result<Reply, ReplyError> {
+        select_query_profile(&mut self.engine, profile, |p| {
+            open_frecency(&self.launcher.layout, p)
+        })?;
+        let ranking = self.engine.query(query, max_results);
+        let mut results = Vec::new();
+        let matched = result_count(ranking.matched)?;
+        let total = result_count(ranking.total)?;
+        results.try_reserve_exact(ranking.hits.len())?;
+        for hit in &ranking.hits {
+            if let Some(result) = self.catalog.result(hit)? {
+                results.push(result);
+            }
         }
-        let matches = self.engine.query(query, max_results);
-        let results: Vec<_> = matches
-            .hits
-            .iter()
-            .filter_map(|hit| self.catalog.result(hit))
-            .collect();
-        let standings: Vec<sesame_types::v1::AppStanding> = window_app_ids
-            .iter()
-            .filter_map(|app_id| {
-                let entry = self.resolved_entry(app_id)?;
-                let standing = self.engine.standing(query, &entry);
-                Some(sesame_types::v1::AppStanding {
-                    app_id: app_id.clone(),
-                    chosen: standing.chosen,
-                    frecency: standing.frecency,
-                })
-            })
-            .collect();
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let mut standings = Vec::new();
+        for app_id in window_app_ids {
+            let Some(entry) = self.catalog.unique(app_id) else {
+                continue;
+            };
+            let standing = self.engine.standing(query, entry.id());
+            standings.try_reserve(1)?;
+            standings.push(app_standing(app_id, standing)?);
+        }
         // The query is the user's text: counts only.
         tracing::info!(
             result_count = results.len(),
-            matched = matches.matched,
+            matched,
             standings = standings.len(),
             "LaunchQuery complete"
         );
-        Reply::LaunchQuery {
+        Ok(Reply::LaunchQuery {
             results,
-            matched: count(matches.matched),
-            total: count(matches.total),
+            matched,
+            total,
             standings,
-        }
+        })
     }
 
     /// The entry id of the one application window app id `app_id` resolves
     /// to in the catalog (`Catalog::resolve`, the resolution of a launch
     /// name); `None` when it resolves to none or to several: such a window
     /// is ranked and recorded as no application's.
-    fn resolved_entry(&self, app_id: &str) -> Option<String> {
+    fn resolved_entry(&self, app_id: &str) -> Result<Option<String>, ReplyError> {
         self.catalog
-            .resolve(app_id)
-            .ok()
-            .map(|entry| entry.id().to_owned())
+            .unique(app_id)
+            .map(|entry| own_text(entry.id()))
+            .transpose()
+            .map_err(ReplyError::Allocation)
     }
 
     /// The `LaunchChoice` reply: the application of window app id
     /// `app_id`, chosen from a search for `query`, recorded as a use and a
     /// choice under `profile` (the default profile when `None`), as a
     /// launch from the search is ([`Self::record_use`]).
-    fn choice(&mut self, app_id: &str, query: &str, profile: Option<&TrustProfileName>) -> Reply {
+    fn choice(
+        &mut self,
+        app_id: &str,
+        query: &str,
+        profile: Option<&TrustProfileName>,
+    ) -> Result<Reply, ReplyError> {
         let words = query_words(query);
-        let recorded = match (self.resolved_entry(app_id), profile_or_default(profile)) {
-            (Some(entry_id), Ok(profile)) => {
-                let recorded = self.record_use(&launch::Used {
-                    entry_id: entry_id.clone(),
-                    profile: profile.clone(),
-                    query: Some(query.to_owned()),
-                });
-                tracing::info!(%app_id, %entry_id, %profile, query_words = words, recorded, "window choice");
-                recorded
-            }
-            (None, _) => {
-                tracing::info!(%app_id, query_words = words, recorded = false, "window choice: its app id resolves to no one application");
-                false
-            }
-            (_, Err(e)) => {
-                tracing::warn!(error = %e, "window choice not recorded: the default profile name is invalid");
-                false
-            }
+        let recorded = match self.resolved_entry(app_id)? {
+            Some(entry_id) => usage_profile(profile_or_default(profile))?
+                .is_some_and(|profile| self.record_use(&entry_id, &profile, Some(query))),
+            None => false,
         };
-        Reply::LaunchChoice { recorded }
+        tracing::info!(query_words = words, recorded, "window choice");
+        Ok(Reply::LaunchChoice { recorded })
     }
 
     /// The `LaunchUsage` reply: `profile`'s recorded usage (the engine's
     /// when it is the profile it ranks by, else read from that profile's
     /// database), each application's standing for `query`.
-    fn usage(&self, profile: Option<&TrustProfileName>, query: Option<&str>) -> Reply {
-        let profile = match profile_or_default(profile) {
-            Ok(profile) => profile,
-            Err(e) => {
-                return Reply::LaunchUsage {
-                    profile: self.engine.profile().clone(),
-                    usage: Err(format!("the default profile name is invalid: {e}")),
-                };
-            }
+    fn usage(
+        &self,
+        profile: Option<&TrustProfileName>,
+        query: Option<&str>,
+    ) -> Result<Reply, ReplyError> {
+        let Some(profile) = usage_profile(profile_or_default(profile))? else {
+            return Ok(Reply::LaunchUsage {
+                profile: TrustProfileName::try_from(self.engine.profile())?,
+                usage: UsageResult::InvalidProfile,
+            });
         };
         let usage = if &profile == self.engine.profile() {
             Ok(self.engine.usage(query))
         } else {
             open_frecency(&self.launcher.layout, &profile)
                 .and_then(|db| Ok(sesame_fuzzy::v1::usage_in(&db, query)?))
-                .map_err(|e| format!("{e:#}"))
         };
-        let usage = usage.map(|usage| {
-            usage
-                .into_iter()
-                .map(|usage| sesame_types::v1::UsageEntry {
-                    entry_id: usage.entry_id,
-                    chosen: usage.standing.chosen,
-                    frecency: usage.standing.frecency,
-                })
-                .collect::<Vec<_>>()
-        });
         tracing::info!(
             %profile,
             query_words = query.map(query_words),
@@ -503,7 +626,21 @@ impl Daemon {
             ok = usage.is_ok(),
             "usage read"
         );
-        Reply::LaunchUsage { profile, usage }
+        let usage = match usage {
+            Ok(rows) => {
+                let mut entries = Vec::new();
+                entries.try_reserve_exact(rows.len())?;
+                for usage in rows {
+                    entries.push(usage_entry(usage)?);
+                }
+                UsageResult::Entries(entries)
+            }
+            Err(error) => {
+                usage_error("read", error);
+                UsageResult::Unavailable
+            }
+        };
+        Ok(Reply::LaunchUsage { profile, usage })
     }
 
     /// The `LaunchForget` reply: `target` forgotten in `profile`'s usage
@@ -515,110 +652,120 @@ impl Daemon {
         &mut self,
         profile: Option<&TrustProfileName>,
         target: &sesame_types::v1::ForgetTarget,
-    ) -> Reply {
-        let profile = match profile_or_default(profile) {
-            Ok(profile) => profile,
-            Err(e) => {
-                return Reply::LaunchForget {
-                    profile: self.engine.profile().clone(),
-                    forgotten: Err(format!("the default profile name is invalid: {e}")),
-                };
-            }
+    ) -> Result<Reply, ReplyError> {
+        let Some(profile) = usage_profile(profile_or_default(profile))? else {
+            return Ok(Reply::LaunchForget {
+                profile: TrustProfileName::try_from(self.engine.profile())?,
+                forgotten: ForgetResult::InvalidProfile,
+            });
         };
         let forgotten = self.forget_in(&profile, target);
-        match &forgotten {
-            Ok(count) => tracing::info!(%profile, forgotten = count, "usage forgotten"),
-            Err(reason) => tracing::warn!(%profile, %reason, "usage not forgotten"),
+        if let ForgetResult::Forgotten(count) = forgotten {
+            tracing::info!(%profile, forgotten = count, "usage forgotten");
         }
-        Reply::LaunchForget { profile, forgotten }
+        Ok(Reply::LaunchForget { profile, forgotten })
     }
 
-    /// [`Self::forget`] in `profile`: how many records were deleted, or why
-    /// none was.
+    /// Resolve before touching the database. Never retry an uncertain delete.
     fn forget_in(
         &mut self,
         profile: &TrustProfileName,
         target: &sesame_types::v1::ForgetTarget,
-    ) -> Result<u32, String> {
-        let entry_id = match target {
-            sesame_types::v1::ForgetTarget::All => None,
-            sesame_types::v1::ForgetTarget::App { name, .. } => Some(
-                self.catalog
-                    .resolve(name)
-                    .map(|entry| entry.id().to_owned())
-                    .map_err(|denial| format!("{name}: {denial}"))?,
-            ),
+    ) -> ForgetResult {
+        use sesame_fuzzy::v1::Forget;
+        use sesame_types::v1::ForgetTarget;
+        let forget = match target {
+            ForgetTarget::All => Forget::All,
+            ForgetTarget::App { name, query } => {
+                let Some(entry) = self.catalog.unique(name) else {
+                    return ForgetResult::Unresolved;
+                };
+                let entry_id = entry.id();
+                match query {
+                    Some(query) => Forget::Choice { entry_id, query },
+                    None => Forget::Entry(entry_id),
+                }
+            }
         };
-        let forget = match (target, entry_id.as_deref()) {
-            (
-                sesame_types::v1::ForgetTarget::App {
-                    query: Some(query), ..
-                },
-                Some(entry_id),
-            ) => sesame_fuzzy::v1::Forget::Choice { entry_id, query },
-            (_, Some(entry_id)) => sesame_fuzzy::v1::Forget::Entry(entry_id),
-            (_, None) => sesame_fuzzy::v1::Forget::All,
-        };
-        let deleted = if profile == self.engine.profile() {
-            self.engine.forget(forget).map_err(|e| e.to_string())?
-        } else {
-            open_frecency(&self.launcher.layout, profile)
-                .and_then(|db| Ok(db.forget(forget)?))
-                .map_err(|e| format!("{e:#}"))?
-        };
-        Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
+        if profile == self.engine.profile() {
+            return deletion(self.engine.forget(forget).map_err(Into::into));
+        }
+        match open_frecency(&self.launcher.layout, profile) {
+            Ok(db) => deletion(db.forget(forget).map_err(Into::into)),
+            Err(error) => {
+                usage_error("open", error);
+                ForgetResult::Unavailable
+            }
+        }
     }
 
-    /// Why no further task begins now, if none does.
-    fn at_capacity(&self) -> Option<String> {
-        (self.tasks.len() >= MAX_TASKS).then(|| {
-            tracing::warn!(in_progress = self.tasks.len(), "request refused");
-            format!("{MAX_TASKS} requests are in progress")
-        })
+    fn at_capacity(&self) -> bool {
+        self.tasks.len() >= MAX_TASKS
     }
 
     /// Begin the launch `request` states, as a task whose request is
     /// answered when it finishes ([`Self::finished`]); past [`MAX_TASKS`]
     /// in progress it is answered now, as not launched.
-    async fn begin_launch(&mut self, owed: Owed, request: LaunchExecuteRequest) {
-        if let Some(reason) = self.at_capacity() {
-            let outcome =
-                LaunchOutcome::NotLaunched(sesame_types::v1::LaunchFailure::Failed(reason));
+    async fn begin_launch(&mut self, owed: Asked<LaunchExecuteRequest>) {
+        if self.at_capacity() {
+            tracing::warn!(in_progress = self.tasks.len(), "launch refused");
+            let outcome = LaunchOutcome::NotLaunched(sesame_types::v1::LaunchFailure::Failed(
+                sesame_types::v1::LaunchFault::AtCapacity,
+            ));
             sesame_daemon::v1::answer(owed, &Reply::LaunchExecute { outcome }).await;
             return;
         }
-        let launching = launch::launch(
-            Arc::clone(&self.launcher),
-            Arc::clone(&self.catalog),
-            self.client.clone(),
-            request,
-        );
+        let launcher = Arc::clone(&self.launcher);
+        let catalog = Arc::clone(&self.catalog);
+        let client = self.client.clone();
         self.tasks.spawn_local(async move {
-            Finished::Request {
-                answer: Box::new(Answer::Launch(launching.await)),
-                owed,
-            }
+            let outcome = launch::launch(launcher, catalog, client, owed.request()).await;
+            Finished::Launch(Box::new((owed, outcome)))
         });
     }
 
     /// Begin the keyring unlock of `profile`, as a task whose request is
     /// answered when it finishes; past [`MAX_TASKS`] in progress it is
     /// answered now, as failed.
-    async fn begin_keyring_unlock(&mut self, owed: Owed, profile: TrustProfileName) {
-        if let Some(reason) = self.at_capacity() {
-            let reply = Reply::KeyringUnlockFailed { profile, reason };
+    async fn begin_keyring_unlock(&mut self, owed: Asked<TrustProfileName>) {
+        // Reserve the correlated failure before contacting the credential store.
+        let failure_profile = match TrustProfileName::try_from(owed.request()) {
+            Ok(profile) => profile,
+            Err(error) => {
+                tracing::error!(
+                    class = KeyringFailure::StorageUnavailable.class(),
+                    errno = PrivateCause::errno(&error),
+                    "keyring response reservation refused"
+                );
+                sesame_daemon::v1::refuse(
+                    owed,
+                    sesame_daemon::v1::Refusal::Failed,
+                    "keyring response unavailable",
+                )
+                .await;
+                return;
+            }
+        };
+        if self.at_capacity() {
+            let reply = keyring_failure(failure_profile, KeyringFailure::AtCapacity, None);
             sesame_daemon::v1::answer(owed, &reply).await;
             return;
         }
         let launcher = Arc::clone(&self.launcher);
         let client = self.client.clone();
         let deadline = owed.deadline();
+        let owner = Arc::clone(&self.owner);
         self.tasks.spawn_local(async move {
-            let reply = keyring_unlock(&launcher.layout, &client, &profile, deadline).await;
-            Finished::Request {
-                answer: Box::new(Answer::Reply(reply)),
-                owed,
-            }
+            let reply = keyring_unlock(
+                &owner,
+                &launcher.layout,
+                &client,
+                owed.request(),
+                failure_profile,
+                deadline,
+            )
+            .await;
+            Finished::Unlock(Box::new((owed, reply)))
         });
     }
 
@@ -627,10 +774,10 @@ impl Daemon {
     /// request. Past [`MAX_TASKS`] in progress the activation is dropped
     /// and logged.
     fn begin_activation(&mut self, activation: OverlayRequest) {
-        if let Some(reason) = self.at_capacity() {
+        if self.at_capacity() {
             tracing::warn!(
                 activation = activation.id(),
-                %reason,
+                in_progress = self.tasks.len(),
                 "overlay activation dropped"
             );
             return;
@@ -647,13 +794,12 @@ impl Daemon {
     /// launched from, under the profile its launch ran under: in the
     /// engine when that is the profile it ranks by, else in that profile's
     /// own database. Whether it was recorded.
-    fn record_use(&mut self, used: &launch::Used) -> bool {
-        let launch::Used {
-            entry_id,
-            profile,
-            query,
-        } = used;
-        let query = query.as_deref();
+    fn record_use(
+        &mut self,
+        entry_id: &str,
+        profile: &TrustProfileName,
+        query: Option<&str>,
+    ) -> bool {
         let recorded = if profile == self.engine.profile() {
             self.engine
                 .record_launch(entry_id, query)
@@ -662,78 +808,89 @@ impl Daemon {
             open_frecency(&self.launcher.layout, profile)
                 .and_then(|db| Ok(db.record_launch(entry_id, query)?))
         };
-        if let Err(e) = &recorded {
-            tracing::warn!(%entry_id, %profile, error = %format!("{e:#}"), "frecency record failed");
+        if let Err(error) = recorded {
+            usage_error("record", error);
+            return false;
         }
-        recorded.is_ok()
+        true
     }
 
     /// Answer a finished task's request, when it is a request's. A launch
     /// that started or activated anything is recorded for frecency under
     /// its profile.
     async fn finished(&mut self, finished: Finished) {
-        let (owed, answer) = match finished {
-            Finished::Request { owed, answer } => (owed, *answer),
-            Finished::Activation => return,
-        };
-        let reply = match answer {
-            Answer::Launch(done) => {
+        match finished {
+            Finished::Activation => {}
+            Finished::Launch(completed) => {
+                let (owed, done) = *completed;
                 if let Some(used) = &done.used {
-                    self.record_use(used);
+                    self.record_use(
+                        &used.entry_id,
+                        &used.profile,
+                        owed.request().query.as_deref(),
+                    );
                 }
-                Reply::LaunchExecute {
+                let reply = Reply::LaunchExecute {
                     outcome: done.outcome,
-                }
+                };
+                sesame_daemon::v1::answer(owed, &reply).await;
             }
-            Answer::Reply(reply) => reply,
-        };
-        sesame_daemon::v1::answer(owed, &reply).await;
+            Finished::Unlock(completed) => {
+                let (owed, reply) = *completed;
+                sesame_daemon::v1::answer(owed, &reply).await;
+            }
+        }
     }
 
     /// The `LaunchDefaultApps` reply: the application every role resolves
     /// to on this desktop, from its `mimeapps.list` files as they are now
     /// (`Layout::mimeapps_lists`) and the catalog, and the application each
     /// of `launch_names` resolves to in the catalog.
-    fn default_apps(&self, launch_names: &[String]) -> Reply {
+    fn default_apps(&self, launch_names: &[String]) -> Result<Reply, ReplyError> {
         let resolved = sesame_types::v1::ResolvedApps {
-            roles: default_apps::role_apps(&self.launcher.layout, &self.catalog),
-            launches: default_apps::resolve_launches(launch_names, &self.catalog),
+            roles: default_apps::role_apps(&self.launcher.layout, &self.catalog)?,
+            launches: default_apps::resolve_launches(launch_names, &self.catalog)?,
         };
-        tracing::info!(?resolved, "default applications resolved");
-        Reply::LaunchDefaultApps { resolved }
+        tracing::info!(
+            count = resolved.launches.len(),
+            "default applications resolved"
+        );
+        Ok(Reply::LaunchDefaultApps { resolved })
     }
 
     /// Serve `request`, which `asker` asked and `owed` answers; a launch
     /// and a keyring unlock are begun and answered when they finish.
-    async fn handle(&mut self, asker: &Asker, request: LauncherRequest, owed: Owed) {
-        tracing::debug!(request = request.name(), asker = %asker.name, "asked");
-        let reply = match request {
-            LauncherRequest::LaunchQuery {
-                query,
-                max_results,
-                profile,
-                window_app_ids,
-            } => self.query(&query, max_results, profile.as_ref(), &window_app_ids),
-            LauncherRequest::LaunchChoice {
-                app_id,
-                query,
-                profile,
-            } => self.choice(&app_id, &query, profile.as_ref()),
-            LauncherRequest::LaunchUsage { profile, query } => {
-                self.usage(profile.as_ref(), query.as_deref())
+    async fn handle(&mut self, owed: Asked<LauncherRequest>) {
+        let request = owed.request();
+        tracing::debug!(request = request.name(), asker = %owed.asker().name, "asked");
+        match owed.launcher() {
+            LauncherQuestion::Query(asked) => {
+                let (query, limit, profile, windows) = asked.request();
+                let reply = self.query(query, *limit, profile.as_ref(), windows);
+                answer_prepared(asked, reply).await;
             }
-            LauncherRequest::LaunchForget { profile, target } => {
-                self.forget(profile.as_ref(), &target)
+            LauncherQuestion::Choice(asked) => {
+                let (app, query, profile) = asked.request();
+                let reply = self.choice(app, query, profile.as_ref());
+                answer_prepared(asked, reply).await;
             }
-            LauncherRequest::LaunchExecute { request } => {
-                return self.begin_launch(owed, request).await;
+            LauncherQuestion::Usage(asked) => {
+                let (profile, query) = asked.request();
+                let reply = self.usage(profile.as_ref(), query.as_deref());
+                answer_prepared(asked, reply).await;
             }
-            LauncherRequest::KeyringUnlock { profile } => {
-                return self.begin_keyring_unlock(owed, profile).await;
+            LauncherQuestion::Forget(asked) => {
+                let (profile, target) = asked.request();
+                let reply = self.forget(profile.as_ref(), target);
+                answer_prepared(asked, reply).await;
             }
-            LauncherRequest::LaunchDefaultApps { launch_names } => self.default_apps(&launch_names),
-        };
-        sesame_daemon::v1::answer(owed, &reply).await;
+            LauncherQuestion::Launch(asked) => self.begin_launch(asked).await,
+            LauncherQuestion::Unlock(asked) => self.begin_keyring_unlock(asked).await,
+            LauncherQuestion::Defaults(asked) => {
+                let reply = self.default_apps(asked.request());
+                answer_prepared(asked, reply).await;
+            }
+        }
     }
 
     /// Watch the catalog's sources again (a directory created since is
@@ -818,18 +975,16 @@ impl Daemon {
                 Err(error) => break Err(error),
             };
             match wake {
-                Wake::Asked {
-                    asker,
-                    request,
-                    owed,
-                    level: _,
-                } => self.handle(&asker, request, owed).await,
+                Wake::Asked(asked) => self.handle(asked).await,
                 Wake::ConfigReloaded(reload) => {
                     if let Err(error) = self
                         .rebind_if_changed(&reload.snapshot.config.global.launcher_key)
                         .await
                     {
-                        reload.reject(error.to_string());
+                        reload.reject(
+                            sesame_types::v1::ApplicationFailure::Preparation,
+                            Some(sesame_types::v1::PrivateCause::new(error)),
+                        );
                         continue;
                     }
                     reload.applied(&self.client).await;
@@ -839,7 +994,7 @@ impl Daemon {
                     self.portal = None;
                     events
                         .application()
-                        .resource_lost("shortcut portal activation stream ended".into());
+                        .resource_lost(sesame_types::v1::ApplicationFailure::ShortcutsEnded, None);
                 }
                 Wake::Own(Own::Applications) => self.rescan().await,
                 Wake::Own(Own::Finished(finished)) => self.finished(*finished).await,
@@ -902,21 +1057,26 @@ impl Daemon {
 /// # Errors
 ///
 /// Why the daemon could not start, or stopped.
-pub fn main() -> anyhow::Result<std::process::ExitCode> {
+pub fn main(
+    owner: sesame_types::v1::exact::driver::Governance,
+) -> anyhow::Result<std::process::ExitCode> {
     let cli = Cli::parse();
     if let Some(Mode::Exec { report }) = &cli.mode {
-        return Ok(std::process::ExitCode::from(spawn::run_helper(report)));
+        return Ok(std::process::ExitCode::from(spawn::run_helper(
+            &owner, report,
+        )));
     }
     cli.logging.install()?;
     // Outside the runtime: where the storage helper runs the launcher,
     // this process stands for that service and does not return.
-    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
+    let owner = Arc::new(owner);
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon, &owner)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to build the runtime")?;
     // The requests' tasks run on this thread, beside the event loop.
-    tokio::task::LocalSet::new().block_on(&runtime, run(cli, layout, config))?;
+    tokio::task::LocalSet::new().block_on(&runtime, run(cli, layout, config, owner))?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
@@ -924,6 +1084,7 @@ async fn run(
     cli: Cli,
     layout: sesame_layout::v1::Layout,
     config: sesame_config::v1::Config,
+    owner: Arc<sesame_types::v1::exact::driver::Governance>,
 ) -> anyhow::Result<()> {
     let shutdown = Shutdown::register()?;
     sesame_daemon::v1::prepare_resources(&config, NOFILE)?;
@@ -958,9 +1119,9 @@ async fn run(
     let engine = SearchEngine::new(entries, cli.profile, frecency)
         .context("failed to read frecency scores")?;
     tracing::info!(entry_count, "desktop entries indexed");
-    let client = sesame_daemon::v1::connect_bus(&layout, &IDENTITY).await?;
+    let client = sesame_daemon::v1::connect_bus(&owner, &layout, &IDENTITY).await?;
 
-    let session = match zbus::Connection::session().await {
+    let session = match Session::connect().await {
         Ok(session) => Some(session),
         Err(e) => {
             tracing::warn!(error = %e, "no session bus: no D-Bus activation, and no service manager to start applications");
@@ -968,7 +1129,7 @@ async fn run(
         }
     };
     let system = match layout.system_bus_socket() {
-        Ok(socket) => sesame_platform_linux::v1::dbus::connect_system_bus(&socket)
+        Ok(socket) => sesame_platform_linux_bus::v1::switcheroo::Provider::connect(&socket)
             .await
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
@@ -985,8 +1146,9 @@ async fn run(
         .into_os_string()
         .into_string()
         .map_err(|path| anyhow::anyhow!("the bus socket path {} is not UTF-8", path.display()))?;
-    let helper = spawn::helper_path().map_err(|reason| anyhow::anyhow!(reason))?;
+    let helper = spawn::helper_path()?;
     let launcher = Arc::new(launch::Launcher::new(
+        Arc::clone(&owner),
         layout,
         events.application().clone(),
         bus_socket,
@@ -997,6 +1159,7 @@ async fn run(
 
     let portal = bind_portal(&launcher_key).await?;
     let mut daemon = Daemon {
+        owner,
         engine,
         launcher,
         catalog: Arc::new(catalog),
@@ -1009,7 +1172,7 @@ async fn run(
     };
     initial.applied(&daemon.client).await;
     sesame_daemon::v1::announce_started(&daemon.client, &IDENTITY, confinement).await;
-    sesame_platform_linux::v1::systemd::notify_ready();
+    sesame_platform_linux::v1::notify::notify_ready();
     tracing::info!(daemon = %IDENTITY.daemon, "ready, entering event loop");
     let served = daemon.serve(&mut events).await;
 
@@ -1027,34 +1190,193 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_query_profile_never_substitutes_the_current_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = TrustProfileName::try_from("work").unwrap();
+        let home = TrustProfileName::try_from("home").unwrap();
+        let db = FrecencyDb::open(&dir.path().join("work.db")).unwrap();
+        db.record_launch("files", Some("fi")).unwrap();
+        let mut engine = SearchEngine::new(Vec::new(), work.clone(), db).unwrap();
+        for profile in [None, Some(&work)] {
+            select_query_profile(&mut engine, profile, |_| panic!("unexpected reopen")).unwrap();
+        }
+        let error = select_query_profile(&mut engine, Some(&home), |profile| {
+            assert_eq!(profile, &home);
+            anyhow::bail!("private-marker")
+        })
+        .unwrap_err();
+        assert!(matches!(error, ReplyError::UsageStorage(_)));
+        assert_eq!(error.class(), "launcher-usage-storage");
+        assert!(!format!("{error} {error:?}").contains("private-marker"));
+        assert_eq!(engine.profile(), &work);
+        assert_eq!(engine.usage(None).len(), 1);
+        select_query_profile(&mut engine, Some(&home), |_| {
+            Ok(FrecencyDb::open(&dir.path().join("home.db"))?)
+        })
+        .unwrap();
+        assert_eq!(engine.profile(), &home);
+        assert_eq!(engine.usage(None), []);
+    }
+
+    #[test]
+    fn standing_values_reject_negative_zero_and_preserve_positive_zero() {
+        use sesame_fuzzy::v1::Standing;
+
+        for chosen in [-0.0, -1.0] {
+            let invalid = Standing {
+                chosen,
+                ..Standing::default()
+            };
+            let error = standing_values(invalid).unwrap_err();
+            assert!(matches!(error, ReplyError::Rank(_)));
+            assert_eq!(error.class(), "launcher-invalid-rank");
+        }
+        let (chosen, frecency) = standing_values(Standing::default()).unwrap();
+        assert_eq!(f64::from(chosen).to_bits(), 0);
+        assert_eq!(u16::from(frecency), 0);
+    }
+
+    #[test]
+    fn standings_and_usage_refuse_invalid_frecency_before_rounding() {
+        use sesame_fuzzy::v1::{AppUsage, Standing};
+
+        for frecency in [1.0001, f64::NAN, -0.0001] {
+            let standing = Standing {
+                frecency,
+                ..Standing::default()
+            };
+            let usage = AppUsage {
+                entry_id: "files".into(),
+                standing,
+            };
+            for error in [
+                app_standing("files", standing).unwrap_err(),
+                usage_entry(usage).unwrap_err(),
+            ] {
+                assert!(matches!(error, ReplyError::Frecency(_)));
+                assert_eq!(error.class(), "launcher-invalid-frecency");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_usage_profiles_skip_recording_but_storage_failure_refuses() {
+        let (selected, log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+            usage_profile(TrustProfileName::try_from("Bad Name"))
+        });
+        assert_eq!(selected.unwrap(), None);
+        assert_eq!(log.matches("invalid default usage profile").count(), 1);
+        assert!(!log.contains("Bad Name"));
+        let failure = String::new().try_reserve(usize::MAX).unwrap_err();
+        let error =
+            usage_profile(Err(sesame_types::v1::Error::GuardedAllocation(failure))).unwrap_err();
+        assert_eq!(error.class(), "launcher-profile-allocation");
+        assert_eq!(
+            usage_profile(profile_or_default(None)).unwrap().as_deref(),
+            Some(sesame_types::v1::DEFAULT_PROFILE_NAME)
+        );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn result_counts_never_saturate() {
+        let maximum = usize::try_from(u32::MAX).unwrap();
+        assert_eq!(result_count(maximum).unwrap(), u32::MAX);
+        let error = result_count(maximum + 1).unwrap_err();
+        assert_eq!(error.class(), "launcher-result-count-overflow");
+        assert!(matches!(error, ReplyError::ResultCount(_)));
+    }
+
+    #[test]
+    fn deletion_failure_cannot_claim_rollback_or_disclose_native_detail() {
+        let error =
+            anyhow::Error::new(std::io::Error::from_raw_os_error(13)).context("private-marker");
+        let (result, log) =
+            sesame_logging::v1::capture_log(tracing::Level::WARN, || deletion(Err(error)));
+        assert_eq!(result, ForgetResult::Unconfirmed);
+        assert_eq!(log.matches("launcher-usage-storage").count(), 1);
+        assert!(log.contains("errno=13"));
+        assert!(!log.contains("private-marker"));
+        assert_eq!(deletion(Ok(0)), ForgetResult::Forgotten(0));
+    }
+
+    #[test]
     fn a_query_is_logged_by_its_word_count() {
         assert_eq!(query_words("  fire fox "), 2);
         assert_eq!(query_words(""), 0);
     }
 
     #[test]
+    fn keyring_enrollment_reports_only_the_class_and_local_errno() {
+        use sesame_auth::v1::AuthError;
+        use sesame_types::v1::EnrollmentFailure;
+        for (error, expected, errno) in [
+            (
+                AuthError::InvalidVaultFile("/private-marker/metadata".into()),
+                EnrollmentFailure::Invalid,
+                None,
+            ),
+            (
+                AuthError::Io(std::io::Error::from_raw_os_error(13)),
+                EnrollmentFailure::Unreadable,
+                Some(13),
+            ),
+        ] {
+            let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+                let (reason, code) = keyring_enrollment(&error);
+                assert_eq!(code, errno);
+                keyring_failure(TrustProfileName::try_from("work").unwrap(), reason, code)
+            });
+            assert!(matches!(reply, Reply::KeyringUnlockFailed {
+                reason: KeyringFailure::Enrollment(actual), ..
+            } if actual == expected));
+            assert_eq!(log.matches("enrollment").count(), 1);
+            assert_eq!(log.contains("errno=13"), errno.is_some());
+            assert!(!log.contains("private-marker"));
+        }
+    }
+
+    #[test]
     fn only_the_secrets_daemons_factor_answers_are_relayed() {
         let profile = TrustProfileName::try_from("work").unwrap();
-        assert!(is_factor_answer(&Reply::Factor {
+        let other = TrustProfileName::try_from("other").unwrap();
+        let factor = Reply::Factor {
             accepted: true,
             unlock_complete: true,
             remaining_factors: vec![],
             remaining_additional: 0,
             profile: profile.clone(),
             error: None,
-        }));
-        assert!(is_factor_answer(&Reply::UnlockRejected {
+        };
+        assert!(is_factor_answer(&factor, &profile));
+        assert!(!is_factor_answer(&factor, &other));
+        let rejected = Reply::UnlockRejected {
             reason: sesame_types::v1::UnlockRejectedReason::AlreadyUnlocked,
             profile: Some(profile.clone()),
-        }));
-        assert!(!is_factor_answer(&Reply::Lock {
-            success: true,
-            profiles_locked: vec![profile.clone()],
-        }));
-        assert!(!is_factor_answer(&Reply::KeyringUnlockFailed {
-            profile,
-            reason: "locked".into()
-        }));
+        };
+        assert!(is_factor_answer(&rejected, &profile));
+        assert!(!is_factor_answer(&rejected, &other));
+        assert!(!is_factor_answer(
+            &Reply::UnlockRejected {
+                reason: sesame_types::v1::UnlockRejectedReason::AlreadyUnlocked,
+                profile: None,
+            },
+            &profile
+        ));
+        assert!(!is_factor_answer(
+            &Reply::Lock {
+                success: true,
+                profiles_locked: vec![profile.clone()],
+            },
+            &profile
+        ));
+        assert!(!is_factor_answer(
+            &Reply::KeyringUnlockFailed {
+                profile: profile.clone(),
+                reason: KeyringFailure::FactorRefused
+            },
+            &profile
+        ));
     }
 
     /// The unit gives the daemon the time its shutdown takes: a larger

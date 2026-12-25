@@ -11,7 +11,7 @@ use sesame_workspace_types::v1::{GitHost, GitTransport, RepositoryName};
 /// Workspace directory management configuration, stored at
 /// `Layout::workspaces_file`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfig {
     /// General workspace settings.
     pub settings: WorkspaceSettings,
@@ -42,7 +42,7 @@ pub enum WorkspaceAutoMode {
 /// `$SESAME_WORKSPACE_ROOT` override is applied by
 /// `sesame_workspace::WorkspaceLayout::from_config`, not here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorkspaceSettings {
     /// Root directory for all workspaces. The `{user}` directory beneath
     /// it is the login user of the process, never configuration
@@ -79,6 +79,7 @@ impl Default for WorkspaceSettings {
 /// the base configuration. This distinguishes "field absent" from
 /// "field set to the default value."
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSettingsOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<std::path::PathBuf>,
@@ -97,7 +98,7 @@ pub struct WorkspaceSettingsOverride {
 /// Uses `WorkspaceSettingsOverride` so only explicitly present fields
 /// override the base. Links are always additive.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfigFragment {
     /// Partial settings that override only explicitly present fields.
     pub settings: WorkspaceSettingsOverride,
@@ -133,7 +134,7 @@ impl WorkspaceSettings {
 /// per-directory profile defaults, env var injection, and secret
 /// prefix configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LocalSesameConfig {
     /// Default profile for this workspace/repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,20 +275,26 @@ mod tests {
     }
 
     #[test]
-    fn existing_config_without_new_fields_deserializes() {
-        // Configs written before transport/default_server existed
-        // still deserialize. Unknown fields like default_ssh are
-        // ignored by serde default behavior.
-        let toml_str = r#"
-            [settings]
-            root = "/workspace"
-            default_ssh = true
-            workspace_repo = "workspace"
-            workspace_auto = "auto"
-        "#;
-        let parsed: WorkspaceConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(parsed.settings.transport, GitTransport::Https);
-        assert_eq!(parsed.settings.default_server.to_string(), "github.com");
+    fn workspace_documents_and_overrides_refuse_undeclared_settings() {
+        for invalid in [
+            "extra = true",
+            "[settings]\ndefault_ssh = true",
+            "[settings]\nuser = 'root'",
+            "[settings]\ndefault_server = 'GitHub.com'",
+            "[settings]\ndefault_server = '..'",
+        ] {
+            assert!(toml::from_str::<WorkspaceConfig>(invalid).is_err());
+            assert!(toml::from_str::<WorkspaceConfigFragment>(invalid).is_err());
+        }
+        assert!(toml::from_str::<LocalSesameConfig>("extra = true").is_err());
+        let settings = "[settings]\nworkspace_repo = 'Project.git'";
+        let base = toml::from_str::<WorkspaceConfig>(settings).unwrap();
+        let fragment = toml::from_str::<WorkspaceConfigFragment>(settings).unwrap();
+        assert_eq!(base.settings.workspace_repo.as_str(), "Project.git");
+        assert_eq!(
+            fragment.settings.workspace_repo,
+            Some(base.settings.workspace_repo)
+        );
     }
 
     #[test]

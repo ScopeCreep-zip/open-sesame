@@ -1,0 +1,20 @@
+error[E0599]: `Opaque` doesn't implement `std::fmt::Display`
+ --> tests/ui/display_opaque.rs:4:48
+  |
+1 | sesame_types::v1_uuid_identifier!(Opaque, allow, random_v4, opaque);
+  | ------------------------------------------------------------------- method `to_string` not found for this struct because it doesn't satisfy `Opaque: ToString` or `Opaque: std::fmt::Display`
+...
+4 |     let _ = Opaque::from_random_bytes([1; 16]).to_string();
+  |                                                ^^^^^^^^^ method cannot be called on `Opaque` due to unsatisfied trait bounds
+  |
+  = note: the following trait bounds were not satisfied:
+          `Opaque: std::fmt::Display`
+          which is required by `Opaque: ToString`
+note: the trait `std::fmt::Display` must be implemented
+ --> $RUST/core/src/fmt/mod.rs
+  |
+  | pub trait Display: PointeeSized {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: items from traits can only be used if the trait is implemented and in scope
+  = note: the following trait defines an item `to_string`, perhaps you need to implement it:
+          candidate #1: `ToString`

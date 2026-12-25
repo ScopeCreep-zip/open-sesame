@@ -1,19 +1,20 @@
 //! The CLI's session with the hub, its request/reply exchange, and
 //! multi-profile secret retrieval.
 
+use sesame_types::v1::exact::driver::Governance;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::v1::style::Paint as _;
 use anyhow::Context;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AskError, Attempts, Dialler};
-use sesame_bus::v1::serve::Principal;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::Principal;
 use sesame_types::v1::secret_env::{env_var_name, is_protected_env_var};
 use sesame_types::v1::{
-    REPLY_TIMEOUT, Reply, Request, SecretsRequest, SecurityLevel, TrustProfileName,
+    GuardedRecord, REPLY_TIMEOUT, Reply, Request, SecretsRequest, SecurityLevel, TrustProfileName,
 };
-use zeroize::Zeroizing;
 
 use super::cli::ProfileSpecs;
 use super::helpers::format_denial_reason;
@@ -26,17 +27,23 @@ use super::helpers::format_denial_reason;
 /// has one session however many requests it asks, and leaves it once
 /// ([`Self::leave`]), on every way the run ends.
 pub(crate) struct Bus {
+    owner: Arc<Governance>,
     layout: Layout,
     joined: Option<Dialler>,
 }
 
 impl Bus {
     /// A run that has not joined, whose files `layout` places.
-    pub(crate) fn new(layout: &Layout) -> Self {
+    pub(crate) fn new(owner: Governance, layout: Layout) -> Self {
         Self {
-            layout: layout.clone(),
+            owner: Arc::new(owner),
+            layout,
             joined: None,
         }
+    }
+
+    pub(crate) const fn owner(&self) -> &Arc<Governance> {
+        &self.owner
     }
 
     /// Where this run's files are.
@@ -54,12 +61,17 @@ impl Bus {
     pub(crate) async fn joined(&mut self) -> anyhow::Result<&Dialler> {
         let session = match self.joined.take() {
             Some(session) => session,
-            None => Dialler::join(&self.layout, Principal::User, Attempts::ACROSS_A_ROTATION)
-                .await
-                .context(
-                    "cannot join the bus; is the profile daemon running? \
+            None => Dialler::join(
+                &self.owner,
+                &self.layout,
+                Principal::User,
+                Attempts::ACROSS_A_ROTATION,
+            )
+            .await
+            .context(
+                "cannot join the bus; is the profile daemon running? \
                      (systemctl --user status open-sesame-profile)",
-                )?,
+            )?,
         };
         Ok(self.joined.insert(session))
     }
@@ -93,8 +105,8 @@ pub(crate) async fn rpc(
 /// # Errors
 ///
 /// `sesame_types::v1::Error::Timeout` (exit status 2) when no answer
-/// arrives within `timeout`, whether or not the request was acted on; an
-/// error naming the refusal and its reason when the request was refused;
+/// arrives within `timeout`, whether or not the request was acted on; the
+/// refusal class without the peer's diagnostic when the request was refused;
 /// the session's and the wire's errors.
 pub(crate) async fn rpc_within(
     client: &Dialler,
@@ -103,43 +115,107 @@ pub(crate) async fn rpc_within(
     timeout: Duration,
 ) -> anyhow::Result<Reply> {
     let request = request.into();
-    match client.ask(&request, security_level, timeout).await {
-        Ok(reply) => Ok(reply),
-        Err(AskError::Unanswered) => Err(sesame_types::v1::Error::Timeout {
-            operation: request.name().to_owned(),
+    client
+        .ask(&request, security_level, timeout)
+        .await
+        .map_err(|error| rpc_error(error, request.name(), timeout))
+}
+
+fn rpc_error(error: AskError, operation: &str, timeout: Duration) -> anyhow::Error {
+    match error {
+        AskError::Unanswered => sesame_types::v1::Error::Timeout {
+            operation: operation.to_owned(),
             after: timeout,
         }
-        .into()),
-        Err(AskError::Refused {
+        .into(),
+        denied @ AskError::Refused {
             refusal: Refusal::Unauthorized,
-            detail,
-        }) => anyhow::bail!("access denied: {detail}"),
-        Err(error) => Err(error.into()),
+            ..
+        } => anyhow::Error::new(denied).context("access denied"),
+        other => other.into(),
     }
 }
 
-/// Environment variables built from secrets: name and value bytes, the
-/// values zeroized on drop.
-pub(crate) type SecretEnv = Vec<(String, Zeroizing<Vec<u8>>)>;
+#[test]
+fn rpc_diagnostics_keep_the_refusal_without_rendering_peer_detail() {
+    for refusal in [
+        Refusal::Unauthorized,
+        Refusal::ServerAbsent,
+        Refusal::Failed,
+    ] {
+        let error = rpc_error(
+            AskError::Refused {
+                refusal,
+                detail: "peer-marker-157\nforged line".into(),
+            },
+            "Status",
+            REPLY_TIMEOUT,
+        );
+        assert!(matches!(
+            error.downcast_ref::<AskError>(),
+            Some(AskError::Refused { refusal: code, .. }) if *code == refusal
+        ));
+        let diagnostic = crate::v1::diagnostic(&error);
+        assert!(diagnostic.ends_with(&refusal.to_string()));
+        assert_eq!(
+            diagnostic.starts_with("access denied:"),
+            refusal == Refusal::Unauthorized
+        );
+        assert!(
+            !format!("{diagnostic} {error:#} {error:?} {error:#?}").contains("peer-marker-157")
+        );
+    }
+    let timeout = rpc_error(AskError::Unanswered, "Status", REPLY_TIMEOUT);
+    assert_eq!(
+        crate::v1::failure_code(&timeout),
+        std::process::ExitCode::from(2)
+    );
+}
+
+/// Successful lookups in profile order. Normalization can give distinct
+/// keys the same name, even within a single profile.
+#[derive(Default)]
+pub(crate) struct SecretEnv(Vec<(String, GuardedRecord)>);
+
+impl SecretEnv {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_ref()))
+    }
+
+    pub(crate) fn retain_first(
+        &mut self,
+        name: String,
+        value: &[u8],
+    ) -> Result<(), std::collections::TryReserveError> {
+        if !self.0.iter().any(|(seen, _)| *seen == name) {
+            self.0.try_reserve(1)?;
+            self.0.push((name, GuardedRecord::try_from(value)?));
+        }
+        Ok(())
+    }
+}
 
 /// The secrets of every profile in `specs` as environment variables. A
 /// name produced by more than one profile takes the first profile's value.
 ///
 /// # Errors
 ///
-/// The [`rpc`] errors, a denied secret listing, and an unexpected reply.
+/// The [`rpc`] errors, a denied listing, an unexpected reply or a failed
+/// reservation for a variable or its value.
 pub(crate) async fn fetch_multi_profile_secrets(
     client: &Dialler,
     specs: &ProfileSpecs,
     prefix: Option<&str>,
 ) -> anyhow::Result<SecretEnv> {
-    let mut merged = SecretEnv::new();
+    let mut merged = SecretEnv::default();
     for spec in specs {
-        for (name, value) in fetch_profile_secrets(client, &spec.vault, prefix).await? {
-            if merged.iter().all(|(seen, _)| *seen != name) {
-                merged.push((name, value));
-            }
-        }
+        fetch_profile_secrets(client, &spec.vault, prefix, &mut merged).await?;
     }
     Ok(merged)
 }
@@ -153,11 +229,12 @@ async fn fetch_profile_secrets(
     client: &Dialler,
     profile: &TrustProfileName,
     prefix: Option<&str>,
-) -> anyhow::Result<SecretEnv> {
+    merged: &mut SecretEnv,
+) -> anyhow::Result<()> {
     let keys = match rpc(
         client,
         SecretsRequest::SecretList {
-            profile: profile.clone(),
+            profile: TrustProfileName::try_from(profile)?,
         },
         SecurityLevel::SecretsOnly,
     )
@@ -168,7 +245,7 @@ async fn fetch_profile_secrets(
             ..
         } => anyhow::bail!("{}", format_denial_reason(&reason, "", profile)),
         Reply::SecretList { keys, denial: None } => keys,
-        other => anyhow::bail!("unexpected reply to SecretList: {other:?}"),
+        other => anyhow::bail!("unexpected reply to SecretList: {}", other.name()),
     };
     if keys.is_empty() {
         eprintln!(
@@ -177,9 +254,8 @@ async fn fetch_profile_secrets(
         );
     }
 
-    let mut env = SecretEnv::with_capacity(keys.len());
     for key in keys {
-        let name = env_var_name(&key, prefix);
+        let name = env_var_name(&key, prefix)?;
         if is_protected_env_var(&name) {
             eprintln!(
                 "{}: secret '{key}' maps to protected variable '{name}', skipped",
@@ -188,7 +264,7 @@ async fn fetch_profile_secrets(
             continue;
         }
         let request = SecretsRequest::SecretGet {
-            profile: profile.clone(),
+            profile: TrustProfileName::try_from(profile)?,
             key,
         };
         match rpc(client, request, SecurityLevel::SecretsOnly).await? {
@@ -196,7 +272,7 @@ async fn fetch_profile_secrets(
                 value,
                 denial: None,
                 ..
-            } => env.push((name, Zeroizing::new(value.as_bytes().to_vec()))),
+            } => merged.retain_first(name, value.as_bytes())?,
             Reply::SecretGet {
                 key,
                 denial: Some(reason),
@@ -206,8 +282,8 @@ async fn fetch_profile_secrets(
                 "warning".yellow().bold(),
                 format_denial_reason(&reason, &key, profile)
             ),
-            other => anyhow::bail!("unexpected reply to SecretGet: {other:?}"),
+            other => anyhow::bail!("unexpected reply to SecretGet: {}", other.name()),
         }
     }
-    Ok(env)
+    Ok(())
 }

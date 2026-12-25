@@ -2,24 +2,26 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{ActionId, OperationId};
-use super::permission::PermissionSet;
+use super::authorization::principal::RecoveryPrincipal;
 use std::time::Duration;
 
+/// Wire variants: 0 verify, 1 conditional retry, 2 fresh authorization, 3 manual intervention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum RecoveryPolicy {
     /// Inspect only; an unmet postcondition needs explicit intervention.
-    VerifyOnly,
+    VerifyOnly = 0,
     /// Retry only after native validation of the persisted preconditions.
-    RetryIfPreconditionsUnchanged,
+    RetryIfPreconditionsUnchanged = 1,
     /// Pause until the helper validates fresh authorization for this action.
-    RequiresFreshAuthorization,
+    RequiresFreshAuthorization = 2,
     /// An indeterminate result forbids automatic re-execution.
-    ManualInterventionOnIndeterminate,
+    ManualInterventionOnIndeterminate = 3,
 }
 
 /// Bounded postcondition polling. Deserialization enforces the same bounds as
 /// construction; neither a process exit nor expiration proves convergence.
+/// Wire keys: 0 deadline, 1 poll interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ConvergenceRepresentation")]
 pub struct ConvergencePolicy {
@@ -88,68 +90,20 @@ impl TryFrom<ConvergenceRepresentation> for ConvergencePolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Observation<T> {
-    Complete(T),
-    InProgress { detail: String },
-    Failed { observed: T, detail: String },
-    Unknown { detail: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryRequirement {
-    pub operation_id: OperationId,
-    pub action_id: ActionId,
-    pub policy: RecoveryPolicy,
-    pub permissions: PermissionSet,
+/// Wire variants: 0 unresolved ownership, 1 management transferred.
+/// Neither decision proves that the native operation completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Abandonment {
+    OwnershipUnresolved = 0,
+    ManagementTransferred = 1,
 }
 
 /// Attestation is never silently converted to a verified native postcondition.
+/// Wire keys: 0 durable operator identity, 1 reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorAttestation {
-    pub authenticated_operator: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Resolution<T> {
-    Verified { observation: T },
-    Attested(OperatorAttestation),
-}
-
-/// Requested intervention, not evidence that recovery is safe or complete.
-/// The helper resolves the authenticated operator and independently evaluates
-/// persisted intent, fresh permissions, and native preconditions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryResolutionRequest {
-    pub operation_id: OperationId,
-    pub action_id: ActionId,
-    pub idempotency_key: super::ids::IdempotencyKey,
-    pub intent_digest: super::digest::ContentDigest,
-    pub decision: RecoveryDecision,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum RecoveryDecision {
-    VerifyPostcondition,
-    RetryAfterValidation,
-    /// Relinquish unresolved management; this never claims native completion.
-    AbandonOwnership {
-        reason: String,
-    },
-}
-
-/// An action-specific resolution published by the helper. A verified variant
-/// records its observed postcondition; attestation retains its distinct origin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryResolution<T> {
-    pub operation_id: OperationId,
-    pub action_id: ActionId,
-    pub intent_digest: super::digest::ContentDigest,
-    pub resolution: Resolution<T>,
+    pub authenticated_operator: RecoveryPrincipal,
+    pub reason: Abandonment,
 }

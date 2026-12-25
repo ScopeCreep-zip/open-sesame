@@ -14,8 +14,6 @@ workspace = true
 # The storage vocabulary the contract is stated in. No engine, adapter,
 # platform crate, or wire protocol is a dependency in any category.
 sesame-storage-types = { workspace = true }
+sesame-types = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
-serde_json = { workspace = true }

@@ -21,7 +21,7 @@
 //! question is a policy that reached no decision, refused
 //! ([`AuthorizationError::PolicyUnavailable`], classed `Failed`).
 
-use sesame_platform_linux::v1::polkit::{self, AuthorityError, Decision, Subject};
+use sesame_platform_linux_bus::v1::polkit::{self, AuthorityError, Decision, Subject};
 use sesame_types::v1::AuthorizationInteraction;
 
 use super::context::PlatformPrincipal;

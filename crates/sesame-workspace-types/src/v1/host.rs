@@ -18,9 +18,8 @@ use crate::v1::error::ValidationError;
 
 /// Characters invalid in DNS hostnames. Rejected to prevent injection
 /// into URL rendering or filesystem paths.
-const INVALID_HOST_CHARS: &[char] = &[
-    '@', '?', '#', '%', '/', '\\', '\0', ' ', '\t', '\n', '\r', ':',
-];
+const INVALID_HOST_CHARS: &[char] = &['@', '?', '#', '%', '/', '\\', ' ', ':', '[', ']'];
+const IPV6_DIRECTORY_PREFIX: &str = "_ipv6_";
 
 /// A validated git server host identity.
 ///
@@ -29,10 +28,16 @@ const INVALID_HOST_CHARS: &[char] = &[
 /// in `RemoteEndpoint`.
 ///
 /// Equality is case-insensitive for FQDNs and canonical for IP
-/// addresses. Deserialization validates through the constructor.
+/// addresses. Deserialization requires the canonical spelling.
+///
+/// ```compile_fail,E0603
+/// use sesame_workspace_types::v1::GitHost;
+/// let host = GitHost::Fqdn("..".into());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GitHost {
     /// A DNS hostname, stored lowercase.
+    #[non_exhaustive]
     Fqdn(String),
     /// An IPv4 address.
     Ipv4(Ipv4Addr),
@@ -103,7 +108,15 @@ impl GitHost {
         // punycode A-label form), no URI-significant characters,
         // normalized to lowercase. ASCII-only input makes lowercasing a
         // length-preserving, collision-free mapping for placement.
-        if !input.is_ascii() || input.contains(INVALID_HOST_CHARS) || input.len() > 253 {
+        if !input.is_ascii()
+            || input.bytes().any(|byte| byte.is_ascii_control())
+            || input.contains(INVALID_HOST_CHARS)
+            || input.len() > 253
+            || matches!(input, "." | "..")
+            || input
+                .get(..IPV6_DIRECTORY_PREFIX.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(IPV6_DIRECTORY_PREFIX))
+        {
             return Err(ValidationError::InvalidHostname {
                 value: input.into(),
             });
@@ -138,7 +151,10 @@ impl GitHost {
             Self::Fqdn(s) => s.clone(),
             Self::Ipv4(addr) => addr.to_string(),
             Self::Ipv6(addr) => {
-                format!("_ipv6_{}", addr.to_string().replace(':', "-"))
+                format!(
+                    "{IPV6_DIRECTORY_PREFIX}{}",
+                    addr.to_string().replace(':', "-")
+                )
             }
         }
     }
@@ -157,7 +173,7 @@ impl GitHost {
     ///   carrying the canonical form.
     pub fn from_dir_name(name: &str) -> Result<Self, ValidationError> {
         let invalid = || ValidationError::InvalidHostname { value: name.into() };
-        let host = if let Some(rest) = name.strip_prefix("_ipv6_") {
+        let host = if let Some(rest) = name.strip_prefix(IPV6_DIRECTORY_PREFIX) {
             Self::Ipv6(rest.replace('-', ":").parse().map_err(|_| invalid())?)
         } else if let Ok(addr) = name.parse::<Ipv4Addr>() {
             Self::Ipv4(addr)
@@ -210,7 +226,11 @@ impl<'de> serde::Deserialize<'de> for GitHost {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        GitHost::new(&s).map_err(serde::de::Error::custom)
+        let host = Self::new(&s).map_err(serde::de::Error::custom)?;
+        if host.as_str() != s {
+            return Err(serde::de::Error::custom("noncanonical git host"));
+        }
+        Ok(host)
     }
 }
 
@@ -374,7 +394,7 @@ mod tests {
         let original = GitHost::new("github.com").unwrap();
         let json = serde_json::to_string(&original).unwrap();
         assert_eq!(json, "\"github.com\"");
-        let parsed: GitHost = serde_json::from_str(&json).unwrap();
+        let parsed: GitHost = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
         assert_eq!(original, parsed);
     }
 
@@ -384,13 +404,25 @@ mod tests {
         let json = serde_json::to_string(&original).unwrap();
         // Serializes as the canonical text without brackets.
         assert_eq!(json, "\"2001:db8::25\"");
-        let parsed: GitHost = serde_json::from_str(&json).unwrap();
+        let parsed: GitHost = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
         assert_eq!(original, parsed);
     }
 
     #[test]
+    fn serialized_hosts_require_the_exact_identity_spelling() {
+        for input in ["GitHub.com", " host", "host ", "[::1]", "0:0:0:0:0:0:0:1"] {
+            assert!(GitHost::new(input).is_ok());
+            let json = format!("\"{input}\"");
+            assert!(sesame_types::v1::archive::decode::<GitHost>(json.as_bytes()).is_err());
+        }
+        for input in [".", "..", "_ipv6_--1", "_IPV6_--1", "x\x7fy"] {
+            assert!(GitHost::new(input).is_err());
+        }
+    }
+
+    #[test]
     fn serde_rejects_invalid() {
-        let result: Result<GitHost, _> = serde_json::from_str("\"user@host\"");
+        let result: Result<GitHost, _> = sesame_types::v1::archive::decode(br#""user@host""#);
         assert!(result.is_err());
     }
 

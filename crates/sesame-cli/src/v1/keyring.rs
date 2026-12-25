@@ -51,7 +51,7 @@ async fn require_store() -> anyhow::Result<Arc<dyn CredentialStore>> {
 }
 
 pub(crate) async fn cmd_keyring_enroll(
-    layout: &Layout,
+    bus: &super::Bus,
     specs: &ProfileSpecs,
 ) -> anyhow::Result<()> {
     let store = require_store().await?;
@@ -61,7 +61,7 @@ pub(crate) async fn cmd_keyring_enroll(
         let profile = &spec.vault;
         let credential = keyring_credential(profile);
         crate::v1::enrollment::enroll(
-            layout,
+            bus,
             profile,
             &backend,
             None,
@@ -80,13 +80,13 @@ pub(crate) async fn cmd_keyring_enroll(
 }
 
 pub(crate) async fn cmd_keyring_revoke(
-    layout: &Layout,
+    bus: &super::Bus,
     specs: &ProfileSpecs,
 ) -> anyhow::Result<()> {
     let backend = PlatformKeyringBackend::new(require_store().await?);
     for spec in specs {
         let profile = &spec.vault;
-        if crate::v1::enrollment::revoke(layout, profile, &backend).await? {
+        if crate::v1::enrollment::revoke(bus, profile, &backend).await? {
             println!(
                 "{}",
                 format!("Platform keyring enrollment revoked for vault '{profile}'.").green()
@@ -112,7 +112,7 @@ enum KekState {
     /// A credential carries the id but holds `len` bytes, not a KEK.
     Malformed { len: usize },
     /// The store is locked and was not unlocked.
-    Locked { detail: String },
+    Locked { detail: &'static str },
     /// The user dismissed the store's prompt.
     Dismissed,
     /// `count` credentials carry the id.
@@ -120,7 +120,7 @@ enum KekState {
     /// No store is reachable.
     StoreUnavailable,
     /// The store failed the query.
-    Failed { detail: String },
+    Failed { detail: &'static str },
 }
 
 impl KekState {
@@ -129,11 +129,18 @@ impl KekState {
             Ok(Some(kek)) if kek.len() == 32 => Self::Present,
             Ok(Some(other)) => Self::Malformed { len: other.len() },
             Ok(None) => Self::Missing,
-            Err(CredentialError::Locked(detail)) => Self::Locked { detail },
+            Err(CredentialError::Locked(_)) => Self::Locked {
+                detail: "unlock the credential store",
+            },
             Err(CredentialError::Dismissed) => Self::Dismissed,
             Err(CredentialError::Ambiguous { count, .. }) => Self::Ambiguous { count },
             Err(CredentialError::Unavailable(_)) => Self::StoreUnavailable,
-            Err(CredentialError::Platform(detail)) => Self::Failed { detail },
+            Err(CredentialError::Platform(_)) => Self::Failed {
+                detail: "credential store query failed",
+            },
+            Err(CredentialError::Storage(_)) => Self::Failed {
+                detail: "protected credential storage unavailable",
+            },
         }
     }
 
@@ -188,13 +195,14 @@ pub(crate) fn persistence(p: CredentialPersistence) -> &'static str {
 }
 
 async fn vault_status(
+    owner: &sesame_types::v1::exact::driver::Governance,
     layout: &Layout,
     store: Option<&dyn CredentialStore>,
     profile: &TrustProfileName,
 ) -> anyhow::Result<VaultStatus> {
     // An unreadable vault is reported in its row; the store and the other
     // vaults are still reported.
-    let (recorded, problem) = match sesame_auth::v1::VaultMetadata::load(layout, profile) {
+    let (recorded, problem) = match super::enrollment::load(owner, layout, profile).await {
         Ok(meta) => (Some(meta.has_factor(AuthFactorId::PlatformKeyring)), None),
         Err(e) => (None, Some(format!("vault metadata unreadable: {e}"))),
     };
@@ -219,14 +227,14 @@ async fn vault_status(
 }
 
 pub(crate) async fn cmd_keyring_status(
-    layout: &Layout,
+    bus: &super::Bus,
     specs: &ProfileSpecs,
     json: bool,
 ) -> anyhow::Result<()> {
     let store = sesame_daemon::v1::credential_store().await;
     let mut vaults = Vec::new();
     for spec in specs {
-        vaults.push(vault_status(layout, store.as_deref(), &spec.vault).await?);
+        vaults.push(vault_status(bus.owner(), bus.layout(), store.as_deref(), &spec.vault).await?);
     }
     let report = Report {
         store: store.as_deref().map(|s| StoreStatus {
@@ -275,6 +283,7 @@ pub(crate) async fn cmd_keyring_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::PrivateCause;
 
     #[test]
     fn every_store_answer_is_its_own_state() {
@@ -287,9 +296,9 @@ mod tests {
         assert_eq!(KekState::of(kek(5)), KekState::Malformed { len: 5 });
         assert_eq!(KekState::of(Ok(None)), KekState::Missing);
         assert_eq!(
-            KekState::of(Err(CredentialError::Locked("login".into()))),
+            KekState::of(Err(CredentialError::Locked(PrivateCause::new("login")))),
             KekState::Locked {
-                detail: "login".into()
+                detail: "unlock the credential store"
             }
         );
         assert_eq!(
@@ -297,7 +306,9 @@ mod tests {
             KekState::Dismissed
         );
         assert_eq!(
-            KekState::of(Err(CredentialError::Unavailable("no bus".into()))),
+            KekState::of(Err(CredentialError::Unavailable(PrivateCause::new(
+                "no bus"
+            )))),
             KekState::StoreUnavailable
         );
     }
@@ -316,6 +327,35 @@ mod tests {
             "store=Keychain persistence=until-delete"
         );
         assert_eq!(store_fields(None), "store=none");
+    }
+
+    #[test]
+    fn provider_messages_stay_out_of_every_presentation() {
+        let storage = CredentialError::from(sesame_types::v1::ProtectedAllocError::Unsupported);
+        assert!(
+            std::error::Error::source(&storage)
+                .unwrap()
+                .is::<sesame_types::v1::ProtectedAllocError>()
+        );
+        assert_eq!(
+            KekState::of(Err(storage)),
+            KekState::Failed {
+                detail: "protected credential storage unavailable",
+            }
+        );
+        for error in [
+            CredentialError::Locked(PrivateCause::new("private")),
+            CredentialError::Platform(PrivateCause::new("private")),
+            CredentialError::Unavailable(PrivateCause::new("private")),
+        ] {
+            let boundary = std::error::Error::source(&error).unwrap();
+            assert!(boundary.is::<PrivateCause>());
+            assert!(boundary.source().is_none());
+            assert!(!format!("{error:?} {error}").contains("private"));
+            let state = KekState::of(Err(error));
+            assert!(!state.describe().contains("private"));
+            assert!(!serde_json::to_string(&state).unwrap().contains("private"));
+        }
     }
 
     #[test]
@@ -347,8 +387,13 @@ mod tests {
             .mode(0o700)
             .create(layout.vaults_dir().unwrap())
             .unwrap();
-        meta.save(&layout, &profile).unwrap();
-        let status = vault_status(&layout, None, &profile).await.unwrap();
+        let owner = sesame_types::v1::exact::driver::Governance::start();
+        let publication = crate::v1::enrollment::prepare(&owner, &layout, &profile, &meta)
+            .await
+            .unwrap();
+        crate::v1::enrollment::publish(publication).await.unwrap();
+        let status = vault_status(&owner, &layout, None, &profile).await.unwrap();
+        assert_eq!(owner.active(), 0);
         assert!(!status.ready);
         assert_eq!(status.recorded, Some(false));
         assert!(!status.enrollment_file);
@@ -361,7 +406,9 @@ mod tests {
         let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
         let layout = Layout::under(root.path());
         let profile = TrustProfileName::try_from("work").unwrap();
-        let status = vault_status(&layout, None, &profile).await.unwrap();
+        let owner = sesame_types::v1::exact::driver::Governance::start();
+        let status = vault_status(&owner, &layout, None, &profile).await.unwrap();
+        assert_eq!(owner.active(), 0);
         assert_eq!(status.recorded, None);
         assert!(!status.ready);
         assert!(

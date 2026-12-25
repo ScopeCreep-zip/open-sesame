@@ -64,15 +64,19 @@ async fn the_active_profiles_are_the_authorization_set_and_not_the_open_vaults()
     let dir = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
     let mut state = unlocked(dir.path(), &NAMES);
     let (alpha, beta) = (profile("alpha"), profile("beta"));
-    assert!(state.active_profiles().is_empty());
+    assert_eq!(state.active_profiles().unwrap(), []);
     state.activate_profile(&alpha);
     state.activate_profile(&beta);
-    let active: BTreeSet<_> = state.active_profiles().into_iter().collect();
-    assert_eq!(active, BTreeSet::from([alpha.clone(), beta.clone()]));
+    let active = state.active_profiles().unwrap();
+    assert_ne!(
+        active[0].as_ptr(),
+        state.active_profiles.get(&alpha).unwrap().as_ptr()
+    );
+    assert_eq!(active, [alpha.clone(), beta.clone()]);
     // Authorized, and no vault opened for it.
     assert!(!state.vaults.contains_key(&alpha));
     state.deactivate_profile(&alpha).await.unwrap();
-    assert_eq!(state.active_profiles(), [beta]);
+    assert_eq!(state.active_profiles().unwrap(), [beta]);
     state.shutdown().await.unwrap();
 }
 
@@ -85,7 +89,7 @@ async fn locking_one_profile_leaves_the_others_as_they_are() {
         state.activate_profile(p);
         state.vault_for(p).await.unwrap();
     }
-    state.lock(&BTreeSet::from([alpha.clone()])).await.unwrap();
+    state.lock(Some(&alpha)).await.unwrap();
     assert!(!state.master_keys.contains_key(&alpha));
     assert!(!state.vaults.contains_key(&alpha));
     assert!(state.vault_for(&alpha).await.is_err());
@@ -101,9 +105,12 @@ async fn the_daemons_end_locks_everything_it_holds() {
         state.activate_profile(&profile(name));
         state.vault_for(&profile(name)).await.unwrap();
     }
-    assert_eq!(state.held(), NAMES.map(profile).into_iter().collect());
+    assert_eq!(
+        state.holdings().collect::<BTreeSet<_>>(),
+        NAMES.map(profile).iter().collect()
+    );
     state.shutdown().await.unwrap();
-    assert!(state.held().is_empty());
+    assert_eq!(state.holdings().next(), None);
     // Closed to further native work.
     state
         .master_keys
@@ -141,7 +148,7 @@ async fn each_profiles_vault_is_under_its_own_key() {
             .get("key1")
             .await
             .unwrap();
-        assert_eq!(stored.as_bytes(), value);
+        assert!(stored.as_bytes() == value, "wrong secret for {p}");
     }
     state.shutdown().await.unwrap();
 }
@@ -195,7 +202,7 @@ async fn a_key_is_verified_against_an_existing_vault_and_changes_nothing_when_it
         .set("retained", b"original")
         .await
         .unwrap();
-    state.lock(&BTreeSet::from([p.clone()])).await.unwrap();
+    state.lock(Some(&p)).await.unwrap();
     let database = state.layout.vault_file(&p, VaultFile::Database).unwrap();
     let original = std::fs::read(&database).unwrap();
     assert!(
@@ -208,7 +215,10 @@ async fn a_key_is_verified_against_an_existing_vault_and_changes_nothing_when_it
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(store.get("retained").await.unwrap().as_bytes(), b"original");
+    assert!(
+        store.get("retained").await.unwrap().as_bytes() == b"original",
+        "retained secret changed"
+    );
     // Under the vault's own derivation only.
     let other_hkdf = MasterKey {
         key: SecureBytes::try_new(vec![0x31; 32]).unwrap(),
@@ -241,9 +251,49 @@ async fn a_database_whose_presence_is_not_determined_verifies_no_key() {
     )
     .await
     .unwrap_err();
-    assert!(error.to_string().contains("is not determined"), "{error}");
+    assert_eq!(
+        sesame_types::v1::Diagnostic(&error).to_string(),
+        "the presence of the vault database is not determined"
+    );
+    assert!(sesame_types::v1::PrivateCause::errno(&error).is_some());
     assert!(std::fs::symlink_metadata(&database).unwrap().is_symlink());
     state.shutdown().await.unwrap();
+}
+
+#[test]
+fn inventory_refusal_preserves_the_holdings_and_never_reports_a_partial_scan() {
+    let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+    let mut state = unlocked(root.path(), &["work"]);
+    state.active_profiles.insert(profile("work"));
+    let dir = state.layout.vaults_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["work.db", "other.db"] {
+        std::fs::write(dir.join(file), []).unwrap();
+    }
+    for failure in 1..=2 {
+        let mut calls = 0;
+        let refused = state
+            .inventory_with(|| {
+                calls += 1;
+                if calls == failure { usize::MAX } else { 1 }
+            })
+            .unwrap_err();
+        assert_eq!(calls, failure);
+        assert!(refused.report().is_err());
+        assert!(state.active_profiles.contains(&profile("work")));
+        assert!(state.master_keys.contains_key(&profile("work")));
+    }
+    let mut calls = 0;
+    let inventory = state
+        .inventory_with(|| {
+            calls += 1;
+            1
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    drop(state);
+    assert_eq!(inventory.get(&profile("work")), Some(&false));
+    assert_eq!(inventory.get(&profile("other")), Some(&true));
 }
 
 #[test]
@@ -253,10 +303,9 @@ fn the_inventory_is_every_vault_file_on_disk_and_everything_held() {
     let dir = state.layout.vaults_dir().unwrap();
     // No directory: only what is held.
     state.active_profiles.insert(profile("runtime"));
-    assert_eq!(
-        state.inventory().unwrap(),
-        BTreeMap::from([(profile("runtime"), true)])
-    );
+    let initial = state.inventory().unwrap();
+    assert_eq!(initial.iter().len(), 1);
+    assert_eq!(initial.get(&profile("runtime")), Some(&true));
     std::fs::create_dir_all(&dir).unwrap();
     for (index, kind) in VaultFile::ALL.into_iter().enumerate() {
         std::fs::write(dir.join(format!("vault{index}.{}", kind.extension())), []).unwrap();
@@ -267,7 +316,7 @@ fn the_inventory_is_every_vault_file_on_disk_and_everything_held() {
         .master_keys
         .insert(profile("vault0"), master_key(vec![1; 32]));
     let inventory = state.inventory().unwrap();
-    assert_eq!(inventory.len(), VaultFile::ALL.len() + 1);
+    assert_eq!(inventory.iter().len(), VaultFile::ALL.len() + 1);
     assert_eq!(inventory.get(&profile("vault0")), Some(&false));
     for index in 1..VaultFile::ALL.len() {
         assert_eq!(
@@ -275,6 +324,21 @@ fn the_inventory_is_every_vault_file_on_disk_and_everything_held() {
             Some(&true)
         );
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn inventory_does_not_follow_an_alias_to_a_regular_file() {
+    let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+    let state = empty_vault_state(root.path());
+    let dir = state.layout.vaults_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("regular.db"), []).unwrap();
+    std::os::unix::fs::symlink("regular.db", dir.join("alias.db")).unwrap();
+    assert_eq!(
+        state.inventory().unwrap_err().report().unwrap(),
+        sesame_types::v1::InventoryFailure::NotFile
+    );
 }
 
 #[test]
@@ -304,12 +368,10 @@ fn partial_unlocks_past_their_deadline_are_swept_and_no_other() {
             PartialUnlock {
                 custody,
                 received_factors: HashMap::new(),
-                remaining_required: HashSet::from([AuthFactorId::Password]),
-                remaining_additional: 0,
                 deadline,
             },
         );
     }
     state.sweep_expired_partials(now);
-    assert_eq!(state.held(), BTreeSet::from([profile("pending")]));
+    assert!(state.holdings().eq([&profile("pending")]));
 }

@@ -32,28 +32,31 @@ const SCHEMA_VERSION: i64 = 1;
 /// The schema: one row per launch, and one per launch chosen from a query,
 /// timestamped in milliseconds since the Unix epoch. Launches in the same
 /// millisecond are rows of their own.
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS launches (
+const SCHEMA: &str = "CREATE TABLE launches (
     entry_id  TEXT NOT NULL,
     timestamp INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS launches_by_timestamp ON launches (timestamp);
-CREATE TABLE IF NOT EXISTS choices (
+CREATE INDEX launches_by_timestamp ON launches (timestamp);
+CREATE TABLE choices (
     query     TEXT NOT NULL,
     entry_id  TEXT NOT NULL,
     timestamp INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS choices_by_timestamp ON choices (timestamp);";
+CREATE INDEX choices_by_timestamp ON choices (timestamp);";
 
-/// Version 0 keyed `launches` by `(entry_id, timestamp)`, so a second
-/// launch in one millisecond was refused: its launches move to the version
-/// 1 table.
-const FROM_VERSION_0: &str = "ALTER TABLE launches RENAME TO launches_v0;
-CREATE TABLE launches (
-    entry_id  TEXT NOT NULL,
-    timestamp INTEGER NOT NULL
-);
-INSERT INTO launches (entry_id, timestamp) SELECT entry_id, timestamp FROM launches_v0;
-DROP TABLE launches_v0;";
+const LAUNCHES: &str = "SELECT entry_id, timestamp FROM launches";
+const CHOICES: &str = "SELECT query, entry_id, timestamp FROM choices";
+
+#[derive(Debug)]
+struct UnsupportedSchema(i64);
+
+impl std::fmt::Display for UnsupportedSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsupported frecency schema {}", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedSchema {}
 
 /// Decayed counts by entry id.
 pub type Scores = HashMap<String, f64>;
@@ -82,18 +85,20 @@ fn failed(operation: &str, e: impl std::fmt::Display) -> sesame_types::v1::Error
 }
 
 impl FrecencyDb {
-    /// Open or create the frecency database at `path` (WAL mode), creating
-    /// the schema and deleting records older than `RETENTION`.
+    /// Initialize an empty file or open the current frecency schema at `path`.
+    /// Schema admission precedes retention pruning and WAL configuration.
     ///
     /// # Errors
     ///
-    /// `sesame_types::v1::Error::Platform` when the database cannot be opened,
-    /// migrated, or pruned, or the system clock is unreadable.
+    /// `sesame_types::v1::Error::InvalidRecord` for an unsupported schema.
+    /// `sesame_types::v1::Error::Platform` for database or clock failures.
     pub fn open(path: &Path) -> sesame_types::v1::Result<Self> {
         let conn = Connection::open(path).map_err(|e| failed("open", e))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
+        let db = Self::init(conn)?;
+        db.conn
+            .pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| failed("WAL mode", e))?;
-        Self::init(conn)
+        Ok(db)
     }
 
     #[cfg(test)]
@@ -102,36 +107,40 @@ impl FrecencyDb {
     }
 
     fn init(conn: Connection) -> sesame_types::v1::Result<Self> {
-        let migrate = |e| failed("schema migration", e);
-        let version: i64 = conn
+        let schema = |e| failed("schema admission", e);
+        let tx = conn.unchecked_transaction().map_err(schema)?;
+        let version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(migrate)?;
-        let tx = conn.unchecked_transaction().map_err(migrate)?;
-        let has_launches: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'launches')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(migrate)?;
-        if version == 0 && has_launches {
-            tx.execute_batch(FROM_VERSION_0).map_err(migrate)?;
+            .map_err(schema)?;
+        // A new file has no pages. A populated version-zero database is
+        // unversioned evidence even if it has no recognizable tables.
+        let empty = || -> rusqlite::Result<bool> {
+            let pages: i64 = tx.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            Ok(pages == 0)
+        };
+        if version == 0 && empty().map_err(schema)? {
+            tx.execute_batch(SCHEMA).map_err(schema)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(schema)?;
+        } else if version != SCHEMA_VERSION {
+            return Err(sesame_types::v1::Error::InvalidRecord {
+                detail: "unsupported frecency schema",
+                cause: sesame_types::v1::PrivateCause::new(UnsupportedSchema(version)),
+            });
         }
-        tx.execute_batch(SCHEMA).map_err(migrate)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(migrate)?;
-        tx.commit().map_err(migrate)?;
-        let db = Self { conn };
+        for query in [LAUNCHES, CHOICES] {
+            tx.prepare(query).map_err(schema)?;
+        }
         let cutoff = millis(SystemTime::now() - RETENTION)?;
         for table in ["launches", "choices"] {
-            db.conn
-                .execute(
-                    &format!("DELETE FROM {table} WHERE timestamp < ?1"),
-                    params![cutoff],
-                )
-                .map_err(|e| failed("prune", e))?;
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE timestamp < ?1"),
+                params![cutoff],
+            )
+            .map_err(|e| failed("prune", e))?;
         }
-        Ok(db)
+        tx.commit().map_err(|e| failed("commit", e))?;
+        Ok(Self { conn })
     }
 
     /// Record a launch of `entry_id` now and, when it was launched from a
@@ -215,7 +224,7 @@ impl FrecencyDb {
     pub fn scores(&self) -> sesame_types::v1::Result<Scores> {
         let now = millis(SystemTime::now())?;
         let mut scores = Scores::new();
-        self.each_row("SELECT entry_id, timestamp FROM launches", |row| {
+        self.each_row(LAUNCHES, |row| {
             let (entry_id, timestamp): (String, i64) = (row.get(0)?, row.get(1)?);
             *scores.entry(entry_id).or_default() += decay(now, timestamp);
             Ok(())
@@ -233,7 +242,7 @@ impl FrecencyDb {
     pub fn choices(&self) -> sesame_types::v1::Result<HashMap<String, Scores>> {
         let now = millis(SystemTime::now())?;
         let mut choices: HashMap<String, Scores> = HashMap::new();
-        self.each_row("SELECT query, entry_id, timestamp FROM choices", |row| {
+        self.each_row(CHOICES, |row| {
             let (query, entry_id, timestamp): (String, String, i64) =
                 (row.get(0)?, row.get(1)?, row.get(2)?);
             *choices
@@ -265,7 +274,7 @@ impl FrecencyDb {
 /// since the epoch). A record timestamped after `now` (the clock stepped
 /// back) has age zero.
 fn decay(now: i64, timestamp: i64) -> f64 {
-    let age = Duration::from_millis(u64::try_from(now - timestamp).unwrap_or(0));
+    let age = Duration::from_millis(now.abs_diff(timestamp.min(now)));
     0.5_f64.powf(age.as_secs_f64() / HALF_LIFE.as_secs_f64())
 }
 
@@ -324,6 +333,8 @@ mod tests {
         assert!((decay(now, now - half_life) - 0.5).abs() < 1e-9);
         assert!((decay(now, now) - 1.0).abs() < f64::EPSILON);
         assert!((decay(now, now + 1_000) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(decay(i64::MAX, i64::MIN).to_bits(), 0);
+        assert_eq!(decay(i64::MIN, i64::MAX).to_bits(), 1.0_f64.to_bits());
     }
 
     #[test]
@@ -346,41 +357,101 @@ mod tests {
         assert_eq!(chosen, ["kept.desktop"]);
     }
 
-    /// A version 0 database keeps its launches, and takes a second launch
-    /// in one millisecond from then on.
     #[test]
-    fn version_0_launches_move_to_the_current_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v0.db");
-        let now = millis(SystemTime::now()).unwrap();
-        {
+    fn unsupported_schemas_are_refused_before_wal_setup_or_pruning() {
+        for version in [0, 2, -1, i32::MAX] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("usage.db");
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE launches (entry_id TEXT NOT NULL, timestamp INTEGER NOT NULL,
-                 PRIMARY KEY (entry_id, timestamp));",
+                 PRIMARY KEY (entry_id, timestamp));
+                 INSERT INTO launches VALUES ('expired', 0);",
             )
             .unwrap();
-            conn.execute(
-                "INSERT INTO launches (entry_id, timestamp) VALUES ('kept', ?1)",
-                params![now],
-            )
-            .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let original = std::fs::read(&path).unwrap();
+            for _ in 0..2 {
+                let Err(sesame_types::v1::Error::InvalidRecord { detail, cause }) =
+                    FrecencyDb::open(&path)
+                else {
+                    panic!("expected schema refusal for version {version}");
+                };
+                assert_eq!(detail, "unsupported frecency schema");
+                assert_eq!(
+                    cause.inspect::<UnsupportedSchema>().unwrap().0,
+                    i64::from(version)
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
         }
+    }
+
+    #[test]
+    fn current_schema_reopens_with_each_launch_in_the_same_millisecond() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
         let db = FrecencyDb::open(&path).unwrap();
-        assert!(db.scores().unwrap()["kept"] > 0.99);
-        db.record_launch("twice", None).unwrap();
-        db.record_launch("twice", None).unwrap();
-        assert!(db.scores().unwrap()["twice"] > 1.99);
+        let now = millis(SystemTime::now()).unwrap();
+        for _ in 0..2 {
+            insert(&db, "launches", "twice", now);
+        }
+        drop(db);
+        let db = FrecencyDb::open(&path).unwrap();
         let version: i64 = db
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, 1);
+        assert!(db.scores().unwrap()["twice"] > 1.99);
+    }
+
+    #[test]
+    fn a_failed_choice_prune_rolls_back_launch_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let db = FrecencyDb::open(&path).unwrap();
+        for table in ["launches", "choices"] {
+            insert(&db, table, "expired", 0);
+        }
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON choices
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
         drop(db);
-        assert!(
-            FrecencyDb::open(&path).unwrap().scores().unwrap()["kept"] > 0.99,
-            "reopening at the current version migrates nothing again"
-        );
+        assert!(FrecencyDb::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        for table in ["launches", "choices"] {
+            let entry: String = conn
+                .query_row(&format!("SELECT entry_id FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(entry, "expired");
+        }
+    }
+
+    #[test]
+    fn incomplete_current_schema_is_never_repaired_or_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE launches (entry_id TEXT NOT NULL, timestamp INTEGER NOT NULL);
+             INSERT INTO launches VALUES ('expired', 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let original = std::fs::read(&path).unwrap();
+        for _ in 0..2 {
+            assert!(FrecencyDb::open(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
     }
 
     /// Forgetting deletes an entry's choice for one query, every record of

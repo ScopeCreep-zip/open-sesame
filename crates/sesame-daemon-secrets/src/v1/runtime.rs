@@ -19,7 +19,7 @@ use tokio::time::Instant;
 const IDENTITY: DaemonIdentity = DaemonIdentity {
     daemon: Daemon::Secrets,
     version: env!("CARGO_PKG_VERSION"),
-    capabilities: &["secrets"],
+    capabilities: &[sesame_types::v1::BusCapability::Secrets],
 };
 
 /// PDS secrets broker daemon.
@@ -43,18 +43,19 @@ struct Cli {
 /// session with the hub ends, when the record of transitions stops
 /// taking writes, or when native work joined at the end failed. systemd
 /// restarts it.
-pub(crate) fn main() -> anyhow::Result<()> {
+pub(crate) fn main(owner: sesame_types::v1::exact::driver::Governance) -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     cli.logging.install()?;
-    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
+    let owner = std::sync::Arc::new(owner);
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon, &owner)?;
     sesame_daemon::v1::prepare_resources(&config, 1024)?;
 
     // One writer holds the record: a second secrets daemon stops here,
     // before it joins the bus.
-    let operations =
-        persistence::open(&layout).context("the record of profile transitions is not opened")?;
-    let regulator = Regulator::open(&layout, regulation::now()?)
+    let (operations, table) = persistence::open(&owner, &layout)
+        .context("the record of profile transitions is not opened")?;
+    let regulator = Regulator::open(std::sync::Arc::clone(&owner), table, regulation::now()?)
         .context("the table of failed unlock attempts is not read")?;
 
     // The sandbox is applied on the only thread; the runtime's threads
@@ -62,18 +63,22 @@ pub(crate) fn main() -> anyhow::Result<()> {
     let confinement =
         sesame_daemon::v1::confine(&layout, &config, IDENTITY.daemon, Build::Headless)?;
 
+    // Allocate the loop, including its largest suspended handler, once
+    // before joining the bus. Only one request is active at a time.
+    let daemon = Box::pin(run(
+        &cli,
+        layout,
+        config,
+        confinement,
+        operations,
+        regulator,
+        owner,
+    ));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(
-            &cli,
-            layout,
-            config,
-            confinement,
-            operations,
-            regulator,
-        ))
+        .block_on(daemon)
 }
 
 /// The daemon, from its session with the hub to its end, inside the
@@ -85,23 +90,24 @@ async fn run(
     confinement: Confinement,
     mut operations: OperationCustody,
     mut regulator: Regulator,
+    owner: std::sync::Arc<sesame_types::v1::exact::driver::Governance>,
 ) -> anyhow::Result<()> {
     let mut events = EventLoop::new(
         IDENTITY.daemon,
         Shutdown::register()?,
         sesame_daemon::v1::watch_config(&layout, config)?,
     );
-    let client = sesame_daemon::v1::connect_bus(&layout, &IDENTITY).await?;
+    let client = sesame_daemon::v1::connect_bus(&owner, &layout, &IDENTITY).await?;
     events.candidate()?.applied(&client).await;
     sesame_daemon::v1::announce_started(&client, &IDENTITY, confinement).await;
     #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::systemd::notify_ready();
+    sesame_platform_linux::v1::notify::notify_ready();
     tracing::info!("ready: every vault is locked until its factors are submitted");
 
     // The application state is shared with the loop's watch: a handler
     // reads the policy applied at the moment it asks.
     let application = events.application().clone();
-    let mut vault_state = VaultState::new(layout, Duration::from_secs(cli.ttl));
+    let mut vault_state = VaultState::new(layout, Duration::from_secs(cli.ttl), owner);
     let mut rate_limiter = SecretRateLimiter::new();
     let mut sweep = tokio::time::interval(PARTIAL_UNLOCK_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -117,22 +123,11 @@ async fn run(
         match wake {
             Wake::Own(_) => {
                 vault_state.sweep_expired_partials(Instant::now());
-                match regulation::now() {
-                    Ok(moment) => regulator.sweep(moment),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = format!("{error:#}"),
-                            "unlock attempts are not swept"
-                        );
-                    }
+                if let Some(moment) = regulation::sample(regulation::now) {
+                    regulator.sweep(moment).await;
                 }
             }
-            Wake::Asked {
-                asker,
-                request,
-                owed,
-                level: _,
-            } => {
+            Wake::Asked(asked) => {
                 let mut ctx = Context {
                     client: &client,
                     vault_state: &mut vault_state,
@@ -141,12 +136,13 @@ async fn run(
                     config: &application,
                     operations: &mut operations,
                 };
-                // Served with the watchdog pinged and a stop heard: a
-                // request waits on native work this loop does not bound.
-                match events
-                    .serving(dispatch::serve(asker, request, owed, &mut ctx))
-                    .await
-                {
+                // The handler lives inside the pinned daemon. End its scope
+                // before checking custody or joining cancelled native work.
+                let served = {
+                    let request = std::pin::pin!(dispatch::serve(asked, &mut ctx));
+                    events.serving(request).await
+                };
+                match served {
                     Ok(Ok(())) => {}
                     // The request is dropped unanswered; its native work
                     // is joined below.
@@ -175,7 +171,13 @@ async fn run(
         .finishing(vault_state.shutdown())
         .await
         .context("native work joined at the daemon's end failed");
-    drop(operations);
+    let closed = events.finishing(operations.shutdown()).await;
+    drop(regulator);
+    let locked = match (locked, closed) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(error)) => Err(error.into()),
+        (Err(error), Err(also)) => Err(error.context(also)),
+    };
     let ended = match (ended, locked) {
         (Ok(()), locked) => locked,
         (Err(error), Ok(())) => Err(error),

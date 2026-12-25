@@ -16,7 +16,7 @@
 
 use crate::v1::catalog::{Catalog, Entry};
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{AppRole, DefaultApp, LaunchApp};
+use sesame_types::v1::{AppRole, DefaultApp, LaunchApp, own_text};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -125,7 +125,7 @@ pub fn read_present<T>(paths: &[PathBuf], parse: impl Fn(&str) -> T) -> Vec<T> {
             Ok(text) => Some(parse(&text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "list unreadable, skipped");
+                tracing::warn!(errno = e.raw_os_error(), "list unreadable, skipped");
                 None
             }
         })
@@ -169,21 +169,26 @@ pub fn resolve_entry<'a>(
 
 /// Every role that resolves (see [`resolve_entry`]), in role order: the
 /// entry and the app ids its windows report.
+///
+/// # Errors
+/// Refuses the complete reply if any resolved role cannot be retained.
 pub fn resolve_all<'a>(
     lists: &[DefaultApplications],
     desktops: &[String],
     entry: impl Fn(&str) -> Option<&'a Entry>,
-) -> Vec<DefaultApp> {
-    AppRole::ALL
-        .into_iter()
-        .filter_map(|role| {
-            resolve_entry(role, lists, desktops, &entry).map(|resolved| DefaultApp {
+) -> Result<Vec<DefaultApp>, std::collections::TryReserveError> {
+    let mut roles = Vec::new();
+    roles.try_reserve_exact(AppRole::ALL.len())?;
+    for role in AppRole::ALL {
+        if let Some(resolved) = resolve_entry(role, lists, desktops, &entry) {
+            roles.push(DefaultApp {
                 role,
-                entry_id: resolved.id().to_owned(),
-                window_app_ids: resolved.window_app_ids(),
-            })
-        })
-        .collect()
+                entry_id: own_text(resolved.id())?,
+                window_app_ids: resolved.window_app_ids()?,
+            });
+        }
+    }
+    Ok(roles)
 }
 
 /// The entry `role` resolves to on `layout`'s desktop, from its
@@ -198,8 +203,13 @@ pub fn role_entry<'a>(role: AppRole, layout: &Layout, catalog: &'a Catalog) -> O
 
 /// The application every role resolves to on `layout`'s desktop, from its
 /// `mimeapps.list` files as they are now ([`resolve_all`]).
-#[must_use]
-pub fn role_apps(layout: &Layout, catalog: &Catalog) -> Vec<DefaultApp> {
+///
+/// # Errors
+/// Propagates storage refusal from [`resolve_all`].
+pub fn role_apps(
+    layout: &Layout,
+    catalog: &Catalog,
+) -> Result<Vec<DefaultApp>, std::collections::TryReserveError> {
     let lists = read_lists(&layout.mimeapps_lists());
     resolve_all(&lists, &layout.current_desktops(), |id| catalog.get(id))
 }
@@ -208,22 +218,28 @@ pub fn role_apps(layout: &Layout, catalog: &Catalog) -> Vec<DefaultApp> {
 /// (`Catalog::resolve`, the resolution a launch of the name makes), each
 /// name once, in the order given. A name that resolves to no entry, or to
 /// several, is absent: launching it is denied with the reason.
-#[must_use]
-pub fn resolve_launches(names: &[String], catalog: &Catalog) -> Vec<LaunchApp> {
+///
+/// # Errors
+/// Refuses the entire answer when a row or its identifiers cannot be retained.
+pub fn resolve_launches(
+    names: &[String],
+    catalog: &Catalog,
+) -> Result<Vec<LaunchApp>, std::collections::TryReserveError> {
     let mut launches: Vec<LaunchApp> = Vec::new();
     for name in names {
         if launches.iter().any(|known| &known.name == name) {
             continue;
         }
-        if let Ok(entry) = catalog.resolve(name) {
+        if let Some(entry) = catalog.unique(name) {
+            launches.try_reserve(1)?;
             launches.push(LaunchApp {
-                name: name.clone(),
-                entry_id: entry.id().to_owned(),
-                window_app_ids: entry.window_app_ids(),
+                name: own_text(name)?,
+                entry_id: own_text(entry.id())?,
+                window_app_ids: entry.window_app_ids()?,
             });
         }
     }
-    launches
+    Ok(launches)
 }
 
 #[cfg(test)]
@@ -249,8 +265,12 @@ mod tests {
             ("org.kde.terminal.desktop", &app("T", "t", "")),
         ]);
         let names = ["chromium", "absent", "terminal", "chromium"].map(str::to_owned);
+        let launches = resolve_launches(&names, &catalog).unwrap();
+        assert_ne!(launches[0].name.as_ptr(), names[0].as_ptr());
+        drop(names);
+        drop(catalog);
         assert_eq!(
-            resolve_launches(&names, &catalog),
+            launches,
             [LaunchApp {
                 name: "chromium".into(),
                 entry_id: "chromium_chromium".into(),
@@ -293,6 +313,7 @@ mod tests {
         entry: impl Fn(&str) -> Option<&'a Entry>,
     ) -> Option<DefaultApp> {
         resolve_all(lists, desktops, entry)
+            .unwrap()
             .into_iter()
             .find(|app| app.role == role)
     }
@@ -310,7 +331,7 @@ mod tests {
         );
         assert_eq!(list.listed("text/html"), ["a", "b"]);
         assert_eq!(list.listed("x-scheme-handler/http"), ["c"]);
-        assert!(list.listed("image/png").is_empty());
+        assert_eq!(list.listed("image/png"), &Vec::<String>::new());
     }
 
     /// The user's desktop-specific list overrides their generic one, which
@@ -418,6 +439,7 @@ mod tests {
             ("com.system76.CosmicFiles", None, false),
         ]);
         let roles: Vec<AppRole> = resolve_all(&lists, &[], lookup(&entries))
+            .unwrap()
             .into_iter()
             .map(|app| app.role)
             .collect();

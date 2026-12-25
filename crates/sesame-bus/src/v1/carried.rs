@@ -15,12 +15,15 @@ use serde::{Deserialize, Serialize};
 use sesame_types::v1::{Daemon, DaemonId, Request};
 
 /// Who asked, as the hub admitted it.
+/// Wire keys: 0 name (registered principal identifier), 1 peer (32 bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Asker {
-    /// The name its key is registered under (`serve::Principal::name`):
+#[serde(deny_unknown_fields)]
+pub struct Asker<N = String> {
+    /// The name its key is registered under (`sesame_types::v1::Principal::name`):
     /// the hub admits no end under none.
-    pub name: String,
+    pub name: N,
     /// Its id: the hash of the static key its session authenticated.
+    #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")]
     pub peer: [u8; 32],
 }
 
@@ -39,6 +42,17 @@ pub fn daemon_id(peer: &[u8; 32]) -> DaemonId {
 }
 
 impl Asker {
+    pub(super) fn registered(
+        name: &str,
+        peer: [u8; 32],
+        reserve: impl FnOnce(&str) -> Result<String, std::collections::TryReserveError>,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        Ok(Self {
+            name: reserve(name)?,
+            peer,
+        })
+    }
+
     /// The asker's daemon id ([`daemon_id`]).
     #[must_use]
     pub fn daemon_id(&self) -> DaemonId {
@@ -56,10 +70,37 @@ impl Asker {
 }
 
 /// A request on its way from the hub to the daemon that serves it.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Carried {
-    pub asker: Asker,
-    pub request: Request,
+/// Wire keys: 0 asker, 1 request (original admitted payload).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Carried<R = Request, A = Asker> {
+    pub asker: A,
+    pub request: R,
+}
+
+// Only the fixed public session identity may precede a classified body.
+impl<R: sesame_types::v1::exact::Payload> sesame_types::v1::exact::Payload for Carried<R, &Asker> {
+    type Storage = R::Storage;
+}
+
+impl<R> TryFrom<&Carried<R, Asker<&str>>> for Asker {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(envelope: &Carried<R, Asker<&str>>) -> Result<Self, Self::Error> {
+        Self::registered(
+            envelope.asker.name,
+            envelope.asker.peer,
+            sesame_types::v1::own_text,
+        )
+    }
+}
+
+impl<R, A: std::fmt::Debug> std::fmt::Debug for Carried<R, A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Carried")
+            .field("asker", &self.asker)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why an end of open-sesame's refuses a request it was given: the
@@ -132,6 +173,22 @@ impl std::fmt::Display for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_identity_outlives_the_borrowed_envelope() {
+        let name = String::from(Daemon::Profile.name());
+        let envelope = Carried {
+            asker: Asker {
+                name: name.as_str(),
+                peer: [7; 32],
+            },
+            request: (),
+        };
+        let identity = Asker::try_from(&envelope).unwrap();
+        assert_ne!(identity.name.as_ptr(), envelope.asker.name.as_ptr());
+        drop(name);
+        assert_eq!(identity, Asker::hub([7; 32]));
+    }
 
     #[test]
     fn a_daemon_id_is_its_keys_and_another_keys_is_another() {

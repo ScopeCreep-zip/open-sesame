@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sesame_bus::v1::dialler::Dialler;
 use sesame_config::v1::{ConfigSnapshot, ConfigState};
 use sesame_types::v1::{
-    ConfigApplication, ConfigConsumerStatus, ConfigRevision, Event, ReconcileStatus,
+    ApplicationFailure, ConfigApplication, ConfigConsumerStatus, ConfigRevision, Event,
+    PrivateCause, ReconcileStatus, RestartField,
 };
 use uuid::Uuid;
 
@@ -13,6 +14,7 @@ use uuid::Uuid;
 struct Applied {
     snapshot: Option<ConfigSnapshot>,
     application: ConfigApplication,
+    rejection: Option<PrivateCause>,
 }
 
 impl Applied {
@@ -43,6 +45,7 @@ impl ConfigApplicationState {
             applied: Arc::new(Mutex::new(Applied {
                 snapshot: None,
                 application: ConfigApplication::Pending,
+                rejection: None,
             })),
         }
     }
@@ -71,13 +74,14 @@ impl ConfigApplicationState {
     }
 
     /// Record loss of a resource previously acknowledged by this consumer.
-    pub fn resource_lost(&self, reason: String) {
+    pub fn resource_lost(&self, reason: ApplicationFailure, cause: Option<PrivateCause>) {
         let mut applied = self.lock();
         if let Some(snapshot) = &applied.snapshot {
             applied.application = ConfigApplication::Rejected {
                 revision: snapshot.revision,
                 reason,
             };
+            applied.rejection = cause;
         }
     }
 
@@ -98,13 +102,30 @@ impl ConfigApplicationState {
     /// # Errors
     ///
     /// Observation failure, pending application, rejection, or restart-required changes.
-    pub fn policy(&self) -> anyhow::Result<sesame_config::v1::Config> {
-        let observed = self.observed.snapshot()?;
-        observed.status.reconciliation.clone().into_result()?;
-        anyhow::ensure!(
-            self.lock().is_current(&observed),
-            "accepted authorization policy has not been applied"
-        );
+    pub fn policy(&self) -> sesame_types::v1::Result<sesame_config::v1::Config> {
+        use sesame_types::v1::{ConfigError, Error};
+
+        let unavailable = |cause: Error| Error::PolicyUnavailable(PrivateCause::new(cause));
+        let observed = self.observed.snapshot().map_err(unavailable)?;
+        observed
+            .status
+            .reconciliation
+            .into_result()
+            .map_err(unavailable)?;
+        let applied = self.lock();
+        if !applied.is_current(&observed) {
+            let failure = match applied.application {
+                ConfigApplication::Rejected { reason, .. } => ConfigError::Application {
+                    reason,
+                    cause: applied.rejection.clone(),
+                },
+                ConfigApplication::Pending
+                | ConfigApplication::Applying { .. }
+                | ConfigApplication::Applied { .. }
+                | ConfigApplication::RestartRequired { .. } => ConfigError::Unapplied,
+            };
+            return Err(unavailable(Error::Config(failure)));
+        }
         Ok(observed.config)
     }
 
@@ -137,37 +158,33 @@ impl ConfigApplicationState {
         &self,
         candidate: &ConfigSnapshot,
         previous: Option<&ConfigSnapshot>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<Vec<RestartField>> {
         let mut fields = Vec::new();
         if candidate.config.global.sandbox != self.startup.global.sandbox {
-            fields.push("global.sandbox".into());
+            fields.push(RestartField::Sandbox);
         }
         if candidate.config.global.ipc != self.startup.global.ipc {
-            fields.push("global.ipc".into());
+            fields.push(RestartField::Ipc);
         }
         if candidate.config.crypto()? != self.startup.crypto()? {
-            fields.push("crypto".into());
+            fields.push(RestartField::Crypto);
         }
         if let Some(identity) = previous.and_then(|previous| previous.installation.as_ref())
-            && Some(identity.identity()?)
-                != candidate
-                    .installation
-                    .as_ref()
-                    .map(sesame_config::v1::InstallationConfig::identity)
-                    .transpose()?
+            && Some(identity) != candidate.installation.as_ref()
         {
-            fields.push("installation".into());
+            fields.push(RestartField::Installation);
         }
         Ok(fields)
     }
 
     pub(crate) fn begin(&self) -> anyhow::Result<Reload> {
         let snapshot = self.observed.snapshot()?;
-        snapshot.status.reconciliation.clone().into_result()?;
+        snapshot.status.reconciliation.into_result()?;
         let attempt = Uuid::new_v4();
         let fields = {
             let mut applied = self.lock();
             let fields = self.restart_fields(&snapshot, applied.snapshot.as_ref())?;
+            applied.rejection = None;
             applied.application = ConfigApplication::Applying {
                 revision: snapshot.revision,
                 attempt,
@@ -183,7 +200,8 @@ impl ConfigApplicationState {
         if fields.is_empty() {
             Ok(reload)
         } else {
-            let reason = format!("configuration requires restart: {}", fields.join(", "));
+            let names: Vec<_> = fields.iter().copied().map(RestartField::name).collect();
+            let reason = format!("configuration requires restart: {}", names.join(", "));
             reload.restart_required(fields);
             anyhow::bail!(reason)
         }
@@ -210,42 +228,45 @@ impl Reload {
     }
 
     /// Record failure while retaining the previous applied configuration.
-    pub fn reject(mut self, reason: String) {
-        self.finish_rejected(reason);
+    pub fn reject(mut self, reason: ApplicationFailure, cause: Option<PrivateCause>) {
+        self.finish_rejected(reason, cause);
     }
 
     /// Record fields requiring process replacement, retaining the applied configuration.
-    pub fn restart_required(mut self, fields: Vec<String>) {
+    fn restart_required(mut self, fields: Vec<RestartField>) {
         let revision = self.snapshot.revision;
         self.finish(
             ConfigApplication::RestartRequired { revision, fields },
-            false,
+            None,
         );
     }
 
-    fn finish_rejected(&mut self, reason: String) {
+    fn finish_rejected(&mut self, reason: ApplicationFailure, cause: Option<PrivateCause>) {
         let revision = self.snapshot.revision;
-        self.finish(ConfigApplication::Rejected { revision, reason }, false);
+        self.finish(ConfigApplication::Rejected { revision, reason }, cause);
     }
 
     /// Record `result` for this attempt unless a later attempt superseded
-    /// it; with `commit`, record the settings adopted by resources even if
+    /// it; on acknowledgement, record the settings adopted by resources even if
     /// observation advanced, but certify success only for the current observation.
-    fn finish(&mut self, result: ConfigApplication, commit: bool) -> bool {
+    fn finish(&mut self, result: ConfigApplication, cause: Option<PrivateCause>) -> bool {
         self.finished = true;
         let mut applied = self.state.lock();
         if !matches!(applied.application, ConfigApplication::Applying { attempt, .. } if attempt == self.attempt)
         {
             return false;
         }
-        if commit {
+        if matches!(result, ConfigApplication::Applied { .. }) {
             let revision = self.snapshot.revision;
             // A stale resource completion cannot certify a newer observation.
             let current = match self.state.observed.snapshot() {
                 Ok(current) => current,
                 Err(error) => {
-                    let reason = error.to_string();
-                    applied.application = ConfigApplication::Rejected { revision, reason };
+                    applied.application = ConfigApplication::Rejected {
+                        revision,
+                        reason: ApplicationFailure::Observation,
+                    };
+                    applied.rejection = Some(PrivateCause::new(error));
                     return false;
                 }
             };
@@ -255,12 +276,13 @@ impl Reload {
             {
                 applied.application = ConfigApplication::Rejected {
                     revision,
-                    reason: "candidate superseded before resource acknowledgement".into(),
+                    reason: ApplicationFailure::Superseded,
                 };
                 return false;
             }
         }
         applied.application = result;
+        applied.rejection = cause;
         true
     }
 
@@ -268,7 +290,7 @@ impl Reload {
     /// this attempt is the one that applied it.
     fn commit(mut self) -> Option<ConfigRevision> {
         let revision = self.snapshot.revision;
-        self.finish(ConfigApplication::Applied { revision }, true)
+        self.finish(ConfigApplication::Applied { revision }, None)
             .then_some(revision)
     }
 
@@ -299,9 +321,7 @@ impl Reload {
 impl Drop for Reload {
     fn drop(&mut self) {
         if !self.finished {
-            self.finish_rejected(
-                "consumer dropped the candidate without acknowledging its resources".into(),
-            );
+            self.finish_rejected(ApplicationFailure::Abandoned, None);
         }
     }
 }
@@ -323,9 +343,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn installation_restart_compares_the_admitted_identity() {
+        let (_root, _layout, watch) = fixture();
+        let state = watch.application();
+        let mut previous = state.observed.snapshot().unwrap();
+        let installation = |machine| {
+            sesame_config::v1::InstallationConfig::new(Uuid::from_u128(7), None, Some(machine))
+        };
+        previous.installation = Some(installation("one"));
+        let mut candidate = previous.clone();
+        let changes =
+            |candidate: &ConfigSnapshot| state.restart_fields(candidate, Some(&previous)).unwrap();
+        assert_eq!(changes(&candidate), Vec::<RestartField>::new());
+        candidate.installation = Some(installation("two"));
+        assert_eq!(changes(&candidate), [RestartField::Installation]);
+        candidate.installation = None;
+        assert_eq!(changes(&candidate), [RestartField::Installation]);
+        assert_eq!(
+            state.restart_fields(&previous, Some(&candidate)).unwrap(),
+            Vec::<RestartField>::new()
+        );
+    }
+
+    #[tokio::test]
     async fn acknowledgement_and_abandonment_preserve_application_truth() {
         let (_root, _layout, mut watch) = fixture();
-        assert!(watch.application().policy().is_err());
+        let error = watch.application().policy().unwrap_err();
+        assert_eq!(error.class(), "policy-unavailable");
+        assert_eq!(
+            sesame_types::v1::Diagnostic(&error).to_string(),
+            "authorization policy unavailable"
+        );
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<sesame_types::v1::PrivateCause>()
+                .unwrap()
+                .inspect::<sesame_types::v1::Error>()
+                .is_some()
+        );
         let initial = watch.candidate().unwrap();
         let revision = initial.snapshot.revision;
         assert!(
@@ -339,10 +395,114 @@ mod tests {
         assert_eq!(status.applied, Some(revision));
         assert!(matches!(
             status.application,
-            ConfigApplication::Rejected { .. }
+            ConfigApplication::Rejected {
+                reason: ApplicationFailure::Abandoned,
+                ..
+            }
         ));
         assert!(watch.application().policy().is_err());
         assert!(watch.application().needs_retry().unwrap());
+    }
+
+    #[tokio::test]
+    async fn rejected_configuration_keeps_the_diagnostic_local_until_retry() {
+        let (_root, _layout, mut watch) = fixture();
+        let _ = watch
+            .candidate()
+            .unwrap()
+            .applied_event(sesame_types::v1::DaemonId::new());
+        let state = watch.application().clone();
+        state.resource_lost(
+            ApplicationFailure::ResourceLost,
+            Some(PrivateCause::new(std::io::Error::from_raw_os_error(13))),
+        );
+        for expected in [
+            ApplicationFailure::ResourceLost,
+            ApplicationFailure::Preparation,
+        ] {
+            if expected == ApplicationFailure::Preparation {
+                watch.candidate().unwrap().reject(
+                    expected,
+                    Some(PrivateCause::new(std::io::Error::other("private-marker"))),
+                );
+            }
+            let status = state.status().unwrap();
+            assert!(matches!(status.application,
+                ConfigApplication::Rejected { reason, .. } if reason == expected));
+            assert!(!format!("{status:?}").contains("private-marker"));
+            let error = state.policy().unwrap_err();
+            let cause = std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<PrivateCause>()
+                .unwrap();
+            assert!(matches!(
+                cause.inspect::<sesame_types::v1::Error>(),
+                Some(sesame_types::v1::Error::Config(sesame_types::v1::ConfigError::Application {
+                    reason, cause: Some(native),
+                })) if *reason == expected && native.inspect::<std::io::Error>().is_some()
+            ));
+            assert_eq!(
+                PrivateCause::errno(&error),
+                (expected == ApplicationFailure::ResourceLost).then_some(13)
+            );
+            assert!(!format!("{error:?}").contains("private-marker"));
+            assert!(state.needs_retry().unwrap());
+        }
+        let _ = watch
+            .candidate()
+            .unwrap()
+            .applied_event(sesame_types::v1::DaemonId::new());
+        assert!(state.policy().is_ok());
+        assert!(state.lock().rejection.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_without_a_native_cause_cannot_inherit_one() {
+        use sesame_types::v1::{ConfigError, Error};
+
+        let (_root, _layout, mut watch) = fixture();
+        let revision = watch.candidate().unwrap().commit().unwrap();
+        let state = watch.application().clone();
+        for expected in [
+            ApplicationFailure::ShortcutsEnded,
+            ApplicationFailure::RendererUnavailable,
+            ApplicationFailure::RendererPending,
+        ] {
+            state.resource_lost(
+                ApplicationFailure::ResourceLost,
+                Some(PrivateCause::new(std::io::Error::from_raw_os_error(13))),
+            );
+            let superseded = watch.candidate().unwrap();
+            if expected == ApplicationFailure::RendererPending {
+                watch.candidate().unwrap().reject(expected, None);
+            } else {
+                state.resource_lost(expected, None);
+            }
+            superseded.reject(
+                ApplicationFailure::RendererUnconfirmed,
+                Some(PrivateCause::new(std::io::Error::from_raw_os_error(13))),
+            );
+            let status = state.status().unwrap();
+            assert_eq!(status.applied, Some(revision));
+            assert_eq!(
+                status.application,
+                ConfigApplication::Rejected {
+                    revision,
+                    reason: expected
+                }
+            );
+            let Error::PolicyUnavailable(cause) = state.policy().unwrap_err() else {
+                panic!("resource failure must block policy");
+            };
+            assert!(matches!(
+                cause.inspect::<Error>(),
+                Some(Error::Config(ConfigError::Application { reason, cause: None }))
+                    if *reason == expected
+            ));
+            assert!(state.needs_retry().unwrap());
+            assert_eq!(watch.candidate().unwrap().commit(), Some(revision));
+            assert!(state.policy().is_ok());
+        }
     }
 
     #[tokio::test]

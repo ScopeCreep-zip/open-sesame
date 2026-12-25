@@ -623,9 +623,15 @@ mod tests {
         let cfg = tempfile::tempdir().unwrap();
         let report = run(dir.path(), cfg.path(), true);
         assert!(upper.is_dir() && lower.is_dir());
-        assert_eq!(report.collisions.len(), 1);
+        assert_eq!(
+            report.collisions,
+            [Collision {
+                path: upper.parent().unwrap().to_owned(),
+                existing: lower.parent().unwrap().to_owned(),
+            }]
+        );
         assert!(!report.is_clean());
-        assert!(report.renames.is_empty());
+        assert_eq!(report.renames, []);
     }
 
     #[test]
@@ -646,7 +652,7 @@ mod tests {
         test_repos::add_submodule_checkout(&app, "Vendor", &app.join("Vendor"));
         let cfg = tempfile::tempdir().unwrap();
         let report = run(dir.path(), cfg.path(), true);
-        assert!(report.renames.is_empty(), "{:?}", report.renames);
+        assert_eq!(report.renames, []);
         assert!(app.join("Vendor").is_dir());
     }
 
@@ -660,7 +666,7 @@ mod tests {
         std::fs::create_dir_all(&archive).unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let report = run(dir.path(), cfg.path(), true);
-        assert!(report.renames.is_empty(), "{:?}", report.renames);
+        assert_eq!(report.renames, []);
         assert!(notes.is_dir() && archive.is_dir());
     }
 
@@ -690,7 +696,7 @@ mod tests {
         }
         let cfg = tempfile::tempdir().unwrap();
         let report = run(dir.path(), cfg.path(), true);
-        assert!(report.renames.is_empty(), "{:?}", report.renames);
+        assert_eq!(report.renames, []);
         assert!(report.is_clean());
         for path in &content {
             assert!(path.is_dir(), "{}", path.display());
@@ -767,7 +773,8 @@ mod tests {
         git_repo(dir.path(), &["github.com", "org", "repo"]);
         let cfg = tempfile::tempdir().unwrap();
         let report = run(dir.path(), cfg.path(), true);
-        assert!(report.renames.is_empty() && report.is_clean());
+        assert_eq!(report.renames, []);
+        assert!(report.is_clean());
     }
 
     #[test]

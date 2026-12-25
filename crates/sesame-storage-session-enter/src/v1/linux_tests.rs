@@ -26,15 +26,26 @@ fn me() -> u32 {
 /// `listener_uid`'s: the installed connection's own steps, against a
 /// listener a test binds as its user.
 fn connect(path: &Path, listener_uid: u32) -> Result<LinuxConnection, ConnectionError> {
-    LinuxConnection::over(seqpacket::connect(
-        path,
-        listener_uid,
-        seqpacket::Bounds {
-            admission: STAGE_EXCHANGE_TIMEOUT,
-            exchange: STAGE_EXCHANGE_TIMEOUT,
-        },
-        MAX_ATTACH_MESSAGE_SIZE,
-    )?)
+    connect_with_capacity(path, listener_uid, helper::MAX_MESSAGE_SIZE)
+}
+
+fn connect_with_capacity(
+    path: &Path,
+    listener_uid: u32,
+    capacity: usize,
+) -> Result<LinuxConnection, ConnectionError> {
+    LinuxConnection::over(
+        Governance::start(),
+        seqpacket::connect(
+            path,
+            listener_uid,
+            seqpacket::Bounds {
+                admission: STAGE_EXCHANGE_TIMEOUT,
+                exchange: STAGE_EXCHANGE_TIMEOUT,
+            },
+            capacity,
+        )?,
+    )
 }
 
 /// What a helper answers a request with: its reply's bytes.
@@ -74,7 +85,7 @@ impl Helper {
             let accepted = seqpacket::admitting(&listener);
             let mut asked = Vec::new();
             for answer in answers {
-                let mut buffer = vec![0; MAX_ATTACH_MESSAGE_SIZE];
+                let mut buffer = vec![0; helper::MAX_MESSAGE_SIZE];
                 let (_, length) = rustix::net::recv(
                     &accepted,
                     buffer.as_mut_slice(),
@@ -85,7 +96,8 @@ impl Helper {
                     break;
                 }
                 let request: HelperRequest =
-                    serde_json::from_slice(&buffer[..length]).expect("the helper's envelope");
+                    HelperRequest::decode(&Governance::start().scope(), &buffer[..length])
+                        .expect("the helper's envelope");
                 asked.push(match request.operation {
                     HelperOperation::Negotiate(_) => "Negotiate",
                     HelperOperation::Attach(_) => "Attach",
@@ -132,17 +144,39 @@ fn a_helper_of_this_protocol_that_attaches_is_connected_to() {
 }
 
 #[test]
+fn helper_replies_are_independent_of_the_private_handoff_limit() {
+    use sesame_storage_protocol::v1::session::StageRequest;
+    use sesame_types::v1::exact::driver::Contract;
+
+    let (connection, asked) = against(vec![Box::new(|request| {
+        let mut reply = answering(hello(PROTOCOL_VERSION, &[HelperCapability::Attach]))(request);
+        reply.resize(StageRequest::BYTES + 1, b' ');
+        reply
+    })]);
+    connection.expect("a complete helper reply fits the helper contract");
+    assert_eq!(asked, ["Negotiate"]);
+}
+
+#[test]
 fn a_helper_that_does_not_attach_or_speaks_another_protocol_is_not_used() {
     let (without, _) = against(vec![answering(hello(
         PROTOCOL_VERSION,
         &[HelperCapability::Inspect],
     ))]);
-    assert!(matches!(without, Err(ConnectionError::Capability)));
+    assert!(matches!(
+        without,
+        Err(ConnectionError::Capability(Incompatible::Missing(
+            HelperCapability::Attach
+        )))
+    ));
     let (another, _) = against(vec![answering(hello(
         PROTOCOL_VERSION + 1,
         &[HelperCapability::Attach],
     ))]);
-    assert!(matches!(another, Err(ConnectionError::Version)));
+    assert!(matches!(
+        another,
+        Err(ConnectionError::Version(Incompatible::Version { helper })) if helper == PROTOCOL_VERSION + 1
+    ));
 }
 
 #[test]
@@ -174,9 +208,17 @@ fn each_failure_of_a_call_is_told_as_what_it_is() {
         reply.extend_from_slice(b" {}");
         reply
     })]);
-    assert!(matches!(trailing, Err(ConnectionError::Encoding)));
+    assert!(matches!(
+        trailing,
+        Err(ConnectionError::Encoding(CallError::Framing(
+            "trailing data after response"
+        )))
+    ));
 
-    let (oversized, _) = against(vec![Box::new(|_| vec![b' '; MAX_ATTACH_MESSAGE_SIZE + 1])]);
+    // Exercise truncation without requiring the host to grant a 1 MiB send buffer.
+    let helper = Helper::giving(vec![Box::new(|_| vec![b' '; 4097])]);
+    let oversized = connect_with_capacity(&helper.path, me(), 4096);
+    assert_eq!(helper.asked(), ["Negotiate"]);
     assert!(matches!(
         oversized,
         Err(ConnectionError::Connection(ClientError::Framing { .. }))
@@ -187,33 +229,55 @@ fn each_failure_of_a_call_is_told_as_what_it_is() {
             plan_id: sesame_storage_types::v1::plan::PlanId::generate(),
         },
     ))]);
-    assert!(matches!(unexpected, Err(ConnectionError::Result)));
+    let failure = unexpected.err().expect("wrong reply");
+    assert_eq!(
+        sesame_types::v1::Diagnostic(&failure).to_string(),
+        "stage helper returned an unexpected result: expected Negotiated result, received Cancelled"
+    );
 }
 
 const LEASE: &str = "0190a5d8-0000-7000-8000-000000000001";
 
+#[test]
+fn negotiation_uses_the_connected_sockets_record_grant() {
+    let helper = Helper::giving(vec![Box::new(|_| panic!("oversized request sent"))]);
+    assert!(matches!(
+        connect_with_capacity(&helper.path, me(), 1),
+        Err(ConnectionError::Encoding(CallError::RequestTooLarge))
+    ));
+    assert_eq!(helper.asked(), Vec::<&str>::new());
+}
+
 fn attachment() -> AttachRequest {
-    serde_json::from_value(serde_json::json!({
-        "lease": { "lease_id": LEASE, "generation": 0 },
-        "token": vec![7_u8; 32],
-    }))
-    .expect("an attachment request")
+    AttachRequest {
+        lease: sesame_types::v1::archive::decode(
+            serde_json::json!({"lease_id": LEASE, "generation": 0})
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("a lease"),
+        token: sesame_storage_protocol::v1::session::AttachToken::from_entropy([7; 32]),
+    }
 }
 
 /// The helper's acknowledgement of [`attachment`], stated for `boot`.
 fn attached(boot: &serde_json::Value) -> HelperResult {
     HelperResult::Attached(
-        serde_json::from_value(serde_json::json!({
-            "lease": { "lease_id": LEASE, "generation": 0 },
-            "status": {
-                "session_id": "0190a5d8-0000-7000-8000-000000000002",
-                "lease_id": LEASE,
-                "boot_id": boot,
-                "state": "Pending",
-                "launch": "NotAttempted",
-                "exit": null
-            }
-        }))
+        sesame_types::v1::archive::decode(
+            serde_json::json!({
+                "lease": { "lease_id": LEASE, "generation": 0 },
+                "status": {
+                    "session_id": "0190a5d8-0000-7000-8000-000000000002",
+                    "lease_id": LEASE,
+                    "boot_id": boot,
+                    "state": "Pending",
+                    "launch": "NotAttempted",
+                    "exit": null
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
         .expect("an attachment response"),
     )
 }
@@ -240,15 +304,18 @@ fn an_acknowledgement_is_taken_only_for_this_boot() {
 }
 
 #[test]
-fn a_helpers_refusal_is_told_by_its_code_and_its_message_is_not() {
-    let (refused, _) = against(vec![answering(HelperResult::Error(HelperError::new(
-        HelperErrorCode::AuthorizationDenied,
-        "secret-native-detail",
-    )))]);
+fn a_helpers_refusal_is_told_by_its_code() {
+    let (refused, _) = against(vec![answering(HelperResult::Error(HelperError {
+        code: HelperErrorCode::AuthorizationDenied,
+    }))]);
     let error = refused.err().expect("refused");
     assert!(matches!(
         error,
         ConnectionError::Denied(HelperErrorCode::AuthorizationDenied)
     ));
-    assert!(!error.to_string().contains("secret-native-detail"));
+    assert_eq!(
+        sesame_types::v1::Diagnostic(&error).to_string(),
+        "stage attachment denied: AUTHORIZATION_DENIED"
+    );
+    assert!(std::error::Error::source(&error).is_none());
 }

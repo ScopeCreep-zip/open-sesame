@@ -19,11 +19,12 @@
 //!
 //! Drop
 //!   → submit Shutdown, wait SHUTDOWN_GRACE_TIMEOUT
-//!   → if expired: leak submitter (forget)
+//!   → if expired: detach the submitter's retained queue reference
 //! ```
 
 #![forbid(unsafe_code)]
 
+use sesame_types::v1::GuardedRecord;
 use std::sync::mpsc;
 
 use super::worker::{
@@ -39,13 +40,13 @@ pub enum XpcTransportError {
     ExecutorCreate(String),
     #[error("connection setup timed out")]
     ConnectTimeout,
-    #[error("connection setup failed: {0}")]
+    #[error("connection setup failed")]
     ConnectFailed(#[source] WorkerError),
     #[error("transport is closed")]
     Closed,
     #[error("transport is detached after grace timeout")]
     Detached,
-    #[error("{0}")]
+    #[error("XPC worker failed")]
     Worker(#[from] WorkerError),
 }
 
@@ -68,6 +69,7 @@ pub struct LibXpcClient {
     submitter: QueueSubmitter,
     detached: bool,
     generation: u64,
+    largest_record: usize,
 }
 
 impl LibXpcClient {
@@ -76,8 +78,8 @@ impl LibXpcClient {
     /// sent and a larger reply is refused.
     ///
     /// Creates the dispatch queue executor, submits the `Connect`
-    /// command, and waits up to `CONNECT_TIMEOUT`. On timeout or
-    /// failure the queue reference is leaked.
+    /// command, and waits up to `CONNECT_TIMEOUT`. Setup failure and
+    /// timeout use the same bounded shutdown as an established client.
     ///
     /// # Errors
     ///
@@ -87,51 +89,50 @@ impl LibXpcClient {
             worker::create_executor(c"open-sesame.workspace-helper.client", largest_record)
                 .map_err(|e| XpcTransportError::ExecutorCreate(e.to_string()))?;
 
+        // Own shutdown before submitting Connect. Even when completion
+        // races the timeout, Shutdown follows Connect on the serial queue.
+        let client = Self {
+            submitter,
+            detached: false,
+            generation: 1,
+            largest_record,
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
-        submitter
+        client
+            .submitter
             .submit(WorkerCommand::Connect { completion: sender })
             .map_err(|_| XpcTransportError::Closed)?;
 
         match receiver.recv_timeout(CONNECT_TIMEOUT) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                return Err(XpcTransportError::ConnectFailed(e));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Leak: the queue may still be setting up.
-                std::mem::forget(submitter);
-                return Err(XpcTransportError::ConnectTimeout);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(XpcTransportError::Closed);
-            }
+            Ok(Ok(())) => Ok(client),
+            Ok(Err(e)) => Err(XpcTransportError::ConnectFailed(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(XpcTransportError::ConnectTimeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(XpcTransportError::Closed),
         }
-
-        Ok(Self {
-            submitter,
-            detached: false,
-            generation: 1,
-        })
     }
 
     /// Send one protocol record and return the authenticated reply.
     ///
     /// # Errors
     ///
-    /// Timeout, worker error, or transport closed/detached.
-    pub fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, XpcTransportError> {
+    /// Timeout, worker error, or transport closed/detached. Exhausting the
+    /// generation space retires the client before another request is queued.
+    pub fn exchange(&mut self, request: &[u8]) -> Result<GuardedRecord, XpcTransportError> {
         if self.detached {
             return Err(XpcTransportError::Detached);
         }
 
+        super::message::check_len(request.len(), self.largest_record).map_err(WorkerError::from)?;
         let generation = self.generation;
-        self.generation = self.generation.wrapping_add(1);
+        let next = generation.checked_add(1).ok_or(WorkerError::Unusable)?;
+        let request = GuardedRecord::try_from(request).map_err(|_| WorkerError::Unavailable)?;
+        self.generation = next;
 
         let (sender, receiver) = mpsc::sync_channel(1);
         self.submitter
             .submit(WorkerCommand::Exchange {
                 generation,
-                request: request.to_vec(),
+                request,
                 completion: sender,
             })
             .map_err(|_| XpcTransportError::Closed)?;
@@ -143,7 +144,7 @@ impl LibXpcClient {
         }
     }
 
-    fn handle_timeout(&mut self, generation: u64) -> Result<Vec<u8>, XpcTransportError> {
+    fn handle_timeout(&mut self, generation: u64) -> Result<GuardedRecord, XpcTransportError> {
         let (ack_sender, ack_receiver) = mpsc::sync_channel(1);
         let submitted = self.submitter.submit(WorkerCommand::Timeout {
             generation,
@@ -217,6 +218,7 @@ mod tests {
             submitter: unsafe_test_submitter(),
             detached: true,
             generation: 1,
+            largest_record: 1,
         };
         assert!(matches!(
             client.exchange(b"hello"),
@@ -230,14 +232,36 @@ mod tests {
             submitter: unsafe_test_submitter(),
             detached: false,
             generation: 1,
+            largest_record: 1,
         };
+        for invalid in [&b""[..], b"ab"] {
+            assert!(matches!(
+                client.exchange(invalid),
+                Err(XpcTransportError::Worker(WorkerError::Envelope(_)))
+            ));
+            assert_eq!(client.generation, 1);
+        }
         // Exchange will fail because the submitter is closed, but
         // the generation still advances.
         client.submitter.close();
-        let _ = client.exchange(b"a");
-        // Generation was consumed even though submission failed.
-        assert!(client.generation >= 2);
-        client.detached = true; // prevent Drop from submitting
+        assert!(matches!(
+            client.exchange(b"a"),
+            Err(XpcTransportError::Closed)
+        ));
+        assert_eq!(client.generation, 2);
+
+        client.generation = u64::MAX - 1;
+        assert!(matches!(
+            client.exchange(b"a"),
+            Err(XpcTransportError::Closed)
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                client.exchange(b"a"),
+                Err(XpcTransportError::Worker(WorkerError::Unusable))
+            ));
+            assert_eq!(client.generation, u64::MAX);
+        }
     }
 
     /// A closed, detached submitter that never touches a real queue.

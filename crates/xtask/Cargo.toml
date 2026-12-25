@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.sesame]
+runtime = "tokio"
+
 [lints]
 workspace = true
 
@@ -29,6 +32,8 @@ flate2 = { workspace = true }
 # A build record's checksums.
 sha2 = { workspace = true }
 hex = { workspace = true }
+# Workspace membership and the runtime dependency policy.
+toml = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The sandbox tables (both architectures), each capability's grants and each
@@ -40,5 +45,3 @@ sesame-types = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The packages' manifests, read by the test that holds them to the daemons.
-toml = { workspace = true }

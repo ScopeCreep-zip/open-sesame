@@ -28,7 +28,7 @@ use crate::v1::repository::GIT_DIR_NAME;
 use crate::v1::{NamespacePath, RepositoryName};
 
 /// Validate a directory component read from disk and require canonical case.
-fn parse_canonical(
+pub(super) fn parse_canonical(
     kind: &'static str,
     value: &str,
     leading_dot: LeadingDotPolicy,
@@ -284,8 +284,11 @@ mod tests {
         let dir = NamespaceDir::parse(&["group", "sub"]).unwrap();
         let json = serde_json::to_string(&dir).unwrap();
         assert_eq!(json, "\"group/sub\"");
-        assert_eq!(serde_json::from_str::<NamespaceDir>(&json).unwrap(), dir);
-        assert!(serde_json::from_str::<NamespaceDir>("\"Group\"").is_err());
-        assert!(serde_json::from_str::<RepoDir>("\"Repo\"").is_err());
+        assert_eq!(
+            sesame_types::v1::archive::decode::<NamespaceDir>(json.as_bytes()).unwrap(),
+            dir
+        );
+        assert!(sesame_types::v1::archive::decode::<NamespaceDir>(br#""Group""#).is_err());
+        assert!(sesame_types::v1::archive::decode::<RepoDir>(br#""Repo""#).is_err());
     }
 }

@@ -9,6 +9,8 @@ pub enum Role {
     Engine,
     Enrollment,
     Adapter,
+    /// Desktop and service clients have no native storage authority.
+    BusAdapter,
     Platform,
     Binary,
     Cli,
@@ -32,6 +34,7 @@ pub fn classify(name: &str) -> Option<Role> {
         "sesame-storage-engine" => Role::Engine,
         "sesame-storage-enrollment" => Role::Enrollment,
         "sesame-storage-linux" | "sesame-storage-macos" => Role::Adapter,
+        "sesame-platform-linux-bus" => Role::BusAdapter,
         "sesame-platform-unix"
         | "sesame-platform-linux"
         | "sesame-platform-macos"
@@ -56,6 +59,7 @@ pub fn classify(name: &str) -> Option<Role> {
         | "sesame-config"
         | "sesame-auth"
         | "sesame-profile"
+        | "sesame-storage-tokio"
         | "sesame-secrets"
         | "sesame-fuzzy"
         | "sesame-bus"
@@ -65,6 +69,89 @@ pub fn classify(name: &str) -> Option<Role> {
         "sesame-arch-tests" => Role::Architecture,
         _ => return None,
     })
+}
+
+pub(super) fn platform_base(package: &str) -> bool {
+    matches!(package, "sesame-platform-unix" | "sesame-platform-linux")
+}
+
+pub(super) fn runtime_free(package: &str) -> bool {
+    platform_base(package) || package == "sesame-storage-session-enter"
+}
+
+pub(super) fn runtime_dependency(package: &str) -> bool {
+    bus_client(package)
+        || matches!(
+            package,
+            "tokio" | "sesame-platform-linux-bus" | "sesame-storage-tokio"
+        )
+}
+
+fn bus_client(package: &str) -> bool {
+    matches!(package, "zbus" | "ashpd" | "oo7" | "futures-util")
+}
+
+// cargo-deny wrappers cannot distinguish the helper's Linux authorizer
+// fixtures from a production edge. Check every kind on the resolved edge.
+pub(super) fn permits_bus_client(source: &str, dependency: &str, linux_fixture: bool) -> bool {
+    !bus_client(dependency)
+        || source == "sesame-platform-linux-bus"
+        || (source == "sesame-storage-helper" && dependency == "zbus" && linux_fixture)
+}
+
+pub(super) fn storage_consumer(source: &str, target: &str) -> bool {
+    source.starts_with("sesame-storage-") && target.starts_with("sesame-workspace")
+}
+
+pub(super) const EXTERNAL_FORMATS: [&str; 4] = ["serde_json", "toml", "toml_edit", "plist"];
+
+pub(super) fn format_crate(target: &str) -> bool {
+    EXTERNAL_FORMATS.contains(&target) || matches!(target, "postcard" | "dcbor")
+}
+
+pub(super) fn permits_format(source: &str, target: &str, development: bool) -> bool {
+    match target {
+        "postcard" => source == "sesame-types",
+        // CLI, forge and tooling
+        // publish or consume external documents. Fixtures supply independent bytes.
+        "serde_json" => {
+            development
+                || matches!(
+                    source,
+                    "sesame-types"
+                        | "sesame-cli"
+                        | "sesame-workspace"
+                        | "sesame-arch-tests"
+                        | "xtask"
+                )
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn permits_module(package: &str, name: &str) -> bool {
+    package == "sesame-types"
+        || !matches!(
+            name,
+            "archive" | "exact" | "json" | "postcard" | "format" | "codec"
+        )
+}
+
+pub(super) fn permits_edge(source: &str, from: Role, target: &str, to: Role) -> bool {
+    !storage_consumer(source, target) && permits(from, to, target)
+}
+
+impl Role {
+    pub(super) fn unprivileged(self) -> bool {
+        matches!(self, Self::Cli | Self::Tool)
+    }
+
+    pub(super) fn privileged(self) -> bool {
+        matches!(
+            self,
+            Self::Adapter | Self::Contract | Self::Engine | Self::Binary | Self::Enrollment
+        )
+    }
 }
 
 #[must_use]
@@ -81,33 +168,15 @@ pub fn permits(source: Role, target: Role, target_name: &str) -> bool {
             matches!(target, Role::Types | Role::Contract) || target_name == "sesame-platform-unix"
         }
         Role::Adapter => matches!(target, Role::Types | Role::Contract | Role::Platform),
-        Role::Cli => !matches!(
-            target,
-            Role::Adapter
-                | Role::Contract
-                | Role::Engine
-                | Role::Binary
-                | Role::Enrollment
-                | Role::Tool
-                | Role::Architecture
-        ),
+        Role::BusAdapter => matches!(target, Role::Types | Role::Platform),
+        Role::Cli | Role::Tool => {
+            !target.privileged() && !matches!(target, Role::Tool | Role::Architecture)
+        }
         Role::Architecture => false,
         Role::Platform | Role::Library | Role::Consumer => !matches!(
             target,
             Role::Contract | Role::Binary | Role::Cli | Role::Tool | Role::Architecture
         ),
         Role::Binary => !matches!(target, Role::Cli | Role::Tool | Role::Architecture),
-        // The tool reads the command line's definition and the libraries'
-        // tables; like the command line it links nothing privileged.
-        Role::Tool => !matches!(
-            target,
-            Role::Adapter
-                | Role::Contract
-                | Role::Engine
-                | Role::Binary
-                | Role::Enrollment
-                | Role::Tool
-                | Role::Architecture
-        ),
     }
 }

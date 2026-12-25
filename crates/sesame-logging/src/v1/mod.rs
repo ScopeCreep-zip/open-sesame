@@ -124,14 +124,14 @@ pub enum Error {
     #[error("{FILTER_VARIABLE} is not UTF-8")]
     NotUnicode,
     /// `RUST_LOG` holds a directive the filter does not read.
-    #[error("{FILTER_VARIABLE} is '{stated}': {source}")]
+    #[error("invalid {FILTER_VARIABLE} directive: '{stated}'")]
     Filter {
         stated: String,
         #[source]
         source: tracing_subscriber::filter::ParseError,
     },
     /// A global subscriber is installed already.
-    #[error("a tracing subscriber is installed already: {0}")]
+    #[error("a tracing subscriber is installed already")]
     Installed(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
@@ -214,40 +214,57 @@ pub fn install(process: Process) -> Result<(), Error> {
     .map_err(Error::Installed)
 }
 
+/// Capture events on the calling thread without changing the process subscriber.
+///
+/// # Panics
+/// Panics if the test writer is poisoned or receives invalid UTF-8.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn capture_log<T>(level: tracing::Level, operation: impl FnOnce() -> T) -> (T, String) {
+    capture_filtered(EnvFilter::new(level.to_string()), operation)
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn capture_filtered<T>(directives: EnvFilter, operation: impl FnOnce() -> T) -> (T, String) {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the buffer's lock is not poisoned")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Buffer(Arc::new(Mutex::new(Vec::new())));
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(directives)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_level(false)
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, operation);
+    let bytes = std::mem::take(&mut *buffer.0.lock().expect("the buffer's lock is not poisoned"));
+    (
+        result,
+        String::from_utf8(bytes).expect("formatted tracing events are UTF-8"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
-    /// The events written under `stated` by a process whose default level
-    /// is `default`: one of this crate's target at each level, then one of
-    /// the transport's at each level.
     fn logged(default: LevelFilter, stated: Option<&str>) -> String {
-        #[derive(Clone)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .expect("the buffer's lock is not poisoned")
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buffer = Buffer(Arc::new(Mutex::new(Vec::new())));
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(filter(default, stated).unwrap())
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .with_target(false)
-            .with_level(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), log) = capture_filtered(filter(default, stated).unwrap(), || {
             tracing::warn!("own-warn");
             tracing::info!("own-info");
             tracing::debug!("own-debug");
@@ -255,16 +272,7 @@ mod tests {
             tracing::info!(target: "rekindle_transport_ipc::session", "transport-info");
             tracing::debug!(target: "rekindle_transport_ipc::session", "transport-debug");
         });
-        let bytes = buffer
-            .0
-            .lock()
-            .expect("the buffer's lock is not poisoned")
-            .clone();
-        String::from_utf8(bytes)
-            .unwrap()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+        log.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// The transport logs at `warn` under every general level, never above
@@ -319,11 +327,14 @@ mod tests {
     #[test]
     fn a_directive_the_filter_does_not_read_is_an_error_that_states_it() {
         let error = filter(LevelFilter::INFO, Some("sesame_bus=loud")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid RUST_LOG directive: 'sesame_bus=loud'"
+        );
         assert!(
-            error
-                .to_string()
-                .starts_with("RUST_LOG is 'sesame_bus=loud': "),
-            "{error}"
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<tracing_subscriber::filter::ParseError>()
         );
     }
 

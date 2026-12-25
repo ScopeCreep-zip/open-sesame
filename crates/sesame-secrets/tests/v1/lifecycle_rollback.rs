@@ -1,4 +1,6 @@
+use sesame_types::v1::exact::driver::{Governance, Stopped};
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::future::pending;
 use std::sync::Arc;
 
 use rusqlite::{Connection, ffi};
@@ -45,60 +47,70 @@ fn assert_same_failure(expected: &LifecycleError, actual: LifecycleError) {
         panic!("retained failure lost native statement or rollback evidence");
     };
     assert!(Arc::ptr_eq(expected_rollback, &rollback));
-    let (LifecycleError::Database(expected), LifecycleError::Database(actual)) =
-        (expected_primary.as_ref(), primary.as_ref())
-    else {
-        panic!("retained primary failure changed type");
-    };
-    assert!(Arc::ptr_eq(expected, actual));
+    match (expected_primary.as_ref(), primary.as_ref()) {
+        (LifecycleError::Database(expected), LifecycleError::Database(actual)) => {
+            assert!(Arc::ptr_eq(expected, actual));
+        }
+        (LifecycleError::Stopped(expected), LifecycleError::Stopped(actual)) => {
+            assert_eq!(expected, actual);
+        }
+        _ => panic!("retained primary failure changed type"),
+    }
 }
 
-fn assert_admission_closed(
+async fn assert_admission_closed(
     store: &mut LifecycleStore,
     intent: &TransitionIntent,
     expected: &LifecycleError,
 ) {
-    assert_same_failure(expected, store.lookup(intent).unwrap_err());
+    assert_same_failure(expected, store.lookup(intent, pending()).await.unwrap_err());
     assert_same_failure(expected, store.check_health().unwrap_err());
     let mut next = intent.clone();
     next.operation_id = Uuid::new_v4();
     next.profile = TrustProfileName::try_from("other").unwrap();
-    let Err(error) = store.admit(&next, DaemonId::new()) else {
+    let Err(error) = store.admit(&next, DaemonId::new(), pending()).await else {
         panic!("failed writer admitted another profile");
     };
     assert_same_failure(expected, error);
 }
 
-#[test]
-fn statement_and_rollback_failures_survive_poisoning_and_reopen() {
-    for completing in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("operations.db");
-        drop(LifecycleStore::new(Connection::open(&database).unwrap()).unwrap());
-        let connection = Connection::open(&database).unwrap();
-        let mutation = if completing { "UPDATE" } else { "INSERT" };
+fn refuse_rollback(connection: &Connection, mutation: Option<&str>) {
+    if let Some(mutation) = mutation {
         connection
             .execute_batch(&format!(
                 "CREATE TRIGGER reject_write BEFORE {mutation} ON lifecycle_operations
              BEGIN SELECT RAISE(ABORT, 'injected statement failure'); END;"
             ))
             .unwrap();
-        // SAFETY: `connection` is open and owned by this thread; the callback
-        // is a `fn` with no state and its user-data pointer is null, so
-        // nothing it reaches outlives the connection it stays installed on.
-        #[expect(
-            unsafe_code,
-            reason = "sqlite3_set_authorizer is the FFI call that installs the callback"
-        )]
-        let installed = unsafe {
-            ffi::sqlite3_set_authorizer(
-                connection.handle(),
-                Some(deny_rollback),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(installed, ffi::SQLITE_OK);
-        let mut store = LifecycleStore::new(connection).unwrap();
+    }
+    // SAFETY: `connection` is open and owned by this thread; the callback
+    // is a `fn` with no state and its user-data pointer is null, so
+    // nothing it reaches outlives the connection it stays installed on.
+    #[expect(
+        unsafe_code,
+        reason = "sqlite3_set_authorizer is the FFI call that installs the callback"
+    )]
+    let installed = unsafe {
+        ffi::sqlite3_set_authorizer(
+            connection.handle(),
+            Some(deny_rollback),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(installed, ffi::SQLITE_OK);
+}
+
+#[tokio::test]
+async fn statement_or_deadline_and_rollback_failures_survive_poisoning_and_reopen() {
+    let owner = Arc::new(Governance::start());
+    for (completing, expire) in [(false, false), (true, false), (false, true), (true, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("operations.db");
+        drop(LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap());
+        let connection = Connection::open(&database).unwrap();
+        let mutation = if completing { "UPDATE" } else { "INSERT" };
+        refuse_rollback(&connection, (!expire).then_some(mutation));
+        let mut store = LifecycleStore::new(&owner, connection).unwrap();
         store.check_health().unwrap();
         let intent = TransitionIntent {
             operation_id: Uuid::new_v4(),
@@ -109,37 +121,58 @@ fn statement_and_rollback_failures_survive_poisoning_and_reopen() {
             compensates: None,
         };
         let executor = DaemonId::new();
+        let mut polls = 0;
+        let stop = std::future::poll_fn(|_| {
+            polls += 1;
+            if expire && polls == 4 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
         let error = if completing {
             assert!(matches!(
-                store.admit(&intent, executor).unwrap(),
+                store.admit(&intent, executor, pending()).await.unwrap(),
                 Admission::Fresh
             ));
             store
-                .complete(&TransitionExecution {
-                    intent: intent.clone(),
-                    executor,
-                    actual: ProfileAvailability::Active,
-                    outcome: TransitionOutcome::Applied,
-                })
+                .complete(
+                    &TransitionExecution {
+                        intent: intent.clone(),
+                        executor,
+                        actual: ProfileAvailability::Active,
+                        outcome: TransitionOutcome::Applied,
+                    },
+                    stop,
+                )
+                .await
                 .unwrap_err()
         } else {
-            match store.admit(&intent, executor) {
+            match store.admit(&intent, executor, stop).await {
                 Err(error) => error,
                 Ok(_) => panic!("injected admission failure was hidden"),
             }
         };
-        assert_admission_closed(&mut store, &intent, &error);
+        assert_admission_closed(&mut store, &intent, &error).await;
+        assert!(!format!("{error} {error:?}").contains("injected statement failure"));
         let LifecycleError::Rollback { primary, rollback } = error else {
             panic!("both failure boundaries must remain typed");
         };
-        assert!(matches!(*primary, LifecycleError::Database(error)
-            if error.sqlite_error().unwrap().extended_code.get() & 0xff == ffi::SQLITE_CONSTRAINT));
+        if expire {
+            assert!(matches!(
+                *primary,
+                LifecycleError::Stopped(Stopped::Deadline)
+            ));
+        } else {
+            assert!(matches!(*primary, LifecycleError::Database(error)
+                if error.sqlite_error().unwrap().extended_code.get() & 0xff == ffi::SQLITE_CONSTRAINT));
+        }
         assert_eq!(
             rollback.sqlite_error().unwrap().extended_code.get(),
             ffi::SQLITE_AUTH
         );
         drop(store);
-        let recovered = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+        let recovered = LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
         recovered.check_health().unwrap();
         let expected = if completing {
             TransitionStatus::Interrupted {
@@ -149,6 +182,9 @@ fn statement_and_rollback_failures_survive_poisoning_and_reopen() {
         } else {
             TransitionStatus::Unknown
         };
-        assert_eq!(recovered.lookup(&intent).unwrap(), expected);
+        assert_eq!(
+            recovered.lookup(&intent, pending()).await.unwrap(),
+            expected
+        );
     }
 }

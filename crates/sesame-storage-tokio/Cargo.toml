@@ -1,0 +1,18 @@
+[package]
+name = "sesame-storage-tokio"
+description = "Tokio scheduling for storage helper clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+helper = ["dep:sesame-storage-protocol"]
+
+[dependencies]
+sesame-storage-protocol = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "time"] }

@@ -104,7 +104,7 @@ pub enum ServiceRegistration {
 /// Failure of a `launchctl` invocation.
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchctlError {
-    #[error("launchctl execution failed: {0}")]
+    #[error("launchctl execution failed")]
     Exec(#[source] std::io::Error),
     #[error("launchctl {subcommand} exited with status {status}: {stderr}")]
     NonZero {

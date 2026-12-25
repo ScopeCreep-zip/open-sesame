@@ -10,20 +10,25 @@
 //! unauthenticated bytes by production code.
 
 /// One complete, provenance-checked request message.
-#[derive(Debug)]
-pub struct AuthenticatedFrame {
-    bytes: Vec<u8>,
+pub struct AuthenticatedFrame<'record> {
+    bytes: &'record [u8],
 }
 
-impl AuthenticatedFrame {
+impl std::fmt::Debug for AuthenticatedFrame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[REDACTED; {} bytes]", self.len())
+    }
+}
+
+impl<'record> AuthenticatedFrame<'record> {
     /// Wrap bytes whose provenance the calling transport has proven.
-    pub(in crate::v1::transport) const fn from_authenticated(bytes: Vec<u8>) -> Self {
+    pub(in crate::v1::transport) const fn from_authenticated(bytes: &'record [u8]) -> Self {
         Self { bytes }
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes
     }
 
     #[must_use]
@@ -38,9 +43,9 @@ impl AuthenticatedFrame {
 }
 
 #[cfg(test)]
-impl AuthenticatedFrame {
+impl<'record> AuthenticatedFrame<'record> {
     /// Test-only construction for session tests.
-    pub(crate) const fn for_test(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+    pub(crate) const fn for_test(bytes: &'record [u8]) -> Self {
+        Self::from_authenticated(bytes)
     }
 }

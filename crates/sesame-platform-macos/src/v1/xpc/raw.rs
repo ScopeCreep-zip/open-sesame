@@ -11,6 +11,7 @@
 //! | `RawRichError` | rich-error out-parameter (+1) | `xpc_release` |
 //! | `RawSecCode` | `SecCodeCreateWithXPCMessage` | `CFRelease` |
 //! | `RawDispatchQueue` | `dispatch_queue_create` | `dispatch_release` |
+//! | `DispatchData` | `dispatch_data_create` | `dispatch_release` |
 //! | C strings | `*_copy_description`, `copy_invalidation_reason` | `free(3)` |
 //!
 //! Every owner is thread-confined (`PhantomData<Rc<()>>`): none is
@@ -27,10 +28,10 @@ use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use block2::RcBlock;
+use block2::{RcBlock, StackBlock};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
@@ -39,6 +40,7 @@ use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use security_framework::os::macos::code_signing::SecRequirement;
 use security_framework_sys::code_signing::SecCodeRef;
+use sesame_types::v1::GuardedRecord;
 
 use super::diagnostic::sanitize;
 use super::ffi;
@@ -176,7 +178,7 @@ impl<'a> BorrowedObject<'a> {
         let mut len = 0_usize;
         // SAFETY: live object, NUL-terminated key, live out-parameter.
         let data = unsafe { ffi::xpc_dictionary_get_data(self.raw(), key.as_ptr(), &raw mut len) };
-        if data.is_null() {
+        if data.is_null() || isize::try_from(len).is_err() {
             return None;
         }
         // SAFETY: libxpc reports `len` readable bytes owned by this
@@ -240,39 +242,89 @@ impl RawObject {
     fn raw(&self) -> ffi::xpc_object_t {
         self.ptr.as_ptr()
     }
+}
 
-    /// A new dictionary with one data entry. `None` on allocation failure.
-    pub(crate) fn dictionary_with_data(key: &CStr, bytes: &[u8]) -> Option<Self> {
+/// The dispatch destructor owns the same immutable allocation as the
+/// dictionary, even when native code maps it after the send returns.
+struct DispatchData(NonNull<c_void>);
+
+impl Drop for DispatchData {
+    fn drop(&mut self) {
+        // SAFETY: balance the creation reference, independent of XPC's retain.
+        unsafe { ffi::dispatch_release(self.0.as_ptr()) };
+    }
+}
+
+#[derive(Default)]
+struct RecordStorage {
+    record: OnceLock<GuardedRecord>,
+    // Fields drop in declaration order. Disconnection observes completion
+    // of the guard's destructor without reading a freed allocation.
+    #[cfg(test)]
+    released: OnceLock<std::sync::mpsc::Sender<()>>,
+}
+
+/// Reserve the destructor before dispatch. Only publication can initialize
+/// its record, and only once. Dropping an unused reservation releases it.
+pub(super) struct Dictionary {
+    object: RawObject,
+    storage: Arc<RecordStorage>,
+    destructor: RcBlock<dyn Fn()>,
+}
+
+impl Dictionary {
+    fn reserve(object: RawObject) -> Option<Self> {
+        let storage = Arc::new(RecordStorage::default());
+        let owner = Arc::clone(&storage);
+        let block = StackBlock::new(move || {
+            // Disposal of the last block reference drops the captured Arc.
+            // The default dispatch queue can run this on any thread.
+            std::hint::black_box(&owner);
+        });
+        // SAFETY: the live stack block has the exact void(void) signature.
+        // Its copy owns the Arc; allocation failure leaves the stack guard intact.
+        let destructor = unsafe { RcBlock::copy(std::ptr::from_ref(&*block).cast_mut()) }?;
+        Some(Self {
+            object,
+            storage,
+            destructor,
+        })
+    }
+
+    pub(super) fn request() -> Option<Self> {
         // SAFETY: returns +1 or null.
-        let dictionary = unsafe { Self::adopt(ffi::xpc_dictionary_create_empty()) }?;
-        dictionary.set_data(key, bytes);
-        Some(dictionary)
+        Self::reserve(unsafe { RawObject::adopt(ffi::xpc_dictionary_create_empty()) }?)
     }
 
-    /// A reply dictionary for `request` with one data entry. `None` when
-    /// the request carries no reply context or allocation fails.
-    pub(crate) fn reply_with_data(
-        request: BorrowedObject<'_>,
-        key: &CStr,
-        bytes: &[u8],
-    ) -> Option<Self> {
-        // SAFETY: live dictionary; returns +1 or null (`xpc.h` 1959-1981).
-        let reply = unsafe { Self::adopt(ffi::xpc_dictionary_create_reply(request.raw())) }?;
-        reply.set_data(key, bytes);
-        Some(reply)
+    /// Reserve the request's reply context before an operation can run.
+    pub(super) fn reply(request: BorrowedObject<'_>) -> Option<Self> {
+        if request.kind() != XpcKind::Dictionary {
+            return None;
+        }
+        // SAFETY: live dictionary; returns +1 or null (`xpc.h` 1964-1987).
+        Self::reserve(unsafe { RawObject::adopt(ffi::xpc_dictionary_create_reply(request.raw())) }?)
     }
 
-    fn set_data(&self, key: &CStr, bytes: &[u8]) {
-        // SAFETY: live dictionary we own; NUL-terminated key; live slice;
-        // libxpc copies the bytes.
-        unsafe {
-            ffi::xpc_dictionary_set_data(
-                self.raw(),
-                key.as_ptr(),
+    pub(super) fn with_data(self, key: &CStr, record: GuardedRecord) -> Option<RawObject> {
+        let bytes = self.storage.record.get_or_init(|| record).as_ref();
+        // SAFETY: dispatch retains the non-default destructor until its last
+        // read (dispatch/data.h:98–125). Its capture keeps the initialized
+        // record immutable and live independently of this dictionary owner.
+        let data = DispatchData(NonNull::new(unsafe {
+            ffi::dispatch_data_create(
                 bytes.as_ptr().cast(),
                 bytes.len(),
-            );
-        }
+                std::ptr::null_mut(),
+                RcBlock::as_ptr(&self.destructor),
+            )
+        })?);
+        // SAFETY: XPC retains the live data object and returns +1 (xpc.h:784–806).
+        let value =
+            unsafe { RawObject::adopt(ffi::xpc_data_create_with_dispatch_data(data.0.as_ptr())) }?;
+        // SAFETY: fresh dictionary, terminated key and live value. The
+        // dictionary retains its own reference (xpc.h:1989–2011).
+        unsafe { ffi::xpc_dictionary_set_value(self.object.raw(), key.as_ptr(), value.raw()) };
+        Some(self.object)
     }
 }
 
@@ -852,7 +904,136 @@ pub(crate) fn validate_message_code(
 
 #[cfg(test)]
 mod tests {
+    use super::super::message;
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn native_exchange_releases_the_request_after_reply_or_cancellation() {
+        // The anonymous endpoint is local to this test. Exercise the actual
+        // message callbacks without installing a privileged Mach service.
+        let queue = RawDispatchQueue::serial(c"open-sesame.test.exchange").unwrap();
+        // SAFETY: null name creates an anonymous listener (connection.h:129–166).
+        let listener = RawConnection(
+            unsafe { RawObject::adopt(ffi::xpc_connection_create(std::ptr::null(), queue.raw())) }
+                .unwrap(),
+        );
+        let (handled, observations) = mpsc::channel();
+        listener.set_event_handler(&OwnedHandler::new(move |event| {
+            let Some(peer) = event.and_then(RawConnection::from_delivered) else {
+                return;
+            };
+            let handled = handled.clone();
+            peer.set_event_handler(&OwnedHandler::new(move |event| {
+                let Some(request) = event.filter(|e| e.kind() == XpcKind::Dictionary) else {
+                    return;
+                };
+                let Some(remote) = request
+                    .remote_connection()
+                    .and_then(RawConnection::from_delivered)
+                else {
+                    return;
+                };
+                let result = message::respond(
+                    request,
+                    7,
+                    |bytes| {
+                        if bytes == b"request" {
+                            GuardedRecord::try_from(&b"reply"[..]).ok()
+                        } else {
+                            None
+                        }
+                    },
+                    |reply| remote.send(reply),
+                );
+                let _ = handled.send(result);
+                if result.is_none() {
+                    remote.cancel();
+                }
+            }));
+            peer.activate();
+        }));
+        listener.activate();
+        // SAFETY: created listener, active, returns +1 (endpoint.h:6–22).
+        let endpoint =
+            unsafe { RawObject::adopt(ffi::xpc_endpoint_create(listener.0.raw())) }.unwrap();
+        for (input, expected) in [(&b"request"[..], Some(())), (b"cancel", None)] {
+            // SAFETY: endpoint belongs to the live listener, result is +1.
+            let client = RawConnection(
+                unsafe {
+                    RawObject::adopt(ffi::xpc_connection_create_from_endpoint(endpoint.raw()))
+                }
+                .unwrap(),
+            );
+            client.set_event_handler(&OwnedHandler::new(|_| {}));
+            client.activate();
+            let dictionary = Dictionary::request().unwrap();
+            let (sender, released) = mpsc::channel();
+            dictionary.storage.released.set(sender).unwrap();
+            let request = dictionary
+                .with_data(c"record", GuardedRecord::try_from(input).unwrap())
+                .unwrap();
+            let (sender, received) = mpsc::channel();
+            let callback = OwnedHandler::new(move |event| {
+                let result = event.map(|reply| {
+                    (
+                        reply.error_event(),
+                        message::record(reply, 7).is_ok_and(|bytes| bytes == b"reply"),
+                    )
+                });
+                let _ = sender.send(result);
+            });
+            client.send_with_reply(&request, &queue, &callback);
+            drop(request);
+            assert_eq!(observations.recv_timeout(WAIT), Ok(expected));
+            let outcome = received.recv_timeout(WAIT).unwrap().unwrap();
+            match expected {
+                Some(()) => assert_eq!(outcome, (None, true)),
+                None => assert_eq!(outcome, (Some(XpcErrorEvent::Invalid), false)),
+            }
+            client.cancel();
+            assert_eq!(
+                released.recv_timeout(WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+        listener.cancel();
+    }
+
+    #[test]
+    fn retained_dictionary_uses_the_guarded_allocation() {
+        let dictionary = Dictionary::request().unwrap();
+        let storage = Arc::downgrade(&dictionary.storage);
+        let (sender, released) = mpsc::channel();
+        dictionary.storage.released.set(sender).unwrap();
+        let record = GuardedRecord::try_from(&b"record"[..]).unwrap();
+        let address = record.as_ref().as_ptr();
+        let message = dictionary.with_data(c"record", record).unwrap();
+        let retained = message.borrow().retain();
+        drop(message);
+        let bytes = retained.borrow().dictionary_data(c"record").unwrap();
+        assert_eq!(bytes.as_ptr(), address);
+        assert_eq!(bytes, b"record");
+        assert_eq!(storage.strong_count(), 1);
+        drop(retained);
+        assert_eq!(
+            released.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(storage.strong_count(), 0);
+    }
+
+    #[test]
+    fn abandoning_a_dictionary_releases_the_reserved_destructor() {
+        let dictionary = Dictionary::request().unwrap();
+        let storage = Arc::downgrade(&dictionary.storage);
+        assert_eq!(storage.strong_count(), 2);
+        drop(dictionary);
+        assert_eq!(storage.strong_count(), 0);
+    }
 
     /// None of these may be `Send`. The check is negative, so it is an
     /// auto-trait probe: the inherent constant exists only for a `Send`
@@ -872,6 +1053,8 @@ mod tests {
             const SEND: bool = true;
         }
         assert!(!Probe::<RawObject>::SEND);
+        assert!(!Probe::<Dictionary>::SEND);
+        assert!(!Probe::<DispatchData>::SEND);
         assert!(!Probe::<RawConnection>::SEND);
         assert!(!Probe::<RawPeerRequirement>::SEND);
         assert!(!Probe::<RawDispatchQueue>::SEND);

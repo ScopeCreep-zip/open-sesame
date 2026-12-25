@@ -5,7 +5,8 @@
 //! chmod(3), and `epoll_pwait` for `epoll_wait(3)`. rustix makes `renameat`
 //! and `ppoll` on both architectures.
 
-use super::{Call, Capability, path, probe};
+use super::{Call, path, probe};
+use sesame_types::v1::DaemonCapability;
 
 /// The calls every sandboxed daemon makes.
 pub const RUNTIME: &[Call] = &[
@@ -263,6 +264,8 @@ const CUSTODY: &[Call] = &[
 /// the system journal and each entry sent on it are the runtime's `socket`,
 /// `connect` and `write`.
 const AUDIT_LOG: &[Call] = &[
+    // HistoricalReader reads through a cloned descriptor without moving the append offset.
+    probe("pread64"),
     path(
         "setsockopt",
         "the connection to the storage helper bounds each send and receive and sizes its send buffer (sesame_platform_linux::v1::seqpacket::connect)",
@@ -283,24 +286,24 @@ const AUDIT_LOG: &[Call] = &[
 
 /// The calls of `capability` beyond [`RUNTIME`].
 #[must_use]
-pub fn calls(capability: Capability) -> &'static [Call] {
+pub fn calls(capability: DaemonCapability) -> &'static [Call] {
     match capability {
-        Capability::AuditLog => AUDIT_LOG,
-        Capability::Custody => CUSTODY,
-        Capability::BusClient => BUS_CLIENT,
-        Capability::BusServer => BUS_SERVER,
-        Capability::SystemBus => SYSTEM_BUS,
-        Capability::Wayland => WAYLAND,
-        Capability::SelectionReceive => SELECTION_RECEIVE,
-        Capability::Overlay => OVERLAY,
-        Capability::MruStack => MRU_STACK,
-        Capability::Sqlite => SQLITE,
-        Capability::PrivateDirs => PRIVATE_DIRS,
-        Capability::AtomicFiles => ATOMIC_FILES,
-        Capability::ConfigRead
-        | Capability::ConfigWrite
-        | Capability::Notify
-        | Capability::SshAgent
-        | Capability::Cache => &[],
+        DaemonCapability::AuditLog => AUDIT_LOG,
+        DaemonCapability::Custody => CUSTODY,
+        DaemonCapability::BusClient => BUS_CLIENT,
+        DaemonCapability::BusServer => BUS_SERVER,
+        DaemonCapability::SystemBus => SYSTEM_BUS,
+        DaemonCapability::Wayland => WAYLAND,
+        DaemonCapability::SelectionReceive => SELECTION_RECEIVE,
+        DaemonCapability::Overlay => OVERLAY,
+        DaemonCapability::MruStack => MRU_STACK,
+        DaemonCapability::Sqlite => SQLITE,
+        DaemonCapability::PrivateDirs => PRIVATE_DIRS,
+        DaemonCapability::AtomicFiles => ATOMIC_FILES,
+        DaemonCapability::ConfigRead
+        | DaemonCapability::ConfigWrite
+        | DaemonCapability::Notify
+        | DaemonCapability::SshAgent
+        | DaemonCapability::Cache => &[],
     }
 }

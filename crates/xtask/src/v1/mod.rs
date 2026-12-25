@@ -28,6 +28,7 @@
 mod build_info;
 #[cfg(target_os = "linux")]
 mod package;
+mod runtimes;
 #[cfg(target_os = "linux")]
 mod sandbox_docs;
 
@@ -80,6 +81,8 @@ struct Xtask {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Check each binary's locked normal dependencies in isolation.
+    CheckRuntimes,
     /// Render the man pages: target/man/sesame.1.gz and one page for each
     /// subcommand.
     Man,
@@ -143,6 +146,7 @@ enum Task {
 pub(crate) fn main() -> Result<()> {
     let root = workspace_root()?;
     match Xtask::parse().task {
+        Task::CheckRuntimes => runtimes::check(&root),
         Task::Man => man(&root.join(MAN_DIR)),
         Task::Completions => completions(&root.join(COMPLETIONS_DIR)),
         Task::Docs => run(&root, CARGO, &["doc", "--no-deps", "--workspace"]),

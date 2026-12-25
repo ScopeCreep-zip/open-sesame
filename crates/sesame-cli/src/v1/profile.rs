@@ -57,9 +57,14 @@ async fn transition_to(
     let intent = transition::intent(client, profile.clone(), desired)
         .await
         .with_context(failed)?;
-    transition::execute(client, &intent)
-        .await
-        .with_context(failed)?;
+    if let Err(error) = transition::execute(client, &intent).await {
+        let context = if error.is_unconfirmed() {
+            format!("could not confirm the requested state of profile '{profile}'")
+        } else {
+            failed()
+        };
+        return Err(error).context(context);
+    }
     Ok(())
 }
 

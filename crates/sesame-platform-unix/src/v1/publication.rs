@@ -137,6 +137,27 @@ pub fn publish_with<E>(
     check: impl FnOnce(BorrowedFd<'_>) -> Result<(), E>,
     sync_directory: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
 ) -> Result<(), PublishError<E>> {
+    publish_using(
+        directory,
+        name,
+        |file| file.write_all(contents),
+        mode,
+        existing,
+        check,
+        sync_directory,
+    )
+}
+
+/// Stream into the checked temporary under the same publication protocol.
+pub(super) fn publish_using<E>(
+    directory: BorrowedFd<'_>,
+    name: &OsStr,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    mode: u32,
+    existing: Existing,
+    check: impl FnOnce(BorrowedFd<'_>) -> Result<(), E>,
+    sync_directory: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
+) -> Result<(), PublishError<E>> {
     if !is_file_name(name) {
         return Err(PublishError::InvalidName);
     }
@@ -149,8 +170,7 @@ pub fn publish_with<E>(
             .map_err(|errno| not_published("fchmod", errno))?;
         check(descriptor.as_fd()).map_err(PublishError::Rejected)?;
         let mut file = File::from(descriptor);
-        file.write_all(contents)
-            .map_err(|source| not_published("write", source))?;
+        write(&mut file).map_err(|source| not_published("write", source))?;
         sync_file(&file).map_err(|source| not_published("fsync", source))?;
         place(directory, &temporary, name, existing)
     })();
@@ -454,6 +474,6 @@ mod tests {
                 Err(PublishError::InvalidName)
             ));
         }
-        assert!(names(temp.path()).is_empty());
+        assert_eq!(names(temp.path()), Vec::<std::ffi::OsString>::new());
     }
 }

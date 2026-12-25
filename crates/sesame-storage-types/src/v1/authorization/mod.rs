@@ -15,11 +15,18 @@ use sesame_types::v1::AuthorizationInteraction;
 /// interact with the user to decide (Linux: polkit's authentication
 /// dialog). Each platform's authorizer reads the part that is its own and
 /// refuses the other.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Wire keys: 0 proof, 1 interaction.
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationEvidence {
     /// The externalized authorization, when the requester holds one.
     pub proof: Option<AuthorizationExternalFormBytes>,
     /// Whether the platform's authority may ask the user.
     pub interaction: AuthorizationInteraction,
+}
+
+impl std::fmt::Debug for AuthorizationEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthorizationEvidence([REDACTED])")
+    }
 }

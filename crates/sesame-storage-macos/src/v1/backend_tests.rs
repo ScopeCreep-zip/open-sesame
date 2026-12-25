@@ -25,6 +25,7 @@ use super::super::boot::{LaunchctlError, ServiceRegistration};
 use super::super::condition::VolumeRef;
 use super::super::diskutil::{ApfsContainer, ApfsVolume, DiskUtilError, DiskUtilInfo, DiskUuid};
 use super::super::fstab;
+use super::super::synthetic::MaterializationError;
 use super::*;
 
 const STARTUP_CONTAINER: u128 = 0xC621_463F_3A0E_4B83_B07C_3E3F_1A12_B7D9;
@@ -90,7 +91,7 @@ struct Host {
     created: u32,
     bootouts: u32,
     /// `apfs.util -t` fails: the entry waits for a reboot.
-    materialization_fails: bool,
+    materialization_failure: Option<MaterializationError>,
 }
 
 /// The modelled host. Clones share one host.
@@ -312,9 +313,9 @@ impl Native for Mac {
         self.unmount(path)
     }
 
-    fn materialize_synthetic(&self) -> std::io::Result<()> {
-        if self.with(|host| host.materialization_fails) {
-            return Err(std::io::Error::other("apfs.util -t exited with Some(1)"));
+    fn materialize_synthetic(&self) -> Result<(), MaterializationError> {
+        if let Some(error) = self.with(|host| host.materialization_failure.take()) {
+            return Err(error);
         }
         let contents = std::fs::read_to_string(self.configuration.join("synthetic.conf"))?;
         self.with(|host| {
@@ -550,8 +551,9 @@ fn the_backend_holds_its_contract_from_a_host_with_no_volume_and_when_establishe
         evidence::rendered_mounter_plist()
     );
 
-    assert!(
-        f.applied().is_empty(),
+    assert_eq!(
+        f.applied(),
+        Vec::<String>::new(),
         "an established host applies nothing"
     );
     let (state, _) = f.backend.inspect(&f.spec).unwrap();
@@ -571,7 +573,8 @@ fn an_action_of_a_creating_plan_has_no_volume_until_its_creation_is_established(
         .unwrap_err()
         .to_string();
     assert!(error.contains("has established none"), "{error}");
-    assert!(f.mac.named("Workspace").is_empty());
+    assert_eq!(f.mac.named("Workspace"), Vec::<Uuid>::new());
+    assert_eq!(f.mac.with(|host| host.created), 0);
 }
 
 #[test]
@@ -630,7 +633,7 @@ fn a_purge_removes_everything_establishing_wrote_and_then_plans_nothing() {
             "remove-synthetic-entry",
         ]
     );
-    assert!(f.mac.named("Workspace").is_empty());
+    assert_eq!(f.mac.named("Workspace"), Vec::<Uuid>::new());
     assert!(f.enrollment.now().is_none());
     assert_eq!(f.fstab(), "");
     assert!(!f.plist().exists());
@@ -639,7 +642,11 @@ fn a_purge_removes_everything_establishing_wrote_and_then_plans_nothing() {
         assert!(host.services.is_empty());
         assert_eq!(host.volumes.len(), 1, "the startup volume is left");
     });
-    assert!(f.applied().is_empty(), "a purged host applies nothing");
+    assert_eq!(
+        f.applied(),
+        Vec::<String>::new(),
+        "a purged host applies nothing"
+    );
 }
 
 #[test]
@@ -702,23 +709,55 @@ fn a_service_registered_from_another_plist_is_removed_before_the_plist_is_replac
 
 #[test]
 fn a_synthetic_entry_that_is_not_materialized_defers_to_a_reboot() {
-    let f = fixture();
-    f.mac.with(|host| host.materialization_fails = true);
-    assert!(matches!(
-        f.converge(),
-        Err(Violation::Deferred {
-            reason: DeferralReason::RebootRequired,
-            ..
-        })
-    ));
-    // The entry is written, and nothing is mounted where no directory is.
-    assert!(
-        std::fs::read_to_string(f.configuration.join("synthetic.conf"))
-            .unwrap()
-            .lines()
-            .any(|line| line == "workspace")
-    );
-    assert!(f.mac.with(|host| host.mounts.is_empty()));
+    for (failure, errno, exit_code) in [
+        (
+            MaterializationError::from(std::io::Error::from_raw_os_error(13)),
+            Some(13),
+            None,
+        ),
+        (
+            MaterializationError::from(std::io::Error::other("private-native-subject")),
+            None,
+            None,
+        ),
+        (MaterializationError::Exit(Some(1)), None, Some(1)),
+        (MaterializationError::Exit(None), None, None),
+    ] {
+        assert_eq!(sesame_types::v1::PrivateCause::errno(&failure), errno);
+        assert_eq!(failure.exit_code(), exit_code);
+        for rendered in [
+            failure.to_string(),
+            format!("{failure:#}"),
+            format!("{failure:?}"),
+            format!("{failure:#?}"),
+        ] {
+            assert!(!rendered.contains("private-native-subject"));
+        }
+        if let MaterializationError::Io(cause) = &failure {
+            assert!(cause.inspect::<std::io::Error>().is_some());
+            assert!(std::error::Error::source(cause).is_none());
+        }
+        let f = fixture();
+        f.mac
+            .with(|host| host.materialization_failure = Some(failure));
+        assert!(matches!(
+            f.converge(),
+            Err(Violation::Deferred {
+                reason: DeferralReason::RebootRequired,
+                action_id,
+            }) if action_id.as_str() == "03-synthetic-entry"
+        ));
+        let contents = std::fs::read_to_string(f.configuration.join("synthetic.conf")).unwrap();
+        assert_eq!(
+            contents.lines().filter(|line| *line == "workspace").count(),
+            1
+        );
+        f.mac.with(|host| {
+            assert!(host.materialization_failure.is_none());
+            assert!(!host.directories.contains("workspace"));
+            assert!(host.mounts.is_empty());
+        });
+    }
 }
 
 #[test]

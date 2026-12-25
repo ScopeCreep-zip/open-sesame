@@ -22,6 +22,7 @@ use crate::v1::session::{Session, WorkspaceHelperService};
 use crate::v1::transport::frame::AuthenticatedFrame;
 
 struct SessionFactory {
+    owner: Arc<sesame_types::v1::exact::driver::Governance>,
     service: Arc<dyn WorkspaceHelperService>,
     audit: Arc<AuditCustodian>,
 }
@@ -44,7 +45,7 @@ impl ConnectionFactory for SessionFactory {
             audit_session,
         );
         Ok(Box::new(SessionHandler {
-            session: Session::new(Arc::clone(&self.service), client)
+            session: Session::new(Arc::clone(&self.owner), Arc::clone(&self.service), client)
                 .with_audit_custody(Arc::clone(&self.audit)),
         }))
     }
@@ -58,9 +59,13 @@ impl AuthenticatedRecordHandler for SessionHandler {
     /// The reply's record. A macOS session offers no lease (a lease's hold
     /// is a FIFO, which custody keeps on Linux), so no reply here carries
     /// a hold.
-    fn handle(&mut self, record: &[u8]) -> Vec<u8> {
-        let frame = AuthenticatedFrame::from_authenticated(record.to_vec());
-        self.session.handle(&frame).record
+    fn handle(&mut self, record: &[u8]) -> Option<sesame_types::v1::GuardedRecord> {
+        let frame = AuthenticatedFrame::from_authenticated(record);
+        let reply = self.session.handle(&frame).ok()?;
+        if reply.hold.is_some() {
+            return None;
+        }
+        Some(reply.record)
     }
 }
 
@@ -71,13 +76,18 @@ impl AuthenticatedRecordHandler for SessionHandler {
 ///
 /// Listener setup failures before activation.
 pub fn run_workspace_helper_listener<B: StorageBackend + 'static>(
+    owner: Arc<sesame_types::v1::exact::driver::Governance>,
     coordinator: Arc<Coordinator<B>>,
     authorizer: Arc<dyn OperationAuthorizer>,
 ) -> Result<(), super::ServiceError> {
     let service: Arc<dyn WorkspaceHelperService> = coordinator;
-    let audit = Arc::new(AuditCustodian::installed(authorizer)?);
+    let audit = Arc::new(AuditCustodian::installed(Arc::clone(&owner), authorizer)?);
     LibXpcListener::run_installed(
-        Box::new(SessionFactory { service, audit }),
+        Box::new(SessionFactory {
+            owner,
+            service,
+            audit,
+        }),
         MAX_MESSAGE_SIZE,
     )?;
     Ok(())

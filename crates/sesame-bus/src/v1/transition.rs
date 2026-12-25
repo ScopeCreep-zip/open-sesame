@@ -9,18 +9,29 @@
 
 use sesame_types::v1::{
     HubRequest, ProfileAvailability, Reply, Request, SecurityLevel, TRANSITION_REPLY_TIMEOUT,
-    TransitionExecution, TransitionFailure, TransitionIntent, TransitionOutcome, TransitionStatus,
-    TrustProfileName,
+    TransitionExecution, TransitionFailure, TransitionIntent, TransitionOutcome, TransitionResult,
+    TransitionStatus, TransitionUncertainty, TrustProfileName,
 };
 use uuid::Uuid;
 
 use super::dialler::{AskError, Dialler};
 
-/// Why a transition did not end applied. The ask failures are boxed: they
+/// Why the requester cannot report an applied transition. Ask failures are boxed: they
 /// are each several times the size of every other variant, and the error
 /// is returned on every path.
 #[derive(Debug, thiserror::Error)]
 pub enum TransitionError {
+    #[error("operation {operation_id}: {reason}")]
+    Uncertain {
+        operation_id: Uuid,
+        reason: TransitionUncertainty,
+    },
+    #[error("operation {operation_id}: transition storage unavailable")]
+    Storage {
+        operation_id: Uuid,
+        #[source]
+        source: std::collections::TryReserveError,
+    },
     /// The hub's profile list is not read, so no intent is stated.
     #[error("the hub's profile list is not read ({0}); no transition is asked")]
     Inventory(Box<AskError>),
@@ -52,7 +63,11 @@ pub enum TransitionError {
     },
     /// The secrets daemon executed the transition and rejected it.
     #[error(
-        "operation {operation_id} is executed and rejected: profile {profile} stays {actual:?}"
+        "operation {operation_id} is executed and rejected: profile {profile} stays {}",
+        match actual {
+            ProfileAvailability::Active => "active",
+            ProfileAvailability::Inactive => "inactive",
+        }
     )]
     Rejected {
         operation_id: Uuid,
@@ -66,6 +81,25 @@ pub enum TransitionError {
     /// The hub retains no admission of the transition.
     #[error("operation {operation_id} has no retained admission")]
     Unknown { operation_id: Uuid },
+}
+
+impl TransitionError {
+    /// The requester has no final execution evidence after its permitted lookup.
+    #[must_use]
+    pub const fn is_unconfirmed(&self) -> bool {
+        match self {
+            Self::Uncertain { .. }
+            | Self::Unresolved { .. }
+            | Self::Interrupted { .. }
+            | Self::Unknown { .. } => true,
+            Self::Inventory(_)
+            | Self::NotAnInventory(_)
+            | Self::NotConfigured(_)
+            | Self::Storage { .. }
+            | Self::Failed { .. }
+            | Self::Rejected { .. } => false,
+        }
+    }
 }
 
 /// The intent to bring `profile` to `desired`, asked by this end: a new
@@ -109,44 +143,59 @@ pub async fn intent(
     })
 }
 
-/// Ask the hub to execute `intent`; when no answer is read, look the same
+/// Ask the hub to execute `intent`; on uncertainty or a lost answer, look the same
 /// operation up by a request of its own (an answer that arrives late is
 /// the execution request's and answers no later request). The applied
 /// execution, held to `intent`.
 ///
 /// # Errors
 ///
-/// [`TransitionError::Unresolved`] when neither request is answered; every
+/// [`TransitionError::Unresolved`] when neither request is answered,
+/// [`TransitionError::Uncertain`] when a reported uncertainty persists; every
 /// other variant but those of [`intent`] for an answer that is not an
 /// applied execution of `intent`.
 pub async fn execute(
     client: &Dialler,
     intent: &TransitionIntent,
 ) -> Result<TransitionExecution, TransitionError> {
+    execute_once(intent, |request| ask(client, request)).await
+}
+
+// The exchange future borrows the dialler for the caller's lifetime. It
+// must not borrow the callback's temporary mutable receiver across a yield.
+async fn execute_once<F>(
+    intent: &TransitionIntent,
+    mut exchange: impl FnMut(HubRequest) -> F + Send,
+) -> Result<TransitionExecution, TransitionError>
+where
+    F: Future<Output = Result<Reply, AskError>> + Send,
+{
     let operation_id = intent.operation_id;
-    let reply = match ask(
-        client,
-        HubRequest::ProfileTransition {
-            intent: intent.clone(),
+    // Reserve the one permitted lookup before the execution can be delivered.
+    let retain = || {
+        TransitionIntent::try_from(intent).map_err(|source| TransitionError::Storage {
+            operation_id,
+            source,
+        })
+    };
+    let request = HubRequest::ProfileTransition { intent: retain()? };
+    let lookup = HubRequest::ProfileTransitionLookup { intent: retain()? };
+    let reply = match exchange(request).await {
+        Ok(reply) => match applied(intent, &reply) {
+            Err(uncertain @ TransitionError::Uncertain { .. }) => {
+                exchange(lookup).await.map_err(|_| uncertain)?
+            }
+            outcome => return outcome,
         },
-    )
-    .await
-    {
-        Ok(reply) => reply,
         Err(execution) => {
             tracing::warn!(%execution, %operation_id, profile = %intent.profile, "the transition is not answered; its operation is looked up");
-            ask(
-                client,
-                HubRequest::ProfileTransitionLookup {
-                    intent: intent.clone(),
-                },
-            )
-            .await
-            .map_err(|lookup| TransitionError::Unresolved {
-                operation_id,
-                execution: Box::new(execution),
-                lookup: Box::new(lookup),
-            })?
+            exchange(lookup)
+                .await
+                .map_err(|lookup| TransitionError::Unresolved {
+                    operation_id,
+                    execution: Box::new(execution),
+                    lookup: Box::new(lookup),
+                })?
         }
     };
     applied(intent, &reply)
@@ -169,19 +218,39 @@ fn applied(
 ) -> Result<TransitionExecution, TransitionError> {
     let operation_id = intent.operation_id;
     match intent.status_in(reply) {
-        Ok(TransitionStatus::Executed(execution)) => match execution.outcome {
-            TransitionOutcome::Applied => Ok(execution),
-            TransitionOutcome::Rejected => Err(TransitionError::Rejected {
-                operation_id,
-                profile: intent.profile.clone(),
-                actual: execution.actual,
-            }),
-        },
-        Ok(TransitionStatus::Interrupted { .. }) => {
+        TransitionResult::Reported(TransitionStatus::Executed(execution)) => {
+            match execution.outcome {
+                TransitionOutcome::Applied => {
+                    TransitionExecution::try_from(execution).map_err(|source| {
+                        TransitionError::Storage {
+                            operation_id,
+                            source,
+                        }
+                    })
+                }
+                TransitionOutcome::Rejected => Err(TransitionError::Rejected {
+                    operation_id,
+                    profile: TrustProfileName::try_from(&intent.profile).map_err(|source| {
+                        TransitionError::Storage {
+                            operation_id,
+                            source,
+                        }
+                    })?,
+                    actual: execution.actual,
+                }),
+            }
+        }
+        TransitionResult::Reported(TransitionStatus::Interrupted { .. }) => {
             Err(TransitionError::Interrupted { operation_id })
         }
-        Ok(TransitionStatus::Unknown) => Err(TransitionError::Unknown { operation_id }),
-        Err(failure) => Err(TransitionError::Failed {
+        TransitionResult::Reported(TransitionStatus::Unknown) => {
+            Err(TransitionError::Unknown { operation_id })
+        }
+        TransitionResult::Uncertain(reason) => Err(TransitionError::Uncertain {
+            operation_id,
+            reason,
+        }),
+        TransitionResult::Refused(failure) => Err(TransitionError::Failed {
             operation_id,
             failure,
         }),
@@ -193,6 +262,11 @@ mod tests {
     use sesame_types::v1::{DaemonId, ProfileId};
 
     use super::*;
+
+    const _: fn(&Dialler, &TransitionIntent) = |client, intent| {
+        fn require_send(_: impl Future + Send) {}
+        require_send(execute(client, intent));
+    };
 
     fn intent() -> TransitionIntent {
         TransitionIntent {
@@ -209,10 +283,7 @@ mod tests {
         intent: &TransitionIntent,
         result: Result<TransitionStatus, TransitionFailure>,
     ) -> Reply {
-        Reply::ProfileTransition {
-            operation_id: intent.operation_id,
-            result,
-        }
+        intent.answer(result)
     }
 
     fn executed(
@@ -241,6 +312,137 @@ mod tests {
         );
         let execution = applied(&intent, &reply).expect("an applied execution");
         assert_eq!(execution.intent, intent);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_answer_permits_only_one_correlated_lookup() {
+        let request = intent();
+        for confirmed in [false, true] {
+            let mut calls = 0;
+            let result = execute_once(&request, |message| {
+                calls += 1;
+                std::future::ready(match (calls, message) {
+                    (1, HubRequest::ProfileTransition { intent }) => {
+                        assert_eq!(intent, request);
+                        Ok(intent.answer_uncertain(TransitionUncertainty::Unanswered))
+                    }
+                    (2, HubRequest::ProfileTransitionLookup { intent }) => {
+                        assert_eq!(intent, request);
+                        if confirmed {
+                            Ok(intent.answer(Ok(executed(
+                                &intent,
+                                TransitionOutcome::Applied,
+                                intent.desired,
+                            ))))
+                        } else {
+                            Ok(intent.answer_uncertain(TransitionUncertainty::NoTimeToConfirm))
+                        }
+                    }
+                    _ => panic!("unexpected execution or lookup"),
+                })
+            })
+            .await;
+            assert_eq!(calls, 2);
+            if confirmed {
+                assert_eq!(result.unwrap().intent, request);
+            } else {
+                assert!(matches!(result, Err(TransitionError::Uncertain {
+                    operation_id, reason: TransitionUncertainty::NoTimeToConfirm
+                }) if operation_id == request.operation_id));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_a_pending_lookup_cannot_repeat_execution() {
+        use std::task::{Context, Waker};
+
+        let request = intent();
+        let mut calls = 0;
+        {
+            let mut operation = std::pin::pin!(execute_once(&request, |message| {
+                calls += 1;
+                let number = calls;
+                let expected = &request;
+                async move {
+                    match (number, message) {
+                        (1, HubRequest::ProfileTransition { intent }) => {
+                            assert_eq!(&intent, expected);
+                            Err(AskError::Unanswered)
+                        }
+                        (2, HubRequest::ProfileTransitionLookup { intent }) => {
+                            assert_eq!(&intent, expected);
+                            std::future::pending().await
+                        }
+                        _ => panic!("unexpected execution or lookup"),
+                    }
+                }
+            }));
+            let mut context = Context::from_waker(Waker::noop());
+            for _ in 0..2 {
+                assert!(operation.as_mut().poll(&mut context).is_pending());
+            }
+        }
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn a_lost_lookup_preserves_the_correlated_reason() {
+        let request = intent();
+        let mut calls = 0;
+        let error = execute_once(&request, |message| {
+            calls += 1;
+            std::future::ready(match (calls, message) {
+                (1, HubRequest::ProfileTransition { intent }) => {
+                    Ok(intent.answer_uncertain(TransitionUncertainty::Interrupted))
+                }
+                (2, HubRequest::ProfileTransitionLookup { intent }) => {
+                    assert_eq!(intent, request);
+                    Err(AskError::Unanswered)
+                }
+                _ => panic!("unexpected execution or lookup"),
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(error.is_unconfirmed());
+        assert!(matches!(
+            error,
+            TransitionError::Uncertain {
+                operation_id,
+                reason: TransitionUncertainty::Interrupted
+            } if operation_id == request.operation_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_uncertainty_for_another_operation_never_triggers_lookup() {
+        let request = intent();
+        for (reply, expected) in [
+            (
+                request.answer(Err(TransitionFailure::PersistenceUnavailable)),
+                TransitionFailure::PersistenceUnavailable,
+            ),
+            (
+                intent().answer_uncertain(TransitionUncertainty::Unanswered),
+                TransitionFailure::Conflict,
+            ),
+        ] {
+            let mut answer = Some(reply);
+            let error = execute_once(&request, |message| {
+                assert!(matches!(message, HubRequest::ProfileTransition { .. }));
+                std::future::ready(Ok(answer.take().expect("execution must not be replayed")))
+            })
+            .await
+            .unwrap_err();
+            assert!(!error.is_unconfirmed());
+            assert!(matches!(
+                error,
+                TransitionError::Failed { operation_id, failure }
+                    if operation_id == request.operation_id && failure == expected
+            ));
+        }
     }
 
     #[test]
@@ -274,6 +476,10 @@ mod tests {
                 "{error} does not name its operation"
             );
         }
+        assert_eq!(
+            applied(&intent, &answers[0]).unwrap_err().to_string(),
+            format!("operation {operation} is executed and rejected: profile work stays inactive")
+        );
     }
 
     #[test]

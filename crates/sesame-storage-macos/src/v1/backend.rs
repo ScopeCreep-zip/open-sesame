@@ -30,7 +30,7 @@ use sesame_storage_backend::v1::{
     Verification,
 };
 use sesame_storage_types::v1::identity::StorageIdentity;
-use sesame_storage_types::v1::plan::{Digest, OperationId};
+use sesame_storage_types::v1::plan::OperationId;
 use sesame_storage_types::v1::policy::{
     AvailabilityPolicy, DestructionPolicy, WorkspaceStorageSpec,
 };
@@ -302,17 +302,25 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> MacOsBackend<E, R, N> {
         })
     }
 
-    /// Whether `volume` is what the host shows mounted at `path`, and
-    /// the container the host reports for it.
-    fn volume_mounted_at(
-        &self,
-        path: &Path,
-        volume: Uuid,
-    ) -> Result<(bool, MountedAt), BackendError> {
-        let observed = self.mounted_at(path)?;
-        let mounted =
-            matches!(&observed, MountedAt::Volume { volume_uuid, .. } if *volume_uuid == volume);
-        Ok((mounted, observed))
+    fn volume_mounted_at(&self, path: &Path, volume: Uuid) -> Result<bool, BackendError> {
+        Ok(
+            matches!(self.mounted_at(path)?, MountedAt::Volume { volume_uuid, .. } if volume_uuid == volume),
+        )
+    }
+
+    fn listed_identity(
+        located: Option<LocatedVolume>,
+        container: Uuid,
+    ) -> Result<Option<StorageIdentity>, BackendError> {
+        let Some(located) = located else {
+            return Ok(None);
+        };
+        match (located.container.container_uuid, located.volume.volume_uuid) {
+            (Some(actual), Some(volume)) if actual.0 == container => {
+                apfs_identity(container, volume.0).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Observe one condition against fresh evidence.
@@ -326,82 +334,41 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> MacOsBackend<E, R, N> {
         established: Option<&StorageIdentity>,
     ) -> Result<ConditionResult, BackendError> {
         let mut identity = None;
-        let (satisfied, detail) = match condition {
+        let satisfied = match condition {
             MacOsCondition::NoVolumeNamed { name } => {
-                let count = apfs::volumes_named(&self.listing()?, name).len();
-                (count == 0, format!("{count} volume(s) named {name:?}"))
+                apfs::volumes_named(&self.listing()?, name).is_empty()
             }
             MacOsCondition::UniqueVolumeNamed { container, name } => {
-                match apfs::unique_volume_named(&self.listing()?, name) {
-                    Ok(located) => {
-                        match (located.container.container_uuid, located.volume.volume_uuid) {
-                            (Some(actual), Some(volume)) if actual.0 == *container => {
-                                identity = Some(apfs_identity(*container, volume.0)?);
-                                (true, format!("{name:?} is {}", volume.0))
-                            }
-                            (Some(actual), _) => {
-                                (false, format!("{name:?} is in container {}", actual.0))
-                            }
-                            (None, _) => (false, format!("{name:?} has no container identity")),
-                        }
-                    }
-                    Err(error) => (false, error.to_string()),
-                }
+                let located = apfs::unique_volume_named(&self.listing()?, name).ok();
+                identity = Self::listed_identity(located, *container)?;
+                identity.is_some()
             }
             MacOsCondition::VolumeIdentity { volume } => {
                 let (container, volume) = volume.resolve(established)?;
-                match apfs::volume_by_uuid(&self.listing()?, volume) {
-                    Some(located)
-                        if located
-                            .container
-                            .container_uuid
-                            .is_some_and(|uuid| uuid.0 == container) =>
-                    {
-                        identity = Some(apfs_identity(container, volume)?);
-                        (true, format!("{volume} in {container}"))
-                    }
-                    Some(located) => (
-                        false,
-                        format!("{volume} is in {:?}", located.container.container_uuid),
-                    ),
-                    None => (false, format!("{volume} is not listed")),
-                }
+                identity = Self::listed_identity(
+                    apfs::volume_by_uuid(&self.listing()?, volume),
+                    container,
+                )?;
+                identity.is_some()
             }
             MacOsCondition::VolumeNamed { volume, name } => {
                 let (_, volume) = volume.resolve(established)?;
-                match apfs::volume_by_uuid(&self.listing()?, volume) {
-                    Some(located) => {
-                        let actual = located.volume.name.as_deref();
-                        (
-                            actual == Some(name.as_str()),
-                            format!("{volume} is named {actual:?}"),
-                        )
-                    }
-                    None => (false, format!("{volume} is not listed")),
-                }
+                apfs::volume_by_uuid(&self.listing()?, volume)
+                    .is_some_and(|located| located.volume.name.as_deref() == Some(name.as_str()))
             }
             MacOsCondition::OwnershipEnabled { volume } => {
                 let (_, volume) = volume.resolve(established)?;
                 match apfs::volume_by_uuid(&self.listing()?, volume) {
-                    Some(located) => {
-                        let enabled = self.ownership_enabled(&located)?;
-                        (enabled, format!("ownership enabled on {volume}: {enabled}"))
-                    }
-                    None => (false, format!("{volume} is not listed")),
+                    Some(located) => self.ownership_enabled(&located)?,
+                    None => false,
                 }
             }
             MacOsCondition::SyntheticEntry { name, present } => {
                 let observed = evidence::inspect_synthetic(&self.roots, name)?;
                 let is_present = observed == SyntheticEvidence::Present;
-                (
-                    is_present == *present,
-                    format!("synthetic entry {name:?}: {observed:?}"),
-                )
+                is_present == *present
             }
-            MacOsCondition::MountPointExists { name } => {
-                let exists = self.native.mount_point_exists(name);
-                (exists, format!("/{name} exists: {exists}"))
-            }
+            MacOsCondition::MountPointExists { name } => self.native.mount_point_exists(name),
             MacOsCondition::FstabEntry {
                 mount_point,
                 volume,
@@ -410,44 +377,35 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> MacOsBackend<E, R, N> {
                 let (_, volume) = volume.resolve(established)?;
                 let observed = evidence::inspect_fstab(&self.roots, mount_point, Some(volume))?;
                 let is_present = observed == FstabEvidence::Present { volume };
-                (is_present == *present, format!("fstab: {observed:?}"))
+                is_present == *present
             }
             MacOsCondition::FstabNames {
                 mount_point,
                 volume,
             } => {
                 let observed = evidence::inspect_fstab(&self.roots, mount_point, Some(*volume))?;
-                let names = matches!(
+                matches!(
                     &observed,
                     FstabEvidence::Present { volume: named }
                     | FstabEvidence::OtherOptions { volume: named } if named == volume
-                );
-                (names, format!("fstab: {observed:?}"))
+                )
             }
             MacOsCondition::NoFstabEntry { mount_point } => {
-                let observed = evidence::inspect_fstab(&self.roots, mount_point, None)?;
-                (
-                    observed == FstabEvidence::Missing,
-                    format!("fstab: {observed:?}"),
-                )
+                evidence::inspect_fstab(&self.roots, mount_point, None)? == FstabEvidence::Missing
             }
             MacOsCondition::NothingMountedAt { path } => {
-                let observed = self.mounted_at(path)?;
-                (
-                    observed == MountedAt::Nothing,
-                    format!("{}: {observed:?}", path.display()),
-                )
+                self.mounted_at(path)? == MountedAt::Nothing
             }
             MacOsCondition::MountedAt {
                 mount_point,
                 volume,
             } => {
                 let (container, volume) = volume.resolve(established)?;
-                let (mounted, observed) = self.volume_mounted_at(mount_point, volume)?;
+                let mounted = self.volume_mounted_at(mount_point, volume)?;
                 if mounted {
                     identity = Some(apfs_identity(container, volume)?);
                 }
-                (mounted, format!("{}: {observed:?}", mount_point.display()))
+                mounted
             }
             MacOsCondition::RootOwnership {
                 mount_point,
@@ -457,7 +415,7 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> MacOsBackend<E, R, N> {
                 mode,
             } => {
                 let (_, volume) = volume.resolve(established)?;
-                let (mounted, _) = self.volume_mounted_at(mount_point, volume)?;
+                let mounted = self.volume_mounted_at(mount_point, volume)?;
                 let root = self.native.root_node(mount_point)?;
                 let as_asked = root
                     == RootNode::Directory {
@@ -465,10 +423,7 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> MacOsBackend<E, R, N> {
                         gid: *gid,
                         mode: *mode,
                     };
-                (
-                    mounted && as_asked,
-                    format!("{volume} mounted: {mounted}; root: {root:?}"),
-                )
+                mounted && as_asked
             }
             MacOsCondition::Enrolled {
                 volume,
@@ -483,160 +438,94 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> MacOsBackend<E, R, N> {
                 if ok {
                     identity = Some(expected);
                 }
-                (ok, format!("enrollment: {enrolled:?}"))
+                ok
             }
             MacOsCondition::EnrollmentRecorded { mount_point } => {
                 let enrolled = self.enrollment.load()?;
-                let ok = enrolled.as_ref().is_some_and(|enrolled| {
+                enrolled.as_ref().is_some_and(|enrolled| {
                     matches!(enrolled.identity, StorageIdentity::Apfs { .. })
                         && enrolled.mount_point == *mount_point
-                });
-                (ok, format!("enrollment: {enrolled:?}"))
+                })
             }
-            MacOsCondition::NotEnrolled => {
-                let enrolled = self.enrollment.load()?;
-                (enrolled.is_none(), format!("enrollment: {enrolled:?}"))
-            }
+            MacOsCondition::NotEnrolled => self.enrollment.load()?.is_none(),
             MacOsCondition::VolumeNotMounted { volume } => {
                 match apfs::volume_by_uuid(&self.listing()?, *volume) {
-                    Some(located) => {
-                        let mounted = self
-                            .info(&located)?
-                            .mount_point
-                            .filter(|path| !path.as_os_str().is_empty());
-                        (
-                            mounted.is_none(),
-                            format!("{volume} mounted at {mounted:?}"),
-                        )
-                    }
-                    None => (false, format!("{volume} is not listed")),
+                    Some(located) => self
+                        .info(&located)?
+                        .mount_point
+                        .is_none_or(|path| path.as_os_str().is_empty()),
+                    None => false,
                 }
             }
             MacOsCondition::BootServiceCurrent { label } => {
                 let observed = evidence::inspect_boot_service(&self.native, &self.roots, label)?;
-                (observed.is_current(), format!("{label}: {observed:?}"))
+                observed.is_current()
             }
             MacOsCondition::BootServiceInstalled { label } => {
                 let observed = evidence::inspect_boot_service(&self.native, &self.roots, label)?;
-                (!observed.is_absent(), format!("{label}: {observed:?}"))
+                !observed.is_absent()
             }
             MacOsCondition::BootServiceAbsent { label } => {
                 let observed = evidence::inspect_boot_service(&self.native, &self.roots, label)?;
-                (observed.is_absent(), format!("{label}: {observed:?}"))
+                observed.is_absent()
             }
             MacOsCondition::VolumeAbsent { volume } => {
-                let absent = apfs::volume_by_uuid(&self.listing()?, *volume).is_none();
-                (absent, format!("{volume} absent: {absent}"))
+                apfs::volume_by_uuid(&self.listing()?, *volume).is_none()
             }
         };
         Ok(ConditionResult {
             satisfied,
-            detail,
             observed_identity: identity,
         })
     }
 
-    /// What is not yet removed of a purged host.
-    fn left_after_purge(
+    fn purge_complete(
         &self,
         evidence: &MacOsEvidence,
         identity: Option<&StorageIdentity>,
-    ) -> Result<Vec<String>, BackendError> {
-        let mut left = Vec::new();
-        let purged = match identity {
-            Some(StorageIdentity::Apfs { volume_uuid, .. }) => Some(*volume_uuid.as_uuid()),
-            Some(StorageIdentity::LinuxDedicated { .. } | StorageIdentity::Directory { .. })
-            | None => None,
-        };
-        if let Some(volume) = purged {
-            if apfs::volume_by_uuid(&self.listing()?, volume).is_some() {
-                left.push(format!("volume {volume} is still listed"));
-            }
-            if matches!(
-                &evidence.fstab,
-                FstabEvidence::Present { volume: named }
-                | FstabEvidence::OtherOptions { volume: named } if *named == volume
-            ) {
-                left.push(format!("fstab still names {volume}"));
+    ) -> Result<bool, BackendError> {
+        if let Some(StorageIdentity::Apfs { volume_uuid, .. }) = identity {
+            let volume = *volume_uuid.as_uuid();
+            if apfs::volume_by_uuid(&self.listing()?, volume).is_some()
+                || matches!(
+                    &evidence.fstab,
+                    FstabEvidence::Present { volume: named }
+                    | FstabEvidence::OtherOptions { volume: named } if *named == volume
+                )
+            {
+                return Ok(false);
             }
         }
-        if let Some(enrolled) = &evidence.enrollment {
-            left.push(format!("the host is still enrolled to {enrolled:?}"));
-        }
-        if !evidence.boot_service.is_absent() {
-            left.push(format!("boot mounter: {:?}", evidence.boot_service));
-        }
-        if evidence.synthetic == SyntheticEvidence::Present {
-            left.push(format!(
-                "synthetic.conf still holds {:?}",
-                evidence.mount_name
-            ));
-        }
-        Ok(left)
+        Ok(evidence.enrollment.is_none()
+            && evidence.boot_service.is_absent()
+            && evidence.synthetic != SyntheticEvidence::Present)
     }
 
-    /// What is not as the specification asks of an established host.
-    fn unmet(
+    fn established_as_requested(
         evidence: &MacOsEvidence,
         spec: &WorkspaceStorageSpec,
         identity: Option<&StorageIdentity>,
-    ) -> Result<Vec<String>, BackendError> {
-        let mut unmet = Vec::new();
-        let actual = evidence.identity()?;
-        match (identity, actual.as_ref()) {
-            (Some(expected), Some(actual)) if expected == actual => {}
-            (Some(expected), actual) => {
-                unmet.push(format!("identity is {actual:?}, expected {expected:?}"));
-            }
-            (None, Some(_)) => {}
-            (None, None) => unmet.push("no workspace volume identity".into()),
-        }
-        let target = evidence.target_volume();
-        if let Some(volume) = target
-            && volume.name.as_deref() != Some(spec.volume_name.as_str())
-        {
-            unmet.push(format!(
-                "the volume is named {:?}, not {:?}",
-                volume.name, spec.volume_name
-            ));
-        }
-        if !matches!(
-            (&evidence.mount, target),
-            (MountEvidence::Volume { volume, .. }, Some(target)) if *volume == target.volume
-        ) {
-            unmet.push(format!("mount: {:?}", evidence.mount));
-        }
-        if !matches!(
-            (&evidence.fstab, target),
-            (FstabEvidence::Present { volume }, Some(target)) if *volume == target.volume
-        ) {
-            unmet.push(format!("fstab: {:?}", evidence.fstab));
-        }
-        if evidence.ownership_enabled != Some(true) {
-            unmet.push(format!(
-                "ownership enabled on the volume: {:?}",
-                evidence.ownership_enabled
-            ));
-        }
-        if evidence.root
-            != (RootNode::Directory {
-                uid: evidence.owner.uid,
-                gid: evidence.owner.gid,
-                mode: evidence.requested_mode,
-            })
-        {
-            unmet.push(format!("root ownership: {:?}", evidence.root));
-        }
-        if evidence.enrollment != actual {
-            unmet.push(format!(
-                "enrollment {:?} does not match identity {actual:?}",
-                evidence.enrollment
-            ));
-        }
-        if spec.availability == AvailabilityPolicy::AtBoot && !evidence.boot_service.is_current() {
-            unmet.push(format!("boot mounter: {:?}", evidence.boot_service));
-        }
-        Ok(unmet)
+    ) -> Result<bool, BackendError> {
+        let (Some(actual), Some(target)) = (evidence.identity()?, evidence.target_volume()) else {
+            return Ok(false);
+        };
+        let root = RootNode::Directory {
+            uid: evidence.owner.uid,
+            gid: evidence.owner.gid,
+            mode: evidence.requested_mode,
+        };
+        Ok(identity.is_none_or(|expected| *expected == actual)
+            && evidence.enrollment.as_ref() == Some(&actual)
+            && target.name.as_deref() == Some(spec.volume_name.as_str())
+            && matches!(&evidence.mount, MountEvidence::Volume { volume, .. } if *volume == target.volume)
+            && evidence.fstab
+                == FstabEvidence::Present {
+                    volume: target.volume,
+                }
+            && evidence.ownership_enabled == Some(true)
+            && evidence.root == root
+            && (spec.availability != AvailabilityPolicy::AtBoot
+                || evidence.boot_service.is_current()))
     }
 }
 
@@ -652,14 +541,7 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> StorageBackend for MacO
     ) -> Result<(WorkspaceStorageState, Self::Evidence), BackendError> {
         self.managed(spec)?;
         let evidence = self.collect(spec)?;
-        Ok((evidence::project(&evidence, spec), evidence))
-    }
-
-    fn evidence_digest(&self, evidence: &Self::Evidence) -> Result<Digest, BackendError> {
-        let bytes = serde_json::to_vec(evidence).map_err(|error| BackendError::Encoding {
-            detail: error.to_string(),
-        })?;
-        Ok(Digest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+        Ok((evidence::project(&evidence, spec)?, evidence))
     }
 
     fn derive_plan(
@@ -710,26 +592,15 @@ impl<E: EnrollmentRecord, R: AccountResolver, N: Native> StorageBackend for MacO
     ) -> Result<Verification, BackendError> {
         self.managed(spec)?;
         let evidence = self.collect(spec)?;
-        let state = evidence::project(&evidence, spec);
-        let purged = spec.destruction == DestructionPolicy::PurgeAll;
-        let unmet = if purged {
-            self.left_after_purge(&evidence, identity)?
+        let state = evidence::project(&evidence, spec)?;
+        let all_satisfied = if spec.destruction == DestructionPolicy::PurgeAll {
+            self.purge_complete(&evidence, identity)?
         } else {
-            Self::unmet(&evidence, spec, identity)?
+            Self::established_as_requested(&evidence, spec, identity)?
         };
-        let all_satisfied = unmet.is_empty();
         Ok(Verification {
             state,
             all_satisfied,
-            detail: match (all_satisfied, purged) {
-                (true, true) => "the workspace volume, its enrollment, its fstab entry, its \
-                                 synthetic entry and the boot mounter are removed"
-                    .into(),
-                (true, false) => "workspace volume identity, label, fstab entry, mount, \
-                                  ownership, enrollment, and boot mounter verified"
-                    .into(),
-                (false, _) => unmet.join("; "),
-            },
         })
     }
 }

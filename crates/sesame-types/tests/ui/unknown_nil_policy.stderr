@@ -1,0 +1,12 @@
+error: no rules expected identifier `unknown`
+ --> tests/ui/unknown_nil_policy.rs:1:1
+  |
+1 | sesame_types::v1_uuid_identifier!(Identity, unknown, observed, bare);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no rules expected this token in macro call
+  |
+note: while trying to match `allow`
+ --> src/v1/ids.rs
+  |
+  |     (@nil $name:ident, allow) => {
+  |                        ^^^^^
+  = note: this error originates in the macro `sesame_types::v1_uuid_identifier` (in Nightly builds, run with -Z macro-backtrace for more info)

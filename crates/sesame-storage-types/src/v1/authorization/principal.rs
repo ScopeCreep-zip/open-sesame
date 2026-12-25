@@ -10,7 +10,7 @@ use sesame_product_identity::v1::{IdentityError, validate_reverse_dns, validate_
 
 /// Validated signing identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[serde(try_from = "String")]
 pub struct SigningIdentifier(String);
 
 impl SigningIdentifier {
@@ -43,7 +43,7 @@ impl From<SigningIdentifier> for String {
 
 /// Validated Apple Developer Team ID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[serde(try_from = "String")]
 pub struct TeamIdentifier(String);
 
 impl TeamIdentifier {
@@ -75,7 +75,9 @@ impl From<TeamIdentifier> for String {
 }
 
 /// Validated signed-product identity, without a claim of live authentication.
+/// Wire keys: 0 `team_identifier`, 1 `signing_identifier`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppleCodeIdentity {
     team_identifier: TeamIdentifier,
     signing_identifier: SigningIdentifier,
@@ -157,16 +159,41 @@ impl fmt::Display for PrincipalMismatch {
 }
 
 /// Durable minimum identity; excludes process and audit-session bindings.
+/// Wire variants: 0 `MacOs` (0 `code`, 1 `effective_uid`), 1 `Linux` (0 `effective_uid`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 #[serde(deny_unknown_fields)]
 pub enum RecoveryPrincipal {
     MacOs {
         code: AppleCodeIdentity,
         effective_uid: UserId,
-    },
+    } = 0,
     Linux {
         effective_uid: UserId,
-    },
+    } = 1,
+}
+
+impl TryFrom<&Self> for RecoveryPrincipal {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(owner: &Self) -> Result<Self, Self::Error> {
+        use sesame_types::v1::own_text;
+        Ok(match owner {
+            Self::Linux { effective_uid } => Self::Linux {
+                effective_uid: *effective_uid,
+            },
+            Self::MacOs {
+                code,
+                effective_uid,
+            } => Self::MacOs {
+                code: AppleCodeIdentity::new(
+                    TeamIdentifier(own_text(code.team_identifier().as_str())?),
+                    SigningIdentifier(own_text(code.signing_identifier().as_str())?),
+                ),
+                effective_uid: *effective_uid,
+            },
+        })
+    }
 }
 
 /// Why a live principal does not own retained intent.
@@ -194,6 +221,14 @@ pub trait RecoveryIdentity {
 }
 
 impl RecoveryPrincipal {
+    /// Effective user recorded in this observation. It conveys no live authority.
+    #[must_use]
+    pub const fn effective_user(&self) -> UserId {
+        match self {
+            Self::MacOs { effective_uid, .. } | Self::Linux { effective_uid } => *effective_uid,
+        }
+    }
+
     /// Compare durable ownership against a current principal's projection.
     ///
     /// # Errors
@@ -236,5 +271,32 @@ impl RecoveryPrincipal {
                 Err(RecoveryPrincipalMismatch::Platform)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecoveryPrincipal;
+
+    #[test]
+    fn retained_signing_identity_has_independent_validated_names() {
+        let bytes = br#"{"MacOs":{"code":{"team_identifier":"A123456789","signing_identifier":"org.example.helper"},"effective_uid":7}}"#;
+        let owner: RecoveryPrincipal = sesame_types::v1::archive::decode(bytes).unwrap();
+        let copy = RecoveryPrincipal::try_from(&owner).unwrap();
+        let (RecoveryPrincipal::MacOs { code: source, .. }, RecoveryPrincipal::MacOs { code, .. }) =
+            (&owner, &copy)
+        else {
+            panic!("expected signed identity");
+        };
+        assert_ne!(
+            source.team_identifier().as_str().as_ptr(),
+            code.team_identifier().as_str().as_ptr()
+        );
+        assert_ne!(
+            source.signing_identifier().as_str().as_ptr(),
+            code.signing_identifier().as_str().as_ptr()
+        );
+        drop(owner);
+        assert_eq!(serde_json::to_vec(&copy).unwrap(), bytes);
     }
 }

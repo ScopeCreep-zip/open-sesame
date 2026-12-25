@@ -189,14 +189,14 @@ mod tests {
         let sb = held(&[]);
         assert!(sb.is_empty());
         assert_eq!(sb.len(), 0);
-        assert_eq!(sb.as_bytes(), &[]);
+        assert_eq!(sb.as_bytes(), b"");
     }
 
     #[test]
     fn empty_clone() {
         let sb2 = held(&[]).try_clone().unwrap();
         assert!(sb2.is_empty());
-        assert_eq!(sb2.as_bytes(), &[]);
+        assert_eq!(sb2.as_bytes(), b"");
     }
 
     #[test]

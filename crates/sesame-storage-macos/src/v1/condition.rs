@@ -9,8 +9,9 @@
 
 use std::path::PathBuf;
 
+use super::mount::{absolute_target, component};
 use serde::{Deserialize, Serialize};
-use sesame_storage_backend::v1::BackendError;
+use sesame_storage_backend::v1::{BackendError, InvalidIntent, NativeIntent};
 use sesame_storage_types::v1::identity::StorageIdentity;
 use uuid::Uuid;
 
@@ -33,6 +34,13 @@ pub enum VolumeRef {
 }
 
 impl VolumeRef {
+    pub(super) fn valid(self) -> bool {
+        match self {
+            Self::Established => true,
+            Self::Known { container, volume } => !container.is_nil() && !volume.is_nil(),
+        }
+    }
+
     /// The container and volume UUIDs this reference names, given the
     /// identity the operation holds.
     ///
@@ -141,9 +149,162 @@ pub enum MacOsCondition {
     VolumeAbsent { volume: Uuid },
 }
 
+impl sesame_types::v1::exact::Payload for MacOsCondition {
+    type Storage = Vec<u8>;
+}
+
+impl NativeIntent for MacOsCondition {
+    type Durable = Self;
+
+    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+        use sesame_types::v1::{own_path, own_text};
+        Ok(match *self {
+            Self::NoVolumeNamed { ref name } => Self::NoVolumeNamed {
+                name: own_text(name)?,
+            },
+            Self::UniqueVolumeNamed {
+                container,
+                ref name,
+            } => Self::UniqueVolumeNamed {
+                container,
+                name: own_text(name)?,
+            },
+            Self::VolumeIdentity { volume } => Self::VolumeIdentity { volume },
+            Self::VolumeNamed { volume, ref name } => Self::VolumeNamed {
+                volume,
+                name: own_text(name)?,
+            },
+            Self::OwnershipEnabled { volume } => Self::OwnershipEnabled { volume },
+            Self::SyntheticEntry { ref name, present } => Self::SyntheticEntry {
+                name: own_text(name)?,
+                present,
+            },
+            Self::MountPointExists { ref name } => Self::MountPointExists {
+                name: own_text(name)?,
+            },
+            Self::FstabEntry {
+                ref mount_point,
+                volume,
+                present,
+            } => Self::FstabEntry {
+                mount_point: own_path(mount_point)?,
+                volume,
+                present,
+            },
+            Self::FstabNames {
+                ref mount_point,
+                volume,
+            } => Self::FstabNames {
+                mount_point: own_path(mount_point)?,
+                volume,
+            },
+            Self::NoFstabEntry { ref mount_point } => Self::NoFstabEntry {
+                mount_point: own_path(mount_point)?,
+            },
+            Self::NothingMountedAt { ref path } => Self::NothingMountedAt {
+                path: own_path(path)?,
+            },
+            Self::MountedAt {
+                ref mount_point,
+                volume,
+            } => Self::MountedAt {
+                mount_point: own_path(mount_point)?,
+                volume,
+            },
+            Self::RootOwnership {
+                ref mount_point,
+                volume,
+                uid,
+                gid,
+                mode,
+            } => Self::RootOwnership {
+                mount_point: own_path(mount_point)?,
+                volume,
+                uid,
+                gid,
+                mode,
+            },
+            Self::Enrolled {
+                volume,
+                ref mount_point,
+            } => Self::Enrolled {
+                volume,
+                mount_point: own_path(mount_point)?,
+            },
+            Self::EnrollmentRecorded { ref mount_point } => Self::EnrollmentRecorded {
+                mount_point: own_path(mount_point)?,
+            },
+            Self::NotEnrolled => Self::NotEnrolled,
+            Self::VolumeNotMounted { volume } => Self::VolumeNotMounted { volume },
+            Self::BootServiceCurrent { ref label } => Self::BootServiceCurrent {
+                label: own_text(label)?,
+            },
+            Self::BootServiceInstalled { ref label } => Self::BootServiceInstalled {
+                label: own_text(label)?,
+            },
+            Self::BootServiceAbsent { ref label } => Self::BootServiceAbsent {
+                label: own_text(label)?,
+            },
+            Self::VolumeAbsent { volume } => Self::VolumeAbsent { volume },
+        })
+    }
+
+    fn durable(&self) -> &Self {
+        self
+    }
+
+    fn replay(value: Self) -> Result<Self, InvalidIntent> {
+        let valid = match &value {
+            Self::NoVolumeNamed { name }
+            | Self::SyntheticEntry { name, .. }
+            | Self::MountPointExists { name } => component(name),
+            Self::UniqueVolumeNamed { container, name } => !container.is_nil() && component(name),
+            Self::VolumeIdentity { volume } | Self::OwnershipEnabled { volume } => volume.valid(),
+            Self::VolumeNamed { volume, name } => volume.valid() && component(name),
+            Self::FstabEntry {
+                mount_point,
+                volume,
+                ..
+            }
+            | Self::MountedAt {
+                mount_point,
+                volume,
+            }
+            | Self::Enrolled {
+                mount_point,
+                volume,
+            } => absolute_target(mount_point) && volume.valid(),
+            Self::RootOwnership {
+                mount_point,
+                volume,
+                mode,
+                ..
+            } => absolute_target(mount_point) && volume.valid() && *mode <= 0o7777,
+            Self::FstabNames {
+                mount_point,
+                volume,
+            } => absolute_target(mount_point) && !volume.is_nil(),
+            Self::NoFstabEntry { mount_point }
+            | Self::EnrollmentRecorded { mount_point }
+            | Self::NothingMountedAt { path: mount_point } => absolute_target(mount_point),
+            Self::BootServiceCurrent { label }
+            | Self::BootServiceInstalled { label }
+            | Self::BootServiceAbsent { label } => component(label),
+            Self::VolumeNotMounted { volume } | Self::VolumeAbsent { volume } => !volume.is_nil(),
+            Self::NotEnrolled => true,
+        };
+        valid.then_some(value).ok_or(InvalidIntent)
+    }
+
+    fn reclaim(self) {
+        drop(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::archive;
 
     const CONTAINER: &str = "C621463F-3A0E-4B83-B07C-3E3F1A12B7D9";
     const VOLUME: &str = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
@@ -164,11 +325,11 @@ mod tests {
         };
         let json = serde_json::to_string(&condition).unwrap();
         assert_eq!(
-            serde_json::from_str::<MacOsCondition>(&json).unwrap(),
+            archive::decode::<MacOsCondition>(json.as_bytes()).unwrap(),
             condition
         );
         let tampered = json.replacen("\"present\"", "\"present\":true,\"extra\"", 1);
-        assert!(serde_json::from_str::<MacOsCondition>(&tampered).is_err());
+        assert!(archive::decode::<MacOsCondition>(tampered.as_bytes()).is_err());
     }
 
     #[test]
@@ -189,12 +350,14 @@ mod tests {
             "\"Established\""
         );
         assert!(
-            serde_json::from_str::<VolumeRef>(&format!(r#"{{"Known":{{"volume":"{VOLUME}"}}}}"#))
-                .is_err(),
+            archive::decode::<VolumeRef>(
+                format!(r#"{{"Known":{{"volume":"{VOLUME}"}}}}"#).as_bytes()
+            )
+            .is_err(),
             "an identity without its container does not decode"
         );
         assert_eq!(
-            serde_json::from_str::<VolumeRef>(&serde_json::to_string(&known()).unwrap()).unwrap(),
+            archive::decode::<VolumeRef>(&serde_json::to_vec(&known()).unwrap()).unwrap(),
             known()
         );
     }
@@ -317,8 +480,24 @@ mod tests {
         assert_eq!(all.len(), 21);
         for condition in all {
             let json = serde_json::to_string(&condition).unwrap();
-            let back: MacOsCondition = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, condition, "{json}");
+            let back: MacOsCondition = archive::decode(json.as_bytes()).unwrap();
+            let admitted = MacOsCondition::replay(back).unwrap();
+            let retained = admitted.try_retain().unwrap();
+            admitted.reclaim();
+            assert_eq!(retained, condition, "{json}");
+            retained.reclaim();
         }
+        assert_eq!(
+            MacOsCondition::replay(MacOsCondition::VolumeAbsent {
+                volume: Uuid::nil()
+            }),
+            Err(InvalidIntent)
+        );
+        assert_eq!(
+            MacOsCondition::replay(MacOsCondition::NothingMountedAt {
+                path: "/Volumes/../other".into()
+            }),
+            Err(InvalidIntent)
+        );
     }
 }

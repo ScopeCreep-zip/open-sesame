@@ -22,6 +22,7 @@ uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sesame-platform-linux = { workspace = true }
+sesame-platform-linux-bus = { workspace = true }
 # The capability probe harness (v1::sandbox::probe): a fresh directory per run.
 tempfile = { workspace = true }
 # The probe child's parent and parent-death signal (Pid, Signal), as
@@ -30,8 +31,8 @@ rustix = { workspace = true, features = ["process"] }
 # v1::service: the daemon's own process asks the storage helper to have the
 # system's service manager run it.
 sesame-storage-protocol = { workspace = true }
+sesame-storage-tokio = { workspace = true, features = ["helper"] }
 sesame-storage-types = { workspace = true }
-serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # v1::enforcement: custody's home bound, read before the sandbox. The Custody
@@ -49,9 +50,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 parking_lot = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# Exercise service negotiation against a real admitted seqpacket socket.
+sesame-platform-linux = { workspace = true, features = ["test-seams"] }
 # sandbox probes: a Wayland connection (wayland::connect) under Wayland, and
 # a system bus connection (dbus::connect_system_bus) under SystemBus.
-sesame-platform-linux = { workspace = true, features = ["desktop"] }
+sesame-platform-linux-bus = { workspace = true, features = ["desktop"] }
 
 # The capability probes: each probe's work on the main thread of a child
 # (sesame_daemon::v1::sandbox::probe::main), which libtest's spawned test

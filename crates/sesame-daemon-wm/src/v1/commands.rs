@@ -9,6 +9,7 @@
 use crate::v1::controller::{Command, Event, LaunchRequest, Overlay, OverlayController};
 use crate::v1::hints::KeyRegistry;
 use crate::v1::mru::MruStore;
+use crate::v1::search::{LaunchMatches, QueryError};
 use crate::v1::surface::wayland::{OverlayCmd, OverlayEvent};
 use crate::v1::winlist::{Opened, Refresh, Windows};
 use sesame_bus::v1::carried::Refusal;
@@ -17,8 +18,9 @@ use sesame_config::v1::WmConfig;
 use sesame_crypto::v1::SecureVec;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    Daemon, ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure, LaunchOutcome,
-    LaunchTarget, LauncherRequest, REPLY_TIMEOUT, Reply, SecurityLevel, TrustProfileName, Window,
+    ForgetResult, ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure,
+    LaunchFault, LaunchOutcome, LaunchTarget, LaunchUnconfirmed, LauncherRequest, REPLY_TIMEOUT,
+    Reply, SecurityLevel, TrustProfileName, Window,
 };
 use std::sync::Arc;
 
@@ -31,7 +33,7 @@ const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500)
 
 /// The compositor backend, when one was detected.
 #[cfg(target_os = "linux")]
-pub type Backend = Option<Arc<dyn sesame_platform_linux::v1::compositor::CompositorBackend>>;
+pub type Backend = Option<Arc<dyn sesame_platform_linux_bus::v1::compositor::CompositorBackend>>;
 
 /// A result that is awaited beside the event loop (a launch's outcome, a
 /// search's matches, an unlock's status, the default applications), if
@@ -72,6 +74,7 @@ impl<T> Pending<T> {
 
 /// The daemon's side-effect endpoints and the controller they serve.
 pub struct Runtime {
+    pub owner: Arc<sesame_types::v1::exact::driver::Governance>,
     /// Vault salts and enrollments for inline unlock.
     pub layout: Layout,
     /// The MRU stack the window list is ordered by; the compositor's
@@ -326,14 +329,14 @@ impl Runtime {
     /// the overlay still holds the keyboard (`surface::wayland::activation`);
     /// the "Launching…" card stays shown while the outcome is awaited.
     async fn launch_app(&mut self, request: LaunchRequest) {
-        tracing::info!(command = %request.command, tags = ?request.tags, launch_args = ?request.launch_args, "launch-or-focus: launching app");
+        tracing::info!(
+            tags = request.tags.len(),
+            arguments = request.launch_args.len(),
+            "launch-or-focus: launching app"
+        );
         let token = self.activation_token().await;
         let client = self.client.clone();
-        let profile = self
-            .config_state
-            .snapshot()
-            .map(|snapshot| snapshot.config.global.default_profile.clone())
-            .map_err(|error| format!("configuration state unavailable: {error}"));
+        let profile = self.default_profile();
         self.launch_pending.set(async move {
             let outcome = launch(&client, &request, profile, token).await;
             Event::LaunchResult { request, outcome }
@@ -341,13 +344,14 @@ impl Runtime {
     }
 
     /// The configured default profile: the profile launches run, and
-    /// searches rank and record, under. `None` while the configuration
-    /// state is unavailable.
-    fn default_profile(&self) -> Option<TrustProfileName> {
-        self.config_state
+    /// searches rank and record, under. Failure must not select a different profile.
+    fn default_profile(&self) -> Result<TrustProfileName, LaunchFault> {
+        let snapshot = self
+            .config_state
             .snapshot()
-            .ok()
-            .map(|snapshot| snapshot.config.global.default_profile.clone())
+            .map_err(|_| LaunchFault::Configuration)?;
+        TrustProfileName::try_from(&snapshot.config.global.default_profile)
+            .map_err(|_| LaunchFault::Storage)
     }
 
     /// Ask the launcher for up to `max_results` launches matching `query`,
@@ -366,10 +370,16 @@ impl Runtime {
         let client = self.client.clone();
         let profile = self.default_profile();
         self.search_pending.set(async move {
+            let Ok(profile) = profile else {
+                return Event::LaunchMatches {
+                    serial,
+                    matches: None,
+                };
+            };
             let request = LauncherRequest::LaunchQuery {
                 query,
                 max_results,
-                profile,
+                profile: Some(profile),
                 window_app_ids,
             }
             .into();
@@ -377,24 +387,17 @@ impl Runtime {
                 .ask(&request, SecurityLevel::Internal, REPLY_TIMEOUT)
                 .await
             {
-                Ok(Reply::LaunchQuery {
-                    results,
-                    matched,
-                    total,
-                    standings,
-                }) => Some(crate::v1::search::LaunchMatches {
-                    results,
-                    matched: usize::try_from(matched).unwrap_or(usize::MAX),
-                    total: usize::try_from(total).unwrap_or(usize::MAX),
-                    standings,
-                }),
-                Ok(other) => {
-                    tracing::warn!(
-                        reply = other.name(),
-                        "the launcher answered LaunchQuery with another reply"
-                    );
-                    None
-                }
+                Ok(reply) => match LaunchMatches::try_from(reply) {
+                    Ok(matches) => Some(matches),
+                    Err(QueryError::WrongReply) => {
+                        tracing::warn!("invalid launcher answer to LaunchQuery");
+                        None
+                    }
+                    Err(QueryError::Storage(error)) => {
+                        tracing::warn!(%error, "local storage unavailable for launch matches");
+                        None
+                    }
+                },
                 Err(error) => {
                     tracing::warn!(%error, "search launches unavailable");
                     None
@@ -410,12 +413,15 @@ impl Runtime {
     /// a failure is logged.
     fn record_choice(&self, app_id: String, query: String) {
         let client = self.client.clone();
-        let profile = self.default_profile();
+        let Ok(profile) = self.default_profile() else {
+            tracing::warn!("window choice profile unavailable");
+            return;
+        };
         tokio::spawn(async move {
             let request = LauncherRequest::LaunchChoice {
-                app_id: app_id.clone(),
+                app_id,
                 query,
-                profile,
+                profile: Some(profile),
             }
             .into();
             match client
@@ -423,13 +429,13 @@ impl Runtime {
                 .await
             {
                 Ok(Reply::LaunchChoice { recorded }) => {
-                    tracing::info!(%app_id, recorded, "window choice sent");
+                    tracing::info!(recorded, "window choice sent");
                 }
                 Ok(other) => tracing::warn!(
                     reply = other.name(),
                     "the launcher answered LaunchChoice with another reply"
                 ),
-                Err(error) => tracing::warn!(%app_id, %error, "window choice not recorded"),
+                Err(error) => tracing::warn!(%error, "window choice not recorded"),
             }
         });
     }
@@ -439,8 +445,12 @@ impl Runtime {
     /// waiting for the answer, so the query asked next is ranked without
     /// them. The outcome is logged, counts only.
     async fn forget_choice(&self, name: String, query: String) {
+        let Ok(profile) = self.default_profile() else {
+            tracing::warn!("choice deletion profile unavailable");
+            return;
+        };
         let request = LauncherRequest::LaunchForget {
-            profile: self.default_profile(),
+            profile: Some(profile),
             target: ForgetTarget::App {
                 name,
                 query: Some(query),
@@ -453,18 +463,25 @@ impl Runtime {
             .await
         {
             Ok(Reply::LaunchForget {
-                forgotten: Ok(count),
+                forgotten: ForgetResult::Forgotten(count),
                 ..
             }) => tracing::info!(count, "choice forgotten"),
             Ok(Reply::LaunchForget {
-                forgotten: Err(reason),
+                forgotten: ForgetResult::Unconfirmed,
                 ..
-            }) => tracing::warn!(%reason, "choice not forgotten"),
+            }) => tracing::warn!("choice deletion unconfirmed"),
+            Ok(Reply::LaunchForget {
+                forgotten:
+                    reason @ (ForgetResult::InvalidProfile
+                    | ForgetResult::Unresolved
+                    | ForgetResult::Unavailable),
+                ..
+            }) => tracing::warn!(?reason, "choice not forgotten"),
             Ok(other) => tracing::warn!(
                 reply = other.name(),
                 "the launcher answered LaunchForget with another reply"
             ),
-            Err(error) => tracing::warn!(%error, "choice not forgotten"),
+            Err(error) => tracing::warn!(%error, "choice deletion unconfirmed"),
         }
     }
 
@@ -509,7 +526,7 @@ impl Runtime {
 async fn launch(
     client: &Dialler,
     request: &LaunchRequest,
-    profile: Result<TrustProfileName, String>,
+    profile: Result<TrustProfileName, LaunchFault>,
     activation_token: Option<String>,
 ) -> LaunchOutcome {
     let profile = match profile {
@@ -536,11 +553,9 @@ async fn launch(
         .await
     {
         Ok(Reply::LaunchExecute { outcome }) => outcome,
-        Ok(other) => LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(format!(
-            "{} answered the launch with {}, which is no launch's outcome",
-            Daemon::Launcher,
-            other.name()
-        ))),
+        Ok(_) => LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
+            LaunchUnconfirmed::UnexpectedReply,
+        )),
         Err(error) => LaunchOutcome::NotLaunched(launch_failure(&error)),
     }
 }
@@ -550,27 +565,23 @@ async fn launch(
 /// a session); `Unconfirmed` when it may have been delivered and the
 /// launcher may have started the application.
 fn launch_failure(error: &AskError) -> LaunchFailure {
-    let launcher = Daemon::Launcher;
     match error {
-        AskError::NotSent(_) | AskError::Wire(_) => {
-            LaunchFailure::Failed(format!("the launch is not sent to {launcher}: {error}"))
+        AskError::Wire(error) if !error.is_encoding() => {
+            LaunchFailure::Unconfirmed(LaunchUnconfirmed::UnexpectedReply)
         }
+        AskError::NotSent(_) | AskError::Wire(_) => LaunchFailure::Failed(LaunchFault::NotSent),
         AskError::Refused {
             refusal:
                 Refusal::Malformed | Refusal::NotServed | Refusal::Unauthorized | Refusal::Failed,
             ..
         }
-        | AskError::NotCarried { .. } => {
-            LaunchFailure::Failed(format!("the launch is refused: {error}"))
-        }
+        | AskError::NotCarried { .. } => LaunchFailure::Failed(LaunchFault::Refused),
         AskError::Refused {
             refusal: Refusal::ServerAbsent,
             ..
         }
         | AskError::Unanswered
-        | AskError::SessionEnded(_) => LaunchFailure::Unconfirmed(format!(
-            "{launcher} gave no outcome of the launch ({error}); whether it started the application is not known"
-        )),
+        | AskError::SessionEnded(_) => LaunchFailure::Unconfirmed(LaunchUnconfirmed::Unanswered),
     }
 }
 
@@ -604,9 +615,33 @@ mod tests {
     /// the launcher is unconfirmed.
     #[test]
     fn a_launch_without_an_answer_is_failed_only_where_it_was_not_carried_out() {
+        use sesame_bus::v1::wire::WireError;
+        use sesame_types::v1::exact;
+        let request = WireError::Encode {
+            what: "request",
+            cause: exact::EncodeError::TooLarge,
+        };
+        assert_eq!(
+            launch_failure(&request.into()),
+            LaunchFailure::Failed(LaunchFault::NotSent)
+        );
+        for cause in [
+            exact::DecodeError::Malformed,
+            exact::DecodeError::LocalResource,
+        ] {
+            let reply = WireError::Decode {
+                what: "reply",
+                len: 1,
+                cause,
+            };
+            assert_eq!(
+                launch_failure(&reply.into()),
+                LaunchFailure::Unconfirmed(LaunchUnconfirmed::UnexpectedReply)
+            );
+        }
         let refused = |refusal| AskError::Refused {
             refusal,
-            detail: String::new(),
+            detail: "private-marker".into(),
         };
         for error in [
             refused(Refusal::Unauthorized),
@@ -614,17 +649,20 @@ mod tests {
             refused(Refusal::NotServed),
             refused(Refusal::Malformed),
         ] {
-            assert!(matches!(launch_failure(&error), LaunchFailure::Failed(_)));
+            assert_eq!(
+                launch_failure(&error),
+                LaunchFailure::Failed(LaunchFault::Refused)
+            );
         }
         for error in [
             refused(Refusal::ServerAbsent),
             AskError::Unanswered,
             AskError::SessionEnded(None),
         ] {
-            assert!(matches!(
+            assert_eq!(
                 launch_failure(&error),
-                LaunchFailure::Unconfirmed(_)
-            ));
+                LaunchFailure::Unconfirmed(LaunchUnconfirmed::Unanswered)
+            );
         }
     }
 }

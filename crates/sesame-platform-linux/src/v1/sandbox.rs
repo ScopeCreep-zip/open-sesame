@@ -49,7 +49,7 @@ use landlock::{
 };
 use rustix::io_uring::{IoringOp, IoringRegisterOp, IoringSqeFlags};
 use sesame_types::v1::{
-    Condition, Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, describe,
+    Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, describe,
 };
 
 /// The Landlock ABI the ruleset is written against: every right and scope
@@ -806,7 +806,7 @@ struct Mapping {
 }
 
 /// The stack bytes a trace scans above the stack pointer.
-const STACK_SCAN: u64 = 64 << 10;
+const STACK_SCAN: usize = 64 << 10;
 /// The return-address candidates a trace keeps.
 const TRACE_FRAMES: usize = 48;
 
@@ -823,14 +823,17 @@ fn trace(proc_root: &Path, tid: u32, pc: u64) -> Result<Vec<Frame>, String> {
     let maps = std::fs::read_to_string(task.join("maps"))
         .map(|maps| executable_mappings(&maps))
         .map_err(|e| format!("maps unreadable: {e}"))?;
-    let words = stack_pointer(&task)
+    let stack = stack_pointer(&task)
         .and_then(|sp| read_stack(&task, sp))
         .map_err(|e| format!("stack unreadable: {e}"))?;
+    let (words, _) = stack.as_chunks::<8>();
     let mapping = |address: u64| maps.iter().find(|m| (m.start..m.end).contains(&address));
     Ok(std::iter::once(pc)
         .chain(
             words
-                .into_iter()
+                .iter()
+                .copied()
+                .map(u64::from_ne_bytes)
                 .filter(|&word| mapping(word).is_some())
                 .take(TRACE_FRAMES),
         )
@@ -891,27 +894,28 @@ fn stack_pointer(task: &Path) -> Result<u64, String> {
     u64::from_str_radix(sp.trim_start_matches("0x"), 16).map_err(|e| format!("{sp}: {e}"))
 }
 
-/// Up to [`STACK_SCAN`] bytes of the stack from `sp` (`<task>/mem`), as
-/// native words; the scan ends at the first byte it cannot read (the end
+/// Up to [`STACK_SCAN`] bytes of the stack from `sp` (`<task>/mem`).
+/// The scan ends at the first byte it cannot read (the end
 /// of the stack's mapping).
-fn read_stack(task: &Path, sp: u64) -> Result<Vec<u64>, String> {
+fn read_stack(task: &Path, sp: u64) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     use std::os::unix::fs::FileExt;
     let mem = std::fs::File::open(task.join("mem")).map_err(|e| e.to_string())?;
-    let mut bytes = vec![0u8; usize::try_from(STACK_SCAN).unwrap_or(usize::MAX)];
+    let mut bytes = zeroize::Zeroizing::new(vec![0u8; STACK_SCAN]);
     let mut filled = 0usize;
     while filled < bytes.len() {
-        match mem.read_at(&mut bytes[filled..], sp + filled as u64) {
+        let offset = u64::try_from(filled)
+            .ok()
+            .and_then(|count| sp.checked_add(count))
+            .ok_or_else(|| "stack address overflow".to_owned())?;
+        match mem.read_at(&mut bytes[filled..], offset) {
             Ok(0) | Err(_) if filled > 0 => break,
             Ok(0) => return Err("empty stack read".to_owned()),
             Ok(n) => filled += n,
             Err(e) => return Err(format!("stack at {sp:#x}: {e}")),
         }
     }
-    Ok(bytes[..filled]
-        .chunks_exact(8)
-        .filter_map(|word| <[u8; 8]>::try_from(word).ok())
-        .map(u64::from_ne_bytes)
-        .collect())
+    bytes.truncate(filled);
+    Ok(bytes)
 }
 
 /// Each located frame's function and source line, by binutils' `addr2line`
@@ -1123,9 +1127,8 @@ impl Supervisor {
 /// and is gone, so only a failing listener repeats.
 const RECEIVE_ATTEMPTS: usize = 8;
 
-/// Apply the full sandbox stack for a daemon: the libraries this crate
-/// loads with `dlopen(3)` (desktop builds: libwayland-client,
-/// `crate::v1::wayland`), then Landlock, then the `io_uring` restriction of
+/// Apply the sandbox after the caller has loaded its shared libraries:
+/// Landlock, then the `io_uring` restriction of
 /// `io_uring`, then seccomp. Returns what the kernel enforces.
 ///
 /// `io_uring` is `None` for a process whose kernel refuses its rings, and
@@ -1152,18 +1155,6 @@ pub fn apply_sandbox(
     io_uring: Option<&IoUringAllowance>,
     seccomp_profile: &SeccompProfile,
 ) -> sesame_types::v1::Result<KernelEnforcement> {
-    // An installation without libwayland-client fails each connection
-    // instead (wayland::ConnectFailure::NoLibrary); a daemon that makes
-    // none (the input daemon) does not need it.
-    #[cfg(feature = "desktop")]
-    if crate::v1::wayland::load_client_library() {
-        tracing::info!("libwayland-client loaded before the sandbox");
-    } else {
-        tracing::warn!(
-            "libwayland-client.so.0 not found by the dynamic loader: every Wayland \
-             connection of this process fails"
-        );
-    }
     let kernel = apply_landlock(landlock_rules, required)?;
     match io_uring {
         None => tracing::info!("io_uring: kernel refuses rings to this process, none to restrict"),
@@ -1193,6 +1184,24 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::ExitStatus;
+
+    #[test]
+    fn stack_scan_keeps_only_complete_mapped_addresses() {
+        let root = tempfile::tempdir().unwrap();
+        let task = root.path().join("7");
+        std::fs::create_dir(&task).unwrap();
+        std::fs::write(task.join("maps"), "1000-2000 r-xp 0 00:00 1 /probe\n").unwrap();
+        std::fs::write(task.join("syscall"), "0 0x1 0x1000").unwrap();
+        let mut stack = vec![0];
+        stack.extend(0x2000_u64.to_ne_bytes());
+        stack.extend(0x1001_u64.to_ne_bytes());
+        stack.extend(&0x1002_u64.to_ne_bytes()[..7]);
+        std::fs::write(task.join("mem"), stack).unwrap();
+        let frames = trace(root.path(), 7, 0x1000).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].address, 0x1000);
+        assert_eq!(frames[1].location, Some(("/probe".into(), 1)));
+    }
 
     /// Marks the re-run child and carries what it acts on.
     const CHILD: &str = "PDS_SANDBOX_TEST_CHILD";
@@ -1416,7 +1425,7 @@ mod tests {
             LandlockEnforcement::PartiallyEnforced
         );
         assert_eq!(
-            landlock_enforcement(SandboxProtection::ALL),
+            landlock_enforcement(&SandboxProtection::ALL),
             LandlockEnforcement::NotEnforced
         );
     }
@@ -1467,7 +1476,7 @@ mod tests {
                 .collect()
         };
         let gaps = landlock(&kernel_gaps());
-        let all = landlock(SandboxProtection::ALL);
+        let all = landlock(&SandboxProtection::ALL);
         assert_eq!(gaps.as_slice(), &all[all.len() - gaps.len()..]);
     }
 

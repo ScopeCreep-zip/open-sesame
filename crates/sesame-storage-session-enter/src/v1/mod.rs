@@ -24,15 +24,15 @@ pub trait StageConnection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnterError<E: std::error::Error + 'static> {
-    #[error("stage attachment failed: {0}")]
-    Attach(E),
+    #[error("stage attachment failed")]
+    Attach(#[source] E),
     #[error("attachment acknowledged a different lease")]
     LeaseMismatch,
     #[error("attachment acknowledgment does not establish workload membership")]
     NotAttached,
-    #[error("attachment acknowledgment: {0}")]
+    #[error("attachment acknowledgment has inconsistent boot evidence")]
     BootMismatch(#[from] SessionBootMismatch),
-    #[error("workload execution failed: {0}")]
+    #[error("workload execution failed")]
     Exec(#[source] io::Error),
 }
 

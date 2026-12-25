@@ -2,7 +2,9 @@
 //! submitted factor, and the factors a vault still requires. Every client
 //! that unlocks a vault (the CLI, the overlay) reads the answers here.
 
-use sesame_types::v1::{AuthFactorId, Reply, UnlockRejectedReason};
+use sesame_types::v1::{
+    AuthFactorId, EnrollmentFailure, FactorFailure, Reply, UnlockRejectedReason,
+};
 
 /// Where an unlock stands after one `FactorSubmit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +16,7 @@ pub enum FactorProgress {
     /// The factor was accepted; the vault's policy requires more factors.
     MoreRequired,
     /// The secrets daemon refused the factor; `reason` when it gave one.
-    Rejected { reason: Option<String> },
+    Rejected { reason: Option<FactorFailure> },
 }
 
 /// An answer of the secrets daemon that carries no unlock progress.
@@ -22,16 +24,16 @@ pub enum FactorProgress {
 pub enum ResponseError {
     /// The secrets daemon could not read the vault's requirements.
     #[error("vault requirements unavailable: {0}")]
-    Requirements(String),
+    Requirements(EnrollmentFailure),
     /// The reply is not one the request is answered with (its redacted
     /// form).
     #[error("unexpected response: {0}")]
-    Unexpected(String),
+    Unexpected(&'static str),
 }
 
 impl ResponseError {
     fn unexpected(response: &Reply) -> Self {
-        Self::Unexpected(format!("{response:?}"))
+        Self::Unexpected(response.name())
     }
 }
 
@@ -88,14 +90,16 @@ pub fn remaining_factors(response: Reply) -> Result<Vec<AuthFactorId>, ResponseE
     match response {
         Reply::VaultAuthFailed { error, .. } => Err(ResponseError::Requirements(error)),
         Reply::VaultAuth {
-            enrolled_factors,
+            mut enrolled_factors,
             partial_in_progress,
             received_factors,
             ..
-        } => Ok(enrolled_factors
-            .into_iter()
-            .filter(|factor| !(partial_in_progress && received_factors.contains(factor)))
-            .collect()),
+        } => {
+            if partial_in_progress {
+                enrolled_factors.retain(|factor| !received_factors.contains(factor));
+            }
+            Ok(enrolled_factors)
+        }
         other => Err(ResponseError::unexpected(&other)),
     }
 }
@@ -106,14 +110,18 @@ mod tests {
     use crate::v1::test_support::profile;
     use sesame_types::v1::AuthCombineMode;
 
-    fn factor_response(accepted: bool, unlock_complete: bool, error: Option<&str>) -> Reply {
+    fn factor_response(
+        accepted: bool,
+        unlock_complete: bool,
+        error: Option<FactorFailure>,
+    ) -> Reply {
         Reply::Factor {
             accepted,
             unlock_complete,
             remaining_factors: vec![],
             remaining_additional: 0,
             profile: profile("work"),
-            error: error.map(str::to_owned),
+            error,
         }
     }
 
@@ -145,9 +153,9 @@ mod tests {
             FactorProgress::MoreRequired
         );
         assert_eq!(
-            progress(factor_response(false, false, Some("expired"))),
+            progress(factor_response(false, false, Some(FactorFailure::Expired))),
             FactorProgress::Rejected {
-                reason: Some("expired".into())
+                reason: Some(FactorFailure::Expired)
             }
         );
         let already = Reply::UnlockRejected {
@@ -183,11 +191,11 @@ mod tests {
         );
         let unreadable = Reply::VaultAuthFailed {
             profile: profile("work"),
-            error: "unreadable".into(),
+            error: EnrollmentFailure::Unreadable,
         };
         assert!(matches!(
             remaining_factors(unreadable),
-            Err(ResponseError::Requirements(e)) if e == "unreadable"
+            Err(ResponseError::Requirements(EnrollmentFailure::Unreadable))
         ));
     }
 }

@@ -1,7 +1,7 @@
 //! The contract as a procedure.
 //!
 //! [`converge`] drives one backend from the state it is in to the state a
-//! specification asks for, the way the engine's executor does, and holds
+//! specification asks for through the shared [`Executor`], and holds
 //! every clause of [`StorageBackend`] on the way. A clause that does not
 //! hold is a [`Violation`] naming the clause, the action, and what the
 //! backend reported. Each backend's tests run it against that backend, so
@@ -13,41 +13,47 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use sesame_storage_types::v1::diagnostic::StorageDiagnostic;
 use sesame_storage_types::v1::identity::StorageIdentity;
+use sesame_storage_types::v1::operation::{ActionId, Step};
 use sesame_storage_types::v1::outcome::DeferralReason;
 use sesame_storage_types::v1::plan::{OperationId, StorageEffect};
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 
-use super::{ActionOutcome, BackendError, NativeAction, StorageBackend, Verification};
+use super::executor::{Execution, Executor};
+use super::{ActionOutcome, BackendError, StorageBackend, Verification};
 
-/// The part of the contract a backend call belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    Inspect,
-    EvidenceDigest,
-    DerivePlan,
-    PlanActions,
-    InspectCondition,
-    ApplyAction,
-    VerifyFinal,
+struct Effects<'a>(&'a [StorageEffect]);
+
+impl std::fmt::Display for Effects<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (index, effect) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{effect}")?;
+        }
+        f.write_str("]")
+    }
 }
 
 /// A clause of the contract that a backend does not hold.
 #[derive(Debug, thiserror::Error)]
 pub enum Violation {
     /// The backend fails where the contract gives it nothing to fail on.
-    #[error("{step:?} fails: {source}")]
+    #[error("{} failed", .step.name())]
     Backend {
         step: Step,
         #[source]
         source: BackendError,
     },
-    /// The digest is a function of the evidence: one evidence, one digest.
-    #[error("two digests of one evidence differ")]
-    DigestNotAFunctionOfEvidence,
+    /// The fixture holds the host unchanged between the two inspections.
+    #[error("two inspections of an unchanged host disagree")]
+    EvidenceNotReproducible,
     /// The effects a plan declares are the effects of its actions, in
     /// order. The declared effects are what is authorized.
-    #[error("the plan declares effects {declared:?} and its actions have effects {actual:?}")]
+    #[error("the plan declares effects {} and its actions have effects {}", Effects(.declared), Effects(.actual))]
     EffectsDisagree {
         declared: Vec<StorageEffect>,
         actual: Vec<StorageEffect>,
@@ -57,41 +63,39 @@ pub enum Violation {
     #[error("the actions of operation {operation} differ between two materializations")]
     ActionsNotReproducible { operation: OperationId },
     /// An action identifier names one action of an operation.
-    #[error("action identifier {action_id:?} names two actions of one operation")]
-    DuplicateActionIdentifier { action_id: String },
+    #[error("action identifier {action_id} names two actions of one operation")]
+    DuplicateActionIdentifier { action_id: ActionId },
     /// An action is applied only where its precondition holds.
-    #[error("the precondition of {action_id:?} does not hold before it is applied: {detail}")]
-    PreconditionUnmet { action_id: String, detail: String },
+    #[error("the precondition of {action_id} does not hold before it is applied")]
+    PreconditionUnmet { action_id: ActionId },
     /// An applied action's postcondition holds within its convergence
     /// policy.
     #[error(
-        "the postcondition of {action_id:?} does not hold {waited:?} after it is applied \
-         (the action's deadline is {deadline:?}): {detail}"
+        "the postcondition of {action_id} does not hold {}ms after it is applied \
+         (the action's deadline is {}ms)", .waited.as_millis(), .deadline.as_millis()
     )]
     PostconditionUnmet {
-        action_id: String,
+        action_id: ActionId,
         waited: Duration,
         deadline: Duration,
-        detail: String,
     },
     /// The action takes effect only after something outside the
     /// procedure. The procedure stops; nothing is wrong with the backend.
-    #[error("{action_id:?} is deferred ({reason:?}): {detail}")]
+    #[error("{action_id} is deferred ({})", .reason.interruption())]
     Deferred {
-        action_id: String,
+        action_id: ActionId,
         reason: DeferralReason,
-        detail: String,
     },
     /// After every action, the whole state is the one asked for.
-    #[error("the final state is not verified after every action is applied: {detail}")]
-    FinalStateUnverified { detail: String },
+    #[error("the final state is not verified after every action is applied")]
+    FinalStateUnverified { diagnostics: Vec<StorageDiagnostic> },
     /// A converged backend plans nothing.
-    #[error("a fresh plan after convergence still has effects {effects:?}")]
+    #[error("a fresh plan after convergence still has effects {}", Effects(.effects))]
     NotAFixedPoint { effects: Vec<StorageEffect> },
     /// Evidence covers what the plan depends on: actions that changed the
     /// state change the evidence, or drift between authorization and
     /// execution goes unseen.
-    #[error("{applied} action(s) are applied and the evidence digest is unchanged")]
+    #[error("{applied} action(s) are applied and the evidence is unchanged")]
     EvidenceBlindToItsOwnEffects { applied: usize },
 }
 
@@ -120,28 +124,22 @@ pub fn converge<B: StorageBackend>(
     spec: &WorkspaceStorageSpec,
     operation: &OperationId,
 ) -> Result<Converged, Violation> {
-    let (_, evidence) = subject.inspect(spec).map_err(backend(Step::Inspect))?;
-    let before = subject
-        .evidence_digest(&evidence)
-        .map_err(backend(Step::EvidenceDigest))?;
-    let again = subject
-        .evidence_digest(&evidence)
-        .map_err(backend(Step::EvidenceDigest))?;
-    if before != again {
-        return Err(Violation::DigestNotAFunctionOfEvidence);
+    let inspect = || subject.inspect(spec).map_err(backend(Step::Inspect));
+    let (_, before) = inspect()?;
+    if before != inspect()?.1 {
+        return Err(Violation::EvidenceNotReproducible);
     }
 
     let plan = subject
-        .derive_plan(spec, &evidence)
+        .derive_plan(spec, &before)
         .map_err(backend(Step::DerivePlan))?;
     let actions = subject
         .plan_actions(&plan.native_plan, operation)
         .map_err(backend(Step::PlanActions))?;
-    let actual: Vec<StorageEffect> = actions.iter().map(|action| action.effect).collect();
-    if plan.effects != actual {
+    if !super::effects_match(&plan.effects, &actions) {
         return Err(Violation::EffectsDisagree {
             declared: plan.effects,
-            actual,
+            actual: actions.iter().map(|action| action.effect).collect(),
         });
     }
     let rematerialized = subject
@@ -156,20 +154,25 @@ pub fn converge<B: StorageBackend>(
     for action in &actions {
         if !seen.insert(action.action_id.as_str()) {
             return Err(Violation::DuplicateActionIdentifier {
-                action_id: action.action_id.as_str().to_owned(),
+                action_id: action.action_id.clone(),
             });
         }
     }
 
     // The identity the operation holds, as the driver keeps it: the
     // plan's until an action observes one, then the latest observed.
-    let mut established = plan.storage_identity.clone();
+    let mut established = plan.storage_identity;
     let mut applied = Vec::with_capacity(actions.len());
     for action in &actions {
-        if let Some(observed) = apply(subject, spec, action, established.as_ref())? {
+        let executor = Executor {
+            backend: subject,
+            spec,
+            action,
+            established: established.as_ref(),
+        };
+        if let Some(observed) = apply(&executor, &mut applied)? {
             established = Some(observed);
         }
-        applied.push(action.action_id.as_str().to_owned());
     }
 
     let verification = subject
@@ -177,21 +180,18 @@ pub fn converge<B: StorageBackend>(
         .map_err(backend(Step::VerifyFinal))?;
     if !verification.all_satisfied {
         return Err(Violation::FinalStateUnverified {
-            detail: verification.detail,
+            diagnostics: verification.state.diagnostics,
         });
     }
 
-    let (_, evidence) = subject.inspect(spec).map_err(backend(Step::Inspect))?;
-    let after = subject
-        .evidence_digest(&evidence)
-        .map_err(backend(Step::EvidenceDigest))?;
+    let (_, after) = inspect()?;
     if !applied.is_empty() && after == before {
         return Err(Violation::EvidenceBlindToItsOwnEffects {
             applied: applied.len(),
         });
     }
     let remaining = subject
-        .derive_plan(spec, &evidence)
+        .derive_plan(spec, &after)
         .map_err(backend(Step::DerivePlan))?;
     if !remaining.effects.is_empty() {
         return Err(Violation::NotAFixedPoint {
@@ -205,57 +205,42 @@ pub fn converge<B: StorageBackend>(
     })
 }
 
-/// Apply one action as the executor does: its precondition first, then
-/// the action, then its postcondition within its convergence policy.
-/// Returns the identity the postcondition observes.
+/// Record actual attempts and project the executor's evidence onto contract clauses.
 fn apply<B: StorageBackend>(
-    subject: &B,
-    spec: &WorkspaceStorageSpec,
-    action: &NativeAction<B::Action, B::Condition>,
-    established: Option<&StorageIdentity>,
+    executor: &Executor<'_, B>,
+    applied: &mut Vec<String>,
 ) -> Result<Option<StorageIdentity>, Violation> {
-    let action_id = || action.action_id.as_str().to_owned();
-    let precondition = subject
-        .inspect_condition(spec, &action.precondition, established)
-        .map_err(backend(Step::InspectCondition))?;
-    if !precondition.satisfied {
-        return Err(Violation::PreconditionUnmet {
+    let action_id = || executor.action.action_id.clone();
+    let admit = || {
+        applied.push(executor.action.action_id.as_str().to_owned());
+        Ok::<_, Violation>(())
+    };
+    match executor.execute(admit, Instant::now, std::thread::sleep)? {
+        Execution::InspectionFailed(source) | Execution::ObservationLost(source) => {
+            Err(backend(Step::InspectCondition)(source))
+        }
+        Execution::AlreadySatisfied(post) => Ok(post.observed_identity),
+        Execution::PreconditionChanged => Err(Violation::PreconditionUnmet {
             action_id: action_id(),
-            detail: precondition.detail,
-        });
-    }
-    match subject
-        .apply_action(&action.action, established)
-        .map_err(backend(Step::ApplyAction))?
-    {
-        ActionOutcome::Executed { .. } => {}
-        ActionOutcome::Deferred { reason, detail } => {
-            return Err(Violation::Deferred {
+        }),
+        Execution::Attempted {
+            command,
+            post,
+            waited,
+        } => match command.map_err(backend(Step::ApplyAction))? {
+            ActionOutcome::Deferred(reason) if post.satisfied => Err(Violation::Deferred {
                 action_id: action_id(),
                 reason,
-                detail,
-            });
-        }
-    }
-    let deadline = action.convergence.deadline();
-    let started = Instant::now();
-    loop {
-        let postcondition = subject
-            .inspect_condition(spec, &action.postcondition, established)
-            .map_err(backend(Step::InspectCondition))?;
-        if postcondition.satisfied {
-            return Ok(postcondition.observed_identity);
-        }
-        let waited = started.elapsed();
-        if waited >= deadline {
-            return Err(Violation::PostconditionUnmet {
-                action_id: action_id(),
-                waited,
-                deadline,
-                detail: postcondition.detail,
-            });
-        }
-        std::thread::sleep(action.convergence.poll_interval());
+            }),
+            ActionOutcome::Executed if post.satisfied => Ok(post.observed_identity),
+            ActionOutcome::Executed | ActionOutcome::Deferred(_) => {
+                Err(Violation::PostconditionUnmet {
+                    action_id: action_id(),
+                    waited,
+                    deadline: executor.action.convergence.deadline(),
+                })
+            }
+        },
     }
 }
 
@@ -265,8 +250,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use serde::{Deserialize, Serialize};
-    use sesame_storage_types::v1::operation::ActionId;
-    use sesame_storage_types::v1::plan::{Digest, InterruptionRequirement};
+    use sesame_storage_types::v1::plan::InterruptionRequirement;
     use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
     use sesame_storage_types::v1::scope::AccountName;
     use sesame_storage_types::v1::state::{
@@ -274,33 +258,232 @@ mod tests {
         StorageHealth, StorageIdentityState, WorkspaceStorageCapabilities, WorkspaceStorageState,
     };
 
-    use super::super::{ConditionResult, DerivedPlan};
+    use super::super::{ConditionResult, DerivedPlan, InvalidIntent, NativeAction, NativeIntent};
     use super::*;
+    use sesame_types::v1::{archive, exact::Payload};
 
     /// One clause the model backend breaks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Fault {
         None,
-        DigestChangesPerCall,
+        EvidenceChangesPerCall,
         EffectNotDeclared,
         ActionsDifferPerCall,
         TwoActionsOneIdentifier,
         PreconditionNeverHolds,
         ActionDoesNothing,
         ActionDefers,
+        DefersWithoutEffect,
         FinalNeverVerified,
         PlansAfterConvergence,
-        DigestIgnoresState,
+        EvidenceIgnoresState,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, PartialEq, Eq)]
     enum Make {
         Thing,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, PartialEq, Eq)]
     enum Is {
         Made(bool),
+    }
+
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Code(u8);
+
+    impl Payload for Code {
+        type Storage = Vec<u8>;
+    }
+    impl Payload for Make {
+        type Storage = Vec<u8>;
+    }
+    impl Payload for Is {
+        type Storage = Vec<u8>;
+    }
+
+    thread_local! {
+        static RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static REMAINING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn acquire() -> Result<(), std::collections::TryReserveError> {
+        if let Some(left) = REMAINING.take() {
+            if left == 0 {
+                return Vec::<u8>::new().try_reserve_exact(usize::MAX);
+            }
+            REMAINING.set(Some(left - 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_retirement_and_ordinary_drop_share_one_release_per_native_field() {
+        use super::super::OwnedIntent;
+
+        fn retire<T: NativeIntent>(field: OwnedIntent<T>, explicit: bool) {
+            if explicit {
+                field.reclaim();
+            } else {
+                drop(field);
+            }
+        }
+
+        for mask in 0_u8..8 {
+            RELEASES.set(0);
+            let NativeAction {
+                action,
+                precondition,
+                postcondition,
+                ..
+            } = Model::action("release");
+            assert_eq!(RELEASES.get(), 0);
+            retire(action, mask & 1 != 0);
+            assert_eq!(RELEASES.get(), 1);
+            retire(precondition, mask & 2 != 0);
+            assert_eq!(RELEASES.get(), 2);
+            retire(postcondition, mask & 4 != 0);
+            assert_eq!(RELEASES.get(), 3);
+        }
+    }
+
+    #[test]
+    fn retiring_an_unpublished_action_reclaims_its_fields() {
+        RELEASES.set(0);
+        let action = Model::action("pending");
+        assert_eq!(format!("{:?}", action.action), "Thing");
+        assert_eq!(format!("{:?}", action.precondition), "Made(false)");
+        let pending = async move {
+            std::future::pending::<()>().await;
+            action
+        };
+        assert_eq!(RELEASES.get(), 0);
+        drop(pending);
+        assert_eq!(RELEASES.get(), 3);
+    }
+
+    #[test]
+    fn refusal_reclaims_only_the_acquired_native_fields() {
+        let source = [Model::action("first"), Model::action("second")];
+        for admitted in 0..6 {
+            RELEASES.set(0);
+            REMAINING.set(Some(admitted));
+            assert!(NativeAction::retain_all(&source).is_err());
+            assert_eq!(RELEASES.get(), admitted);
+            assert_eq!(REMAINING.get(), None);
+            let retained = NativeAction::retain_all(&source).unwrap();
+            assert_eq!(retained, source);
+            for (copy, original) in retained.into_iter().zip(&source) {
+                assert_ne!(
+                    copy.action_id.as_str().as_ptr(),
+                    original.action_id.as_str().as_ptr()
+                );
+                drop(copy);
+            }
+            assert_eq!(RELEASES.get(), admitted + 6);
+        }
+    }
+
+    impl NativeIntent for Make {
+        type Durable = Code;
+
+        fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+            acquire()?;
+            Ok(Self::Thing)
+        }
+
+        fn durable(&self) -> &Code {
+            &Code(2)
+        }
+
+        fn replay(value: Code) -> Result<Self, InvalidIntent> {
+            (value.0 == 2).then_some(Self::Thing).ok_or(InvalidIntent)
+        }
+
+        fn reclaim(self) {
+            RELEASES.set(RELEASES.get() + 1);
+        }
+    }
+
+    impl NativeIntent for Is {
+        type Durable = Code;
+
+        fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+            acquire()?;
+            let Self::Made(value) = self;
+            Ok(Self::Made(*value))
+        }
+
+        fn durable(&self) -> &Code {
+            match self {
+                Self::Made(false) => &Code(0),
+                Self::Made(true) => &Code(1),
+            }
+        }
+
+        fn replay(value: Code) -> Result<Self, InvalidIntent> {
+            match value.0 {
+                0 => Ok(Self::Made(false)),
+                1 => Ok(Self::Made(true)),
+                _ => Err(InvalidIntent),
+            }
+        }
+
+        fn reclaim(self) {
+            RELEASES.set(RELEASES.get() + 1);
+        }
+    }
+
+    impl sesame_types::v1::exact::driver::Contract for NativeAction<Make, Is> {
+        const BYTES: usize = 1024;
+    }
+
+    #[test]
+    fn non_serde_intent_round_trips_only_through_its_bounded_representation() {
+        let action = Model::action("make");
+        let owner = sesame_types::v1::exact::driver::Governance::start();
+        let scope = owner.scope::<NativeAction<Make, Is>>();
+        let bytes = archive::encode_public(&scope, &action).unwrap();
+        let length = bytes.len();
+        assert_eq!(
+            archive::encode_public(&scope.within_transport(length), &action).unwrap(),
+            bytes
+        );
+        assert!(matches!(
+            archive::encode_public(&scope.within_transport(length - 1), &action),
+            Err(archive::PublicError::Output(
+                sesame_types::v1::OutputError::TooLarge
+            ))
+        ));
+        let replayed: NativeAction<Make, Is> = archive::decode(&bytes).unwrap();
+        assert_eq!(replayed, action);
+        RELEASES.set(0);
+        drop(replayed);
+        assert_eq!(RELEASES.get(), 3);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for (count, (field, code)) in [("action", 2), ("precondition", 0), ("postcondition", 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let invalid = text.replace(&format!("\"{field}\":{code}"), &format!("\"{field}\":3"));
+            assert_ne!(invalid, text);
+            RELEASES.set(0);
+            assert!(archive::decode::<NativeAction<Make, Is>>(invalid.as_bytes()).is_err());
+            assert_eq!(RELEASES.get(), count, "{field}");
+            RELEASES.set(0);
+            let list = format!("[{text},{invalid}]");
+            assert!(archive::decode::<Vec<NativeAction<Make, Is>>>(list.as_bytes()).is_err());
+            assert_eq!(RELEASES.get(), 3 + count, "{field}");
+        }
+        RELEASES.set(0);
+        let interrupted = format!("[{text},");
+        assert!(archive::decode::<Vec<NativeAction<Make, Is>>>(interrupted.as_bytes()).is_err());
+        assert_eq!(RELEASES.get(), 3);
+        let late = br#"{"postcondition":1,"action":2,"precondition":0,"extra":0}"#;
+        RELEASES.set(0);
+        assert!(archive::decode::<NativeAction<Make, Is>>(late).is_err());
+        assert_eq!(RELEASES.get(), 3);
     }
 
     /// The smallest backend that holds the contract: one thing, made or
@@ -345,7 +528,11 @@ mod tests {
                     platform_encryption: false,
                     privilege_escalation: false,
                 },
-                diagnostics: Vec::new(),
+                diagnostics: if self.fault == Fault::FinalNeverVerified {
+                    vec![StorageDiagnostic::MalformedIdentity]
+                } else {
+                    Vec::new()
+                },
             }
         }
 
@@ -353,17 +540,24 @@ mod tests {
             NativeAction {
                 action_id: ActionId::new(id).unwrap(),
                 effect: StorageEffect::CreateStorage,
-                action: Make::Thing,
-                precondition: Is::Made(false),
-                postcondition: Is::Made(true),
+                action: Make::Thing.into(),
+                precondition: Is::Made(false).into(),
+                postcondition: Is::Made(true).into(),
                 recovery: RecoveryPolicy::RetryIfPreconditionsUnchanged,
                 convergence: ConvergencePolicy::IMMEDIATE,
             }
         }
     }
 
+    #[derive(PartialEq, Eq, Serialize)]
+    struct Observation(bool);
+
+    impl sesame_types::v1::exact::Payload for Observation {
+        type Storage = Vec<u8>;
+    }
+
     impl StorageBackend for Model {
-        type Evidence = bool;
+        type Evidence = Observation;
         type NativePlan = bool;
         type Action = Make;
         type Condition = Is;
@@ -371,27 +565,21 @@ mod tests {
         fn inspect(
             &self,
             _: &WorkspaceStorageSpec,
-        ) -> Result<(WorkspaceStorageState, bool), BackendError> {
-            Ok((self.state(), self.made()))
-        }
-
-        fn evidence_digest(&self, evidence: &bool) -> Result<Digest, BackendError> {
-            let byte = match self.fault {
-                Fault::DigestChangesPerCall => {
-                    u8::try_from(self.calls.fetch_add(1, Ordering::Relaxed) % 251).unwrap()
-                }
-                Fault::DigestIgnoresState => 0,
-                _ => u8::from(*evidence),
+        ) -> Result<(WorkspaceStorageState, Observation), BackendError> {
+            let evidence = match self.fault {
+                Fault::EvidenceChangesPerCall => self.calls.fetch_add(1, Ordering::Relaxed) != 0,
+                Fault::EvidenceIgnoresState => false,
+                _ => self.made(),
             };
-            Ok(Digest::from_bytes([byte; 32]))
+            Ok((self.state(), Observation(evidence)))
         }
 
         fn derive_plan(
             &self,
             _: &WorkspaceStorageSpec,
-            evidence: &bool,
+            evidence: &Observation,
         ) -> Result<DerivedPlan<bool>, BackendError> {
-            let makes = !*evidence || self.fault == Fault::PlansAfterConvergence;
+            let makes = !evidence.0 || self.fault == Fault::PlansAfterConvergence;
             let effects = match self.fault {
                 _ if !makes => Vec::new(),
                 Fault::EffectNotDeclared => Vec::new(),
@@ -435,17 +623,13 @@ mod tests {
         ) -> Result<ActionOutcome, BackendError> {
             match self.fault {
                 Fault::ActionDoesNothing => {}
-                Fault::ActionDefers => {
-                    return Ok(ActionOutcome::Deferred {
-                        reason: DeferralReason::RebootRequired,
-                        detail: "takes effect at the next boot".into(),
-                    });
+                Fault::ActionDefers | Fault::DefersWithoutEffect => {
+                    *self.made.lock().unwrap() = self.fault == Fault::ActionDefers;
+                    return Ok(ActionOutcome::Deferred(DeferralReason::RebootRequired));
                 }
                 _ => *self.made.lock().unwrap() = true,
             }
-            Ok(ActionOutcome::Executed {
-                detail: "made".into(),
-            })
+            Ok(ActionOutcome::Executed)
         }
 
         fn inspect_condition(
@@ -458,7 +642,6 @@ mod tests {
             let satisfied = self.made() == *expected && self.fault != Fault::PreconditionNeverHolds;
             Ok(ConditionResult {
                 satisfied,
-                detail: format!("made: {}", self.made()),
                 observed_identity: None,
             })
         }
@@ -471,7 +654,6 @@ mod tests {
             Ok(Verification {
                 state: self.state(),
                 all_satisfied: self.made() && self.fault != Fault::FinalNeverVerified,
-                detail: format!("made: {}", self.made()),
             })
         }
     }
@@ -479,6 +661,27 @@ mod tests {
     fn run(fault: Fault) -> Result<Converged, Violation> {
         let spec = WorkspaceStorageSpec::default_for_user(AccountName::new("test").unwrap());
         converge(&Model::with(fault), &spec, &OperationId::generate())
+    }
+
+    #[test]
+    fn admission_refusal_prevents_mutation_and_satisfied_actions_never_seek_admission() {
+        let model = Model::with(Fault::None);
+        let spec = WorkspaceStorageSpec::default_for_user(AccountName::new("test").unwrap());
+        let action = Model::action("make");
+        let executor = Executor {
+            backend: &model,
+            spec: &spec,
+            action: &action,
+            established: None,
+        };
+        let refused = executor.execute(|| Err("not durable"), Instant::now, |_| panic!("wait"));
+        assert!(matches!(refused, Err("not durable")));
+        assert!(!model.made());
+
+        *model.made.lock().unwrap() = true;
+        let mut applied = Vec::new();
+        assert_eq!(apply(&executor, &mut applied).unwrap(), None);
+        assert_eq!(applied, Vec::<String>::new());
     }
 
     #[test]
@@ -498,10 +701,26 @@ mod tests {
     }
 
     #[test]
+    fn conformance_reports_ordered_effects_and_required_interruption() {
+        assert_eq!(
+            run(Fault::EffectNotDeclared).unwrap_err().to_string(),
+            "the plan declares effects [] and its actions have effects [Create workspace storage]"
+        );
+        assert_eq!(
+            Effects(&[StorageEffect::Mount, StorageEffect::Mount]).to_string(),
+            "[Mount workspace, Mount workspace]"
+        );
+        assert_eq!(
+            run(Fault::ActionDefers).unwrap_err().to_string(),
+            "make is deferred (reboot required)"
+        );
+    }
+
+    #[test]
     fn each_broken_clause_is_the_violation_that_names_it() {
         assert!(matches!(
-            run(Fault::DigestChangesPerCall),
-            Err(Violation::DigestNotAFunctionOfEvidence)
+            run(Fault::EvidenceChangesPerCall),
+            Err(Violation::EvidenceNotReproducible)
         ));
         assert!(matches!(
             run(Fault::EffectNotDeclared),
@@ -514,33 +733,36 @@ mod tests {
         ));
         assert!(matches!(
             run(Fault::TwoActionsOneIdentifier),
-            Err(Violation::DuplicateActionIdentifier { action_id }) if action_id == "make"
+            Err(Violation::DuplicateActionIdentifier { action_id }) if action_id.as_str() == "make"
         ));
         assert!(matches!(
             run(Fault::PreconditionNeverHolds),
-            Err(Violation::PreconditionUnmet { action_id, .. }) if action_id == "make"
+            Err(Violation::PreconditionUnmet { action_id }) if action_id.as_str() == "make"
         ));
-        assert!(matches!(
-            run(Fault::ActionDoesNothing),
-            Err(Violation::PostconditionUnmet { action_id, .. }) if action_id == "make"
-        ));
+        for fault in [Fault::ActionDoesNothing, Fault::DefersWithoutEffect] {
+            assert!(matches!(
+                run(fault),
+                Err(Violation::PostconditionUnmet { action_id, .. }) if action_id.as_str() == "make"
+            ));
+        }
         assert!(matches!(
             run(Fault::ActionDefers),
             Err(Violation::Deferred {
                 reason: DeferralReason::RebootRequired,
-                ..
-            })
+                action_id,
+            }) if action_id.as_str() == "make"
         ));
         assert!(matches!(
             run(Fault::FinalNeverVerified),
-            Err(Violation::FinalStateUnverified { .. })
+            Err(Violation::FinalStateUnverified { diagnostics })
+                if diagnostics == [StorageDiagnostic::MalformedIdentity]
         ));
         assert!(matches!(
             run(Fault::PlansAfterConvergence),
             Err(Violation::NotAFixedPoint { effects }) if effects == [StorageEffect::CreateStorage]
         ));
         assert!(matches!(
-            run(Fault::DigestIgnoresState),
+            run(Fault::EvidenceIgnoresState),
             Err(Violation::EvidenceBlindToItsOwnEffects { applied: 1 })
         ));
     }

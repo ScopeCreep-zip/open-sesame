@@ -56,18 +56,21 @@ pub fn uri_scheme(text: &str) -> Option<&str> {
 }
 
 /// Why a `file:` URI names no local path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Wire variants: 0 `AnotherHost`, 1 `NoAbsolutePath`, 2 `MalformedEscape`,
+/// 3 `ForbiddenCharacter`, 4 `NotUtf8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
 pub enum FileUriError {
     /// The authority is neither empty nor `localhost`.
-    AnotherHost,
+    AnotherHost = 0,
     /// No absolute path follows the scheme or the authority.
-    NoAbsolutePath,
+    NoAbsolutePath = 1,
     /// A `%` not followed by two hexadecimal digits.
-    MalformedEscape,
+    MalformedEscape = 2,
     /// An escaped `/`, or a NUL character, escaped or not.
-    ForbiddenCharacter,
+    ForbiddenCharacter = 3,
     /// The decoded path is not UTF-8.
-    NotUtf8,
+    NotUtf8 = 4,
 }
 
 impl std::fmt::Display for FileUriError {

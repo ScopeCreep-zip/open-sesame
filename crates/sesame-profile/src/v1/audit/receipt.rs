@@ -1,22 +1,22 @@
 //! Operation receipts derived from the existing record/checkpoint transaction.
 
-use serde::{Deserialize, Serialize};
+use sesame_types::v1::exact::driver::Scope;
 use sesame_types::v1::{
-    AuditCheckpoint, AuditDigest, AuditGenesis, CustodyAcknowledgement, DaemonId, Error, Result,
-    TransitionExecution, TransitionIntent,
+    AuditCheckpoint, AuditDigest, AuditFrame, AuditReceipt, CustodyAcknowledgement, DaemonId,
+    Error, Result, TransitionExecution, TransitionIntent,
 };
-use uuid::Uuid;
+use std::borrow::Borrow;
 
-use super::history::{MAX_RECORD_BYTES, link_digest};
+use super::history::{HistoryIdentity, Record};
 use crate::v1::{AuditAction, AuditEntry};
 
 /// The existing log checkpoint and the custodian's response attest the same
 /// commit. Receipt issuance requires no additional persistence transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuditReceipt {
+/// A writer owns the evidence. A receiver borrows it for verification.
+#[derive(Debug)]
+pub struct Receipt<R = AuditReceipt> {
+    proof: R,
     entry: AuditEntry,
-    acknowledgement: CustodyAcknowledgement,
 }
 
 /// Exact retained operation and executor expected by a historical receipt consumer.
@@ -26,44 +26,70 @@ pub struct ExecutionExpectation<'a> {
     pub executor: DaemonId,
 }
 
-impl AuditReceipt {
-    /// Reconstruct a lost response from the original record and custody proof.
+impl<'a> Receipt<&'a AuditReceipt> {
+    /// Borrow a received proof and independently admit its original record.
+    /// # Errors
+    /// Rejects a malformed or oversized record and failed retention.
+    pub fn admit(scope: &Scope<'_, AuditFrame>, proof: &'a AuditReceipt) -> Result<Self> {
+        Ok(Self {
+            proof,
+            entry: AuditEntry::decode(scope, &proof.record)?,
+        })
+    }
+}
+
+impl From<Receipt> for AuditReceipt {
+    fn from(receipt: Receipt) -> Self {
+        receipt.proof
+    }
+}
+
+impl Receipt {
+    /// Reconstruct a lost response from the original newline-terminated record and custody proof.
     /// External trust is required here just as it is for a received wire receipt.
     /// # Errors
     /// Rejects invalid record bindings, signatures, or independently provisioned trust.
     pub fn recover(
-        entry: AuditEntry,
+        scope: &Scope<'_, AuditFrame>,
+        frame: String,
         acknowledgement: CustodyAcknowledgement,
-        genesis: &AuditGenesis,
-        expected_log: Uuid,
-        expected_installation: Uuid,
-        authority: &[u8; 32],
+        identity: HistoryIdentity<'_>,
         custody_authority: &[u8; 32],
     ) -> Result<Self> {
+        let record = AuditFrame::try_from(frame)
+            .map_err(Error::audit_custody("invalid audit record framing"))?;
         let receipt = Self {
-            entry,
-            acknowledgement,
+            entry: AuditEntry::decode(scope, &record)?,
+            proof: AuditReceipt {
+                record,
+                acknowledgement,
+            },
         };
-        receipt.verify(
-            genesis,
-            expected_log,
-            expected_installation,
-            authority,
-            custody_authority,
-        )?;
+        receipt.verify(identity, custody_authority)?;
         Ok(receipt)
     }
 
-    pub(super) fn committed(entry: AuditEntry, acknowledgement: CustodyAcknowledgement) -> Self {
+    pub(super) fn committed(record: Record, acknowledgement: CustodyAcknowledgement) -> Self {
+        let (record, entry) = record.into_parts();
         Self {
+            proof: AuditReceipt {
+                record,
+                acknowledgement,
+            },
             entry,
-            acknowledgement,
         }
+    }
+}
+
+impl<R: Borrow<AuditReceipt>> Receipt<R> {
+    #[must_use]
+    pub fn proof(&self) -> &AuditReceipt {
+        self.proof.borrow()
     }
 
     #[must_use]
     pub fn checkpoint(&self) -> &AuditCheckpoint {
-        &self.acknowledgement.checkpoint
+        &self.proof().acknowledgement.checkpoint
     }
 
     /// Authenticate this historical record against externally provisioned trust.
@@ -73,48 +99,40 @@ impl AuditReceipt {
     /// or a checkpoint that does not commit this exact record.
     pub fn verify(
         &self,
-        genesis: &AuditGenesis,
-        expected_log: Uuid,
-        expected_installation: Uuid,
-        authority: &[u8; 32],
+        identity: HistoryIdentity<'_>,
         custody_authority: &[u8; 32],
     ) -> Result<&AuditEntry> {
-        let origin = genesis.verify(expected_log, expected_installation, authority)?;
+        let origin = identity.origin()?;
+        let authority = identity.authority;
         if authority == custody_authority {
             return Err(Error::Other(
                 "receipt custody authority is not independent".into(),
             ));
         }
-        self.acknowledgement
+        self.proof()
+            .acknowledgement
             .verify(custody_authority, self.checkpoint())?;
-        if self.entry.sequence == 0 || self.entry.prev_hash.len() != 64 {
+        let entry = &self.entry;
+        if entry.sequence == 0 {
             return Err(Error::Other(
                 "audit receipt has an invalid record position".into(),
             ));
         }
-        let mut previous = [0u8; 32];
-        hex::decode_to_slice(&self.entry.prev_hash, &mut previous)
-            .map_err(|e| Error::Other(format!("audit receipt predecessor: {e}")))?;
-        if hex::encode(previous) != self.entry.prev_hash {
-            return Err(Error::Other(
-                "audit receipt predecessor is not canonical".into(),
-            ));
-        }
-        let previous = AuditDigest::from_bytes(origin.hash(), previous);
-        if self.entry.sequence == 1 && previous != origin {
+        let previous = AuditDigest::from_bytes(origin.hash(), entry.prev_hash.into());
+        if entry.sequence == 1 && previous != origin {
             return Err(Error::Other(
                 "audit receipt has an invalid genesis predecessor".into(),
             ));
         }
-        let bytes = serde_json::to_vec(&self.entry)
-            .map_err(|e| Error::Other(format!("audit receipt encoding: {e}")))?;
-        if bytes.len() > MAX_RECORD_BYTES {
-            return Err(Error::Other("audit receipt exceeds record bound".into()));
-        }
-        let head = link_digest(origin, previous, self.entry.sequence, &bytes)?;
+        let head = super::history::link_digest(
+            origin,
+            previous,
+            entry.sequence,
+            self.proof().record.frame().payload(),
+        )?;
         self.checkpoint()
-            .verify(origin, authority, self.entry.sequence, head)?;
-        Ok(&self.entry)
+            .verify(origin, authority, entry.sequence, head)?;
+        Ok(entry)
     }
 
     /// Require an authenticated receipt for this exact operation and executor.
@@ -123,20 +141,11 @@ impl AuditReceipt {
     /// an operation/executor mismatch.
     pub fn verify_execution(
         &self,
-        genesis: &AuditGenesis,
-        expected_log: Uuid,
-        expected_installation: Uuid,
-        authority: &[u8; 32],
+        identity: HistoryIdentity<'_>,
         custody_authority: &[u8; 32],
         expected: ExecutionExpectation<'_>,
     ) -> Result<&TransitionExecution> {
-        let entry = self.verify(
-            genesis,
-            expected_log,
-            expected_installation,
-            authority,
-            custody_authority,
-        )?;
+        let entry = self.verify(identity, custody_authority)?;
         let AuditAction::ProfileTransitionExecuted { execution } = &entry.action else {
             return Err(Error::Other(
                 "audit receipt is not a transition execution".into(),

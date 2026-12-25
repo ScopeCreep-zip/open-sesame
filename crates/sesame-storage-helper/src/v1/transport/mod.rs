@@ -15,8 +15,82 @@ pub mod linux;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("the workspace helper supports only Linux and macOS");
 
-use sesame_storage_backend::v1::BackendError;
+use sesame_platform_unix::v1::custody::CustodyPolicy;
 use sesame_storage_backend::v1::specification::{AccountResolver, OwnerAccount};
+use sesame_storage_backend::v1::{BackendError, StorageBackend};
+use sesame_storage_engine::v1::coordinator::{Coordinator, CoordinatorError};
+use sesame_storage_engine::v1::journal::{FileJournal, JournalIdentity, JournalOpenError};
+use sesame_storage_engine::v1::recovery::StartupResult;
+use sesame_storage_engine::v1::traits::{JournalStore, OsEntropy, SystemClock};
+use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::{JOURNAL_FILENAME, PRODUCT_DOMAIN};
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::v1::authentication::OperationAuthorizer;
+use crate::v1::authentication::engine::EngineAuthorizer;
+
+#[cfg(target_os = "linux")]
+use sesame_types::v1::LINUX_HELPER_STATE_DIR as STATE_DIR;
+#[cfg(target_os = "macos")]
+use sesame_types::v1::MACOS_HELPER_STATE_DIR as STATE_DIR;
+
+#[cfg(target_os = "linux")]
+type InstalledJournal = FileJournal<
+    sesame_storage_linux::v1::backend::LinuxAction,
+    sesame_storage_linux::v1::backend::LinuxCondition,
+>;
+#[cfg(target_os = "macos")]
+type InstalledJournal = FileJournal<
+    sesame_storage_macos::v1::action::MacOsAction,
+    sesame_storage_macos::v1::condition::MacOsCondition,
+>;
+
+fn journal() -> Result<InstalledJournal, JournalOpenError> {
+    InstalledJournal::open(
+        Path::new(STATE_DIR),
+        CustodyPolicy::ROOT_PRIVATE,
+        JOURNAL_FILENAME,
+        &JournalIdentity {
+            product_domain: PRODUCT_DOMAIN.to_owned(),
+            helper_version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+    )
+}
+
+/// Both listeners publish the coordinator only after startup recovery.
+fn recover<B: StorageBackend>(
+    owner: &Arc<Governance>,
+    authorizer: &Arc<dyn OperationAuthorizer>,
+    journal: impl JournalStore<B::Action, B::Condition> + 'static,
+    backend: B,
+) -> Result<Arc<Coordinator<B>>, CoordinatorError> {
+    let coordinator = Coordinator::new(
+        Arc::clone(owner),
+        Arc::new(backend),
+        Arc::new(SystemClock),
+        Box::new(OsEntropy),
+        Arc::new(journal),
+        Arc::new(EngineAuthorizer(Arc::clone(authorizer))),
+        sesame_storage_protocol::v1::PROTOCOL_VERSION,
+    );
+    for (operation_id, result) in coordinator.recover_on_startup()? {
+        match result {
+            StartupResult::Completed(_) => {
+                tracing::info!(%operation_id, "recovered operation completed");
+            }
+            StartupResult::AwaitingAuthorization => {
+                tracing::info!(%operation_id, "recovered operation awaits authorization");
+            }
+            StartupResult::Failed(CoordinatorError::RecoveryRequired { .. }) => {}
+            StartupResult::Failed(error) => {
+                let code = crate::v1::session::helper_error(&error).code;
+                tracing::error!(%operation_id, %code, errno = sesame_types::v1::PrivateCause::errno(&error), "recovery failed");
+            }
+        }
+    }
+    Ok(Arc::new(coordinator))
+}
 
 /// The system's name service, as a backend resolves a workspace owner
 /// (`sesame_platform_unix::v1::account`): the one resolver either
@@ -70,8 +144,11 @@ pub unsafe fn activate() -> Result<Activation, linux::ServiceError> {
 ///
 /// Fatal service failure; the service manager restarts the helper.
 #[cfg(target_os = "linux")]
-pub fn run(activation: Activation) -> Result<(), linux::ServiceError> {
-    linux::run(activation)
+pub fn run(
+    activation: Activation,
+    owner: sesame_types::v1::exact::driver::Governance,
+) -> Result<(), linux::ServiceError> {
+    linux::run(activation, owner)
 }
 
 /// Run the platform service until launchd terminates the process.
@@ -80,6 +157,6 @@ pub fn run(activation: Activation) -> Result<(), linux::ServiceError> {
 ///
 /// Fatal service failure before the listener is active.
 #[cfg(target_os = "macos")]
-pub fn run() -> Result<(), macos::ServiceError> {
-    macos::run()
+pub fn run(owner: sesame_types::v1::exact::driver::Governance) -> Result<(), macos::ServiceError> {
+    macos::run(owner)
 }

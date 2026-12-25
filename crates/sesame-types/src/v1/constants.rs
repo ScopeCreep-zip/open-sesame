@@ -117,6 +117,9 @@ pub const AUTHORIZATION_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// or long work: it reads, verifies and appends one checkpoint.
 pub const AUDIT_CUSTODY_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// CLI budget for one audit file operation or journal query, across all codec turns.
+pub const AUDIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long glib waits for the reply to a D-Bus method call made with
 /// the default timeout (`-1`): 25 seconds
 /// (`gio/gdbusconnection.c`, `g_dbus_connection_send_message_with_reply_unlocked`).
@@ -173,7 +176,9 @@ pub const BOOT_MOUNT_POINT_DEADLINE: Duration = Duration::from_mins(2);
 // Timestamp
 // ============================================================================
 
+/// Wire keys: 0 `monotonic_ns`, 1 `wall_ms`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Timestamp {
     /// Monotonic counter for ordering within a single daemon lifecycle.
     /// Nanoseconds since daemon start.

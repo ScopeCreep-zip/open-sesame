@@ -42,14 +42,27 @@ pub fn open_cgroupfs() -> Result<OwnedFd, MembershipError> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MembershipError {
-    #[error("cgroup observation: {0}")]
+    #[error("cgroup observation failed")]
     Io(#[from] io::Error),
-    #[error("admitted process observation: {0}")]
+    #[error("admitted process observation failed")]
     Peer(#[from] PeerError),
     #[error("cgroup custody or evidence: {0}")]
     Invalid(&'static str),
     #[error("admitted process is in cgroup {observed}, expected {expected}")]
     DifferentScope { expected: u64, observed: u64 },
+}
+
+impl MembershipError {
+    /// Diagnostic category without evidence or validation text.
+    #[must_use]
+    pub const fn class(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "cgroup I/O",
+            Self::Peer(peer) => peer.class(),
+            Self::Invalid(_) => "invalid cgroup evidence",
+            Self::DifferentScope { .. } => "scope mismatch",
+        }
+    }
 }
 
 /// Retains the exact opened kernel scope. Construction rejects ordinary files,
@@ -364,8 +377,11 @@ mod tests {
         )
         .unwrap();
         let exported = handle::export(fd.as_fd()).unwrap();
-        assert!(!exported.bytes.is_empty());
-        assert_eq!(exported, handle::export(fd.as_fd()).unwrap());
+        assert_ne!(exported.bytes.len(), 0);
+        assert!(
+            exported == handle::export(fd.as_fd()).unwrap(),
+            "scope handle changed"
+        );
 
         // Refused before the kernel is asked: the error is this module's,
         // not the `EPERM` an unprivileged `open_by_handle_at` returns.

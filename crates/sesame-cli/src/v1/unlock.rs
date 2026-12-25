@@ -26,7 +26,7 @@ pub(crate) async fn submit_factor(
     profile: &TrustProfileName,
 ) -> anyhow::Result<FactorProgress> {
     let factor_id = outcome.factor_id;
-    let request = outcome.into_factor_submit(profile);
+    let request = outcome.into_factor_submit(profile)?;
     let progress =
         FactorProgress::from_response(rpc(client, request, SecurityLevel::SecretsOnly).await?)?;
     match &progress {
@@ -41,12 +41,14 @@ pub(crate) async fn submit_factor(
         FactorProgress::MoreRequired => {
             tracing::debug!(%profile, %factor_id, "factor accepted, more required");
         }
-        FactorProgress::Rejected { reason } => anyhow::bail!(
-            "factor {factor_id} rejected: {}",
-            reason
-                .as_deref()
-                .unwrap_or("the secrets daemon gave no reason")
-        ),
+        FactorProgress::Rejected {
+            reason: Some(reason),
+        } => {
+            anyhow::bail!("factor {factor_id} rejected for vault '{profile}': {reason}")
+        }
+        FactorProgress::Rejected { reason: None } => {
+            anyhow::bail!("factor {factor_id} rejected: the secrets daemon gave no reason")
+        }
     }
     Ok(progress)
 }
@@ -104,7 +106,7 @@ async fn remaining_factors(
     profile: &TrustProfileName,
 ) -> anyhow::Result<Vec<AuthFactorId>> {
     let request = SecretsRequest::VaultAuthQuery {
-        profile: profile.clone(),
+        profile: TrustProfileName::try_from(profile)?,
     };
     let reply = rpc(client, request, SecurityLevel::SecretsOnly).await?;
     sesame_auth::v1::remaining_factors(reply).with_context(|| format!("vault '{profile}'"))
@@ -114,11 +116,12 @@ async fn remaining_factors(
 /// ones first, then the password; after a password the vault's remaining
 /// factors are read again.
 pub(crate) async fn unlock_profile(
+    owner: &sesame_types::v1::exact::driver::Governance,
     client: &Dialler,
     layout: &Layout,
     profile: &TrustProfileName,
 ) -> anyhow::Result<()> {
-    let (_, keying) = sesame_auth::v1::VaultMetadata::load_keying(layout, profile)?;
+    let (_, keying) = super::enrollment::load_keying(owner, layout, profile).await?;
     let auth = sesame_auth::v1::AuthDispatcher::new(sesame_daemon::v1::credential_store().await);
     let mut password_submitted = false;
     loop {
@@ -163,9 +166,10 @@ pub(crate) async fn unlock_profile(
 
 pub(crate) async fn cmd_unlock(bus: &mut Bus, specs: &ProfileSpecs) -> anyhow::Result<()> {
     let layout = bus.layout().clone();
+    let owner = std::sync::Arc::clone(bus.owner());
     let client = bus.joined().await?;
     for spec in specs {
-        unlock_profile(client, &layout, &spec.vault).await?;
+        unlock_profile(&owner, client, &layout, &spec.vault).await?;
     }
     Ok(())
 }

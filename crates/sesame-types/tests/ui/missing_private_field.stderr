@@ -1,0 +1,16 @@
+error: pattern requires `..` due to inaccessible fields
+  --> tests/ui/../../src/v1/events/named_and_redacted.rs
+   |
+   |                     $(Self::$private { $($secret: _),* } => (stringify!($private), true),)*
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+  ::: tests/ui/missing_private_field.rs:8:1
+   |
+ 8 | named_and_redacted!(@describe Message { Write { key } } {});
+   | ----------------------------------------------------------- in this macro invocation
+   |
+   = note: this error originates in the macro `named_and_redacted` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: ignore the inaccessible and unused fields
+   |
+22 |                     $(Self::$private { $($secret: _, ..),* } => (stringify!($private), true),)*
+   |                                                    ++++

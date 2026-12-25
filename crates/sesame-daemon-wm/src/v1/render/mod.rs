@@ -201,12 +201,12 @@ impl OverlayTheme {
         let cosmic_dir = sesame_layout::v1::Layout::from_process()
             .cosmic_config_dir()
             .ok()?;
-        let t = sesame_platform_linux::v1::cosmic_theme::CosmicTheme::load(&cosmic_dir)?;
-        let color = |c: sesame_platform_linux::v1::cosmic_theme::ThemeColor| {
+        let t = sesame_platform_linux_bus::v1::cosmic_theme::CosmicTheme::load(&cosmic_dir)?;
+        let color = |c: sesame_platform_linux_bus::v1::cosmic_theme::ThemeColor| {
             Color::rgba(c.r, c.g, c.b, c.a)
         };
         let opaque =
-            |c: sesame_platform_linux::v1::cosmic_theme::ThemeColor| Color::rgb(c.r, c.g, c.b);
+            |c: sesame_platform_linux_bus::v1::cosmic_theme::ThemeColor| Color::rgb(c.r, c.g, c.b);
         // The card is always translucent so the compositor blur shows
         // through: the theme's blurred alpha when frosted, half otherwise.
         let card_alpha = if t.frosted_panel || t.frosted_windows {
@@ -289,8 +289,9 @@ const LAUNCH_LABEL: &str = "\u{2197}";
 
 /// Convert a tiny-skia RGBA pixel buffer to Wayland ARGB8888 in place.
 pub fn convert_rgba_to_argb8888(buffer: &mut [u8]) {
-    for pixel in buffer.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    let (pixels, _) = buffer.as_chunks_mut::<4>();
+    for [red, _, blue, _] in pixels {
+        std::mem::swap(red, blue);
     }
 }
 
@@ -621,9 +622,9 @@ mod tests {
 
     #[test]
     fn rgba_to_argb_conversion() {
-        let mut buf = [255u8, 0, 0, 128];
+        let mut buf = [255u8, 0, 0, 128, 1, 2, 3, 4, 5, 6, 7];
         convert_rgba_to_argb8888(&mut buf);
-        assert_eq!(buf, [0, 0, 255, 128]);
+        assert_eq!(buf, [0, 0, 255, 128, 3, 2, 1, 4, 5, 6, 7]);
     }
 
     /// The rows a card of `capacity` rows shows keep the selected row in
@@ -686,9 +687,9 @@ mod tests {
                 let pixels = canvas.into_pixels();
                 let drawn_at = |y: f32| {
                     let y = usize::try_from(whole(y)).unwrap();
-                    pixels[y * 1280 * 4..(y + 1) * 1280 * 4]
-                        .chunks_exact(4)
-                        .any(|px| px[3] > 0)
+                    let row = &pixels[y * 1280 * 4..(y + 1) * 1280 * 4];
+                    let (pixels, _) = row.as_chunks::<4>();
+                    pixels.iter().any(|px| px[3] > 0)
                 };
                 assert!(drawn_at(card.y + card.height / 2.0));
                 assert!(

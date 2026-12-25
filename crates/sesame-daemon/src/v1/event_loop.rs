@@ -6,10 +6,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::Context;
-use sesame_bus::v1::carried::Asker;
-use sesame_bus::v1::dialler::{Dialler, Owed};
-use sesame_bus::v1::serve::{Served, Serves};
-use sesame_types::v1::{Daemon, DaemonRequest, Reply, SecurityLevel};
+use sesame_bus::v1::dialler::{Asked, Dialler};
+use sesame_types::v1::{Daemon, DaemonRequest, Reply, Serves};
+use std::ops::ControlFlow;
 
 use crate::v1::{ConfigWatch, Reload, Shutdown, ShutdownSignal};
 
@@ -28,7 +27,7 @@ impl Watchdog {
     #[must_use]
     pub fn expected() -> Self {
         #[cfg(target_os = "linux")]
-        let limit = sesame_platform_linux::v1::systemd::watchdog_limit();
+        let limit = sesame_platform_linux::v1::notify::watchdog_limit();
         #[cfg(not(target_os = "linux"))]
         let limit: Option<Duration> = None;
         Self::within(limit)
@@ -56,7 +55,7 @@ impl Watchdog {
             Some(interval) => {
                 interval.tick().await;
                 #[cfg(target_os = "linux")]
-                sesame_platform_linux::v1::systemd::notify_watchdog();
+                sesame_platform_linux::v1::notify::notify_watchdog();
             }
             None => std::future::pending().await,
         }
@@ -64,19 +63,11 @@ impl Watchdog {
 }
 
 /// What a daemon handles next. `R` is the requests the daemon serves that
-/// no other does (`sesame_bus::v1::serve::Serves`).
+/// no other does (`sesame_types::v1::Serves`).
 #[derive(Debug)]
 pub enum Wake<R, T> {
     /// A request the daemon serves, which it owes one answer.
-    Asked {
-        /// Who asked, as the hub admitted it and states it.
-        asker: Asker,
-        request: R,
-        /// The level the asker sent it at.
-        level: SecurityLevel,
-        /// The answer owed: a reply or a refusal, once.
-        owed: Owed,
-    },
+    Asked(Asked<R>),
     /// A configuration candidate to apply and acknowledge
     /// (`crate::v1::Reload`). Boxed: a candidate holds a whole
     /// configuration, several times every other wake.
@@ -218,16 +209,17 @@ impl EventLoop {
                 () = self.watchdog.kept() => {}
                 question = client.asked::<R>() => {
                     let received = question.context("the session with the bus ended")?;
-                    let (asker, request, level, owed) = received.into_parts();
-                    match request {
-                        Served::Own(request) => return Ok(Wake::Asked { asker, request, level, owed }),
-                        Served::OfItself(DaemonRequest::ConfigStatus) => {
+                    match received.directed() {
+                        ControlFlow::Continue(asked) => return Ok(Wake::Asked(asked)),
+                        ControlFlow::Break(asked) => {
+                            let DaemonRequest::ConfigStatus = asked.request();
+                            let requester = asked.asker().daemon_id();
                             let reply = Reply::ConfigStatus {
                                 daemon: self.daemon,
                                 status: self.config.application().status()?,
                             };
-                            if let Err(error) = owed.reply(&reply).await {
-                                tracing::warn!(%error, asker = %asker.name, "configuration status not answered");
+                            if let Err(error) = asked.reply(&reply).await {
+                                tracing::warn!(%error, asker = %requester, "configuration status not answered");
                             }
                         }
                     }

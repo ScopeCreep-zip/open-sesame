@@ -2,45 +2,74 @@ use sesame_platform_unix::v1::test_seams::CustodyRoot;
 use zeroize::Zeroizing;
 
 use super::*;
+use sesame_types::v1::exact::driver::Stopped;
 
 fn genesis(seed: u8, installation: Uuid) -> AuditGenesis {
     let authority = AuditAuthority::from_seed(Zeroizing::new([seed; 32]));
     AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), installation, &authority).unwrap()
 }
 
-fn published(directory: &TrustedDirectory) -> Vec<u8> {
-    directory
-        .read_file(AuditFile::Genesis.file_name(), MAX_TRUST_BYTES)
-        .unwrap()
-        .unwrap()
-}
-
-#[test]
-fn a_genesis_is_published_once_and_another_in_its_place_is_refused_and_left_as_it_is() {
+#[tokio::test]
+async fn a_genesis_is_published_once_and_another_in_its_place_is_refused_and_left_as_it_is() {
     let root = CustodyRoot::new();
-    let directory = root.held();
+    let directory = Arc::new(root.held());
     let first = genesis(17, Uuid::new_v4());
-    publish_genesis(&directory, &first).unwrap();
-    let before = published(&directory);
-    publish_genesis(&directory, &first).unwrap();
-    assert_eq!(published(&directory), before);
+    let owner = Arc::new(Governance::start());
+    let scope = owner.scope::<AuditGenesis>();
+    let expired = RuntimeIo::within(std::time::Duration::ZERO);
+    let failure = publish_genesis(&owner, &directory, &first, expired)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.downcast_ref::<Stopped>(), Some(&Stopped::Deadline));
+    assert_eq!(owner.active(), 0);
+    assert!(!directory.exists(AuditFile::Genesis.file_name()).unwrap());
+    let deadline = RuntimeIo::within(AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
+    publish_genesis(&owner, &directory, &first, deadline)
+        .await
+        .unwrap();
+    let published = || {
+        directory
+            .read_file(AuditFile::Genesis.file_name(), scope.file_bytes())
+            .unwrap()
+            .unwrap()
+    };
+    let before = published();
+    let failure = publish_genesis(&owner, &directory, &first, expired)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.downcast_ref::<Stopped>(), Some(&Stopped::Deadline));
+    assert_eq!(published(), before);
+    publish_genesis(&owner, &directory, &first, deadline)
+        .await
+        .unwrap();
+    assert_eq!(published(), before);
     let substitute = genesis(17, first.installation_id);
-    assert!(publish_genesis(&directory, &substitute).is_err());
-    assert_eq!(published(&directory), before);
+    assert!(
+        publish_genesis(&owner, &directory, &substitute, deadline)
+            .await
+            .is_err()
+    );
+    assert_eq!(published(), before);
 }
 
-#[test]
-fn a_link_in_the_genesis_files_place_is_refused_and_its_target_untouched() {
+#[tokio::test]
+async fn a_link_in_the_genesis_files_place_is_refused_and_its_target_untouched() {
     let root = CustodyRoot::new();
-    let directory = root.held();
+    let directory = Arc::new(root.held());
     directory.create_file("target", b"retained").unwrap();
     std::os::unix::fs::symlink("target", root.path().join(AuditFile::Genesis.file_name())).unwrap();
-    assert!(publish_genesis(&directory, &genesis(18, Uuid::new_v4())).is_err());
+    assert!(
+        publish_genesis(
+            &Arc::new(Governance::start()),
+            &directory,
+            &genesis(18, Uuid::new_v4()),
+            RuntimeIo::within(AUDIT_CUSTODY_EXCHANGE_TIMEOUT),
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(
-        directory
-            .read_file("target", MAX_TRUST_BYTES)
-            .unwrap()
-            .unwrap(),
+        directory.read_file("target", 8).unwrap().unwrap(),
         b"retained"
     );
 }

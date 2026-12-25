@@ -23,6 +23,7 @@ thiserror = { workspace = true }
 # The backend reaches the host through one trait, so it builds and is
 # tested on every Unix target; the system behind the trait is macOS's.
 [target.'cfg(unix)'.dependencies]
+tracing = { workspace = true }
 sesame-types = { workspace = true }
 # The macOS system directories the backend keeps custody of.
 sesame-product-identity = { workspace = true }
@@ -35,10 +36,8 @@ sesame-storage-backend = { workspace = true }
 sesame-platform-unix = { workspace = true }
 # The mount root's inode: fstatat, openat, fchown, fchmod.
 rustix = { workspace = true, features = ["fs"] }
-# The canonical form the evidence digest is taken over.
-serde_json = { workspace = true }
-blake3 = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
+serde_json = { workspace = true }
 # A directory custody accepts, for the backend's conformance tests.
 sesame-platform-unix = { workspace = true, features = ["test-seams"] }

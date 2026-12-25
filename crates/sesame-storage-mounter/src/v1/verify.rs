@@ -12,10 +12,6 @@ use uuid::Uuid;
 use super::error::MounterError;
 use sesame_storage_enrollment::v1::store::Enrollment;
 
-fn diskutil(error: impl std::error::Error + Send + Sync + 'static) -> MounterError {
-    MounterError::DiskUtil(Box::new(error))
-}
-
 /// Classify what `diskutil` reports at `path` against the enrolled pair.
 ///
 /// # Errors
@@ -64,11 +60,11 @@ pub fn check(
 ///
 /// See [`check`].
 pub fn verify_mount(enrollment: &Enrollment) -> Result<(), MounterError> {
-    let observed = mount::inspect_path(&enrollment.mount_point).map_err(diskutil)?;
+    let observed = mount::inspect_path(enrollment.mount_point())?;
     check(
-        &enrollment.mount_point,
-        *enrollment.volume_uuid.as_uuid(),
-        *enrollment.container_uuid.as_uuid(),
+        enrollment.mount_point(),
+        *enrollment.volume_uuid().as_uuid(),
+        *enrollment.container_uuid().as_uuid(),
         observed,
     )
 }

@@ -22,6 +22,7 @@ use crate::v1::{GitHost, NamespacePath, RepositoryName};
 /// `RemoteIdentity` values for the same spelling via HTTPS and SSH are
 /// equal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteIdentity {
     host: GitHost,
     namespace: NamespacePath,
@@ -194,10 +195,22 @@ mod tests {
     }
 
     #[test]
+    fn remote_identity_excludes_endpoint_authority() {
+        use sesame_types::v1::archive::decode;
+        let record = r#"{"host":"github.com","namespace":"Org","repository":"Repo.git"}"#;
+        let identity = decode::<RemoteIdentity>(record.as_bytes()).unwrap();
+        assert_eq!(identity.to_string(), "github.com/Org/Repo.git");
+        for field in [r#""port":22"#, r#""user":"root""#, r#""transport":"ssh""#] {
+            let extra = record.replace('}', &format!(",{field}}}"));
+            assert!(decode::<RemoteIdentity>(extra.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn serde_roundtrip() {
         let original = github_remote();
         let json = serde_json::to_string(&original).unwrap();
-        let parsed: RemoteIdentity = serde_json::from_str(&json).unwrap();
+        let parsed: RemoteIdentity = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
         assert_eq!(original, parsed);
     }
 }

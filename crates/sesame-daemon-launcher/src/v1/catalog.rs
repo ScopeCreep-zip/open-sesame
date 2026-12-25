@@ -27,13 +27,15 @@
 //! it launchable and it is not `NoDisplay=true`; a `NoDisplay` entry stays
 //! launchable by ID, as a URI handler or a desktop's default application.
 
-use crate::v1::exec;
+use crate::v1::{exec, rows};
 use freedesktop_desktop_entry::DesktopEntry;
 use sesame_fuzzy::v1::{Entry as SearchEntry, Field, Hit};
 use sesame_layout::v1::{ApplicationDir, ApplicationSource, Layout};
-use sesame_types::v1::{EntryAction, LaunchDenial, LaunchResult};
+use sesame_types::v1::{
+    EntryAction, LaunchDenial, LaunchFailure, LaunchFault, LaunchResult, own_text,
+};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -75,6 +77,105 @@ pub struct Entry {
     pub desktop: DesktopEntry,
     pub source: ApplicationSource,
     pub unavailable: Option<Unavailable>,
+    program: Option<String>,
+    localized: Localized,
+}
+
+// Resolve desktop-file translations and action lists once on the scan worker.
+// The search index and the byte ranges in replies must use the same spelling.
+#[derive(Debug, Clone)]
+struct Localized {
+    name: String,
+    generic_name: Option<String>,
+    comment: Option<String>,
+    actions: Vec<EntryAction>,
+}
+
+/// Local preparation failures. Only the correlated refusal goes to the caller.
+#[derive(Debug)]
+pub enum ReplyError {
+    Allocation(TryReserveError),
+    RankPosition(std::num::TryFromIntError),
+    Rank(sesame_types::v1::InvalidRank),
+    NameMatch(sesame_types::v1::InvalidNameMatch),
+    Frecency(sesame_types::v1::InvalidPerMille),
+    ResultCount(std::num::TryFromIntError),
+    Profile(sesame_types::v1::PrivateCause),
+    UsageStorage(sesame_types::v1::PrivateCause),
+}
+
+impl ReplyError {
+    #[must_use]
+    pub const fn class(&self) -> &'static str {
+        match self {
+            Self::Allocation(_) => "launcher-reply-allocation",
+            Self::RankPosition(_) => "launcher-rank-position-overflow",
+            Self::Rank(_) => "launcher-invalid-rank",
+            Self::NameMatch(_) => "launcher-invalid-name-match",
+            Self::Frecency(_) => "launcher-invalid-frecency",
+            Self::ResultCount(_) => "launcher-result-count-overflow",
+            Self::Profile(_) => "launcher-profile-allocation",
+            Self::UsageStorage(_) => "launcher-usage-storage",
+        }
+    }
+}
+
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.class())
+    }
+}
+
+impl std::error::Error for ReplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Allocation(error) => Some(error),
+            Self::Rank(error) => Some(error),
+            Self::NameMatch(error) => Some(error),
+            Self::Frecency(error) => Some(error),
+            Self::RankPosition(error) | Self::ResultCount(error) => Some(error),
+            Self::Profile(error) | Self::UsageStorage(error) => Some(error),
+        }
+    }
+}
+
+impl From<TryReserveError> for ReplyError {
+    fn from(error: TryReserveError) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+struct Listing {
+    entry_id: String,
+    localized: Localized,
+    icon: Option<String>,
+    window_app_ids: Vec<String>,
+}
+
+impl TryFrom<&Entry> for Listing {
+    type Error = TryReserveError;
+
+    fn try_from(entry: &Entry) -> Result<Self, Self::Error> {
+        let source = &entry.localized;
+        let mut actions = rows(source.actions.len())?;
+        for action in &source.actions {
+            actions.push(EntryAction {
+                id: own_text(&action.id)?,
+                name: own_text(&action.name)?,
+            });
+        }
+        Ok(Self {
+            entry_id: own_text(entry.id())?,
+            localized: Localized {
+                name: own_text(&source.name)?,
+                generic_name: source.generic_name.as_deref().map(own_text).transpose()?,
+                comment: source.comment.as_deref().map(own_text).transpose()?,
+                actions,
+            },
+            icon: entry.desktop.icon().map(own_text).transpose()?,
+            window_app_ids: entry.window_app_ids()?,
+        })
+    }
 }
 
 impl Entry {
@@ -88,9 +189,8 @@ impl Entry {
     /// (`exec::program`), without directories. `None` without an `Exec`
     /// that names one.
     #[must_use]
-    pub fn program(&self) -> Option<String> {
-        let program = exec::program(self.desktop.exec()?)?;
-        Path::new(&program).file_name()?.to_str().map(str::to_owned)
+    pub fn program(&self) -> Option<&str> {
+        self.program.as_deref()
     }
 
     /// Whether it is searched and offered: launchable and not
@@ -100,15 +200,13 @@ impl Entry {
         self.unavailable.is_none() && !self.desktop.no_display()
     }
 
-    /// The app ids its windows report, each once (ASCII case-insensitive),
+    /// The app ids its windows report, including packaging aliases,
     /// in this order: the desktop-file ID, `StartupWMClass`, `X-Flatpak`
     /// and `X-SnapAppName`. A window matches an entry by any of them: a
     /// native and a Flatpak or Snap build of one application carry
     /// different IDs and the same window class.
-    #[must_use]
-    pub fn window_app_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
-        for id in [
+    fn window_ids(&self) -> impl Iterator<Item = &str> {
+        [
             Some(self.id()),
             self.desktop.startup_wm_class(),
             self.desktop.flatpak(),
@@ -118,26 +216,33 @@ impl Entry {
         .flatten()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        {
+    }
+
+    /// Keep the first spelling of each ASCII case-insensitive identifier.
+    ///
+    /// # Errors
+    /// Refuses the whole list if a window identifier cannot be retained.
+    pub fn window_app_ids(&self) -> Result<Vec<String>, TryReserveError> {
+        let mut ids: Vec<String> = rows(self.window_ids().count())?;
+        for id in self.window_ids() {
             if !ids.iter().any(|known| known.eq_ignore_ascii_case(id)) {
-                ids.push(id.to_owned());
+                ids.push(own_text(id)?);
             }
         }
-        ids
+        Ok(ids)
     }
 
     /// The entry's declared desktop actions that have a name, in declared
     /// order.
-    #[must_use]
-    pub fn actions(&self, locales: &[String]) -> Vec<EntryAction> {
-        self.desktop
+    fn actions(desktop: &DesktopEntry, locales: &[String]) -> Vec<EntryAction> {
+        desktop
             .actions()
             .unwrap_or_default()
             .into_iter()
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .filter_map(|id| {
-                let name = self.desktop.action_entry_localized(id, "Name", locales)?;
+                let name = desktop.action_entry_localized(id, "Name", locales)?;
                 Some(EntryAction {
                     id: id.to_owned(),
                     name: name.into_owned(),
@@ -148,30 +253,24 @@ impl Entry {
 
     /// The localized `Name`, or the ID without one.
     #[must_use]
-    pub fn name(&self, locales: &[String]) -> String {
-        self.desktop
-            .name(locales)
-            .map_or_else(|| self.id().to_owned(), Cow::into_owned)
+    pub fn name(&self) -> &str {
+        &self.localized.name
     }
 
     /// The directory the entry runs in: its `Path` when that is an
     /// existing directory. One that is not is logged and ignored, as the
     /// specification leaves it to the launcher.
     #[must_use]
-    pub fn working_dir(&self) -> Option<String> {
+    pub fn working_dir(&self) -> Option<&str> {
         let dir = self
             .desktop
             .path()
             .map(str::trim)
             .filter(|d| !d.is_empty())?;
         if Path::new(dir).is_dir() {
-            Some(dir.to_owned())
+            Some(dir)
         } else {
-            tracing::warn!(
-                entry = self.id(),
-                path = dir,
-                "entry Path is not a directory, ignored"
-            );
+            tracing::warn!(entry = self.id(), "entry Path is not a directory, ignored");
             None
         }
     }
@@ -274,22 +373,34 @@ impl Catalog {
                 if !decided.insert(entry.id().to_owned()) {
                     continue;
                 }
-                let mut entry = Entry {
-                    desktop: entry,
-                    source: dir.source,
-                    unavailable: None,
-                };
-                // `Exec=false` disables an entry (pop-launcher's rule).
-                if entry.desktop.hidden()
-                    || entry.program().as_deref() == Some("false")
-                    || entry
-                        .desktop
-                        .type_()
-                        .is_some_and(|kind| kind != "Application")
-                    || (entry.desktop.exec().is_none() && !entry.desktop.dbus_activatable())
+                let program = entry
+                    .exec()
+                    .and_then(exec::program)
+                    .and_then(|path| Path::new(&path).file_name()?.to_str().map(str::to_owned));
+                // Mask lower layers before acquiring translations for a visible entry.
+                if entry.hidden()
+                    || program.as_deref() == Some("false")
+                    || entry.type_().is_some_and(|kind| kind != "Application")
+                    || (entry.exec().is_none() && !entry.dbus_activatable())
                 {
                     continue;
                 }
+                let locales = &scan.locales;
+                let localized = Localized {
+                    name: entry
+                        .name(locales)
+                        .map_or_else(|| entry.id().to_owned(), Cow::into_owned),
+                    generic_name: entry.generic_name(locales).map(Cow::into_owned),
+                    comment: entry.comment(locales).map(Cow::into_owned),
+                    actions: Entry::actions(&entry, locales),
+                };
+                let mut entry = Entry {
+                    desktop: entry,
+                    program,
+                    localized,
+                    source: dir.source,
+                    unavailable: None,
+                };
                 // Only an entry that is kept has its `TryExec` looked up.
                 entry.unavailable =
                     unavailable(&entry.desktop, &scan.desktops, scan.search_path.as_deref());
@@ -381,18 +492,16 @@ impl Catalog {
                     .filter(|keyword| !keyword.is_empty())
                     .collect();
                 let fields = [
-                    (field::NAME, Some(entry.name(locales))),
+                    (field::NAME, Some(entry.localized.name.clone())),
                     (
                         field::PROGRAM,
                         entry
                             .program()
-                            .filter(|program| !WRAPPERS.contains(&program.as_str())),
+                            .filter(|program| !WRAPPERS.contains(program))
+                            .map(str::to_owned),
                     ),
                     (field::KEYWORDS, Some(keywords.join(" "))),
-                    (
-                        field::GENERIC_NAME,
-                        entry.desktop.generic_name(locales).map(Cow::into_owned),
-                    ),
+                    (field::GENERIC_NAME, entry.localized.generic_name.clone()),
                 ];
                 SearchEntry {
                     id: entry.id().to_owned(),
@@ -411,32 +520,45 @@ impl Catalog {
     /// The launcher result of search hit `hit`, its name's matched spans
     /// those of the hit's highlights in the name field; `None` when the
     /// catalog has no such entry.
-    #[must_use]
-    pub fn result(&self, hit: &Hit) -> Option<LaunchResult> {
-        let entry = self.get(&hit.id)?;
-        let locales = &self.locales;
-        Some(LaunchResult {
-            entry_id: hit.id.clone(),
-            name: entry.name(locales),
-            generic_name: entry.desktop.generic_name(locales).map(Cow::into_owned),
-            comment: entry.desktop.comment(locales).map(Cow::into_owned),
-            icon: entry.desktop.icon().map(str::to_owned),
-            actions: entry.actions(locales),
-            window_app_ids: entry.window_app_ids(),
-            name_matches: hit
-                .highlights
-                .iter()
-                .filter(|highlight| highlight.field == NAME_FIELD)
-                .map(|highlight| highlight.range.clone())
-                .collect(),
+    ///
+    /// # Errors
+    /// Refuses an unrepresentable rank or unavailable storage for any field.
+    pub fn result(&self, hit: &Hit) -> Result<Option<LaunchResult>, ReplyError> {
+        let Some(entry) = self.get(&hit.id) else {
+            return Ok(None);
+        };
+        let position = u32::try_from(hit.key.position).map_err(ReplyError::RankPosition)?;
+        let row = Listing::try_from(entry)?;
+        let spans = hit
+            .highlights
+            .iter()
+            .filter(|span| span.field == NAME_FIELD);
+        let mut name_matches = rows(spans.clone().count())?;
+        for span in spans {
+            let matched = sesame_types::v1::NameMatch::try_from(span.range.clone())
+                .map_err(ReplyError::NameMatch)?;
+            if matched.in_name(&row.localized.name).is_none() {
+                return Err(ReplyError::NameMatch(sesame_types::v1::InvalidNameMatch));
+            }
+            name_matches.push(matched);
+        }
+        Ok(Some(LaunchResult {
+            entry_id: row.entry_id,
+            name: row.localized.name,
+            generic_name: row.localized.generic_name,
+            comment: row.localized.comment,
+            icon: row.icon,
+            actions: row.localized.actions,
+            window_app_ids: row.window_app_ids,
+            name_matches,
             rank: sesame_types::v1::MatchRank {
                 tier: hit.key.tier.number(),
-                chosen: hit.key.chosen,
+                chosen: hit.key.chosen.try_into().map_err(ReplyError::Rank)?,
                 field_rank: hit.key.field_rank,
-                position: u32::try_from(hit.key.position).unwrap_or(u32::MAX),
-                score: hit.key.score,
+                position,
+                score: hit.key.score.try_into().map_err(ReplyError::Rank)?,
             },
-        })
+        }))
     }
 
     /// The entry a configured name means, the first of:
@@ -455,38 +577,49 @@ impl Catalog {
     /// launchable by ID. Several entries at one step are an ambiguity, not
     /// a reason to try the next.
     ///
-    /// # Errors
-    ///
-    /// [`LaunchDenial::EntryNotFound`] when none does,
-    /// [`LaunchDenial::EntryAmbiguous`] (the candidates sorted) when
-    /// several do.
-    pub fn resolve(&self, name: &str) -> Result<&Entry, LaunchDenial> {
-        if let Some(entry) = self.get(name) {
-            return Ok(entry);
-        }
+    fn candidates<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a Entry> {
+        let exact = self.get(name);
         let shown = || self.entries().filter(|entry| !entry.desktop.no_display());
-        let by_window: Vec<&Entry> = shown()
-            .filter(|entry| {
+        let mut windows = shown()
+            .filter(move |entry| {
                 entry
-                    .window_app_ids()
-                    .iter()
+                    .window_ids()
                     .any(|id| sesame_types::v1::app_is_named(id, name))
             })
-            .collect();
-        let candidates = if by_window.is_empty() {
-            shown()
-                .filter(|entry| entry.program().as_deref() == Some(name))
-                .collect()
-        } else {
-            by_window
+            .peekable();
+        let programs = (exact.is_none() && windows.peek().is_none())
+            .then(|| shown().filter(move |entry| entry.program() == Some(name)));
+        exact
+            .into_iter()
+            .chain(exact.is_none().then_some(windows).into_iter().flatten())
+            .chain(programs.into_iter().flatten())
+    }
+
+    /// Ranking and usage need only uniqueness, never an owned denial.
+    #[must_use]
+    pub fn unique(&self, name: &str) -> Option<&Entry> {
+        let mut entries = self.candidates(name);
+        let first = entries.next()?;
+        entries.next().is_none().then_some(first)
+    }
+
+    /// # Errors
+    /// Denies absent and ambiguous names. Refuses locally if the complete
+    /// sorted list of ambiguous IDs cannot be retained.
+    pub fn resolve(&self, name: &str) -> Result<&Entry, LaunchFailure> {
+        let mut entries = self.candidates(name);
+        let first = entries.next().ok_or(LaunchDenial::EntryNotFound)?;
+        let Some(second) = entries.next() else {
+            return Ok(first);
         };
-        match candidates.as_slice() {
-            [] => Err(LaunchDenial::EntryNotFound),
-            [entry] => Ok(entry),
-            many => Err(LaunchDenial::EntryAmbiguous {
-                candidates: many.iter().map(|entry| entry.id().to_owned()).collect(),
-            }),
+        let mut candidates = rows(2).map_err(|_| LaunchFault::Storage)?;
+        for entry in [first, second].into_iter().chain(entries) {
+            candidates
+                .try_reserve(crate::v1::reservation(1))
+                .map_err(|_| LaunchFault::Storage)?;
+            candidates.push(own_text(entry.id()).map_err(|_| LaunchFault::Storage)?);
         }
+        Err(LaunchDenial::EntryAmbiguous { candidates }.into())
     }
 }
 
@@ -563,6 +696,7 @@ fn desktop_files(dir: &Path, faults: &mut BTreeSet<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::v1::REFUSE_AFTER;
 
     /// Write `text` as `name` below `dir`, creating its directories.
     pub(crate) fn write(dir: &Path, name: &str, text: &str) {
@@ -805,14 +939,19 @@ pub(crate) mod tests {
             ),
         ]);
         assert_eq!(
-            catalog.get("chromium_chromium").unwrap().window_app_ids(),
+            catalog
+                .get("chromium_chromium")
+                .unwrap()
+                .window_app_ids()
+                .unwrap(),
             ["chromium_chromium", "chromium"]
         );
         assert_eq!(
             catalog
                 .get("org.wezfurlong.wezterm")
                 .unwrap()
-                .window_app_ids(),
+                .window_app_ids()
+                .unwrap(),
             ["org.wezfurlong.wezterm"]
         );
         assert_eq!(
@@ -847,15 +986,25 @@ pub(crate) mod tests {
             catalog.resolve("org.kde.terminal").unwrap().id(),
             "org.kde.terminal"
         );
+        for before in 0..3 {
+            REFUSE_AFTER.set(Some(before));
+            assert!(catalog.unique("terminal").is_none());
+            assert_eq!(
+                catalog.resolve("terminal").unwrap_err(),
+                LaunchFailure::Failed(LaunchFault::Storage)
+            );
+            assert_eq!(REFUSE_AFTER.get(), None);
+        }
         assert_eq!(
             catalog.resolve("terminal").unwrap_err(),
             LaunchDenial::EntryAmbiguous {
                 candidates: vec!["org.gnome.Terminal".into(), "org.kde.terminal".into()]
             }
+            .into()
         );
         assert_eq!(
             catalog.resolve("nautilus").unwrap_err(),
-            LaunchDenial::EntryNotFound
+            LaunchFailure::Denied(LaunchDenial::EntryNotFound)
         );
     }
 
@@ -899,7 +1048,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             microsoft.resolve("UrlHandler").unwrap_err(),
-            LaunchDenial::EntryNotFound,
+            LaunchFailure::Denied(LaunchDenial::EntryNotFound),
             "and by nothing looser"
         );
         let (_dir, distribution) = catalog_of(&[
@@ -920,6 +1069,7 @@ pub(crate) mod tests {
             LaunchDenial::EntryAmbiguous {
                 candidates: vec!["a.editor".into(), "b.editor".into()]
             }
+            .into()
         );
     }
 
@@ -931,7 +1081,7 @@ pub(crate) mod tests {
                 "Firefox",
                 "firefox %u",
                 "GenericName=Web Browser\nStartupWMClass=firefox\nActions=new-window;private;\n\n\
-                 [Desktop Action new-window]\nName=New Window\nExec=firefox --new-window %u\n\n\
+                 Comment=Browse\nIcon=web\n\n[Desktop Action new-window]\nName=New Window\nExec=firefox --new-window %u\n\n\
                  [Desktop Action private]\nName=New Private Window\nExec=firefox --private-window %u\n",
             ),
         )]);
@@ -942,13 +1092,50 @@ pub(crate) mod tests {
             sesame_fuzzy::v1::FrecencyDb::open(&db_dir.path().join("work.db")).unwrap(),
         )
         .unwrap();
+        let mut hit = engine.query("fire", 1).hits.pop().unwrap();
+        let entry = catalog.get("firefox").unwrap();
+        let original = entry.localized.actions[1].name.as_ptr();
+        for before in 0..3 {
+            REFUSE_AFTER.set(Some(before));
+            let error = catalog.result(&hit).unwrap_err();
+            assert_eq!(error.class(), "launcher-reply-allocation");
+            assert!(matches!(error, ReplyError::Allocation(_)));
+            assert_eq!(entry.localized.actions[1].name.as_ptr(), original);
+            let retry = catalog.result(&hit).unwrap().unwrap();
+            assert_ne!(retry.actions[1].name.as_ptr(), original);
+            assert_eq!(retry.actions, entry.localized.actions);
+            assert_eq!(
+                retry.name_matches,
+                [sesame_types::v1::NameMatch::try_from(0..4).unwrap()]
+            );
+        }
+        let score = hit.key.score;
+        hit.key.score = f64::NAN;
+        assert!(matches!(catalog.result(&hit), Err(ReplyError::Rank(_))));
+        hit.key.score = score;
+        let end = hit.highlights[0].range.end;
+        hit.highlights[0].range.end = usize::MAX;
+        assert!(matches!(
+            catalog.result(&hit),
+            Err(ReplyError::NameMatch(_))
+        ));
+        hit.highlights[0].range.end = end;
+        #[cfg(target_pointer_width = "64")]
+        {
+            hit.key.position = usize::MAX;
+            let error = catalog.result(&hit).unwrap_err();
+            assert_eq!(error.class(), "launcher-rank-position-overflow");
+            assert!(matches!(error, ReplyError::RankPosition(_)));
+        }
+        hit.id.clear();
+        assert!(catalog.result(&hit).unwrap().is_none());
         let result_for = |query: &str| {
             let hit = engine.query(query, 1).hits.pop().expect("a hit");
-            catalog.result(&hit).unwrap()
+            catalog.result(&hit).unwrap().unwrap()
         };
         assert_eq!(
             result_for("fire").name_matches,
-            vec![0..4],
+            [sesame_types::v1::NameMatch::try_from(0..4).unwrap()],
             "the name's matched span"
         );
         assert!(
@@ -956,6 +1143,10 @@ pub(crate) mod tests {
             "a generic-name match highlights nothing of the name"
         );
         let result = result_for("firefox");
+        drop(catalog);
+        drop(engine);
+        assert_eq!(result.comment.as_deref(), Some("Browse"));
+        assert_eq!(result.icon.as_deref(), Some("web"));
         assert_eq!(result.generic_name.as_deref(), Some("Web Browser"));
         assert_eq!(
             result.actions,
@@ -1047,7 +1238,7 @@ pub(crate) mod tests {
             ),
         ]);
         assert_eq!(
-            catalog.get("game").unwrap().working_dir().as_deref(),
+            catalog.get("game").unwrap().working_dir(),
             work.path().to_str()
         );
         assert_eq!(catalog.get("gone").unwrap().working_dir(), None);

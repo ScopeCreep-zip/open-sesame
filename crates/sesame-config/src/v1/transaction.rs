@@ -499,7 +499,14 @@ mod tests {
                 )),
             })
             .unwrap_err();
-        assert!(error.to_string().contains("marker failure"));
+        assert_eq!(error.category(), sesame_types::v1::ErrorClass::Io);
+        let Error::Io(error) = error else {
+            panic!("lost typed publication error")
+        };
+        assert!(matches!(
+            error.get_ref().unwrap().downcast_ref::<file::WriteError>(),
+            Some(file::WriteError::NotPublished(_))
+        ));
         assert_eq!(read_optional(&path).unwrap(), Some(b"old".to_vec()));
         assert!(!pending(revision(&layout).unwrap().as_ref()));
     }

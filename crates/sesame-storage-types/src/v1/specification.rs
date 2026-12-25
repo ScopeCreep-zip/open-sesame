@@ -1,36 +1,41 @@
 //! Explicit lifecycle intent, independent of conflict-handling preferences.
 
 use serde::{Deserialize, Serialize};
+use sesame_types::v1::exact::identifier;
 
 pub use super::lifecycle::RequestedOutcome;
 use super::policy::{AdoptionPolicy, AvailabilityPolicy, EncryptionPolicy, UnlockPolicy};
 pub use super::policy::{MountPointError, WorkspaceMountPoint, WorkspaceStorageSpec};
 use super::scope::AccountTarget;
 
+/// Wire variants: 0 `Directory`, 1 `Dedicated` (0 `backing`, 1 `filesystem`), 2 `Apfs`.
+#[repr(u8)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum StorageShape {
-    Directory,
+    Directory = 0,
     Dedicated {
         backing: BackingSelection,
         filesystem: LinuxFilesystem,
-    },
-    Apfs,
+    } = 1,
+    Apfs = 2,
 }
 
+/// Wire variants: 0 `ManagedImage` (0 `size_bytes`), 1 `ApprovedDevice` (0 `selection`).
+#[repr(u8)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum BackingSelection {
     /// The helper chooses custody and location from administrative policy.
-    ManagedImage { size_bytes: std::num::NonZeroU64 },
+    ManagedImage { size_bytes: std::num::NonZeroU64 } = 0,
     /// Names an administrator-defined device selection, not a native pathname.
-    ApprovedDevice { selection: DeviceSelection },
+    ApprovedDevice { selection: DeviceSelection } = 1,
 }
 
 /// Identifier in administrator-controlled device policy, never an OS path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct DeviceSelection(String);
+#[serde(transparent)]
+pub struct DeviceSelection(#[serde(with = "identifier::selection")] String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
@@ -46,16 +51,7 @@ impl DeviceSelection {
     /// ASCII letters, digits, dots, underscores, and hyphens.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidDeviceSelection> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 128
-            || value == "."
-            || value == ".."
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err(InvalidDeviceSelection);
-        }
+        identifier::selection::admit(&value).map_err(|_| InvalidDeviceSelection)?;
         Ok(Self(value))
     }
 
@@ -79,14 +75,17 @@ impl From<DeviceSelection> for String {
     }
 }
 
+/// Wire variants: 0 `Ext4`, 1 `Btrfs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum LinuxFilesystem {
-    Ext4,
-    Btrfs,
+    Ext4 = 0,
+    Btrfs = 1,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Wire keys: 0 `outcome`, 1 `target`, 2 `shape`, 3 `configuration`, 4 `adoption`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct StorageRequest {
     pub outcome: RequestedOutcome,
     pub target: AccountTarget,
@@ -96,8 +95,10 @@ pub struct StorageRequest {
 }
 
 /// Desired configuration, with no destructive intent or caller identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Wire keys: 0 `mount_point`, 1 `volume_name`, 2 `encryption`, 3 `unlock`,
+/// 4 `availability`, 5 `case_sensitive`, 6 `shared_root_mode`, 7 `account_subtree_mode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct StorageConfiguration {
     pub mount_point: WorkspaceMountPoint,
     pub volume_name: VolumeName,
@@ -111,8 +112,16 @@ pub struct StorageConfiguration {
 
 /// Display label only. It must never be used as a durable resource identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct VolumeName(String);
+#[serde(transparent)]
+pub struct VolumeName(#[serde(with = "identifier::volume")] String);
+
+impl TryFrom<&Self> for VolumeName {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(name: &Self) -> Result<Self, Self::Error> {
+        sesame_types::v1::own_text(name.as_str()).map(Self)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("volume name must be 1..=255 UTF-8 bytes without control characters")]
@@ -125,9 +134,7 @@ impl VolumeName {
     /// Rejects empty labels, labels exceeding 255 UTF-8 bytes, and controls.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidVolumeName> {
         let value = value.into();
-        if value.is_empty() || value.len() > 255 || value.chars().any(char::is_control) {
-            return Err(InvalidVolumeName);
-        }
+        identifier::volume::admit(&value).map_err(|_| InvalidVolumeName)?;
         Ok(Self(value))
     }
 

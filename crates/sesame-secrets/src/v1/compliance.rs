@@ -12,12 +12,12 @@ pub(crate) async fn compliance_tests(store: &dyn SecretsStore) {
     // -- Set and get --
     store.set("test/key1", b"value1").await.unwrap();
     let val = store.get("test/key1").await.unwrap();
-    assert_eq!(val.as_bytes(), b"value1");
+    assert!(val.as_bytes() == b"value1", "stored value differs");
 
     // -- Overwrite --
     store.set("test/key1", b"value2").await.unwrap();
     let val = store.get("test/key1").await.unwrap();
-    assert_eq!(val.as_bytes(), b"value2");
+    assert!(val.as_bytes() == b"value2", "replacement value differs");
 
     // -- Get nonexistent --
     let result = store.get("test/nonexistent").await;
@@ -35,13 +35,13 @@ pub(crate) async fn compliance_tests(store: &dyn SecretsStore) {
     store.set("test/b", b"2").await.unwrap();
     let mut keys = store.list_keys().await.unwrap();
     keys.sort();
-    assert_eq!(keys, ["test/a", "test/b"]);
+    assert_eq!(keys, ["test/a", "test/b"], "unexpected key inventory");
 
     // -- Cleanup --
     store.delete("test/a").await.unwrap();
     store.delete("test/b").await.unwrap();
     let keys = store.list_keys().await.unwrap();
-    assert!(keys.is_empty());
+    assert_eq!(keys, Vec::<String>::new());
 }
 
 #[tokio::test]

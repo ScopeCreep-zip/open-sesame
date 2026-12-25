@@ -112,7 +112,10 @@ impl ConnectionMeter {
 }
 
 /// A [`ConnectionMeter`]'s count at one moment.
+/// Wire keys: 0 `held`, 1 `opened`, 2 `closed_by_peer`, 3 `completed`, 4 `failed`,
+/// 5 `last_completed_age_ms`, 6 `last_took_ms`, 7 `slowest_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionMeasured {
     /// Whether its end holds a connection now. A peer may have closed it
     /// since the last exchange: its end learns that at its next send.
@@ -186,7 +189,9 @@ impl AuditMeters {
 }
 
 /// The audit log's connections, as the profile daemon measures them.
+/// Wire keys: 0 `holder`, 1 `custody`, 2 `witness`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditConnections {
     /// Who holds the checkpoints.
     pub holder: CustodyHolder,
@@ -199,7 +204,9 @@ pub struct AuditConnections {
 }
 
 /// One daemon's session with the hub, as the hub measures it.
+/// Wire keys: 0 `daemon`, 1 `age_ms`, 2 `admissions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionMeasured {
     pub daemon: Daemon,
     /// How long ago the session was admitted.
@@ -212,7 +219,9 @@ pub struct SessionMeasured {
 
 /// The connections the profile daemon measures: reported in the hub's
 /// status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Wire keys: 0 `sessions`, 1 `user_sessions`, 2 `audit`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Connections {
     /// The session of each daemon in session now, in `Daemon::ALL` order.
     pub sessions: Vec<SessionMeasured>,
@@ -220,17 +229,19 @@ pub struct Connections {
     /// among them.
     pub user_sessions: u64,
     /// The audit log's connections; `None` before the installation is
-    /// initialized, when no audit log is open. Behind a pointer: the hub's
-    /// status is one variant of every reply, and a reply is as large as
-    /// its largest.
-    pub audit: Option<Box<AuditConnections>>,
+    /// initialized, when no audit log is open. The counters are inline so
+    /// acquiring them cannot fail after the session list is reserved.
+    pub audit: Option<AuditConnections>,
 }
 
 /// The storage helper's listener, as the helper measures it for the
 /// account that asks. Every count is of that account's own connections:
 /// the helper serves every account of the host, and states to none what
 /// another's connections are or came to.
+/// Wire keys: 0 `connections`, 1 `limit`, 2 `idle_bound_secs`, 3 `admitted`,
+/// 4 `idle_closed`, 5 `failed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerMeasured {
     /// The account's connections served now, the asker's own among them.
     pub connections: u64,
@@ -248,7 +259,9 @@ pub struct ListenerMeasured {
 
 /// The storage helper's use of the system's service manager for the
 /// account that asks, as the helper measures it.
+/// Wire keys: 0 `version`, 1 `started`, 2 `refused`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceManagerMeasured {
     /// The manager's major version, as it stated it when the helper
     /// connected; 0 when it stated none.
@@ -262,7 +275,9 @@ pub struct ServiceManagerMeasured {
 
 /// What a helper that serves over a socket measures of the asking account:
 /// stated in its hello.
+/// Wire keys: 0 `listener`, 1 `service_manager`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelperMeasured {
     pub listener: ListenerMeasured,
     pub service_manager: ServiceManagerMeasured,
@@ -271,6 +286,66 @@ pub struct HelperMeasured {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::{archive, exact};
+
+    #[test]
+    fn omitted_audit_and_an_account_with_no_connections_are_distinct() {
+        let mut report = Connections {
+            sessions: Vec::new(),
+            user_sessions: 2,
+            audit: None,
+        };
+        assert_eq!(exact::decode::<Connections>(&[0, 2, 0]).unwrap(), report);
+        report.audit = Some(AuditConnections {
+            holder: CustodyHolder::Account,
+            custody: None,
+            witness: None,
+        });
+        let bytes = [0, 2, 1, 1, 0, 0];
+        assert_eq!(exact::decode::<Connections>(&bytes).unwrap(), report);
+        assert_eq!(exact::encode(&report).unwrap(), bytes);
+        for end in 0..bytes.len() {
+            assert!(exact::decode::<Connections>(&bytes[..end]).is_err());
+        }
+        let mut json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            archive::decode::<Connections>(json.to_string().as_bytes()).unwrap(),
+            report
+        );
+        json["audit"]["extra"] = true.into();
+        assert!(archive::decode::<Connections>(json.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn helper_measurements_are_closed_at_each_level() {
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let measured = HelperMeasured {
+            listener: ListenerMeasured {
+                connections: 1,
+                limit: 2,
+                idle_bound_secs: 3,
+                admitted: 4,
+                idle_closed: 5,
+                failed: 6,
+            },
+            service_manager: ServiceManagerMeasured {
+                version: 7,
+                started: 8,
+                refused: 9,
+            },
+        };
+        assert_eq!(exact::decode::<HelperMeasured>(&bytes).unwrap(), measured);
+        let json = serde_json::to_value(measured).unwrap();
+        assert_eq!(
+            archive::decode::<HelperMeasured>(json.to_string().as_bytes()).unwrap(),
+            measured
+        );
+        for path in ["", "/listener", "/service_manager"] {
+            let mut changed = json.clone();
+            changed.pointer_mut(path).unwrap()["extra"] = true.into();
+            assert!(archive::decode::<HelperMeasured>(changed.to_string().as_bytes()).is_err());
+        }
+    }
 
     /// A meter that has recorded nothing states no last exchange. Each
     /// event moves its own count, and a connection its peer closed is not

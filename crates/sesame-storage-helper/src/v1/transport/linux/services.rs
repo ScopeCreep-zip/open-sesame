@@ -17,6 +17,7 @@
 //!     account     uid and gid of the admission, home of the account database
 //!     locations   Layout::of_account
 //!     settings    Daemon::service, Daemon::unit_protections, Daemon::writable
+//! → reserve both hold descriptors and register the watcher socket
 //! → StopUnit(Daemon::account_unit)                   (one per daemon and uid)
 //! → StartTransientUnit(..), its start job awaited    (the daemon is ready)
 //! → the hold: one end in the reply, the other watched with the unit
@@ -36,13 +37,16 @@ use std::sync::Arc;
 
 use sesame_layout::v1::Layout;
 use sesame_platform_linux::v1::peer::credentials::PeerIdentity;
-use sesame_platform_linux::v1::systemd::{AccountService, ServiceEnded, SystemManager};
+use sesame_platform_linux_bus::v1::systemd::{
+    AccountService, ServiceEnded, SystemManager, UnitError,
+};
 use sesame_platform_unix::v1::account;
 use sesame_storage_protocol::v1::HelperError;
 use sesame_storage_protocol::v1::service::{
     ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse, ServiceEnd,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
+use sesame_types::v1::exact::driver::{Governance, Scope};
 use sesame_types::v1::{Daemon, HelperProtection, ServiceManagerMeasured, WritableDirectory};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -55,6 +59,7 @@ use crate::v1::session::{ServiceRunner, service_error};
 
 /// One connection's runner of its account's daemons.
 pub struct LinuxServices {
+    owner: Arc<Governance>,
     identity: PeerIdentity,
     units: Arc<Units>,
     authorizer: Arc<dyn OperationAuthorizer>,
@@ -71,8 +76,10 @@ impl LinuxServices {
         units: Arc<Units>,
         authorizer: Arc<dyn OperationAuthorizer>,
         unenforced: Vec<HelperProtection>,
+        owner: Arc<Governance>,
     ) -> Self {
         Self {
+            owner,
             identity,
             units,
             authorizer,
@@ -104,47 +111,51 @@ impl LinuxServices {
         let uid = self.identity.effective_uid();
         let plan = Plan::of(daemon, uid, &installation_directory()?, &self.unenforced)?;
         let name = daemon.account_unit(uid);
+        let unit = Arc::<str>::from(name.as_str());
+        let (kept, given) =
+            start_with_hold(|| hold(&self.units.runtime), || self.replace(&plan, &name))?;
+        let manager = self.units.manager.clone();
+        let owner = Arc::clone(&self.owner);
+        let observer = self
+            .units
+            .runtime
+            .spawn(watch(manager.clone(), Arc::clone(&unit), kept));
+        self.units.runtime.spawn(async move {
+            if let Some((mut hold, end)) =
+                release_after(&unit, observer, manager.release(&unit)).await
+            {
+                report_end(&unit, &mut hold, owner.scope(), end).await;
+            }
+        });
+        Ok((RunServiceResponse { unit: name }, given))
+    }
+
+    fn replace(&self, plan: &Plan, name: &str) -> Result<(), ServiceError> {
         let manager = &self.units.manager;
-        self.units.runtime.block_on(async {
-            manager.stop_unit(&name).await?;
-            let started = manager
-                .start_account_service(&plan.unit(&name, self.identity.effective_gid()))
-                .await;
-            if started.is_err() {
-                // The start took its reference when the manager accepted
-                // the unit, whether or not its job then completed. Held, it
-                // keeps a failed unit loaded for as long as the helper
-                // runs, and the manager refuses every later start of that
-                // name with `UnitExists`: the daemon could not be started
-                // again until the helper itself was restarted.
-                if let Err(error) = manager.release(&name).await {
-                    tracing::warn!(unit = %name, %error, "the reference of a service that did not start was not released");
-                }
-            }
-            started
-        })
-        .map_err(|source| ServiceError::Unit {
-            unit: name.clone(),
-            source,
-        })?;
-        let (kept, given) = match hold(&self.units.runtime) {
-            Ok(hold) => hold,
-            Err(error) => {
-                // No hold is no way for the asker to end the service.
-                let stopped = self.units.runtime.block_on(async {
-                    manager.stop_unit(&name).await?;
-                    manager.release(&name).await
-                });
-                if let Err(stopped) = stopped {
-                    tracing::error!(unit = %name, error = %stopped, "a service with no hold was not stopped");
-                }
-                return Err(ServiceError::Hold(error));
-            }
-        };
         self.units
             .runtime
-            .spawn(watch(manager.clone(), name.clone(), kept));
-        Ok((RunServiceResponse { unit: name }, given))
+            .block_on(async {
+                manager.stop_unit(name).await?;
+                let started = manager
+                    .start_account_service(&plan.unit(name, self.identity.effective_gid()))
+                    .await;
+                if started.is_err() {
+                    // The start took its reference when the manager accepted
+                    // the unit, whether or not its job then completed. Held, it
+                    // keeps a failed unit loaded for as long as the helper
+                    // runs, and the manager refuses every later start of that
+                    // name with `UnitExists`: the daemon could not be started
+                    // again until the helper itself was restarted.
+                    if let Err(error) = manager.release(name).await {
+                        error.report("release failed start", Some(name));
+                    }
+                }
+                started
+            })
+            .map_err(|source| ServiceError::Unit {
+                unit: name.to_owned(),
+                source,
+            })
     }
 }
 
@@ -152,13 +163,10 @@ impl ServiceRunner for LinuxServices {
     fn run(
         &self,
         client: &AuthenticatedClient,
-        request: RunServiceRequest,
+        request: &RunServiceRequest,
     ) -> Result<(RunServiceResponse, OwnedFd), HelperError> {
-        let RunServiceRequest {
-            daemon,
-            authorization,
-        } = request;
-        self.authorize(client, daemon, &authorization)
+        let daemon = request.daemon;
+        self.authorize(client, daemon, &request.authorization)
             .and_then(|()| self.started(daemon))
             .inspect(|(running, _)| {
                 *STARTED
@@ -177,7 +185,7 @@ impl ServiceRunner for LinuxServices {
     fn reload(
         &self,
         client: &AuthenticatedClient,
-        request: ReloadServiceRequest,
+        request: &ReloadServiceRequest,
     ) -> Result<ReloadServiceResponse, HelperError> {
         let daemon = request.daemon;
         let name = daemon.account_unit(self.identity.effective_uid());
@@ -305,14 +313,22 @@ fn refused(client: &AuthenticatedClient, daemon: Daemon, error: &ServiceError) -
             let asker = (client.effective_uid().as_raw(), daemon);
             // A table another thread left poisoned bounds nothing: the
             // refusal is logged.
+            let manager = UnitError::in_chain(error);
+            let class = manager.map(UnitError::class);
+            let method_error = manager.and_then(UnitError::refusal);
+            let errno = sesame_types::v1::PrivateCause::errno(error);
+            let key = format!("{error} {class:?} {method_error:?} {errno:?}");
             let repeats = REFUSALS.lock().map_or(Some(0), |mut refusals| {
-                refusals.logged(asker, &error.to_string(), std::time::Instant::now())
+                refusals.logged(asker, &key, std::time::Instant::now())
             });
             if let Some(repeats) = repeats {
                 tracing::warn!(
                     identity = %client.audit(),
                     %daemon,
                     %error,
+                    class,
+                    method_error,
+                    errno,
                     repeats,
                     "service request refused"
                 );
@@ -476,6 +492,17 @@ fn utf8(what: &'static str, path: &Path) -> Result<String, ServiceError> {
         })
 }
 
+/// A local descriptor refusal must leave the previous unit running.
+/// Keep both ends private until the replacement has reported ready.
+fn start_with_hold(
+    reserve: impl FnOnce() -> io::Result<(tokio::net::UnixStream, OwnedFd)>,
+    replace: impl FnOnce() -> Result<(), ServiceError>,
+) -> Result<(tokio::net::UnixStream, OwnedFd), ServiceError> {
+    let pair = reserve().map_err(ServiceError::Hold)?;
+    replace()?;
+    Ok(pair)
+}
+
 /// The hold: a connected pair, the end kept registered with `runtime`, the
 /// other given to the asker.
 fn hold(runtime: &tokio::runtime::Handle) -> io::Result<(tokio::net::UnixStream, OwnedFd)> {
@@ -485,49 +512,93 @@ fn hold(runtime: &tokio::runtime::Handle) -> io::Result<(tokio::net::UnixStream,
     Ok((tokio::net::UnixStream::from_std(kept)?, given.into()))
 }
 
-/// Watch unit `name` and its hold until one ends. The unit ending is
-/// written to the hold; the hold's other end closing stops the unit. Either
-/// way the reference the start took is released, and the unit collected.
-async fn watch(manager: SystemManager, name: String, mut hold: tokio::net::UnixStream) {
+/// The manager reference belongs to the supervising task. Cancellation
+/// of the observer closes its hold and still reaches the single release.
+async fn release_after<T>(
+    name: &str,
+    observer: tokio::task::JoinHandle<Option<T>>,
+    release: impl Future<Output = Result<(), UnitError>>,
+) -> Option<T> {
+    let outcome = observer.await;
+    if let Err(error) = release.await {
+        error.report("release service", Some(name));
+    }
+    match outcome {
+        Ok(end) => end,
+        Err(error) => {
+            tracing::error!(
+                unit = name,
+                cancelled = error.is_cancelled(),
+                "service observation stopped"
+            );
+            None
+        }
+    }
+}
+
+/// Transfer the hold with the observed result so reporting never delays
+/// release of the manager reference.
+async fn watch(
+    manager: SystemManager,
+    name: Arc<str>,
+    mut hold: tokio::net::UnixStream,
+) -> Option<(tokio::net::UnixStream, ServiceEnd)> {
     let mut from_asker = [0_u8; 1];
     tokio::select! {
         ended = manager.service_end(&name) => match ended {
             Ok(ended) => {
                 tracing::info!(unit = %name, result = %ended.result, status = ended.exit_status, "service ended");
-                match serde_json::to_vec(&service_end(&ended)) {
-                    Ok(record) => {
-                        if let Err(error) = hold.write_all(&record).await {
-                            tracing::info!(unit = %name, %error, "the service's end was not told: its asker is gone");
-                        }
-                    }
-                    Err(error) => tracing::error!(unit = %name, %error, "the service's end does not encode"),
-                }
+                Some((hold, service_end(ended)))
             }
             // Its state is not known: the asker reads the hold closed with
             // no record, and its next run stops the unit.
-            Err(error) => tracing::error!(unit = %name, %error, "service not watched"),
+            Err(error) => {
+                error.report("observe service", Some(&name));
+                None
+            }
         },
         // Closed, or written to: the asker holds it no longer as the
         // protocol states.
         read = hold.read(&mut from_asker) => {
             tracing::info!(unit = %name, closed = matches!(read, Ok(0)), "the service's hold ended; stopping it");
             if let Err(error) = manager.stop_unit(&name).await {
-                tracing::error!(unit = %name, %error, "service not stopped at its hold's end");
+                error.report("stop service at hold end", Some(&name));
             }
+            None
         }
     }
-    if let Err(error) = manager.release(&name).await {
-        tracing::warn!(unit = %name, %error, "service reference not released");
+}
+
+async fn report_end(
+    name: &str,
+    hold: &mut tokio::net::UnixStream,
+    scope: Scope<'_, ServiceEnd>,
+    end: ServiceEnd,
+) {
+    let deadline = tokio::time::Instant::now() + super::SEND_TIMEOUT;
+    match scope
+        .run(tokio::time::sleep_until(deadline), |turn| end.encode(turn))
+        .await
+    {
+        Ok(Ok(record)) => match tokio::time::timeout_at(deadline, hold.write_all(&record)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::info!(unit = %name, errno = error.raw_os_error(), "service result write failed");
+            }
+            Err(_) => tracing::warn!(unit = %name, "service result write timed out"),
+        },
+        Ok(Err(error)) => tracing::error!(unit = %name, %error, "service result encoding failed"),
+        Err(reason) => tracing::error!(unit = %name, ?reason, "service result encoding stopped"),
     }
 }
 
 /// How a unit ended, as the protocol states it.
-fn service_end(ended: &ServiceEnded) -> ServiceEnd {
+fn service_end(ended: ServiceEnded) -> ServiceEnd {
     match (ended.result.as_str(), u8::try_from(ended.exit_status)) {
         ("success", _) => ServiceEnd::Success,
         ("exit-code", Ok(status)) if status != 0 => ServiceEnd::Exited { status },
         _ => ServiceEnd::Failed {
-            result: ended.result.clone(),
+            result: ended.result,
         },
     }
 }
@@ -535,6 +606,50 @@ fn service_end(ended: &ServiceEnded) -> ServiceEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_manager_failures_log_each_native_identity_once_without_the_message() {
+        use zbus::message::Message;
+        let client = AuthenticatedClient::unix_peer(51317, 51317, &[], 43);
+        let daemon = Daemon::Secrets;
+        let unit = daemon.account_unit(51317);
+        let call = Message::method_call("/org/freedesktop/systemd1", "StartTransientUnit")
+            .destination("org.freedesktop.systemd1")
+            .build(&())
+            .unwrap();
+        let name = "org.freedesktop.systemd1.UnitExists";
+        let reply = Message::error(&call.header(), name)
+            .build(&"private-marker")
+            .unwrap();
+        let ((), log) = sesame_logging::v1::capture_log(tracing::Level::TRACE, || {
+            for native in [
+                zbus::Error::from(reply),
+                zbus::Error::from(io::Error::from_raw_os_error(13)),
+            ] {
+                let error = ServiceError::Unit {
+                    unit: unit.clone(),
+                    source: UnitError::from(native),
+                };
+                for _ in 0..2 {
+                    let answer = refused(&client, daemon, &error);
+                    assert_eq!(
+                        answer.code,
+                        sesame_storage_protocol::v1::HelperErrorCode::IoError
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&answer).unwrap(),
+                        r#"{"code":"IoError"}"#
+                    );
+                }
+            }
+        });
+        assert_eq!(log.matches("service request refused").count(), 2);
+        assert_eq!(log.matches("systemd bus").count(), 2);
+        assert_eq!(log.matches(name).count(), 1);
+        assert_eq!(log.matches("errno=13").count(), 1);
+        assert!(!log.contains("private-marker"));
+        REFUSALS.lock().unwrap().served((51317, daemon));
+    }
 
     fn layout() -> Layout {
         Layout::of_account(Path::new("/home/alice"), 1000)
@@ -645,9 +760,9 @@ mod tests {
             result: result.to_owned(),
             exit_status,
         };
-        assert_eq!(service_end(&ended("success", 0)), ServiceEnd::Success);
+        assert_eq!(service_end(ended("success", 0)), ServiceEnd::Success);
         assert_eq!(
-            service_end(&ended("exit-code", 3)),
+            service_end(ended("exit-code", 3)),
             ServiceEnd::Exited { status: 3 }
         );
         for (result, status) in [
@@ -657,7 +772,7 @@ mod tests {
             ("exit-code", 256),
         ] {
             assert_eq!(
-                service_end(&ended(result, status)),
+                service_end(ended(result, status)),
                 ServiceEnd::Failed {
                     result: result.to_owned()
                 }
@@ -707,6 +822,89 @@ mod tests {
             refusals.logged(profile, "job failed", start + REPEAT_INTERVAL),
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn hold_refusal_precedes_manager_changes_and_a_failed_start_closes_both_ends() {
+        use std::io::Read;
+        let refused = start_with_hold(
+            || Err(io::Error::from_raw_os_error(24)),
+            || panic!("manager contacted without a hold"),
+        );
+        assert!(
+            matches!(refused, Err(ServiceError::Hold(error)) if error.raw_os_error() == Some(24))
+        );
+
+        let (kept, given) = hold(&tokio::runtime::Handle::current()).unwrap();
+        let mut peer = StdUnixStream::from(given);
+        let (mut observer, other) = StdUnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let failed = start_with_hold(
+            || Ok((kept, other.into())),
+            || {
+                for socket in [&mut peer, &mut observer] {
+                    assert_eq!(
+                        socket.read(&mut [0]).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                }
+                Err(ServiceError::Root)
+            },
+        );
+        assert!(matches!(failed, Err(ServiceError::Root)));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(observer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_observation_releases_the_manager_reference_once() {
+        let observer = tokio::spawn(std::future::pending::<Option<ServiceEnd>>());
+        observer.abort();
+        let releases = std::cell::Cell::new(0);
+        let end = release_after("test.service", observer, async {
+            releases.set(releases.get() + 1);
+            Ok(())
+        })
+        .await;
+        assert_eq!(end, None);
+        assert_eq!(releases.get(), 1);
+
+        let observer = tokio::spawn(async { Some(ServiceEnd::Success) });
+        let end = release_after("test.service", observer, async {
+            releases.set(releases.get() + 1);
+            Err(UnitError::from(zbus::Error::Failure("private".into())))
+        })
+        .await;
+        assert_eq!(end, Some(ServiceEnd::Success));
+        assert_eq!(releases.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_service_end_is_published() {
+        use std::io::Read;
+        let owner = Governance::start();
+        for (end, expected) in [
+            (
+                ServiceEnd::Exited { status: 7 },
+                &br#"{"Exited":{"status":7}}"#[..],
+            ),
+            (ServiceEnd::Exited { status: 0 }, b""),
+            (
+                ServiceEnd::Failed {
+                    result: "x".repeat(1024),
+                },
+                b"",
+            ),
+        ] {
+            let (mut kept, given) = hold(&tokio::runtime::Handle::current()).unwrap();
+            report_end("test.service", &mut kept, owner.scope(), end).await;
+            drop(kept);
+            let mut bytes = Vec::new();
+            StdUnixStream::from(given).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, expected);
+            assert_eq!(owner.active(), 0);
+        }
     }
 
     /// The end the helper keeps reads its asker's end closed, and what it

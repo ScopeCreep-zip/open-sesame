@@ -7,45 +7,35 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
 /// A shortcut modifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Modifier {
     /// The logo key (Super, Windows, Command).
-    Super,
+    Super = 0,
     /// Control.
-    Ctrl,
+    Ctrl = 1,
     /// Alt.
-    Alt,
+    Alt = 2,
     /// Shift.
-    Shift,
+    Shift = 3,
 }
 
-impl Modifier {
-    /// Every modifier, in rendering order.
-    pub const ALL: [Self; 4] = [Self::Super, Self::Ctrl, Self::Alt, Self::Shift];
+configuration_names!(Modifier {
+    Super => "super",
+    Ctrl => "ctrl",
+    Alt => "alt",
+    Shift => "shift",
+});
 
+impl Modifier {
     /// The modifier a written name denotes (case-insensitive): `super`
     /// (`mod`, `logo`, `win`), `ctrl` (`control`), `alt`, `shift`.
     fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "super" | "mod" | "logo" | "win" => Some(Self::Super),
-            "ctrl" | "control" => Some(Self::Ctrl),
-            "alt" => Some(Self::Alt),
-            "shift" => Some(Self::Shift),
-            _ => None,
-        }
-    }
-
-    /// The written name: `super`, `ctrl`, `alt`, `shift`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Super => "super",
-            Self::Ctrl => "ctrl",
-            Self::Alt => "alt",
-            Self::Shift => "shift",
+            "mod" | "logo" | "win" => Some(Self::Super),
+            "control" => Some(Self::Ctrl),
+            canonical => Self::named(canonical),
         }
     }
 
@@ -121,7 +111,7 @@ impl FromStr for KeyCombo {
         let invalid = |why: &str| {
             super::Error::Config(format!(
                 "key combo '{combo}' {why}; modifiers: super (mod, logo, win), ctrl (control), alt, shift"
-            ))
+            ).into())
         };
         let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
         let Some((key, names)) = parts.split_last() else {
@@ -156,25 +146,26 @@ impl fmt::Display for KeyCombo {
     }
 }
 
-impl Serialize for KeyCombo {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for KeyCombo {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let written = String::deserialize(deserializer)?;
-        written.parse().map_err(serde::de::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn combo(written: &str) -> KeyCombo {
         written.parse().unwrap()
+    }
+
+    #[test]
+    fn shortcut_aliases_are_input_only() {
+        for alias in ["MOD", "logo", "Win"] {
+            assert_eq!(Modifier::named(alias), None);
+            assert_eq!(combo(&format!("{alias}+a")).to_string(), "super+a");
+        }
+        assert_eq!(Modifier::named("control"), None);
+        assert_eq!(combo("Control+a").to_string(), "ctrl+a");
+        assert_eq!(
+            combo("SHIFT+ALT+CTRL+SUPER+a").to_string(),
+            "super+ctrl+alt+shift+a"
+        );
     }
 
     #[test]
@@ -203,20 +194,5 @@ mod tests {
             "LOGO+CTRL+SHIFT+Tab"
         );
         assert_eq!(combo("shift+a").with_shift(), combo("shift+a"));
-    }
-
-    #[test]
-    fn combos_serialize_as_their_written_form() {
-        #[derive(Serialize, Deserialize)]
-        struct Holder {
-            key: KeyCombo,
-        }
-        let holder: Holder = toml::from_str("key = \"Alt+space\"").unwrap();
-        assert_eq!(holder.key, combo("alt+space"));
-        assert_eq!(
-            toml::to_string(&holder).unwrap().trim(),
-            "key = \"alt+space\""
-        );
-        assert!(toml::from_str::<Holder>("key = \"meta+x\"").is_err());
     }
 }

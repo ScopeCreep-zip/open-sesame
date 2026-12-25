@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.sesame]
+runtime = "tokio"
+
 [lints]
 workspace = true
 
@@ -33,7 +36,8 @@ zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # desktop: clipboard capture (data-control).
-sesame-platform-linux = { workspace = true, features = ["desktop"] }
+sesame-platform-linux = { workspace = true }
+sesame-platform-linux-bus = { workspace = true, features = ["desktop"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

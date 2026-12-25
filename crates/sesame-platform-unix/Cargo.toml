@@ -14,7 +14,7 @@ workspace = true
 # fs: descriptor-relative opens, renames, locks and stats, the controlling
 # terminal; process: the caller's uid and gid, a signal raised again;
 # termios: a hidden entry's terminal attributes.
-rustix = { workspace = true, features = ["fs", "process", "termios"] }
+rustix = { workspace = true, features = ["event", "fs", "process", "termios"] }
 # getpwnam_r(3) and getpwuid_r(3): account resolution through the name
 # service (v1::account); sigaction(2): a hidden entry's signals
 # (v1::hidden_entry).

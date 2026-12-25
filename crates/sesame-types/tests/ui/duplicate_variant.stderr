@@ -1,0 +1,24 @@
+error: unreachable pattern
+ --> tests/ui/../../src/v1/events/named_and_redacted.rs
+  |
+  |                     $(Self::$private { $($secret: _),* } => (stringify!($private), true),)*
+  |                       ---------------------------------- matches all the relevant values
+  |                     $(Self::$public $({ $($field: _),* })? => (stringify!($public), false),)*
+  |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+  |
+ ::: tests/ui/duplicate_variant.rs:8:1
+  |
+8 | named_and_redacted!(@describe Message { Write { value => BORROWED } } { Write { value } });
+  | ------------------------------------------------------------------------------------------ in this macro invocation
+  |
+note: the lint level is defined here
+ --> tests/ui/../../src/v1/events/named_and_redacted.rs
+  |
+  |             #[deny(unreachable_patterns)]
+  |                    ^^^^^^^^^^^^^^^^^^^^
+  |
+ ::: tests/ui/duplicate_variant.rs:8:1
+  |
+8 | named_and_redacted!(@describe Message { Write { value => BORROWED } } { Write { value } });
+  | ------------------------------------------------------------------------------------------ in this macro invocation
+  = note: this error originates in the macro `named_and_redacted` (in Nightly builds, run with -Z macro-backtrace for more info)

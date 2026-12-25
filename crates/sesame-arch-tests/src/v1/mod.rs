@@ -2,6 +2,7 @@
 
 pub mod anti_seams;
 pub mod binary_composition;
+mod bindings;
 pub mod check;
 pub mod dependency_graph;
 pub mod diagnostic;

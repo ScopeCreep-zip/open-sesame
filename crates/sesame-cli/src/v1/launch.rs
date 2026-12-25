@@ -4,9 +4,9 @@ use std::path::Path;
 
 use crate::v1::style::Paint as _;
 use sesame_types::v1::{
-    ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure, LaunchOutcome,
-    LaunchTarget, LaunchedProcess, LauncherRequest, ProcessState, Reply, SecurityLevel,
-    TrustProfileName, path_to_file_uri, uri_scheme,
+    ForgetResult, ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure,
+    LaunchOutcome, LaunchTarget, LaunchedProcess, LauncherRequest, ProcessState, Reply,
+    SecurityLevel, TrustProfileName, UsageResult, path_to_file_uri, uri_scheme,
 };
 
 use super::helpers::{table, unexpected};
@@ -50,7 +50,7 @@ pub(crate) async fn cmd_launch_search(
                 r.name.clone(),
                 r.entry_id.clone(),
                 actions.join(", "),
-                format!("{:.2}", r.rank.score),
+                format!("{:.2}", f64::from(r.rank.score)),
             ]);
         }
         println!("{table}");
@@ -70,8 +70,8 @@ pub(crate) async fn cmd_launch_search(
             table.add_row(match standing {
                 Some(standing) => vec![
                     app_id.clone(),
-                    format!("{:.2}", standing.chosen),
-                    format!("{:.2}", standing.frecency),
+                    format!("{:.2}", f64::from(standing.chosen)),
+                    format!("{:.2}", f64::from(standing.frecency)),
                 ],
                 None => vec![
                     app_id.clone(),
@@ -101,8 +101,13 @@ pub(crate) async fn cmd_launch_usage(
         Reply::LaunchUsage { profile, usage } => (profile, usage),
         other => return Err(unexpected(&other)),
     };
-    let usage =
-        usage.map_err(|reason| anyhow::anyhow!("usage of {profile} unreadable: {reason}"))?;
+    let usage = match usage {
+        UsageResult::Entries(entries) => entries,
+        UsageResult::InvalidProfile => anyhow::bail!("the default profile name is invalid"),
+        UsageResult::Unavailable => {
+            anyhow::bail!("usage of {profile} unreadable: storage unavailable")
+        }
+    };
     if usage.is_empty() {
         println!("{}", format!("No usage recorded in {profile}.").dimmed());
         return Ok(());
@@ -116,9 +121,9 @@ pub(crate) async fn cmd_launch_usage(
     for entry in &usage {
         let mut row = vec![entry.entry_id.clone()];
         if query.is_some() {
-            row.push(format!("{:.2}", entry.chosen));
+            row.push(format!("{:.2}", f64::from(entry.chosen)));
         }
-        row.push(format!("{:.2}", entry.frecency));
+        row.push(format!("{:.2}", f64::from(entry.frecency)));
         table.add_row(row);
     }
     println!("{table}");
@@ -140,15 +145,29 @@ pub(crate) async fn cmd_launch_forget(
     match rpc(client, request, SecurityLevel::Internal).await? {
         Reply::LaunchForget {
             profile,
-            forgotten: Ok(count),
+            forgotten: ForgetResult::Forgotten(count),
         } => {
             println!("Forgot {count} records in {profile}");
             Ok(())
         }
         Reply::LaunchForget {
             profile,
-            forgotten: Err(reason),
-        } => anyhow::bail!("nothing forgotten in {profile}: {reason}"),
+            forgotten: ForgetResult::Unconfirmed,
+        } => anyhow::bail!(
+            "deletion in {profile} unconfirmed: records may already have been removed"
+        ),
+        Reply::LaunchForget {
+            forgotten: ForgetResult::InvalidProfile,
+            ..
+        } => anyhow::bail!("nothing forgotten: the default profile name is invalid"),
+        Reply::LaunchForget {
+            profile,
+            forgotten: ForgetResult::Unresolved,
+        } => anyhow::bail!("nothing forgotten in {profile}: no unique application matches"),
+        Reply::LaunchForget {
+            profile,
+            forgotten: ForgetResult::Unavailable,
+        } => anyhow::bail!("nothing forgotten in {profile}: storage unavailable"),
         other => Err(unexpected(&other)),
     }
 }

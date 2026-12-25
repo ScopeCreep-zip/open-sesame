@@ -8,7 +8,8 @@ use crate::v1::vault::VaultState;
 use sesame_crypto::v1::SecureBytes;
 use sesame_secrets::v1::SecretsStore;
 use sesame_types::v1::{
-    Error, Reply, Result, SecretDenialReason, SensitiveBytes, TrustProfileName,
+    Error, Reply, Result, SecretAction, SecretDenialReason, SecretOutcome, SensitiveBytes,
+    TrustProfileName, VaultInventory,
 };
 
 /// The security gates, in order:
@@ -24,51 +25,58 @@ use sesame_types::v1::{
 /// The denial of the first gate that fails, audited; `None` when every
 /// gate passes.
 async fn gate(
-    requester: &Requester,
+    requester: &Requester<'_>,
     ctx: &mut Context<'_>,
-    action: &str,
+    action: SecretAction,
     profile: &TrustProfileName,
     request: Request<'_>,
 ) -> Option<SecretDenialReason> {
-    let key = match request {
-        Request::Key(key) => Some(key),
-        Request::List => None,
+    // Only admitted names are audit metadata. Delay the validation decision
+    // until after authorization so an earlier refusal keeps its precedence.
+    let validated = match request {
+        Request::Key(key) => sesame_types::v1::validate_secret_key(key).map(|()| Some(key)),
+        Request::List => Ok(None),
     };
+    let key = validated.as_ref().ok().copied().flatten();
     // The policy every later gate reads is one acquisition: what was
     // accepted and applied, or nothing.
     let policy = match ctx.config.policy() {
         Ok(policy) => policy,
         Err(error) => {
+            let class = report(action, &error);
             audit(
                 ctx,
                 requester,
                 action,
                 profile,
                 key,
-                "denied-policy-unavailable",
+                SecretOutcome::PolicyUnavailable,
             )
             .await;
-            return Some(SecretDenialReason::PolicyUnavailable(error.to_string()));
+            return Some(SecretDenialReason::PolicyUnavailable(class));
         }
     };
     let (outcome, reason) = if ctx.vault_state.master_keys.is_empty() {
-        ("denied-locked", SecretDenialReason::Locked)
+        (SecretOutcome::Locked, SecretDenialReason::Locked)
     } else if !ctx.vault_state.active_profiles.contains(profile) {
         (
-            "denied-profile-not-active",
+            SecretOutcome::ProfileNotActive,
             SecretDenialReason::ProfileNotActive,
         )
     } else {
-        check_secret_requester(requester.id, &requester.name);
-        if !ctx.rate_limiter.check(&requester.name) {
+        check_secret_requester(requester.id, requester.name);
+        if !ctx.rate_limiter.check(requester.name) {
             tracing::warn!(audit = "rate-limit", requester = %requester.name, %profile, ?request, "secret request rate limit exceeded");
-            ("rate-limited", SecretDenialReason::RateLimited)
-        } else if !check_access(&policy, profile, &requester.name, request) {
-            ("denied-acl", SecretDenialReason::AccessDenied)
-        } else if let Some(Err(error)) = key.map(sesame_types::v1::validate_secret_key) {
+            (SecretOutcome::RateLimited, SecretDenialReason::RateLimited)
+        } else if !check_access(&policy, profile, requester.name, request) {
             (
-                "denied-invalid-key",
-                SecretDenialReason::VaultError(error.to_string()),
+                SecretOutcome::AccessDenied,
+                SecretDenialReason::AccessDenied,
+            )
+        } else if let Err(error) = validated {
+            (
+                SecretOutcome::InvalidKey,
+                SecretDenialReason::VaultError(report(action, &error)),
             )
         } else {
             return None;
@@ -78,12 +86,26 @@ async fn gate(
     Some(reason)
 }
 
-/// The audit outcome and denial of a failed secret operation: an absent
-/// key is `NotFound`, every other failure a `VaultError` carrying it.
-fn failure(error: Error) -> (&'static str, SecretDenialReason) {
-    match error {
-        Error::NotFound(_) => ("not-found", SecretDenialReason::NotFound),
-        other => ("failed", SecretDenialReason::VaultError(other.to_string())),
+/// The audit event carries request metadata separately. Neither channel
+/// renders the cause, which can contain rejected input or database text.
+fn report(action: SecretAction, error: &Error) -> sesame_types::v1::ErrorClass {
+    let class = error.category();
+    let errno = sesame_types::v1::PrivateCause::errno(error);
+    tracing::error!(
+        action = action.label(),
+        class = class.label(),
+        errno,
+        "secret operation failed"
+    );
+    class
+}
+
+fn failure(action: SecretAction, error: &Error) -> (SecretOutcome, SecretDenialReason) {
+    let class = report(action, error);
+    if error.is_not_found() {
+        (SecretOutcome::NotFound, SecretDenialReason::NotFound)
+    } else {
+        (SecretOutcome::Failed, SecretDenialReason::VaultError(class))
     }
 }
 
@@ -91,17 +113,16 @@ fn failure(error: Error) -> (&'static str, SecretDenialReason) {
 /// or its [`failure`] denial.
 async fn settle<T>(
     ctx: &Context<'_>,
-    requester: &Requester,
-    action: &str,
+    requester: &Requester<'_>,
+    action: SecretAction,
     profile: &TrustProfileName,
     key: Option<&str>,
     result: Result<T>,
 ) -> std::result::Result<T, SecretDenialReason> {
     let (outcome, settled) = match result {
-        Ok(value) => ("success", Ok(value)),
+        Ok(value) => (SecretOutcome::Success, Ok(value)),
         Err(error) => {
-            tracing::error!(%profile, action, key, %error, "secret operation failed");
-            let (outcome, reason) = failure(error);
+            let (outcome, reason) = failure(action, &error);
             (outcome, Err(reason))
         }
     };
@@ -155,19 +176,23 @@ pub(crate) fn stored_value(
 
 /// Handle `SecretGet`.
 pub(crate) async fn handle_secret_get(
-    requester: &Requester,
+    requester: &Requester<'_>,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
     key: &str,
-) -> Reply {
+) -> std::result::Result<Reply, std::collections::TryReserveError> {
     let denied = |reason| Reply::SecretGet {
-        key: key.to_owned(),
+        key: String::new(),
         value: SensitiveBytes::empty(),
         denial: Some(reason),
     };
-    if let Some(reason) = gate(requester, ctx, "get", profile, Request::Key(key)).await {
-        return denied(reason);
+    let action = SecretAction::Get;
+    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key)).await {
+        return Ok(denied(reason));
     }
+    // Only an authorized, validated key can enter the successful reply.
+    // Acquire it before opening the vault or resolving a secret.
+    let reply_key = sesame_types::v1::own_text(key)?;
     let result = async {
         let secret = ctx
             .vault_state
@@ -178,25 +203,28 @@ pub(crate) async fn handle_secret_get(
         bus_value(ctx.vault_state, profile, &secret)
     }
     .await;
-    match settle(ctx, requester, "get", profile, Some(key), result).await {
-        Ok(value) => Reply::SecretGet {
-            key: key.to_owned(),
-            value,
-            denial: None,
+    Ok(
+        match settle(ctx, requester, action, profile, Some(key), result).await {
+            Ok(value) => Reply::SecretGet {
+                key: reply_key,
+                value,
+                denial: None,
+            },
+            Err(reason) => denied(reason),
         },
-        Err(reason) => denied(reason),
-    }
+    )
 }
 
 /// Handle `SecretSet`.
 pub(crate) async fn handle_secret_set(
-    requester: &Requester,
+    requester: &Requester<'_>,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
     key: &str,
     value: &SensitiveBytes,
 ) -> Reply {
-    if let Some(reason) = gate(requester, ctx, "set", profile, Request::Key(key)).await {
+    let action = SecretAction::Set;
+    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key)).await {
         return Reply::SecretSet {
             success: false,
             denial: Some(reason),
@@ -211,7 +239,7 @@ pub(crate) async fn handle_secret_set(
             .await
     }
     .await;
-    let denial = settle(ctx, requester, "set", profile, Some(key), result)
+    let denial = settle(ctx, requester, action, profile, Some(key), result)
         .await
         .err();
     Reply::SecretSet {
@@ -222,19 +250,20 @@ pub(crate) async fn handle_secret_set(
 
 /// Handle `SecretDelete`.
 pub(crate) async fn handle_secret_delete(
-    requester: &Requester,
+    requester: &Requester<'_>,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
     key: &str,
 ) -> Reply {
-    if let Some(reason) = gate(requester, ctx, "delete", profile, Request::Key(key)).await {
+    let action = SecretAction::Delete;
+    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key)).await {
         return Reply::SecretDelete {
             success: false,
             denial: Some(reason),
         };
     }
     let result = async { ctx.vault_state.vault_for(profile).await?.delete(key).await }.await;
-    let denial = settle(ctx, requester, "delete", profile, Some(key), result)
+    let denial = settle(ctx, requester, action, profile, Some(key), result)
         .await
         .err();
     Reply::SecretDelete {
@@ -245,11 +274,12 @@ pub(crate) async fn handle_secret_delete(
 
 /// Handle `SecretList`.
 pub(crate) async fn handle_secret_list(
-    requester: &Requester,
+    requester: &Requester<'_>,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
 ) -> Reply {
-    if let Some(reason) = gate(requester, ctx, "list", profile, Request::List).await {
+    let action = SecretAction::List;
+    if let Some(reason) = gate(requester, ctx, action, profile, Request::List).await {
         return Reply::SecretList {
             keys: vec![],
             denial: Some(reason),
@@ -264,7 +294,7 @@ pub(crate) async fn handle_secret_list(
             .await
     }
     .await;
-    match settle(ctx, requester, "list", profile, None, result).await {
+    match settle(ctx, requester, action, profile, None, result).await {
         Ok(keys) => Reply::SecretList { keys, denial: None },
         Err(reason) => Reply::SecretList {
             keys: vec![],
@@ -273,15 +303,19 @@ pub(crate) async fn handle_secret_list(
     }
 }
 
-/// The answer to `SecretsState`: whether every vault is locked, the
-/// active profiles, and each vault's lock state from the vault directory
+/// The answer to `SecretsState`: the active profiles and each vault's
+/// lock state from the vault directory
 /// and this daemon's state, or why that inventory is not read.
-pub(crate) fn secrets_state(state: &VaultState) -> Reply {
-    Reply::SecretsState {
-        locked: state.master_keys.is_empty(),
-        active_profiles: state.active_profiles(),
-        lock_state: state.inventory().map_err(|error| error.to_string()),
-    }
+pub(crate) fn secrets_state(
+    state: &VaultState,
+) -> std::result::Result<Reply, std::collections::TryReserveError> {
+    Ok(Reply::SecretsState {
+        active_profiles: state.active_profiles()?,
+        lock_state: match state.inventory() {
+            Ok(states) => VaultInventory::Known(states),
+            Err(error) => VaultInventory::Unavailable(error.report()?),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -289,16 +323,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inventory_failure_keeps_the_rejected_name_local() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::v1::test_support::empty_vault_state(root.path());
+        let directory = state.layout.vaults_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let marker = "private-marker".repeat(6);
+        std::fs::write(directory.join(format!("{marker}.db")), []).unwrap();
+        let failure = state.inventory().unwrap_err();
+        let cause = std::error::Error::source(&failure)
+            .unwrap()
+            .downcast_ref::<sesame_types::v1::PrivateCause>()
+            .unwrap()
+            .inspect::<Error>()
+            .unwrap();
+        assert_eq!(cause.class(), "validation");
+        assert!(!format!("{cause} {cause:?}").contains(&marker));
+        let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::ERROR, || {
+            secrets_state(&state).unwrap()
+        });
+        assert_eq!(log.matches("vault inventory failed").count(), 1);
+        assert!(log.contains("invalid-vault-name"));
+        assert!(!log.contains(&marker));
+        let Reply::SecretsState { lock_state, .. } = reply else {
+            panic!("wrong reply")
+        };
+        assert_eq!(
+            lock_state,
+            VaultInventory::Unavailable(sesame_types::v1::InventoryFailure::InvalidName)
+        );
+    }
+
+    #[test]
+    fn inventory_refuses_non_files_and_reports_directory_io_once() {
+        for (non_file, class) in [(true, "invalid-vault-file"), (false, "vault-inventory-io")] {
+            let root = tempfile::tempdir().unwrap();
+            let state = crate::v1::test_support::empty_vault_state(root.path());
+            let directory = state.layout.vaults_dir().unwrap();
+            if non_file {
+                std::fs::create_dir_all(directory.join("private-marker.db")).unwrap();
+            } else {
+                std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
+                std::fs::write(&directory, []).unwrap();
+            }
+            let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::TRACE, || {
+                secrets_state(&state).unwrap()
+            });
+            let Reply::SecretsState { lock_state, .. } = reply else {
+                panic!("wrong reply")
+            };
+            let VaultInventory::Unavailable(failure) = lock_state else {
+                panic!("an unread inventory was published")
+            };
+            assert_eq!(failure.class(), class);
+            assert_eq!(log.matches("vault inventory failed").count(), 1);
+            assert_eq!(log.matches(class).count(), 1);
+            assert_eq!(log.contains("errno="), !non_file);
+            assert!(!log.contains("private-marker"));
+        }
+    }
+
+    #[test]
     fn only_an_absent_key_is_not_found() {
         assert_eq!(
-            failure(Error::NotFound("secret key: k".into())),
-            ("not-found", SecretDenialReason::NotFound)
+            failure(SecretAction::Get, &Error::NotFound("secret key: k".into())),
+            (SecretOutcome::NotFound, SecretDenialReason::NotFound)
         );
-        let (outcome, reason) = failure(Error::Secrets("database disk image is malformed".into()));
-        assert_eq!(outcome, "failed");
-        assert!(
-            matches!(&reason, SecretDenialReason::VaultError(m) if m.contains("malformed")),
-            "{reason:?}"
-        );
+        for (error, class) in [
+            (Error::Secrets("private-marker".into()), "secrets"),
+            (Error::Validation("private-marker".into()), "validation"),
+            (Error::Io(std::io::Error::from_raw_os_error(13)), "io"),
+            (
+                Error::PolicyUnavailable(sesame_types::v1::PrivateCause::new(
+                    std::io::Error::from_raw_os_error(13),
+                )),
+                "policy-unavailable",
+            ),
+        ] {
+            let ((outcome, reason), log) =
+                sesame_logging::v1::capture_log(tracing::Level::ERROR, || {
+                    failure(SecretAction::Get, &error)
+                });
+            assert_eq!(outcome, SecretOutcome::Failed);
+            assert_eq!(reason, SecretDenialReason::VaultError(error.category()));
+            assert_eq!(error.category().label(), class);
+            assert_eq!(log.matches("secret operation failed").count(), 1);
+            assert!(log.contains(class));
+            assert_eq!(
+                log.contains("errno=13"),
+                matches!(class, "io" | "policy-unavailable")
+            );
+            assert!(!log.contains("private-marker"));
+        }
     }
 }

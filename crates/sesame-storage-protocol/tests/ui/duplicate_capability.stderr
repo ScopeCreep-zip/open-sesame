@@ -1,0 +1,13 @@
+error[E0428]: the name `Inspect` is defined multiple times
+ --> tests/ui/../../src/v1/capabilities.rs
+  |
+  |             $($(#[$doc])* $name = $code,)+
+  |                           ^^^^^^^^^^^^^ `Inspect` redefined here
+  |
+ ::: tests/ui/duplicate_capability.rs:5:1
+  |
+5 | capabilities! { enum { Inspect = 0, Inspect = 1 } }
+  | --------------------------------------------------- in this macro invocation
+  |
+  = note: `Inspect` must be defined only once in the type namespace of this enum
+  = note: this error originates in the macro `capabilities` (in Nightly builds, run with -Z macro-backtrace for more info)

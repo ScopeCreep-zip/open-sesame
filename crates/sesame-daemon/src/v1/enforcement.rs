@@ -8,8 +8,7 @@
 
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    Condition, HelperProtection, ProcessEnforcement, ProcessProtection, UnitProtection,
-    UserNamespace,
+    HelperProtection, ProcessEnforcement, ProcessProtection, UnitProtection, UserNamespace,
 };
 
 /// This process's enforcement, fixed by [`fix`].
@@ -216,7 +215,7 @@ fn unit_unenforced(layout: &Layout, home: Option<&std::path::Path>) -> Vec<UnitP
         let session_bus = layout.session_bus_socket().ok();
         let interfaces = layout.proc_root().map(|proc| proc.join("self/net/dev"));
         unenforced(
-            UnitProtection::ALL,
+            &UnitProtection::ALL,
             &Places {
                 root: std::path::Path::new(ROOT),
                 home,

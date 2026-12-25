@@ -55,7 +55,7 @@ pub use control::ControlError;
 /// A failed kernel query or check.
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
-    #[error("{operation} failed: {source}")]
+    #[error("{operation} failed")]
     Io {
         operation: &'static str,
         #[source]
@@ -82,6 +82,21 @@ pub enum PeerError {
 }
 
 impl PeerError {
+    /// Diagnostic category independent of kernel values and operation text.
+    #[must_use]
+    pub const fn class(&self) -> &'static str {
+        match self {
+            Self::Io { .. } => "peer I/O",
+            Self::Length { .. } => "peer response length",
+            Self::Unmapped { .. } => "unmapped credentials",
+            Self::GroupsUnstable => "unstable groups",
+            Self::PidfdInfoIncomplete { .. } => "incomplete pidfd information",
+            Self::PidfdMismatch { .. } => "pidfd mismatch",
+            Self::OutOfRange { .. } => "kernel value out of range",
+            Self::NotPidfs { .. } => "invalid pidfs descriptor",
+        }
+    }
+
     pub(crate) fn last_os(operation: &'static str) -> Self {
         Self::Io {
             operation,

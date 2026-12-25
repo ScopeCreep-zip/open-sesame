@@ -7,24 +7,31 @@ use sesame_storage_protocol::v1::session::{AttachRequest, AttachResponse, Attach
 use sesame_storage_session_enter::v1::{EnterError, StageConnection, enter};
 use sesame_storage_types::v1::identity::WorkloadScope;
 use sesame_storage_types::v1::session::{LeaseReference, LeaseState, SessionStatus};
+use sesame_types::v1::archive;
 
 fn lease(generation: u64) -> LeaseReference {
-    serde_json::from_value(serde_json::json!({
-        "lease_id": "0190a5d8-0000-7000-8000-000000000001",
-        "generation": generation,
-    }))
+    archive::decode(
+        serde_json::json!({
+            "lease_id": "0190a5d8-0000-7000-8000-000000000001",
+            "generation": generation,
+        })
+        .to_string()
+        .as_bytes(),
+    )
     .expect("valid lease reference fixture")
 }
 
 fn status() -> SessionStatus {
-    serde_json::from_value(serde_json::json!({
+    archive::decode(
+        br#"{
         "session_id": "0190a5d8-0000-7000-8000-000000000002",
         "lease_id": "0190a5d8-0000-7000-8000-000000000001",
         "boot_id": "0190a5d8-0000-7000-8000-000000000003",
         "state": "Pending",
         "launch": "NotAttempted",
-        "exit": null,
-    }))
+        "exit": null
+    }"#,
+    )
     .expect("valid pending session fixture")
 }
 
@@ -34,7 +41,7 @@ fn attached_status() -> SessionStatus {
         scope: WorkloadScope::LinuxCgroup {
             boot_id: status.boot_id,
             handle_type: 1,
-            handle: vec![1, 2, 3, 4],
+            handle: vec![1, 2, 3, 4].try_into().unwrap(),
         },
     };
     status
@@ -104,7 +111,7 @@ fn other_generation_cannot_acknowledge_current_lease() {
 #[test]
 fn attached_scope_from_another_boot_cannot_reach_exec() {
     let mut status = attached_status();
-    status.boot_id = serde_json::from_str("\"0190a5d8-0000-7000-8000-000000000004\"")
+    status.boot_id = archive::decode(br#""0190a5d8-0000-7000-8000-000000000004""#)
         .expect("valid distinct boot fixture");
     let result = enter(
         Connection {
@@ -149,7 +156,7 @@ fn valid_attachment_closes_connection_even_when_exec_fails() {
 #[test]
 fn credential_decode_does_not_echo_invalid_material() {
     for value in ["\"stage-secret-material\"", "[31337]", "null"] {
-        let error = serde_json::from_str::<AttachToken>(value)
+        let error = archive::decode::<AttachToken>(value.as_bytes())
             .unwrap_err()
             .to_string();
         assert!(!error.contains("stage-secret-material"));

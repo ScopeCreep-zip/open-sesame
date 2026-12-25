@@ -80,41 +80,34 @@ pub fn helper_audit_history(
 ///
 /// Authority flows one way: typed class → compiled right name. There
 /// is no parsing, `Display`, or arbitrary-string constructor.
+///
+/// ```compile_fail,E0599
+/// use sesame_types::v1::AuthorizationRight;
+/// let _ = AuthorizationRight::named("untrusted");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum AuthorizationRight {
     /// Non-destructive administrative operations on the workspace storage.
-    Administrative,
+    Administrative = 0,
     /// Destructive operations on the workspace storage (purge volume and
     /// all data).
-    Destructive,
+    Destructive = 1,
     /// Enrolling an installation's audit history in the helper's custody.
-    AuditEnrollment,
+    AuditEnrollment = 2,
     /// Running one of the asker's own daemons as a service of the system's
     /// service manager, under the asker's uid.
-    ServiceRun,
+    ServiceRun = 3,
 }
 
+configuration_names!(@forward AuthorizationRight {
+    Administrative => AUTH_RIGHT_WORKSPACE_ADMIN,
+    Destructive => AUTH_RIGHT_WORKSPACE_DESTROY,
+    AuditEnrollment => AUTH_RIGHT_AUDIT_ENROLL,
+    ServiceRun => AUTH_RIGHT_SERVICE_RUN,
+});
+
 impl AuthorizationRight {
-    /// Every right, as the platform's policy installs them.
-    pub const ALL: [Self; 4] = [
-        Self::Administrative,
-        Self::Destructive,
-        Self::AuditEnrollment,
-        Self::ServiceRun,
-    ];
-
-    /// The right's name: the Authorization Services right on macOS and the
-    /// polkit action on Linux.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Administrative => AUTH_RIGHT_WORKSPACE_ADMIN,
-            Self::Destructive => AUTH_RIGHT_WORKSPACE_DESTROY,
-            Self::AuditEnrollment => AUTH_RIGHT_AUDIT_ENROLL,
-            Self::ServiceRun => AUTH_RIGHT_SERVICE_RUN,
-        }
-    }
-
     /// The right a grant of `self` also grants: the destructive right
     /// implies the administrative one; nothing implies the destructive, and
     /// the audit enrollment right and the service right each neither imply
@@ -135,13 +128,15 @@ impl AuthorizationRight {
 /// a request: an authentication dialog or prompt. The requester states it;
 /// without it a decision that needs the user is its own outcome, never a
 /// prompt nobody answers.
+/// Wire variants: 0 `Refused`, 1 `Allowed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
 pub enum AuthorizationInteraction {
     /// No interaction.
     #[default]
-    Refused,
+    Refused = 0,
     /// The authority may ask the user.
-    Allowed,
+    Allowed = 1,
 }
 
 // ============================================================================
@@ -241,7 +236,8 @@ mod tests {
 
     #[test]
     fn manifest_is_structurally_exact() {
-        let parsed: serde_json::Value = serde_json::from_str(IDENTITY_MANIFEST_JSON).unwrap();
+        let parsed: serde_json::Value =
+            crate::v1::archive::decode(IDENTITY_MANIFEST_JSON.as_bytes()).unwrap();
         let object = parsed.as_object().unwrap();
         let expected = generated_fields();
         assert_eq!(object.len(), expected.len() + 2, "unexpected manifest keys");

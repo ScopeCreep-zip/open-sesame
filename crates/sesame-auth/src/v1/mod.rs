@@ -36,15 +36,15 @@ pub use progress::{FactorProgress, ResponseError, remaining_factors};
 pub use ssh::{AgentKey, SshAgentBackend, eligible_agent_keys, same_fingerprint};
 pub use ssh_types::{ENROLLMENT_VERSION, EnrollmentBlob, SshKeyType};
 pub use vault_meta::{
-    EnrolledFactor, VAULT_META_VERSION, VaultAlgorithms, VaultKeying, VaultMetadata,
+    EnrolledFactor, MetadataPublication, VAULT_META_VERSION, VaultAlgorithms, VaultKeying,
+    VaultMetadata,
 };
 pub use wrapped_key::{WRAPPED_KEY_VERSION, WrappedKey};
 
 /// Errors from authentication backends.
 ///
-/// Does not implement `Clone` because the `Io` variant wraps `std::io::Error`
-/// which is not `Clone`. If clonability is needed for IPC forwarding, the
-/// error should be converted to a string representation first.
+/// Native causes stay local. Enrollment replies carry only the projection
+/// from [`AuthError::enrollment_failure`].
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("backend not applicable: {0}")]
@@ -66,6 +66,14 @@ pub enum AuthError {
     /// message names the file.
     #[error("{0}")]
     InvalidVaultFile(String),
+    #[error(transparent)]
+    Metadata(#[from] vault_meta::MetadataError),
+    #[error("vault metadata buffer unavailable")]
+    MetadataBuffer(#[from] sesame_types::v1::OutputError),
+    #[error("vault metadata reader resources unavailable")]
+    MetadataResource(#[source] sesame_types::v1::archive::Error),
+    #[error("vault metadata processing stopped")]
+    MetadataStopped(#[from] sesame_types::v1::exact::driver::Stopped),
     /// The platform keyring holds something other than a 32-byte KEK under
     /// a vault's credential; the message names the credential.
     #[error("{0}")]
@@ -76,9 +84,9 @@ pub enum AuthError {
     AgentProtocolError(String),
     #[error("the platform keyring holds no {0} (re-enroll with `sesame keyring enroll`)")]
     KeyringEntryMissing(String),
-    #[error("platform keyring: {0}")]
+    #[error("platform keyring")]
     Keyring(#[from] sesame_types::v1::CredentialError),
-    #[error("I/O error: {0}")]
+    #[error("I/O error")]
     Io(#[from] std::io::Error),
     /// Publication state of a vault-file write. A published but non-durable
     /// write must not be retried as though the destination were unchanged.
@@ -95,15 +103,90 @@ pub enum AuthError {
 }
 
 impl AuthError {
+    /// A failed metadata replacement can still have installed the new file.
+    /// Revoking its factor in that case would invalidate the live enrollment.
+    #[must_use]
+    pub fn published(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(sesame_layout::v1::file::WriteError::PublishedNotDurable(_))
+        )
+    }
+
+    /// Classify a failed backend unlock before any factor has been sent.
+    /// Local storage or provider failures say nothing about the submitted key.
+    #[must_use]
+    pub fn keyring_failure(&self) -> sesame_types::v1::KeyringFailure {
+        use sesame_types::v1::KeyringFailure;
+        match self {
+            Self::Keyring(error) => error.keyring_failure(),
+            Self::Io(_)
+            | Self::Write(_)
+            | Self::Layout(_)
+            | Self::MetadataBuffer(_)
+            | Self::MetadataResource(_)
+            | Self::MetadataStopped(_)
+            | Self::Crypto(_)
+            | Self::Clock(_) => KeyringFailure::StorageUnavailable,
+            Self::UnwrapFailed => KeyringFailure::FactorRefused,
+            Self::AgentUnavailable(_) | Self::AgentProtocolError(_) => {
+                KeyringFailure::StoreUnreachable
+            }
+            Self::Metadata(_)
+            | Self::InvalidVaultFile(_)
+            | Self::BackendNotApplicable(_)
+            | Self::NotEnrolled(_)
+            | Self::NotInitialized(_)
+            | Self::UnsupportedKeyType(_)
+            | Self::InvalidBlob(_)
+            | Self::MalformedKek(_)
+            | Self::KeyNotInAgent(_)
+            | Self::KeyringEntryMissing(_) => KeyringFailure::Enrollment(self.enrollment_failure()),
+        }
+    }
+
+    /// Public outcome of an enrollment read. Only a missing file establishes absence.
+    #[must_use]
+    pub fn enrollment_failure(&self) -> sesame_types::v1::EnrollmentFailure {
+        use sesame_types::v1::EnrollmentFailure;
+        match self {
+            Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                EnrollmentFailure::Missing
+            }
+            Self::InvalidVaultFile(_) | Self::Metadata(_) => EnrollmentFailure::Invalid,
+            Self::BackendNotApplicable(_)
+            | Self::NotEnrolled(_)
+            | Self::NotInitialized(_)
+            | Self::AgentUnavailable(_)
+            | Self::UnsupportedKeyType(_)
+            | Self::UnwrapFailed
+            | Self::InvalidBlob(_)
+            | Self::MetadataBuffer(_)
+            | Self::MetadataResource(_)
+            | Self::MetadataStopped(_)
+            | Self::MalformedKek(_)
+            | Self::KeyNotInAgent(_)
+            | Self::AgentProtocolError(_)
+            | Self::KeyringEntryMissing(_)
+            | Self::Keyring(_)
+            | Self::Io(_)
+            | Self::Write(_)
+            | Self::Layout(_)
+            | Self::Clock(_)
+            | Self::Crypto(_) => EnrollmentFailure::Unreadable,
+        }
+    }
+
     /// What a failed decryption of a wrapped master key is: a wrong key
     /// or a tampered blob ([`AuthError::UnwrapFailed`]), unless the key was
     /// right and protected memory had no room for the master key
     /// ([`AuthError::Crypto`]). The second is no wrong key, and is never
     /// reported or counted as one.
     pub(crate) fn of_unwrap(error: sesame_types::v1::Error) -> Self {
-        match error {
-            sesame_types::v1::Error::SecureMemory(_) => Self::Crypto(error),
-            _ => Self::UnwrapFailed,
+        if error.is_memory_refusal() {
+            Self::Crypto(error)
+        } else {
+            Self::UnwrapFailed
         }
     }
 
@@ -134,6 +217,73 @@ mod publication_tests {
     use super::*;
 
     #[test]
+    fn metadata_stops_preserve_the_cause_without_rejecting_the_factor() {
+        use sesame_types::v1::exact::driver::Stopped;
+        use sesame_types::v1::{EnrollmentFailure, KeyringFailure};
+        use std::error::Error as _;
+
+        for reason in [Stopped::Deadline, Stopped::Refused] {
+            let error = AuthError::from(reason);
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<Stopped>(),
+                Some(&reason)
+            );
+            assert_eq!(error.keyring_failure(), KeyringFailure::StorageUnavailable);
+            assert_eq!(error.enrollment_failure(), EnrollmentFailure::Unreadable);
+        }
+    }
+
+    #[test]
+    fn keyring_storage_and_provider_failures_are_distinct_from_refusal() {
+        use sesame_types::v1::{
+            CredentialError, Error, KeyringFailure, PrivateCause, ProtectedAllocError,
+        };
+        for error in [
+            AuthError::from(CredentialError::Storage(ProtectedAllocError::Unsupported)),
+            AuthError::of_unwrap(Error::SecureMemory(ProtectedAllocError::Unsupported)),
+            AuthError::of_unwrap(Error::GuardedLength),
+            AuthError::from(std::io::Error::from_raw_os_error(13)),
+        ] {
+            assert_eq!(error.keyring_failure(), KeyringFailure::StorageUnavailable);
+        }
+        for error in [
+            CredentialError::Unavailable(PrivateCause::new("private-marker")),
+            CredentialError::Platform(PrivateCause::new("private-marker")),
+        ] {
+            assert_eq!(
+                AuthError::from(error).keyring_failure(),
+                KeyringFailure::StoreUnreachable
+            );
+        }
+        for error in [
+            AuthError::UnwrapFailed,
+            AuthError::from(CredentialError::Dismissed),
+            AuthError::from(CredentialError::Locked(PrivateCause::new("private-marker"))),
+        ] {
+            assert_eq!(error.keyring_failure(), KeyringFailure::FactorRefused);
+        }
+        assert_eq!(
+            AuthError::InvalidVaultFile("private-marker".into()).keyring_failure(),
+            KeyringFailure::Enrollment(sesame_types::v1::EnrollmentFailure::Invalid)
+        );
+        for error in [
+            AuthError::from(CredentialError::Ambiguous {
+                id: keyring_credential(&test_support::test_profile()),
+                count: 2,
+            }),
+            AuthError::NotEnrolled("private-marker".into()),
+            AuthError::InvalidBlob("private-marker".into()),
+            AuthError::MalformedKek("private-marker".into()),
+            AuthError::KeyringEntryMissing("private-marker".into()),
+        ] {
+            assert_eq!(
+                error.keyring_failure(),
+                KeyringFailure::Enrollment(sesame_types::v1::EnrollmentFailure::Unreadable)
+            );
+        }
+    }
+
+    #[test]
     fn publication_state_survives_authentication_and_core_error_boundaries() {
         for published in [false, true] {
             let source = std::io::Error::other("directory sync failed");
@@ -143,6 +293,7 @@ mod publication_tests {
                 sesame_layout::v1::file::WriteError::NotPublished(source)
             };
             let auth = AuthError::from(write);
+            assert_eq!(auth.published(), published);
             assert!(matches!(&auth, AuthError::Write(_)));
             let sesame_types::v1::Error::Io(io) = sesame_types::v1::Error::from(auth) else {
                 panic!("write publication state lost");

@@ -2,11 +2,11 @@
 //!
 //! Pure functions over `sesame_config::v1::Config`: no I/O, no state.
 
-use sesame_bus::v1::serve::Principal;
+use sesame_types::v1::Principal;
 use sesame_types::v1::{Daemon, DaemonId, TrustProfileName};
 
 /// What a secret request asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request<'a> {
     /// One secret by key (get, set, delete).
     Key(&'a str),
@@ -14,8 +14,18 @@ pub(crate) enum Request<'a> {
     List,
 }
 
+// Rate and access decisions precede key admission.
+impl std::fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Key(_) => "Key",
+            Self::List => "List",
+        })
+    }
+}
+
 /// Whether `requester`, the name the hub admitted the asker under
-/// (`sesame_bus::v1::serve::Principal::name`: a daemon's, or `user`), may
+/// (`sesame_types::v1::Principal::name`: a daemon's, or `user`), may
 /// make `request` within `profile`.
 ///
 /// Policy is `[profiles.<name>.secrets.access]`, a map from a principal's
@@ -153,6 +163,12 @@ mod tests {
 
     const LAUNCHER: &str = Daemon::Launcher.name();
     const USER: &str = Principal::User.name();
+
+    #[test]
+    fn request_diagnostics_exclude_unchecked_key_names() {
+        assert_eq!(format!("{:?}", Request::Key("../private-marker")), "Key");
+        assert_eq!(format!("{:?}", Request::List), "List");
+    }
 
     // SECURITY INVARIANT: With no access policy anywhere, every request on
     // any profile (even one absent from the configuration) is allowed.

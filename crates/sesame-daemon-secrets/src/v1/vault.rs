@@ -8,7 +8,8 @@ use sesame_crypto::v1::{KeyContext, SecureBytes};
 use sesame_layout::v1::{Layout, VaultFile};
 use sesame_secrets::v1::{JitDelivery, SecretsStore, SqlCipherStore};
 use sesame_types::v1::{AuthFactorId, Error, HkdfAlgorithm, Result, TrustProfileName};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, TryReserveError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,13 +70,10 @@ pub(crate) async fn verify(
     let hkdf = master.hkdf;
     workers
         .run(move || {
-            let exists = database.try_exists().map_err(|source| {
-                Error::Secrets(format!(
-                    "the presence of the vault database {} is not determined: {source}",
-                    database.display()
-                ))
-            })?;
-            if !exists {
+            if !database.try_exists().map_err(|error| Error::VaultIo {
+                operation: "the presence of the vault database is not determined",
+                cause: sesame_types::v1::PrivateCause::new(error),
+            })? {
                 return Ok(None);
             }
             SqlCipherStore::open_existing(&database, &vault_key, hkdf).map(Some)
@@ -93,28 +91,52 @@ pub(crate) struct PartialUnlock {
     /// modes: each unwraps to the same master key. All mode: each is a
     /// piece, combined when every one is present.
     pub(crate) received_factors: HashMap<AuthFactorId, SecureBytes>,
-    /// Which factors are still needed.
-    pub(crate) remaining_required: HashSet<AuthFactorId>,
-    /// How many additional factors are still needed (beyond required).
-    pub(crate) remaining_additional: u32,
     /// The instant after which the partial state is discarded.
     pub(crate) deadline: tokio::time::Instant,
 }
 
 impl PartialUnlock {
-    /// Whether the unlock policy is satisfied.
-    pub(crate) fn is_complete(&self) -> bool {
-        self.remaining_required.is_empty() && self.remaining_additional == 0
-    }
-
     /// Whether the deadline has passed at `now`.
     pub(crate) fn is_expired(&self, now: tokio::time::Instant) -> bool {
         now >= self.deadline
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("vault inventory failed")]
+pub(crate) enum InventoryError {
+    Storage(#[from] TryReserveError),
+    Layout(#[source] sesame_types::v1::PrivateCause),
+    Io(#[from] std::io::Error),
+    Profile(#[source] sesame_types::v1::PrivateCause),
+    InvalidName,
+    NotFile,
+}
+
+impl InventoryError {
+    pub(crate) fn report(
+        self,
+    ) -> std::result::Result<sesame_types::v1::InventoryFailure, TryReserveError> {
+        use sesame_types::v1::InventoryFailure;
+        let failure = match self {
+            Self::Storage(error) => return Err(error),
+            Self::Layout(_) => InventoryFailure::Layout,
+            Self::Io(_) => InventoryFailure::Io,
+            Self::Profile(_) | Self::InvalidName => InventoryFailure::InvalidName,
+            Self::NotFile => InventoryFailure::NotFile,
+        };
+        tracing::error!(
+            class = failure.class(),
+            errno = sesame_types::v1::PrivateCause::errno(&self),
+            "vault inventory failed"
+        );
+        Ok(failure)
+    }
+}
+
 /// Runtime state for the secrets daemon.
 pub(crate) struct VaultState {
+    pub(crate) owner: Arc<sesame_types::v1::exact::driver::Governance>,
     /// The native work that opens and verifies vaults. A request dropped
     /// while its work runs leaves the work here, joined before the next
     /// and before the daemon ends.
@@ -139,8 +161,13 @@ pub(crate) struct VaultState {
 
 impl VaultState {
     /// Every vault locked, under `layout`, caching secrets for `ttl`.
-    pub(crate) fn new(layout: Layout, ttl: Duration) -> Self {
+    pub(crate) fn new(
+        layout: Layout,
+        ttl: Duration,
+        owner: Arc<sesame_types::v1::exact::driver::Governance>,
+    ) -> Self {
         Self {
+            owner,
             preparation: BlockingTasks::default(),
             master_keys: HashMap::new(),
             vaults: HashMap::new(),
@@ -151,20 +178,17 @@ impl VaultState {
         }
     }
 
-    /// Every profile this daemon holds anything of: a key, an open vault,
-    /// a partial unlock, or an authorization.
-    pub(crate) fn held(&self) -> BTreeSet<TrustProfileName> {
+    /// A profile can have multiple holdings; lock replies report it once.
+    pub(crate) fn holdings(&self) -> impl Iterator<Item = &TrustProfileName> {
         self.master_keys
             .keys()
             .chain(self.vaults.keys())
             .chain(self.partial_unlocks.keys())
             .chain(self.active_profiles.iter())
-            .cloned()
-            .collect()
     }
 
     /// Each vault and whether it is locked: every profile with a vault
-    /// file on disk and every profile [`held`](Self::held). The inventory
+    /// file on disk and every profile in [`Self::holdings`]. The inventory
     /// comes from the vault directory and this state, never from the
     /// configuration's profiles.
     ///
@@ -172,19 +196,41 @@ impl VaultState {
     ///
     /// The layout errors; the vault directory not listed (its absence is
     /// no vault, not an error); an entry with a vault file's extension
-    /// that is not a file or not named for a profile.
-    pub(crate) fn inventory(&self) -> Result<BTreeMap<TrustProfileName, bool>> {
-        let dir = self.layout.vaults_dir()?;
-        let mut names = self.held();
+    /// that is not a file or not named for a profile; refused reply storage.
+    pub(crate) fn inventory(
+        &self,
+    ) -> std::result::Result<sesame_types::v1::VaultLocks, InventoryError> {
+        self.inventory_with(|| 1)
+    }
+
+    fn inventory_with(
+        &self,
+        mut slot: impl FnMut() -> usize,
+    ) -> std::result::Result<sesame_types::v1::VaultLocks, InventoryError> {
+        let dir = self
+            .layout
+            .vaults_dir()
+            .map_err(|error| InventoryError::Layout(sesame_types::v1::PrivateCause::new(error)))?;
+        let mut states = HashMap::new();
+        let mut include = |profile: Cow<'_, TrustProfileName>| {
+            if !states.contains_key(profile.as_ref()) {
+                states.try_reserve(slot())?;
+                let name = match profile {
+                    Cow::Borrowed(name) => TrustProfileName::try_from(name)?,
+                    Cow::Owned(name) => name,
+                };
+                let locked = !self.master_keys.contains_key(&name);
+                states.insert(name, locked);
+            }
+            Ok::<_, TryReserveError>(())
+        };
+        for profile in self.holdings() {
+            include(Cow::Borrowed(profile))?;
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(Error::Secrets(format!(
-                    "the vault directory {} is not listed: {error}",
-                    dir.display()
-                )));
-            }
+            Err(error) => return Err(error.into()),
         };
         for entry in entries.into_iter().flatten() {
             let path = entry?.path();
@@ -197,28 +243,17 @@ impl VaultState {
             let name = path
                 .file_stem()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| {
-                    Error::Secrets(format!(
-                        "the vault entry {} is not named for a profile",
-                        path.display()
-                    ))
-                })?;
-            let profile = TrustProfileName::try_from(name)?;
-            if !std::fs::metadata(&path)?.is_file() {
-                return Err(Error::Secrets(format!(
-                    "the vault entry {} is not a file",
-                    path.display()
-                )));
+                .ok_or(InventoryError::InvalidName)?;
+            let profile = TrustProfileName::try_from(name).map_err(|error| match error {
+                Error::GuardedAllocation(cause) => InventoryError::Storage(cause),
+                other => InventoryError::Profile(sesame_types::v1::PrivateCause::new(other)),
+            })?;
+            if !std::fs::symlink_metadata(&path)?.is_file() {
+                return Err(InventoryError::NotFile);
             }
-            names.insert(profile);
+            include(Cow::Owned(profile))?;
         }
-        Ok(names
-            .into_iter()
-            .map(|profile| {
-                let locked = !self.master_keys.contains_key(&profile);
-                (profile, locked)
-            })
-            .collect())
+        Ok(states.try_into()?)
     }
 
     /// `profile`'s open vault.
@@ -280,10 +315,10 @@ impl VaultState {
             .preparation
             .run(move || {
                 sesame_layout::v1::file::create_private_dir(&directory).map_err(|error| {
-                    Error::Secrets(format!(
-                        "the vault directory {} is not created: {error}",
-                        directory.display()
-                    ))
+                    Error::VaultIo {
+                        operation: "the vault directory is not created",
+                        cause: sesame_types::v1::PrivateCause::new(error),
+                    }
                 })?;
                 SqlCipherStore::open(&opened, &vault_key, hkdf)
             })
@@ -315,8 +350,8 @@ impl VaultState {
         teardown::combine(workers, native)
     }
 
-    /// Lock `profiles`: revoke every authorization and discard every
-    /// partial unlock first, then join the native work, close each vault,
+    /// Lock one profile or all holdings: revoke authorization and discard
+    /// partial unlocks first, then join the native work, close each vault,
     /// and drop each master key. The keys stay in this state, unusable,
     /// until the vaults that derive from them are closed.
     ///
@@ -324,20 +359,21 @@ impl VaultState {
     ///
     /// The failures the workers and the vaults retain. Every profile named
     /// is locked all the same.
-    pub(crate) async fn lock(&mut self, profiles: &BTreeSet<TrustProfileName>) -> Result<()> {
-        for profile in profiles {
-            self.active_profiles.remove(profile);
-            self.partial_unlocks.remove(profile);
-        }
+    pub(crate) async fn lock(&mut self, target: Option<&TrustProfileName>) -> Result<()> {
+        let keep = |name: &TrustProfileName| target.is_some_and(|selected| name != selected);
+        self.active_profiles.retain(keep);
+        self.partial_unlocks.retain(|name, _| keep(name));
         let mut result = self.preparation.drain().await;
-        for profile in profiles {
-            result = teardown::combine(result, self.close_vault(profile).await);
+        let before = self.master_keys.len();
+        for (name, vault) in &self.vaults {
+            if !keep(name) {
+                result = teardown::combine(result, teardown::close(vault).await);
+            }
         }
-        for profile in profiles {
-            self.master_keys.remove(profile);
-        }
+        self.vaults.retain(|name, _| keep(name));
+        self.master_keys.retain(|name, _| keep(name));
         tracing::info!(
-            vaults = profiles.len(),
+            keys_released = before - self.master_keys.len(),
             "vaults locked, key material zeroized"
         );
         result
@@ -350,9 +386,9 @@ impl VaultState {
     ///
     /// The [`lock`](Self::lock) errors.
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
-        let held = self.held();
-        let locked = self.lock(&held).await;
-        teardown::combine(locked, self.preparation.shutdown().await)
+        // Shutdown owes no reply and must not allocate a list before revocation.
+        let result = self.lock(None).await;
+        teardown::combine(result, self.preparation.shutdown().await)
     }
 
     /// Discard every partial unlock past its deadline at `now`.
@@ -368,8 +404,12 @@ impl VaultState {
 
     /// The profiles authorized for secret access: the authorization set,
     /// not the open vaults.
-    pub(crate) fn active_profiles(&self) -> Vec<TrustProfileName> {
-        self.active_profiles.iter().cloned().collect()
+    pub(crate) fn active_profiles(
+        &self,
+    ) -> std::result::Result<Vec<TrustProfileName>, std::collections::TryReserveError> {
+        let mut profiles = TrustProfileName::retain_all(self.active_profiles.iter())?;
+        profiles.sort_unstable();
+        Ok(profiles)
     }
 
     /// The per-profile IPC encryption key (ADR-SEC-006, defense-in-depth,

@@ -4,9 +4,9 @@ use sesame_bus::v1::hub::{Hub, Inboxes};
 use sesame_layout::v1::Layout;
 use sesame_profile::v1::audit::attestation::{AuditAuthority, CustodyAuthority};
 use sesame_profile::v1::audit::custody::FileCheckpointCustody;
-use sesame_profile::v1::audit::history::AuthenticatedAuditHead;
+use sesame_profile::v1::audit::history::{AuthenticatedAuditHead, HistoryIdentity};
 use sesame_profile::v1::audit::writer::{
-    AuditRecordSink, AuditResumeState, AuthenticatedAuditWriter,
+    AuditRecordSink, AuditResumeState, AuthenticatedAuditWriter, SigningHistory,
 };
 use sesame_types::v1::{
     AuditCheckpoint, AuditGenesis, AuditHash, AuditSigner, DaemonId, NoiseCipher, NoiseHash,
@@ -21,7 +21,8 @@ use super::execute;
 struct FailedSink;
 
 impl AuditRecordSink for FailedSink {
-    fn persist_record(&mut self, _bytes: &[u8]) -> io::Result<()> {
+    fn persist_record(&mut self, record: &sesame_types::v1::log_frame::Frame) -> io::Result<()> {
+        assert_eq!(record.stored().last(), Some(&b'\n'));
         Err(io::Error::other("the record is not durable"))
     }
 }
@@ -37,7 +38,12 @@ async fn an_intent_that_is_not_recorded_is_not_asked_of_the_secrets_daemon() {
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     layout.bootstrap().unwrap();
+    let owner = std::sync::Arc::new(sesame_types::v1::exact::driver::Governance::start());
+    let io = sesame_profile::v1::audit::provisioned::RuntimeIo::within(
+        sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT,
+    );
     let hub = Hub::open(
+        &owner,
         &layout,
         &[],
         NoiseCipher::default(),
@@ -62,42 +68,60 @@ async fn an_intent_that_is_not_recorded_is_not_asked_of_the_secrets_daemon() {
     let origin = genesis.digest();
     let initial = AuditCheckpoint::create(&genesis, 0, origin, &signer).unwrap();
     let custody = FileCheckpointCustody::enroll(
+        &owner,
+        &io,
         tempfile::tempfile().unwrap(),
         initial.clone(),
         signer.public_key(),
         custodian,
     )
+    .await
     .unwrap();
     let head = AuthenticatedAuditHead::verify(
-        &genesis,
-        genesis.log_id,
-        genesis.installation_id,
-        &signer.public_key(),
+        &owner,
+        &io,
+        HistoryIdentity {
+            genesis: &genesis,
+            log_id: genesis.log_id,
+            installation_id: genesis.installation_id,
+            authority: &signer.public_key(),
+        },
         &initial,
         "",
     )
+    .await
     .unwrap();
     let mut audit = AuthenticatedAuditWriter::resume(
+        &owner,
+        &io,
         FailedSink,
         custody,
-        genesis,
-        signer,
+        SigningHistory {
+            genesis,
+            authority: signer,
+            agent: None,
+        },
         custody_authority,
         AuditResumeState {
             head,
             checkpoint: initial,
         },
-        None,
     )
+    .await
     .unwrap();
     for _ in 0..2 {
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            execute(intent.clone(), &hub, &mut audit),
+            execute(&io, &intent, &hub, &mut audit),
         )
         .await
         .expect("answered before the secrets daemon's absence is waited out");
-        assert_eq!(result, Err(TransitionFailure::PersistenceUnavailable));
+        assert!(matches!(
+            result,
+            Err(super::Outcome::Refused(
+                TransitionFailure::PersistenceUnavailable
+            ))
+        ));
         assert_eq!(audit.sequence(), 0);
         assert_eq!(audit.digest(), origin);
     }

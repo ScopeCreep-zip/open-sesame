@@ -13,6 +13,7 @@ workspace = true
 [features]
 # `Format` as a command line's value (`--log-format`), for the daemons.
 clap = ["dep:clap"]
+test-seams = []
 
 [dependencies]
 clap = { workspace = true, optional = true }

@@ -374,6 +374,7 @@ fn helper_measured((): &super::platform::StorageHelper) -> (&'static str, Option
 pub(super) async fn checks(
     hub: Result<&HubStatus, &anyhow::Error>,
     layout: &Layout,
+    units: &probe::Units<'_>,
     helper: &super::platform::StorageHelper,
 ) -> Vec<Check> {
     let (state, measured) = helper_measured(helper);
@@ -385,11 +386,11 @@ pub(super) async fn checks(
         ],
         Ok(hub) => {
             let connections = &hub.connections;
-            let bus = match probe::expected_daemons() {
-                Ok(expected) => bus_verdict(&expected, connections),
-                Err(error) => Check::probe_failed(BUS, CATEGORY, &error),
+            let bus = match units.expected().await {
+                Ok(expected) => bus_verdict(expected, connections),
+                Err(error) => Check::probe_failed(BUS, CATEGORY, error),
             };
-            let audit = connections.audit.as_deref();
+            let audit = connections.audit.as_ref();
             let idle_bound = measured.map(|measured| measured.listener.idle_bound_secs);
             std::iter::once(bus)
                 .chain(std::iter::once(custody_verdict(audit, idle_bound)))

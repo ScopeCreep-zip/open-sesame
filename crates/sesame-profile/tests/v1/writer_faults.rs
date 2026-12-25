@@ -1,12 +1,15 @@
+use sesame_profile::v1::audit::provisioned::{AuditIo, RuntimeIo};
+use sesame_types::v1::exact::driver::Governance;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::sync::{Arc, OnceLock};
 
 use sesame_profile::v1::AuditAction;
 use sesame_profile::v1::audit::attestation::{AuditAuthority, CustodyAuthority};
 use sesame_profile::v1::audit::custody::FileCheckpointCustody;
-use sesame_profile::v1::audit::history::AuthenticatedAuditHead;
+use sesame_profile::v1::audit::history::{AuthenticatedAuditHead, HistoryIdentity};
 use sesame_profile::v1::audit::writer::{
-    AuditRecordSink, AuditResumeState, AuthenticatedAuditWriter, CheckpointCustody,
+    AuditRecordSink, AuditResumeState, AuthenticatedAuditWriter, CheckpointCustody, SigningHistory,
 };
 use sesame_types::v1::AuditHash;
 use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuditSigner, CustodyAcknowledgement};
@@ -16,26 +19,36 @@ use zeroize::Zeroizing;
 
 struct LostAcknowledgement {
     inner: FileCheckpointCustody,
-    lose_next: bool,
+    loss: Option<Loss>,
 }
 
-impl CheckpointCustody for LostAcknowledgement {
-    fn retained(&mut self) -> Result<AuditCheckpoint> {
-        self.inner.retained()
+enum Loss {
+    Error,
+    Suspend(tokio::sync::oneshot::Sender<()>),
+}
+
+impl<I: AuditIo> CheckpointCustody<I> for LostAcknowledgement {
+    async fn retained(&mut self, io: &I) -> Result<AuditCheckpoint> {
+        self.inner.retained(io).await
     }
 
-    fn commit(
+    async fn commit(
         &mut self,
+        io: &I,
         expected: &AuditCheckpoint,
         next: &AuditCheckpoint,
     ) -> Result<CustodyAcknowledgement> {
-        let acknowledgement = self.inner.commit(expected, next)?;
-        if std::mem::take(&mut self.lose_next) {
-            return Err(Error::Other(
+        let acknowledgement = self.inner.commit(io, expected, next).await?;
+        match self.loss.take() {
+            Some(Loss::Error) => Err(Error::Other(
                 "injected acknowledgement loss after durable commit".into(),
-            ));
+            )),
+            Some(Loss::Suspend(signal)) => {
+                signal.send(()).unwrap();
+                std::future::pending().await
+            }
+            None => Ok(acknowledgement),
         }
-        Ok(acknowledgement)
     }
 }
 
@@ -59,11 +72,27 @@ fn action() -> AuditAction {
     }
 }
 
-#[test]
-fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_reopen() {
-    let directory = tempfile::tempdir().unwrap();
-    let records = directory.path().join("records");
-    let checkpoints = directory.path().join("checkpoints");
+struct ObservedSink {
+    file: File,
+    address: Arc<OnceLock<usize>>,
+}
+
+impl AuditRecordSink for ObservedSink {
+    fn persist_record(&mut self, record: &sesame_types::v1::log_frame::Frame) -> io::Result<()> {
+        self.address.get_or_init(|| record.stored().as_ptr().addr());
+        self.file.persist_record(record)
+    }
+}
+
+struct History {
+    key: AuditAuthority,
+    genesis: AuditGenesis,
+    custody: FileCheckpointCustody,
+    replay: AuditResumeState,
+}
+
+async fn enroll(owner: &Arc<Governance>, checkpoints: &std::path::Path) -> History {
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let public = key.public_key();
     let genesis = AuditGenesis::create(
@@ -75,92 +104,192 @@ fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_reopen(
     .unwrap();
     let origin = genesis.digest();
     let initial = AuditCheckpoint::create(&genesis, 0, origin, &key).unwrap();
-    let custody = LostAcknowledgement {
-        inner: FileCheckpointCustody::enroll(
-            open(&checkpoints),
-            initial.clone(),
-            public,
-            custody_key(),
-        )
-        .unwrap(),
-        lose_next: true,
-    };
+    let custody = FileCheckpointCustody::enroll(
+        owner,
+        &io,
+        open(checkpoints),
+        initial.clone(),
+        public,
+        custody_key(),
+    )
+    .await
+    .unwrap();
     let head = AuthenticatedAuditHead::verify(
-        &genesis,
-        genesis.log_id,
-        genesis.installation_id,
-        &public,
+        owner,
+        &io,
+        HistoryIdentity {
+            genesis: &genesis,
+            log_id: genesis.log_id,
+            installation_id: genesis.installation_id,
+            authority: &public,
+        },
         &initial,
         "",
     )
+    .await
     .unwrap();
-    let mut writer = AuthenticatedAuditWriter::resume(
-        open(&records),
-        custody,
-        genesis.clone(),
+    History {
         key,
-        custody_key().public_key(),
-        AuditResumeState {
+        genesis,
+        custody,
+        replay: AuditResumeState {
             head,
             checkpoint: initial,
         },
-        None,
+    }
+}
+
+#[tokio::test]
+async fn cancelled_acknowledgement_keeps_the_durable_frame_for_reconciliation() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Governance::start());
+    let checkpoints = directory.path().join("checkpoints");
+    let records = directory.path().join("records");
+    let History {
+        key,
+        genesis,
+        custody,
+        replay,
+    } = enroll(&owner, &checkpoints).await;
+    let (signal, durable) = tokio::sync::oneshot::channel();
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
+    let mut writer = AuthenticatedAuditWriter::resume(
+        &owner,
+        &io,
+        open(&records),
+        LostAcknowledgement {
+            inner: custody,
+            loss: Some(Loss::Suspend(signal)),
+        },
+        SigningHistory {
+            genesis,
+            authority: key,
+            agent: None,
+        },
+        custody_key().public_key(),
+        replay,
     )
+    .await
     .unwrap();
-    assert!(writer.append(action()).is_err());
+    tokio::select! {
+        result = writer.append(&io, action()) => panic!("unexpected acknowledgement: {result:?}"),
+        ready = durable => ready.unwrap(),
+    }
+    let persisted = std::fs::read(&records).unwrap();
+    let committed = std::fs::read(&checkpoints).unwrap();
+    assert_eq!(writer.sequence(), 0);
+    assert!(writer.append(&io, action()).await.is_err());
+    let receipt = writer.reconcile_checkpoint(&io).await.unwrap().unwrap();
+    assert_eq!(receipt.proof().record.frame().stored(), persisted);
+    assert_eq!(writer.sequence(), 1);
+    assert_eq!(std::fs::read(records).unwrap(), persisted);
+    assert_eq!(std::fs::read(checkpoints).unwrap(), committed);
+}
+
+#[tokio::test]
+async fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_reopen() {
+    let owner = Arc::new(Governance::start());
+    let directory = tempfile::tempdir().unwrap();
+    let records = directory.path().join("records");
+    let checkpoints = directory.path().join("checkpoints");
+    let History {
+        key,
+        genesis,
+        custody,
+        replay,
+    } = enroll(&owner, &checkpoints).await;
+    let public = key.public_key();
+    let origin = genesis.digest();
+    let address = Arc::new(OnceLock::new());
+    let identity = HistoryIdentity {
+        genesis: &genesis,
+        log_id: genesis.log_id,
+        installation_id: genesis.installation_id,
+        authority: &public,
+    };
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
+    let mut writer = AuthenticatedAuditWriter::resume(
+        &owner,
+        &io,
+        ObservedSink {
+            file: open(&records),
+            address: Arc::clone(&address),
+        },
+        LostAcknowledgement {
+            inner: custody,
+            loss: Some(Loss::Error),
+        },
+        SigningHistory {
+            genesis: genesis.clone(),
+            authority: key,
+            agent: None,
+        },
+        custody_key().public_key(),
+        replay,
+    )
+    .await
+    .unwrap();
+    assert!(writer.append(&io, action()).await.is_err());
     assert_eq!(writer.sequence(), 0);
     let persisted = std::fs::read(&records).unwrap();
     assert!(
         writer
-            .append_and_reconcile(AuditAction::ProfileActivated {
-                target: ProfileId::from_uuid(Uuid::from_u128(99)),
-                duration_ms: 1,
-            })
+            .append_and_reconcile(
+                &io,
+                AuditAction::ProfileActivated {
+                    target: ProfileId::from_uuid(Uuid::from_u128(99)),
+                    duration_ms: 1,
+                }
+            )
+            .await
             .is_err()
     );
     assert_eq!(std::fs::read(&records).unwrap(), persisted);
-    assert!(writer.append(action()).is_err());
-    let receipt = writer.reconcile_checkpoint().unwrap().unwrap();
+    assert!(writer.append(&io, action()).await.is_err());
+    let receipt = writer.reconcile_checkpoint(&io).await.unwrap().unwrap();
+    let frame = receipt.proof().record.frame().stored();
+    assert_eq!(frame.as_ptr().addr(), *address.get().unwrap());
+    assert_eq!(frame, persisted.as_slice());
     assert_eq!(
         receipt
-            .verify(
-                &genesis,
-                genesis.log_id,
-                genesis.installation_id,
-                &public,
-                &custody_key().public_key()
-            )
+            .verify(identity, &custody_key().public_key())
             .unwrap()
             .sequence,
         1
     );
-    assert!(writer.reconcile_checkpoint().unwrap().is_none());
+    assert!(writer.reconcile_checkpoint(&io).await.unwrap().is_none());
     assert_eq!(writer.sequence(), 1);
     assert_eq!(std::fs::read(&records).unwrap(), persisted);
-    let receipt = writer.append_and_reconcile(action()).unwrap();
+    let receipt = writer.append_and_reconcile(&io, action()).await.unwrap();
     assert_eq!(receipt.checkpoint().sequence, 2);
     let final_checkpoint = writer.checkpoint().clone();
     drop(writer);
-    let custody =
-        FileCheckpointCustody::open(open(&checkpoints), origin, public, custody_key()).unwrap();
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
+    let custody = FileCheckpointCustody::open(
+        &owner,
+        &io,
+        open(&checkpoints),
+        origin,
+        public,
+        custody_key(),
+    )
+    .await
+    .unwrap();
     assert_eq!(custody.current(), &final_checkpoint);
     let contents = std::fs::read_to_string(&records).unwrap();
-    let verified = AuthenticatedAuditHead::verify(
-        &genesis,
-        genesis.log_id,
-        genesis.installation_id,
-        &public,
-        custody.current(),
-        &contents,
-    )
-    .unwrap();
+    let verified =
+        AuthenticatedAuditHead::verify(&owner, &io, identity, custody.current(), &contents)
+            .await
+            .unwrap();
     assert_eq!(verified.sequence(), 2);
 }
 
 struct InterruptedSink(File);
 
 impl AuditRecordSink for InterruptedSink {
-    fn persist_record(&mut self, record: &[u8]) -> io::Result<()> {
+    fn persist_record(&mut self, record: &sesame_types::v1::log_frame::Frame) -> io::Result<()> {
+        let record = record.stored();
+        assert_eq!(record.last(), Some(&b'\n'));
         self.0.write_all(&record[..record.len() / 2])?;
         self.0.sync_all()?;
         Err(io::Error::other(
@@ -169,67 +298,75 @@ impl AuditRecordSink for InterruptedSink {
     }
 }
 
-#[test]
-fn partial_record_cannot_advance_custody_or_be_retried_as_a_checkpoint() {
+#[tokio::test]
+async fn partial_record_cannot_advance_custody_or_be_retried_as_a_checkpoint() {
+    let owner = Arc::new(Governance::start());
     let directory = tempfile::tempdir().unwrap();
     let records = directory.path().join("records");
     let checkpoints = directory.path().join("checkpoints");
-    let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let History {
+        key,
+        genesis,
+        custody,
+        replay,
+    } = enroll(&owner, &checkpoints).await;
     let public = key.public_key();
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
     let origin = genesis.digest();
-    let initial = AuditCheckpoint::create(&genesis, 0, origin, &key).unwrap();
-    let custody =
-        FileCheckpointCustody::enroll(open(&checkpoints), initial.clone(), public, custody_key())
-            .unwrap();
-    let head = AuthenticatedAuditHead::verify(
-        &genesis,
-        genesis.log_id,
-        genesis.installation_id,
-        &public,
-        &initial,
-        "",
-    )
-    .unwrap();
+    let initial = replay.checkpoint.clone();
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
     let mut writer = AuthenticatedAuditWriter::resume(
+        &owner,
+        &io,
         InterruptedSink(open(&records)),
         custody,
-        genesis.clone(),
-        key,
-        custody_key().public_key(),
-        AuditResumeState {
-            head,
-            checkpoint: initial.clone(),
+        SigningHistory {
+            genesis: genesis.clone(),
+            authority: key,
+            agent: None,
         },
-        None,
+        custody_key().public_key(),
+        replay,
     )
+    .await
     .unwrap();
-    assert!(writer.append_and_reconcile(action()).is_err());
+    assert!(writer.append_and_reconcile(&io, action()).await.is_err());
     let partial = std::fs::read(&records).unwrap();
-    assert!(!partial.is_empty());
-    assert!(writer.reconcile_checkpoint().is_err());
-    assert!(writer.append(action()).is_err());
+    assert_ne!(partial.len(), 0);
+    assert!(
+        !partial.contains(&b'\n'),
+        "partial append completed a frame"
+    );
+    assert!(writer.reconcile_checkpoint(&io).await.is_err());
+    assert!(writer.append(&io, action()).await.is_err());
     assert_eq!(std::fs::read(&records).unwrap(), partial);
     assert_eq!(writer.sequence(), 0);
     drop(writer);
-    let custody =
-        FileCheckpointCustody::open(open(&checkpoints), origin, public, custody_key()).unwrap();
-    assert_eq!(custody.current(), &initial);
-    let mut reader = std::io::BufReader::new(open(&records));
-    let recovery = AuthenticatedAuditHead::recover(
-        &genesis,
-        genesis.log_id,
-        genesis.installation_id,
-        &public,
-        custody.current(),
-        &mut reader,
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
+    let custody = FileCheckpointCustody::open(
+        &owner,
+        &io,
+        open(&checkpoints),
+        origin,
+        public,
+        custody_key(),
     )
+    .await
+    .unwrap();
+    assert_eq!(custody.current(), &initial);
+    let reader = std::io::BufReader::new(open(&records));
+    let recovery = AuthenticatedAuditHead::recover(
+        &owner,
+        &io,
+        HistoryIdentity {
+            genesis: &genesis,
+            log_id: genesis.log_id,
+            installation_id: genesis.installation_id,
+            authority: &public,
+        },
+        custody.current(),
+        reader,
+    )
+    .await
     .unwrap();
     assert_eq!(recovery.committed_bytes, 0);
     assert!(recovery.has_uncommitted_tail);

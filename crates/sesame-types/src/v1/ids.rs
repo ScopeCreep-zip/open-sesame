@@ -6,46 +6,113 @@ use uuid::Uuid;
 // Identity Types
 // ============================================================================
 
-macro_rules! define_id {
-    ($name:ident, $prefix:expr) => {
+/// Declare a nominal UUID with explicit acceptance, issuance and display policies.
+/// The checked conversion is also the only decode path.
+#[macro_export]
+macro_rules! v1_uuid_identifier {
+    ($(#[$attr:meta])* $name:ident, $nil:ident $(($error:ident))?, $generator:ident,
+     $display:ident $(($prefix:literal))?) => {
+        $(#[$attr])*
         #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+            Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+            serde::Serialize, serde::Deserialize,
         )]
-        #[serde(transparent)]
-        pub struct $name(Uuid);
+        #[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
+        pub struct $name(uuid::Uuid);
 
         impl $name {
             #[must_use]
-            pub fn new() -> Self {
-                Self(Uuid::now_v7())
-            }
-
-            #[must_use]
-            pub fn from_uuid(uuid: Uuid) -> Self {
-                Self(uuid)
-            }
-
-            #[must_use]
-            pub fn as_uuid(&self) -> &Uuid {
+            pub const fn as_uuid(&self) -> &uuid::Uuid {
                 &self.0
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}-{}", $prefix, self.0)
+        impl From<$name> for uuid::Uuid {
+            fn from(value: $name) -> Self {
+                value.0
             }
         }
 
+        $crate::v1_uuid_identifier!(@nil $name, $nil $(($error))?);
+        $crate::v1_uuid_identifier!(@issue $name, $generator);
+        $crate::v1_uuid_identifier!(@display $name, $display $(($prefix))?);
+    };
+    (@nil $name:ident, allow) => {
+        impl $name {
+            #[must_use]
+            pub const fn from_uuid(uuid: uuid::Uuid) -> Self {
+                Self(uuid)
+            }
+        }
+        impl From<uuid::Uuid> for $name {
+            fn from(value: uuid::Uuid) -> Self {
+                Self::from_uuid(value)
+            }
+        }
+    };
+    (@nil $name:ident, reject($error:ident)) => {
+        impl $name {
+            /// # Errors
+            /// Refuses the nil UUID.
+            pub fn new(value: uuid::Uuid) -> std::result::Result<Self, $error> {
+                Self::try_from(value)
+            }
+        }
+        impl TryFrom<uuid::Uuid> for $name {
+            type Error = $error;
+            fn try_from(value: uuid::Uuid) -> std::result::Result<Self, Self::Error> {
+                if value.is_nil() {
+                    Err($error)
+                } else {
+                    Ok(Self(value))
+                }
+            }
+        }
+    };
+    (@issue $name:ident, observed) => {};
+    (@issue $name:ident, random_v4) => {
+        impl $name {
+            /// Set the UUID version and variant on caller-supplied entropy.
+            #[must_use]
+            pub const fn from_random_bytes(bytes: [u8; 16]) -> Self {
+                Self(uuid::Builder::from_random_bytes(bytes).into_uuid())
+            }
+        }
+    };
+    (@issue $name:ident, ordered_v7) => {
+        $crate::v1_uuid_identifier!(@v7 $name, generate);
+    };
+    (@v7 $name:ident, $method:ident) => {
+        impl $name {
+            #[must_use]
+            pub fn $method() -> Self {
+                Self(uuid::Uuid::now_v7())
+            }
+        }
+    };
+    (@issue $name:ident, default_v7) => {
+        $crate::v1_uuid_identifier!(@v7 $name, new);
         impl Default for $name {
             fn default() -> Self {
                 Self::new()
             }
         }
     };
+    (@display $name:ident, opaque) => {};
+    (@display $name:ident, bare) => {
+        $crate::v1_uuid_identifier!(@display $name, prefix(""));
+    };
+    (@display $name:ident, prefix($prefix:literal)) => {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str($prefix)?;
+                std::fmt::Display::fmt(&self.0, f)
+            }
+        }
+    };
 }
 
-define_id!(ProfileId, "prof");
+v1_uuid_identifier!(ProfileId, allow, default_v7, prefix("prof-"));
 
 impl ProfileId {
     /// The installation-scoped identity of profile `name`: UUID v5 of
@@ -61,20 +128,20 @@ impl ProfileId {
     }
 }
 
-define_id!(WindowId, "win");
-define_id!(CompositorWorkspaceId, "ws");
-define_id!(MonitorId, "mon");
-define_id!(ClipboardEntryId, "clip");
-define_id!(DaemonId, "dmon");
-define_id!(ExtensionId, "ext");
-define_id!(AgentId, "agent");
+v1_uuid_identifier!(WindowId, allow, default_v7, prefix("win-"));
+v1_uuid_identifier!(CompositorWorkspaceId, allow, default_v7, prefix("ws-"));
+v1_uuid_identifier!(MonitorId, allow, default_v7, prefix("mon-"));
+v1_uuid_identifier!(ClipboardEntryId, allow, default_v7, prefix("clip-"));
+v1_uuid_identifier!(DaemonId, allow, default_v7, prefix("dmon-"));
+v1_uuid_identifier!(ExtensionId, allow, default_v7, prefix("ext-"));
+v1_uuid_identifier!(AgentId, allow, default_v7, prefix("agent-"));
 
 // ============================================================================
 // AppId
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AppId(String);
+pub struct AppId(#[serde(with = "super::exact::identifier")] String);
 
 impl AppId {
     #[must_use]
@@ -117,6 +184,16 @@ mod tests {
 
     fn ns() -> Uuid {
         Uuid::new_v5(&Uuid::NAMESPACE_OID, b"installation")
+    }
+
+    #[test]
+    fn nil_is_a_value_and_generation_uses_version_seven() {
+        let nil = ProfileId::from_uuid(Uuid::nil());
+        assert_eq!(nil.to_string(), "prof-00000000-0000-0000-0000-000000000000");
+        let bytes = crate::v1::exact::encode(&nil).unwrap();
+        assert_eq!(bytes, [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(crate::v1::exact::decode::<ProfileId>(&bytes).unwrap(), nil);
+        assert_eq!(DaemonId::default().as_uuid().as_bytes()[6] >> 4, 7);
     }
 
     #[test]

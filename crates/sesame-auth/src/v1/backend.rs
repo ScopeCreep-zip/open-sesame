@@ -36,20 +36,48 @@ pub enum FactorContribution {
 ///
 /// # Errors
 ///
-/// `sesame_types::v1::Error::SecureMemory` when protected memory has no
-/// room for the key.
-pub fn combine_factor_pieces(
+/// Refuses an unrepresentable transcript, an allocation failure, or a
+/// protected-memory refusal for the derived key.
+pub fn combine_factor_pieces<'a>(
     profile: &TrustProfileName,
     hkdf: HkdfAlgorithm,
-    pieces: &[(AuthFactorId, &[u8])],
+    pieces: impl IntoIterator<Item = (AuthFactorId, &'a [u8])>,
 ) -> sesame_types::v1::Result<SecureBytes> {
-    let mut ordered = pieces.to_vec();
-    ordered.sort_by_key(|(id, _)| *id);
+    let combined = factor_transcript(pieces, Vec::try_reserve_exact)?;
+    sesame_crypto::v1::derive_key(
+        hkdf,
+        &KeyContext::CombinedMasterKey(profile),
+        combined.as_ref(),
+    )
+}
+
+fn transcript_length(current: usize, additional: usize) -> sesame_types::v1::Result<usize> {
+    current
+        .checked_add(additional)
+        .ok_or(sesame_types::v1::Error::GuardedLength)
+}
+
+fn factor_transcript<'a>(
+    pieces: impl IntoIterator<Item = (AuthFactorId, &'a [u8])>,
+    reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+) -> sesame_types::v1::Result<sesame_types::v1::GuardedRecord> {
+    use sesame_types::v1::Error::GuardedAllocation;
+    let mut ordered = Vec::new();
+    let mut length = 0usize;
+    for (id, piece) in pieces {
+        length = transcript_length(length, piece.len())?;
+        ordered.try_reserve(1).map_err(GuardedAllocation)?;
+        ordered.push((id, ordered.len(), piece));
+    }
+    // Preserve submission order for equal IDs without a sorting allocation.
+    ordered.sort_unstable_by_key(|&(id, index, _)| (id, index));
+    // A growing Vec would free earlier prefixes outside the wipe guard.
     let mut combined = zeroize::Zeroizing::new(Vec::new());
-    for (_, piece) in &ordered {
+    reserve(&mut combined, length).map_err(GuardedAllocation)?;
+    for (_, _, piece) in ordered {
         combined.extend_from_slice(piece);
     }
-    sesame_crypto::v1::derive_key(hkdf, &KeyContext::CombinedMasterKey(profile), &combined)
+    Ok(combined.into())
 }
 
 /// Result of a successful backend unlock: the master key the backend
@@ -68,15 +96,22 @@ impl UnlockOutcome {
     /// The `FactorSubmit` request carrying this outcome to the secrets daemon
     /// for `profile`. The master key moves into the request's protected
     /// allocation without a heap copy.
-    #[must_use]
-    pub fn into_factor_submit(self, profile: &TrustProfileName) -> SecretsRequest {
+    ///
+    /// # Errors
+    /// Refuses unavailable profile or metadata storage before releasing key custody.
+    pub fn into_factor_submit(
+        self,
+        profile: &TrustProfileName,
+    ) -> Result<SecretsRequest, std::collections::TryReserveError> {
+        let profile = TrustProfileName::try_from(profile)?;
+        let audit_metadata = self.audit_metadata.try_into()?;
         let (alloc, len) = self.master_key.into_protected_alloc();
-        SecretsRequest::FactorSubmit {
+        Ok(SecretsRequest::FactorSubmit {
             factor_id: self.factor_id,
             key_material: sesame_types::v1::SensitiveBytes::from_protected(alloc, len),
-            profile: profile.clone(),
-            audit_metadata: self.audit_metadata,
-        }
+            profile,
+            audit_metadata,
+        })
     }
 }
 
@@ -164,7 +199,8 @@ mod tests {
             audit_metadata: BTreeMap::from([("backend".into(), "ssh-agent".into())]),
             factor_id: AuthFactorId::SshAgent,
         };
-        match outcome.into_factor_submit(&profile("work")) {
+        let name = profile("work");
+        match outcome.into_factor_submit(&name).unwrap() {
             SecretsRequest::FactorSubmit {
                 factor_id,
                 key_material,
@@ -174,25 +210,67 @@ mod tests {
                 assert_eq!(factor_id, AuthFactorId::SshAgent);
                 assert_eq!(key_material.as_bytes(), &[5; 32]);
                 assert_eq!(submitted.as_ref(), "work");
-                assert_eq!(audit_metadata["backend"], "ssh-agent");
+                assert_ne!(submitted.as_ptr(), name.as_ptr());
+                assert_eq!(audit_metadata.get("backend"), Some("ssh-agent"));
             }
             other => panic!("expected FactorSubmit, got {other:?}"),
         }
     }
 
     #[test]
+    fn factor_storage_is_reserved_once_before_the_first_private_byte() {
+        let pieces = [
+            (AuthFactorId::SshAgent, b"last".as_slice()),
+            (AuthFactorId::Password, b"private"),
+            (AuthFactorId::Password, b"second"),
+        ];
+        let refused = factor_transcript(pieces, |buffer, size| {
+            assert_eq!(buffer.as_slice(), b"");
+            assert_eq!(size, 17);
+            buffer.try_reserve_exact(usize::MAX)
+        })
+        .unwrap_err();
+        let overflow = transcript_length(usize::MAX, 1).unwrap_err();
+        assert!(matches!(overflow, sesame_types::v1::Error::GuardedLength));
+        assert!(overflow.is_memory_refusal());
+        assert!(matches!(
+            refused,
+            sesame_types::v1::Error::GuardedAllocation(_)
+        ));
+        assert!(refused.is_memory_refusal());
+        assert!(
+            std::error::Error::source(&refused)
+                .unwrap()
+                .is::<std::collections::TryReserveError>()
+        );
+        assert!(!format!("{refused:?}").contains("private"));
+        let mut address = std::ptr::null();
+        let record = factor_transcript(pieces, |buffer, size| {
+            buffer.try_reserve_exact(size)?;
+            address = buffer.as_ptr();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(record.as_ref().as_ptr(), address);
+        assert_eq!(
+            record,
+            sesame_types::v1::GuardedRecord::try_from(b"privatesecondlast".as_slice()).unwrap()
+        );
+    }
+
+    #[test]
     fn combined_key_derives_the_pieces_in_factor_order() {
         let work = profile("work");
         let (password, ssh) = ([1u8; 32], [2u8; 32]);
-        let mut ordered = password.to_vec();
-        ordered.extend_from_slice(&ssh);
+        let mut ordered = [1; 64];
+        ordered[32..].copy_from_slice(&ssh);
         for hkdf in [HkdfAlgorithm::Blake3, HkdfAlgorithm::HkdfSha256] {
             let combined = combine_factor_pieces(
                 &work,
                 hkdf,
-                &[
-                    (AuthFactorId::SshAgent, &ssh),
-                    (AuthFactorId::Password, &password),
+                [
+                    (AuthFactorId::SshAgent, ssh.as_slice()),
+                    (AuthFactorId::Password, password.as_slice()),
                 ],
             )
             .unwrap();
@@ -210,7 +288,7 @@ mod tests {
     fn combined_key_ignores_submission_order_and_is_profile_and_algorithm_scoped() {
         let (a, b) = ([7u8; 32], [9u8; 32]);
         let combine = |name: &str, hkdf, pieces: &[(AuthFactorId, &[u8])]| {
-            combine_factor_pieces(&profile(name), hkdf, pieces).unwrap()
+            combine_factor_pieces(&profile(name), hkdf, pieces.iter().copied()).unwrap()
         };
         let forward = combine(
             "work",

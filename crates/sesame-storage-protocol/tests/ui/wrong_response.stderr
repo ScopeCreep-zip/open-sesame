@@ -1,0 +1,11 @@
+error[E0271]: type mismatch resolving `<InspectRequest as HelperCall>::Response == StatusResponse`
+ --> tests/ui/wrong_response.rs:5:22
+  |
+5 |     accepts_status::<InspectRequest>();
+  |                      ^^^^^^^^^^^^^^ expected `StatusResponse`, found `InspectResponse`
+  |
+note: required by a bound in `accepts_status`
+ --> tests/ui/wrong_response.rs:4:37
+  |
+4 |     fn accepts_status<T: HelperCall<Response = StatusResponse>>() {}
+  |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `accepts_status`

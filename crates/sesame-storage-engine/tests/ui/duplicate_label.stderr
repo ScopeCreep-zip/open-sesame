@@ -1,0 +1,19 @@
+error: unreachable pattern
+ --> tests/ui/duplicate_label.rs:5:47
+  |
+5 | refusals! { Required => "required", Failed => "required", }
+  |                         ----------            ^^^^^^^^^^ no value can reach this
+  |                         |
+  |                         matches all the relevant values
+  |
+note: the lint level is defined here
+ --> tests/ui/../../src/v1/authentication/refusals.rs
+  |
+  |         #[deny(unreachable_patterns)]
+  |                ^^^^^^^^^^^^^^^^^^^^
+  |
+ ::: tests/ui/duplicate_label.rs:5:1
+  |
+5 | refusals! { Required => "required", Failed => "required", }
+  | ----------------------------------------------------------- in this macro invocation
+  = note: this error originates in the macro `refusals` (in Nightly builds, run with -Z macro-backtrace for more info)

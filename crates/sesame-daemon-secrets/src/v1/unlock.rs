@@ -43,6 +43,15 @@ pub(crate) mod test_support {
         .unwrap()
     }
 
+    pub(crate) fn publish(layout: &Layout, profile: &TrustProfileName, metadata: &VaultMetadata) {
+        let owner = sesame_types::v1::exact::driver::Governance::start();
+        metadata
+            .prepare(&owner.scope(), layout, profile)
+            .unwrap()
+            .publish()
+            .unwrap();
+    }
+
     /// `metadata` saved as `name`'s under `layout`, admitted.
     pub(crate) fn admitted(
         layout: &Layout,
@@ -50,8 +59,9 @@ pub(crate) mod test_support {
         metadata: &VaultMetadata,
     ) -> (TrustProfileName, Arc<Admission>) {
         let profile = profile(name);
-        metadata.save(layout, &profile).unwrap();
-        let admission = Arc::new(Admission::open(layout, &profile).unwrap());
+        publish(layout, &profile, metadata);
+        let owner = sesame_types::v1::exact::driver::Governance::start();
+        let admission = Arc::new(Admission::open(&owner.scope(), layout, &profile).unwrap());
         (profile, admission)
     }
 }

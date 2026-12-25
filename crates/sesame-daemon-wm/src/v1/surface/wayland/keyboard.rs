@@ -501,9 +501,13 @@ mod tests {
         assert_eq!(chars(&plain(&key(Keysym::eacute, 26, "é"))), "é");
         assert_eq!(chars(&plain(&key(Keysym::Cyrillic_de, 38, "д"))), "д");
         assert_eq!(chars(&plain(&key(Keysym::a, 30, "ﬀa"))), "ﬀa");
-        assert!(plain(&key(Keysym::Delete, 111, "\u{7f}")).is_empty());
-        assert!(plain(&key(Keysym::dead_acute, 40, "")).is_empty());
-        assert!(plain(&key(Keysym::Tab, 15, "\t")).is_empty());
+        for event in [
+            key(Keysym::Delete, 111, "\u{7f}"),
+            key(Keysym::dead_acute, 40, ""),
+            key(Keysym::Tab, 15, "\t"),
+        ] {
+            assert_eq!(plain(&event), [], "key code {}", event.raw_code);
+        }
         assert_eq!(
             plain(&key(Keysym::Return, 28, "\r")),
             [OverlayEvent::Confirm]
@@ -528,7 +532,7 @@ mod tests {
             pressed(&key(Keysym::_7, 8, ""), ctrl()),
             [OverlayEvent::Hint('7')]
         );
-        assert!(pressed(&key(Keysym::slash, 53, ""), ctrl()).is_empty());
+        assert_eq!(pressed(&key(Keysym::slash, 53, ""), ctrl()), []);
         assert_eq!(
             pressed(&key(Keysym::Return, 28, "\r"), ctrl()),
             [OverlayEvent::ConfirmNewInstance]
@@ -567,27 +571,28 @@ mod tests {
         let mut repeat = Repeat::default();
         repeat.configure(timing(200, 25));
         press(&mut repeat, &key(Keysym::BackSpace, 14, "\u{8}"), start);
-        assert!(repeat.due(start + Duration::from_millis(199)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_millis(199)), []);
         let first = repeat.due(start + Duration::from_millis(200));
         assert!(matches!(first[..], [OverlayEvent::Backspace]));
-        assert!(repeat.due(start + Duration::from_millis(239)).is_empty());
-        assert_eq!(repeat.due(start + Duration::from_millis(240)).len(), 1);
+        assert_eq!(repeat.due(start + Duration::from_millis(239)), []);
+        assert_eq!(repeat.due(start + Duration::from_millis(240)), first);
         repeat.release(30);
         assert_eq!(
-            repeat.due(start + Duration::from_millis(280)).len(),
-            1,
+            repeat.due(start + Duration::from_millis(280)),
+            first,
             "another key's release"
         );
         repeat.release(14);
-        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_secs(1)), []);
         press(&mut repeat, &key(Keysym::Return, 28, "\r"), start);
-        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_secs(1)), []);
         press(&mut repeat, &key(Keysym::a, 30, "a"), start);
         repeat.compositor_repeats();
-        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_secs(1)), []);
         press(&mut repeat, &key(Keysym::a, 30, "a"), start);
-        assert!(
-            repeat.due(start + Duration::from_secs(1)).is_empty(),
+        assert_eq!(
+            repeat.due(start + Duration::from_secs(1)),
+            [],
             "the compositor repeats it"
         );
     }
@@ -597,11 +602,11 @@ mod tests {
         let start = Instant::now();
         let mut repeat = Repeat::default();
         press(&mut repeat, &key(Keysym::a, 30, "a"), start);
-        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_secs(1)), []);
         repeat.configure(timing(200, 25));
         press(&mut repeat, &key(Keysym::a, 30, "a"), start);
         repeat.configure(RepeatInfo::Disable);
-        assert!(repeat.due(start + Duration::from_secs(1)).is_empty());
+        assert_eq!(repeat.due(start + Duration::from_secs(1)), []);
     }
 
     #[test]

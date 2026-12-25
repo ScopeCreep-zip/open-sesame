@@ -25,6 +25,21 @@ env:
   MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
 jobs:
+  macos:
+    name: Native macOS child readiness, XPC and storage
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Exercise native process and custody APIs
+        run: |
+          cargo test --locked -p sesame-platform-unix -p sesame-platform-macos -p sesame-storage-macos
+          cargo test --locked -p sesame-cli --lib v1::child::tests
+      - name: Exercise journal admission and helper startup
+        run: |
+          cargo test --locked -p sesame-storage-engine --lib v1::journal::
+          cargo test --locked -p sesame-storage-helper --lib v1::entry::tests::
+
   test:
     name: Test ${{ matrix.arch }}
     strategy:
@@ -65,6 +80,9 @@ jobs:
 
       - name: Run QA tasks
         run: mise run ci:qa
+
+      - name: Check isolated runtime selection
+        run: cargo run --locked -p xtask -- check-runtimes
 
   # Each package built as the release builds it, installed in its
   # distribution's systemd container, and its units run. Release runs only

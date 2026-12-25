@@ -1,199 +1,166 @@
 //! Resource observations with their validation context, never mutation grants.
 
 use serde::{Deserialize, Serialize};
+use sesame_types::v1::exact::IdentifierBytes;
+use sesame_types::v1::exact::identifier::device;
+use std::num::NonZeroU64;
 
 use super::ids::BootId;
 
-/// Non-placeholder native resource UUID. This validates representation, not
-/// continuity of the backing object or authority to mutate it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
-pub struct ResourceUuid(uuid::Uuid);
+sesame_types::v1_uuid_identifier!(
+    /// A native resource observation. No generator can establish continuity.
+    ResourceUuid, reject(NilResourceUuid), observed, opaque
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("resource identity cannot be the nil UUID")]
 pub struct NilResourceUuid;
 
-impl ResourceUuid {
-    /// Construct a non-placeholder resource identifier.
-    ///
+/// Native filesystem handle, meaningful only on the recorded filesystem and
+/// with the platform's supported handle-reopen contract. Not a pathname.
+/// Wire keys: 0 `filesystem_uuid`, 1 `handle_type`, 2 opaque `bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemHandle {
+    pub filesystem_uuid: ResourceUuid,
+    pub handle_type: i32,
+    pub bytes: IdentifierBytes<128>,
+}
+
+impl TryFrom<&Self> for FilesystemHandle {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(handle: &Self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            bytes: IdentifierBytes::try_from(&handle.bytes)?,
+            ..*handle
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid persistent device identifier")]
+pub struct InvalidDeviceIdentifier;
+
+/// Native lookup bytes. Spaces and Unicode spelling participate in identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceIdentifier(#[serde(with = "device")] String);
+
+impl DeviceIdentifier {
     /// # Errors
-    /// Returns `NilResourceUuid` if `value` is nil.
-    pub fn new(value: uuid::Uuid) -> Result<Self, NilResourceUuid> {
-        Self::try_from(value)
+    /// Refuses blank names, controls, path traversal and names exceeding Linux `NAME_MAX`.
+    pub fn new<'a>(
+        value: impl Into<std::borrow::Cow<'a, str>>,
+    ) -> Result<Self, InvalidDeviceIdentifier> {
+        let value = value.into();
+        device::admit(&value).map_err(|_| InvalidDeviceIdentifier)?;
+        Ok(Self(value.into_owned()))
     }
 
     #[must_use]
-    pub const fn as_uuid(&self) -> &uuid::Uuid {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl TryFrom<uuid::Uuid> for ResourceUuid {
-    type Error = NilResourceUuid;
+impl TryFrom<&Self> for DeviceIdentifier {
+    type Error = std::collections::TryReserveError;
 
-    fn try_from(value: uuid::Uuid) -> Result<Self, Self::Error> {
-        if value.is_nil() {
-            Err(NilResourceUuid)
-        } else {
-            Ok(Self(value))
-        }
-    }
-}
-
-impl From<ResourceUuid> for uuid::Uuid {
-    fn from(value: ResourceUuid) -> Self {
-        value.0
-    }
-}
-
-/// Native filesystem handle, meaningful only on the recorded filesystem and
-/// with the platform's supported handle-reopen contract. Not a pathname.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "FilesystemHandleRepresentation")]
-pub struct FilesystemHandle {
-    pub filesystem_uuid: ResourceUuid,
-    pub handle_type: i32,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum IdentityRepresentationError {
-    #[error("native filesystem handle is empty")]
-    EmptyHandle,
-    #[error("backing size must be non-zero")]
-    EmptyBacking,
-    #[error("persistent device identifier is empty or contains control characters")]
-    InvalidDeviceIdentifier,
-}
-
-impl FilesystemHandle {
-    /// Check that native handle bytes are present.
-    ///
-    /// # Errors
-    /// Returns `EmptyHandle` when the handle has no bytes.
-    pub fn validate(&self) -> Result<(), IdentityRepresentationError> {
-        if self.bytes.is_empty() {
-            return Err(IdentityRepresentationError::EmptyHandle);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FilesystemHandleRepresentation {
-    filesystem_uuid: ResourceUuid,
-    handle_type: i32,
-    bytes: Vec<u8>,
-}
-
-impl TryFrom<FilesystemHandleRepresentation> for FilesystemHandle {
-    type Error = IdentityRepresentationError;
-
-    fn try_from(value: FilesystemHandleRepresentation) -> Result<Self, Self::Error> {
-        let handle = Self {
-            filesystem_uuid: value.filesystem_uuid,
-            handle_type: value.handle_type,
-            bytes: value.bytes,
-        };
-        handle.validate()?;
-        Ok(handle)
+    fn try_from(id: &Self) -> Result<Self, Self::Error> {
+        sesame_types::v1::own_text(id.as_str()).map(Self)
     }
 }
 
 /// Evidence identifying backing. Matching these fields still requires native
 /// validation of instance continuity and mapping stability at mutation time.
+/// Wire variants: 0 `Image` (0 `handle`, 1 `size_bytes`),
+/// 1 `Device` (0 `persistent_id`, 1 `size_bytes`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "BackingIdentityRepresentation")]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
 pub enum BackingIdentity {
     Image {
         handle: FilesystemHandle,
-        size_bytes: u64,
-    },
+        size_bytes: NonZeroU64,
+    } = 0,
     Device {
-        persistent_id: String,
-        size_bytes: u64,
-    },
+        persistent_id: DeviceIdentifier,
+        size_bytes: NonZeroU64,
+    } = 1,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-enum BackingIdentityRepresentation {
-    Image {
-        handle: FilesystemHandle,
-        size_bytes: u64,
-    },
-    Device {
-        persistent_id: String,
-        size_bytes: u64,
-    },
-}
+impl TryFrom<&Self> for BackingIdentity {
+    type Error = std::collections::TryReserveError;
 
-impl TryFrom<BackingIdentityRepresentation> for BackingIdentity {
-    type Error = IdentityRepresentationError;
-
-    fn try_from(value: BackingIdentityRepresentation) -> Result<Self, Self::Error> {
-        let identity = match value {
-            BackingIdentityRepresentation::Image { handle, size_bytes } => {
-                Self::Image { handle, size_bytes }
-            }
-            BackingIdentityRepresentation::Device {
-                persistent_id,
-                size_bytes,
-            } => Self::Device {
-                persistent_id,
-                size_bytes,
+    fn try_from(backing: &Self) -> Result<Self, Self::Error> {
+        Ok(match backing {
+            Self::Image { handle, size_bytes } => Self::Image {
+                handle: FilesystemHandle::try_from(handle)?,
+                size_bytes: *size_bytes,
             },
-        };
-        identity.validate()?;
-        Ok(identity)
-    }
-}
-
-impl BackingIdentity {
-    /// Check the representation of backing identity and size.
-    ///
-    /// # Errors
-    /// Rejects an empty image handle, a blank/control-containing device
-    /// identifier, or zero backing size.
-    pub fn validate(&self) -> Result<(), IdentityRepresentationError> {
-        let size = match self {
-            Self::Image { handle, size_bytes } => {
-                handle.validate()?;
-                *size_bytes
-            }
             Self::Device {
                 persistent_id,
                 size_bytes,
-            } => {
-                if persistent_id.trim().is_empty() || persistent_id.chars().any(char::is_control) {
-                    return Err(IdentityRepresentationError::InvalidDeviceIdentifier);
-                }
-                *size_bytes
-            }
-        };
-        if size == 0 {
-            return Err(IdentityRepresentationError::EmptyBacking);
-        }
-        Ok(())
+            } => Self::Device {
+                persistent_id: DeviceIdentifier::try_from(persistent_id)?,
+                size_bytes: *size_bytes,
+            },
+        })
     }
 }
 
+/// Wire variants: 0 `Apfs` (0 `container_uuid`, 1 `volume_uuid`),
+/// 1 `LinuxDedicated` (0 `backing`, 1 `luks_uuid`, 2 `filesystem_uuid`),
+/// 2 `Directory` (0 `handle`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
 pub enum StorageIdentity {
     Apfs {
         container_uuid: ResourceUuid,
         volume_uuid: ResourceUuid,
-    },
+    } = 0,
     LinuxDedicated {
         backing: BackingIdentity,
         luks_uuid: Option<ResourceUuid>,
         filesystem_uuid: ResourceUuid,
-    },
+    } = 1,
     Directory {
         handle: FilesystemHandle,
-    },
+    } = 2,
+}
+
+impl sesame_types::v1::exact::Payload for StorageIdentity {
+    type Storage = Vec<u8>;
+}
+
+impl TryFrom<&Self> for StorageIdentity {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(identity: &Self) -> Result<Self, Self::Error> {
+        Ok(match identity {
+            Self::Apfs {
+                container_uuid,
+                volume_uuid,
+            } => Self::Apfs {
+                container_uuid: *container_uuid,
+                volume_uuid: *volume_uuid,
+            },
+            Self::LinuxDedicated {
+                backing,
+                luks_uuid,
+                filesystem_uuid,
+            } => Self::LinuxDedicated {
+                backing: BackingIdentity::try_from(backing)?,
+                luks_uuid: *luks_uuid,
+                filesystem_uuid: *filesystem_uuid,
+            },
+            Self::Directory { handle } => Self::Directory {
+                handle: FilesystemHandle::try_from(handle)?,
+            },
+        })
+    }
 }
 
 impl StorageIdentity {
@@ -212,15 +179,8 @@ impl StorageIdentity {
     }
 }
 
-/// Identity of an observed mount instance, not a filesystem across reboots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MountInstance {
-    pub boot_id: BootId,
-    pub unique_id: u64,
-}
-
 /// Process instance evidence. A numeric PID alone is not process identity.
+/// Wire keys: 0 `boot_id`, 1 `pid`, 2 `start_time`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessInstance {
@@ -231,14 +191,106 @@ pub struct ProcessInstance {
 
 /// Platform-specific workload observation. Darwin tracking does not acquire
 /// Linux cgroup membership guarantees merely by sharing this representation.
+/// Wire variants: 0 `LinuxCgroup` (0 `boot_id`, 1 `handle_type`, 2 opaque `handle`),
+/// 1 `DarwinTracked` (0 `root`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
 pub enum WorkloadScope {
     LinuxCgroup {
         boot_id: BootId,
         handle_type: i32,
-        handle: Vec<u8>,
-    },
+        /// Retain evidence up to the lease frame ceiling. The kernel's
+        /// narrower reopen bound decides whether observation can resume.
+        handle: IdentifierBytes<
+            { <super::session::LeaseRecord as sesame_types::v1::exact::driver::Contract>::BYTES },
+        >,
+    } = 0,
     DarwinTracked {
         root: ProcessInstance,
-    },
+    } = 1,
+}
+
+impl TryFrom<&Self> for WorkloadScope {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(scope: &Self) -> Result<Self, Self::Error> {
+        Ok(match scope {
+            Self::LinuxCgroup {
+                boot_id,
+                handle_type,
+                handle,
+            } => Self::LinuxCgroup {
+                boot_id: *boot_id,
+                handle_type: *handle_type,
+                handle: IdentifierBytes::try_from(handle)?,
+            },
+            Self::DarwinTracked { root } => Self::DarwinTracked { root: *root },
+        })
+    }
+}
+
+impl WorkloadScope {
+    #[must_use]
+    pub const fn boot(&self) -> BootId {
+        match self {
+            Self::LinuxCgroup { boot_id, .. } => *boot_id,
+            Self::DarwinTracked { root } => root.boot_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_identity_has_independent_native_storage() {
+        fn allocation(identity: &StorageIdentity) -> Option<*const u8> {
+            match identity {
+                StorageIdentity::Apfs { .. } => None,
+                StorageIdentity::Directory { handle }
+                | StorageIdentity::LinuxDedicated {
+                    backing: BackingIdentity::Image { handle, .. },
+                    ..
+                } => Some(handle.bytes.as_ref().as_ptr()),
+                StorageIdentity::LinuxDedicated {
+                    backing: BackingIdentity::Device { persistent_id, .. },
+                    ..
+                } => Some(persistent_id.as_str().as_ptr()),
+            }
+        }
+        let id = ResourceUuid::new(uuid::Uuid::from_u128(1)).unwrap();
+        let handle = || FilesystemHandle {
+            filesystem_uuid: id,
+            handle_type: 2,
+            bytes: vec![1, 2, 3].try_into().unwrap(),
+        };
+        let linux = |backing| StorageIdentity::LinuxDedicated {
+            backing,
+            luks_uuid: Some(id),
+            filesystem_uuid: id,
+        };
+        for source in [
+            StorageIdentity::Apfs {
+                container_uuid: id,
+                volume_uuid: id,
+            },
+            StorageIdentity::Directory { handle: handle() },
+            linux(BackingIdentity::Image {
+                handle: handle(),
+                size_bytes: NonZeroU64::MIN,
+            }),
+            linux(BackingIdentity::Device {
+                persistent_id: DeviceIdentifier::new("device").unwrap(),
+                size_bytes: NonZeroU64::new(2).unwrap(),
+            }),
+        ] {
+            let retained = StorageIdentity::try_from(&source).unwrap();
+            assert_eq!(source, retained);
+            if let Some(address) = allocation(&source) {
+                assert_ne!(allocation(&retained).unwrap(), address);
+            }
+        }
+    }
 }

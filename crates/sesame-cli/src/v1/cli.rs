@@ -354,6 +354,7 @@ pub enum Command {
     Secret(SecretCmd),
 
     /// Audit log operations.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(subcommand)]
     Audit(AuditCmd),
 
@@ -904,6 +905,7 @@ pub enum SecretCmd {
     },
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Subcommand)]
 pub enum AuditCmd {
     /// Verify the audit log against the checkpoints its custody retains
@@ -1211,6 +1213,14 @@ mod tests {
     fn invalid_vault_names_are_errors() {
         assert!(ProfileSpecs::parse("org:").is_err());
         assert!(ProfileSpecs::parse("a,../etc").is_err());
+    }
+
+    #[test]
+    fn audit_tail_requires_installed_custody_support() {
+        assert_eq!(
+            Cli::try_parse_from(["sesame", "audit", "tail"]).is_ok(),
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
     }
 
     /// clap's own consistency checks (conflicting short flags, dangling

@@ -11,23 +11,19 @@ use crate::v1::plan::{AuthorizationRequirement, StorageEffect};
 /// must instead classify their established scope.
 #[must_use]
 pub fn machine_permissions_for_effects(effects: &[StorageEffect]) -> PermissionSet {
-    PermissionSet::new(effects.iter().filter_map(|effect| match effect {
-        StorageEffect::DestroyStorage => Some(StoragePermission::DestroyStorage),
-        StorageEffect::CreateStorage
-        | StorageEffect::ConfigureMountPoint
-        | StorageEffect::ConfigureBootAvailability
-        | StorageEffect::InstallMountHelper
-        | StorageEffect::Mount
-        | StorageEffect::UnmountIncorrect
-        | StorageEffect::RepairOwnership
-        | StorageEffect::RepairPermissions
-        | StorageEffect::EnableEncryption
-        | StorageEffect::ConfigurePersistentMount
-        | StorageEffect::RemoveObsoleteConfiguration => {
-            Some(StoragePermission::ConfigureMachineStorage)
-        }
-        StorageEffect::VerifyEncryption | StorageEffect::PreserveStorage => None,
-    }))
+    // Reuse the authorization classification for each effect before taking
+    // the union of permissions. Plan rank only selects the strongest class.
+    PermissionSet::new(
+        effects
+            .iter()
+            .filter_map(|&effect| match requirement_for_effect(effect) {
+                AuthorizationRequirement::None => None,
+                AuthorizationRequirement::Administrative => {
+                    Some(StoragePermission::ConfigureMachineStorage)
+                }
+                AuthorizationRequirement::Destructive => Some(StoragePermission::DestroyStorage),
+            }),
+    )
 }
 
 /// Classify one effect exhaustively.
@@ -72,107 +68,80 @@ pub fn requirement_for_effects(effects: &[StorageEffect]) -> AuthorizationRequir
 }
 
 #[cfg(test)]
+#[macro_use]
+mod classifications;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every effect with its required class. `table_index` is an
-    /// exhaustive match, so a new variant cannot be left out of the table.
-    const CLASSIFICATION: [(StorageEffect, AuthorizationRequirement); 14] = [
-        (
-            StorageEffect::CreateStorage,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::ConfigureMountPoint,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::ConfigureBootAvailability,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::InstallMountHelper,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::Mount,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::UnmountIncorrect,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::RepairOwnership,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::RepairPermissions,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::EnableEncryption,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::VerifyEncryption,
-            AuthorizationRequirement::None,
-        ),
-        (
-            StorageEffect::ConfigurePersistentMount,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::RemoveObsoleteConfiguration,
-            AuthorizationRequirement::Administrative,
-        ),
-        (
-            StorageEffect::PreserveStorage,
-            AuthorizationRequirement::None,
-        ),
-        (
-            StorageEffect::DestroyStorage,
-            AuthorizationRequirement::Destructive,
-        ),
-    ];
-
-    const fn table_index(effect: StorageEffect) -> usize {
-        match effect {
-            StorageEffect::CreateStorage => 0,
-            StorageEffect::ConfigureMountPoint => 1,
-            StorageEffect::ConfigureBootAvailability => 2,
-            StorageEffect::InstallMountHelper => 3,
-            StorageEffect::Mount => 4,
-            StorageEffect::UnmountIncorrect => 5,
-            StorageEffect::RepairOwnership => 6,
-            StorageEffect::RepairPermissions => 7,
-            StorageEffect::EnableEncryption => 8,
-            StorageEffect::VerifyEncryption => 9,
-            StorageEffect::ConfigurePersistentMount => 10,
-            StorageEffect::RemoveObsoleteConfiguration => 11,
-            StorageEffect::PreserveStorage => 12,
-            StorageEffect::DestroyStorage => 13,
-        }
-    }
-
-    #[test]
-    fn classification_table_covers_every_effect_once() {
-        for (index, (effect, _)) in CLASSIFICATION.iter().enumerate() {
-            assert_eq!(table_index(*effect), index, "{effect:?} out of order");
-        }
+    classifications! {
+        CreateStorage => Administrative,
+        ConfigureMountPoint => Administrative,
+        ConfigureBootAvailability => Administrative,
+        InstallMountHelper => Administrative,
+        Mount => Administrative,
+        UnmountIncorrect => Administrative,
+        RepairOwnership => Administrative,
+        RepairPermissions => Administrative,
+        EnableEncryption => Administrative,
+        VerifyEncryption => None,
+        ConfigurePersistentMount => Administrative,
+        RemoveObsoleteConfiguration => Administrative,
+        PreserveStorage => None,
+        DestroyStorage => Destructive,
     }
 
     #[test]
     fn every_effect_has_its_specified_class() {
-        for (effect, expected) in CLASSIFICATION {
+        for &effect in EFFECTS {
+            let expected = expected_class(effect);
             assert_eq!(requirement_for_effect(effect), expected, "{effect:?}");
             assert_eq!(requirement_for_effects(&[effect]), expected, "{effect:?}");
+            let permissions = match expected {
+                AuthorizationRequirement::None => PermissionSet::default(),
+                AuthorizationRequirement::Administrative => {
+                    PermissionSet::new([StoragePermission::ConfigureMachineStorage])
+                }
+                AuthorizationRequirement::Destructive => {
+                    PermissionSet::new([StoragePermission::DestroyStorage])
+                }
+            };
+            assert_eq!(
+                machine_permissions_for_effects(&[effect]),
+                permissions,
+                "{effect:?}"
+            );
         }
     }
 
     #[test]
     fn no_effects_require_nothing() {
         assert_eq!(requirement_for_effects(&[]), AuthorizationRequirement::None);
+        assert_eq!(
+            machine_permissions_for_effects(&[]),
+            PermissionSet::default()
+        );
+    }
+
+    #[test]
+    fn machine_permissions_preserve_each_independent_requirement() {
+        use StorageEffect::{DestroyStorage, Mount, PreserveStorage, VerifyEncryption};
+        use StoragePermission::ConfigureMachineStorage;
+        let destroy = StoragePermission::DestroyStorage;
+        assert_eq!(
+            machine_permissions_for_effects(&[VerifyEncryption, PreserveStorage]),
+            PermissionSet::default()
+        );
+        for effects in [
+            [Mount, DestroyStorage, Mount],
+            [DestroyStorage, Mount, DestroyStorage],
+        ] {
+            assert_eq!(
+                machine_permissions_for_effects(&effects),
+                PermissionSet::new([ConfigureMachineStorage, destroy])
+            );
+        }
     }
 
     #[test]

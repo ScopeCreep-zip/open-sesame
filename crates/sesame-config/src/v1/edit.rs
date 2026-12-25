@@ -118,10 +118,9 @@ fn link_owner(
 /// `Error::Config` for a non-UTF-8 path, which a TOML key cannot hold.
 pub fn link_key(path: &Path) -> sesame_types::v1::Result<String> {
     let normalized: PathBuf = path.components().collect();
-    normalized
-        .to_str()
-        .map(str::to_string)
-        .ok_or_else(|| Error::Config(format!("link path is not UTF-8: {}", normalized.display())))
+    normalized.to_str().map(str::to_string).ok_or_else(|| {
+        Error::Config(format!("link path is not UTF-8: {}", normalized.display()).into())
+    })
 }
 
 /// Set a workspace-to-profile link in the file that defines it, or in
@@ -186,9 +185,9 @@ pub fn remove_workspace_link(layout: &Layout, path: &Path) -> sesame_types::v1::
 /// written.
 pub fn set_workspace_root(layout: &Layout, root: &Path) -> sesame_types::v1::Result<()> {
     let path = layout.workspaces_file()?;
-    let root = root
-        .to_str()
-        .ok_or_else(|| Error::Config(format!("workspace root is not UTF-8: {}", root.display())))?;
+    let root = root.to_str().ok_or_else(|| {
+        Error::Config(format!("workspace root is not UTF-8: {}", root.display()).into())
+    })?;
     let mut txn = Transaction::for_update(layout)?;
     let mut doc = read_document(&mut txn, &path)?;
     let settings = table_mut(&mut doc, "settings", &path)?;
@@ -443,7 +442,7 @@ mod tests {
         write(&base, "links = 3\n");
         let err = set_workspace_link(&layout, Path::new("/w"), &profile("a")).unwrap_err();
         assert!(
-            matches!(&err, Error::Config(m) if m.contains("`links` is not a table")),
+            matches!(&err, Error::Config(sesame_types::v1::ConfigError::Input(m)) if m.contains("`links` is not a table")),
             "{err}"
         );
     }

@@ -12,9 +12,10 @@ fn external_form_diagnostics_do_not_echo_credential_material() {
         format!("[{},31337]", vec!["1"; 31].join(",")),
         "31337".into(),
     ] {
-        let error = serde_json::from_str::<AuthorizationExternalFormBytes>(&input)
-            .unwrap_err()
-            .to_string();
+        let error =
+            sesame_types::v1::archive::decode::<AuthorizationExternalFormBytes>(input.as_bytes())
+                .unwrap_err()
+                .to_string();
         assert!(!error.contains("secret-material"));
         assert!(!error.contains("31337"));
     }

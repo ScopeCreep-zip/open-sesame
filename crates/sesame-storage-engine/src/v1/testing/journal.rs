@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::v1::journal::{
-    ChainDigest, FoldedJournal, JOURNAL_SCHEMA_VERSION, JournalEvent, JournalHeader, JournalRecord,
-    RecordBody,
+    ChainDigest, FoldedJournal, FoldedOperation, JOURNAL_SCHEMA_VERSION, JournalEvent,
+    JournalHeader, JournalRecord, RecordBody,
 };
 use crate::v1::traits::{JournalAppendError, JournalStore};
 use sesame_storage_backend::v1::NativeIntent;
+use sesame_storage_types::v1::plan::OperationId;
 
 /// Injected outcome for one append, by zero-based append index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +21,7 @@ pub(crate) enum InjectedFailure {
     IndeterminateBeforeWrite,
 }
 
-struct Inner<A, C> {
+struct Inner<A: NativeIntent, C: NativeIntent> {
     folded: FoldedJournal<A, C>,
     events: Vec<JournalEvent<A, C>>,
     appends: usize,
@@ -30,7 +31,7 @@ struct Inner<A, C> {
 
 /// In-memory journal enforcing the same fold rules as the file store,
 /// with crash-boundary injection and reload.
-pub(crate) struct FakeJournal<A, C> {
+pub(crate) struct FakeJournal<A: NativeIntent, C: NativeIntent> {
     inner: Mutex<Inner<A, C>>,
 }
 
@@ -38,7 +39,7 @@ fn header() -> JournalHeader {
     JournalHeader {
         schema_version: JOURNAL_SCHEMA_VERSION,
         journal_id: uuid::Uuid::nil(),
-        product_domain: "test".into(),
+        product_domain: "io.example.test".into(),
         helper_version: "test".into(),
     }
 }
@@ -56,7 +57,9 @@ impl<A: NativeIntent, C: NativeIntent> FakeJournal<A, C> {
             ..FoldedJournal::default()
         };
         for event in &events {
-            folded.apply(event).unwrap();
+            folded
+                .apply(JournalEvent::try_from(event).unwrap())
+                .unwrap();
             folded.next_sequence += 1;
         }
         Self {
@@ -76,7 +79,13 @@ impl<A: NativeIntent, C: NativeIntent> FakeJournal<A, C> {
 
     /// Persisted events (what a restart would reload).
     pub(crate) fn events(&self) -> Vec<JournalEvent<A, C>> {
-        self.inner.lock().unwrap().events.clone()
+        let inner = self.inner.lock().unwrap();
+        let mut events = Vec::new();
+        events.try_reserve_exact(inner.events.len()).unwrap();
+        for event in &inner.events {
+            events.push(JournalEvent::try_from(event).unwrap());
+        }
+        events
     }
 
     /// A fresh store over the persisted events (helper restart).
@@ -91,8 +100,12 @@ impl<A: NativeIntent, C: NativeIntent> JournalStore<A, C> for FakeJournal<A, C> 
         if inner.poisoned {
             return Err(JournalAppendError::Poisoned);
         }
-        let mut next = inner.folded.clone();
-        next.apply(&event)
+        let inner = &mut *inner;
+        inner.events.try_reserve(1)?;
+        let persisted = JournalEvent::try_from(&event)?;
+        let staged = inner
+            .folded
+            .stage(JournalEvent::try_from(&event)?)
             .map_err(|detail| JournalAppendError::Rejected { detail })?;
         let index = inner.appends;
         inner.appends += 1;
@@ -115,12 +128,11 @@ impl<A: NativeIntent, C: NativeIntent> JournalStore<A, C> for FakeJournal<A, C> 
                     source: "injected indeterminate after write".into(),
                 });
             }
-            None => {}
+            None => staged.commit(),
         }
-        let sequence = next.next_sequence;
-        next.next_sequence += 1;
-        inner.folded = next;
-        inner.events.push(event.clone());
+        let sequence = inner.folded.next_sequence;
+        inner.folded.next_sequence += 1;
+        inner.events.push(persisted);
         Ok(JournalRecord {
             sequence,
             prev: ChainDigest::GENESIS,
@@ -129,11 +141,22 @@ impl<A: NativeIntent, C: NativeIntent> JournalStore<A, C> for FakeJournal<A, C> 
         })
     }
 
-    fn folded(&self) -> Result<FoldedJournal<A, C>, JournalAppendError> {
+    fn operation(
+        &self,
+        id: OperationId,
+    ) -> Result<Option<FoldedOperation<A, C>>, JournalAppendError> {
         let inner = self.inner.lock().unwrap();
         if inner.poisoned {
             return Err(JournalAppendError::Poisoned);
         }
-        Ok(inner.folded.clone())
+        Ok(inner.folded.operations.get(&id).cloned())
+    }
+
+    fn incomplete(&self) -> Result<Vec<OperationId>, JournalAppendError> {
+        let inner = self.inner.lock().unwrap();
+        if inner.poisoned {
+            return Err(JournalAppendError::Poisoned);
+        }
+        Ok(inner.folded.incomplete())
     }
 }

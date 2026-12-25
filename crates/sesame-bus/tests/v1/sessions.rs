@@ -1,7 +1,7 @@
 //! The bus over a real socket: a hub, and daemons and the user's CLI
 //! dialling it, each under the key the hub issued it.
 
-use std::collections::BTreeMap;
+use sesame_types::v1::exact::driver::Governance;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,12 +11,14 @@ use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AskError, Attempts, Dialler, JoinError};
 use sesame_bus::v1::hub::{Hub, HubAskError, Inboxes, RefusedWhat, RotationError};
 use sesame_bus::v1::keys::{self, Endpoint};
-use sesame_bus::v1::serve::{Principal, Served};
+use sesame_bus::v1::serve::Served;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::Principal;
 use sesame_types::v1::{
     ClipboardRequest, Confinement, Daemon, DaemonAnnouncement, DaemonId, DaemonRequest, Event,
-    HubRequest, NoiseCipher, NoiseHash, Reply, Request, SecretsRequest, SecurityLevel,
-    SnippetsRequest, TrustProfileName, WindowManagerRequest,
+    HubRequest, InputRequest, LauncherRequest, NoiseCipher, NoiseHash, Reply, Request,
+    SecretsRequest, SecurityLevel, SensitiveBytes, Serves, SnippetsRequest, TrustProfileName,
+    VaultInventory, WindowManagerRequest,
 };
 
 const WITHIN: Duration = Duration::from_secs(10);
@@ -66,9 +68,16 @@ impl Bus {
             .chain([Principal::User])
             .collect();
         let hub = Arc::new(
-            Hub::open(&layout, &admitted, cipher, hash, inboxes)
-                .await
-                .expect("opened"),
+            Hub::open(
+                &Arc::new(Governance::start()),
+                &layout,
+                &admitted,
+                cipher,
+                hash,
+                inboxes,
+            )
+            .await
+            .expect("opened"),
         );
         let running = Arc::clone(&hub);
         let serving = tokio::spawn(async move {
@@ -83,14 +92,25 @@ impl Bus {
     }
 
     async fn join(&self, principal: impl Into<Principal>) -> Dialler {
-        Dialler::join(&self.layout, principal.into(), Attempts::ONCE)
-            .await
-            .expect("joined")
+        Dialler::join(
+            &Arc::new(Governance::start()),
+            &self.layout,
+            principal.into(),
+            Attempts::ONCE,
+        )
+        .await
+        .expect("joined")
     }
 
     /// Whether an end that dials as `principal` now is refused a session.
     async fn refuses(&self, principal: impl Into<Principal>) -> bool {
-        let refused = Dialler::join(&self.layout, principal.into(), Attempts::ONCE).await;
+        let refused = Dialler::join(
+            &Arc::new(Governance::start()),
+            &self.layout,
+            principal.into(),
+            Attempts::ONCE,
+        )
+        .await;
         matches!(refused, Err(JoinError::Session(_)))
     }
 
@@ -129,6 +149,7 @@ impl Bus {
             while self
                 .hub
                 .publish(&pending, SecurityLevel::Internal)
+                .await
                 .expect("published")
                 .sent
                 == 0
@@ -157,7 +178,7 @@ fn add() -> Request {
     Request::from(SnippetsRequest::SnippetAdd {
         profile: work(),
         trigger: "t".into(),
-        template: "x".into(),
+        template: "x".try_into().unwrap(),
     })
 }
 
@@ -170,9 +191,8 @@ fn secret() -> Request {
 
 fn secrets_state() -> Reply {
     Reply::SecretsState {
-        locked: true,
         active_profiles: vec![],
-        lock_state: Ok(BTreeMap::default()),
+        lock_state: VaultInventory::Known(sesame_types::v1::VaultLocks::default()),
     }
 }
 
@@ -180,9 +200,9 @@ fn secrets_state() -> Reply {
 async fn own(snippets: &Dialler) -> sesame_bus::v1::dialler::Asked<Served<SnippetsRequest>> {
     let asked = snippets.asked::<SnippetsRequest>().await.expect("asked");
     assert!(
-        matches!(asked.request, Served::Own(_)),
+        matches!(asked.request(), Served::Own(_)),
         "{:?}",
-        asked.request
+        asked.request()
     );
     asked
 }
@@ -196,10 +216,14 @@ async fn a_request_is_carried_to_the_daemon_that_serves_it_with_its_asker_stated
 
     let serving = tokio::spawn(async move {
         let asked = own(&snippets).await;
-        let seen = (asked.asker.name.clone(), asked.level, asked.request.name());
+        let seen = (
+            Principal::named(&asked.asker().name).unwrap(),
+            asked.level(),
+            asked.request().name(),
+        );
         asked
             .reply(&Reply::SnippetExpand {
-                expanded: Some("123 Main St".into()),
+                expanded: Some("123 Main St".try_into().unwrap()),
             })
             .await
             .expect("replied");
@@ -221,7 +245,7 @@ async fn a_request_is_carried_to_the_daemon_that_serves_it_with_its_asker_stated
     let (seen, snippets) = serving.await.expect("the daemon's task");
     assert_eq!(
         seen,
-        ("user".to_owned(), SecurityLevel::Internal, "SnippetExpand"),
+        (Principal::User, SecurityLevel::Internal, "SnippetExpand"),
         "the CLI is stated as the user"
     );
 
@@ -351,38 +375,158 @@ async fn a_daemons_refusal_is_its_askers_error() {
     bus.stop().await;
 }
 
-/// An end is handed the requests it serves and no other end's: one that
-/// reaches it all the same is refused where it arrives and handed to
-/// nobody.
+// Read one real session as each possible receiver. A wrong receiver must
+// reject on the wire without ever returning a request to its application.
+async fn receive_as<R: Serves>(cli: &Dialler, server: &Dialler, request: &Request) {
+    let asking = cli.ask(request, SecurityLevel::Internal, WITHIN);
+    tokio::pin!(asking);
+    let name = request.name();
+    tokio::select! {
+        result = &mut asking => {
+            assert_ne!(R::SERVER, request.server(), "{name}: {result:?}");
+            let Err(AskError::Refused { refusal, detail }) = result else {
+                panic!("wrong destination did not refuse {name}");
+            };
+            assert_eq!((refusal, detail.as_str()), (Refusal::NotServed, name));
+        }
+        asked = server.asked::<R>() => {
+            assert_eq!(R::SERVER, request.server(), "wrong dispatch of {name}");
+            let asked = asked.expect("live session");
+            assert_eq!(asked.request().name(), name);
+            assert_eq!(asked.asker().daemon_id(), cli.daemon_id());
+            assert_eq!(
+                matches!(asked.request(), Served::OfItself(_)),
+                matches!(request, Request::Daemon { .. })
+            );
+            asked.refuse(Refusal::Failed, "received").await.unwrap();
+            assert!(matches!(
+                asking.await,
+                Err(AskError::Refused { refusal: Refusal::Failed, detail }) if detail == "received"
+            ));
+        }
+    }
+}
+
 #[tokio::test]
-async fn a_request_another_end_serves_is_refused_where_it_arrives_and_not_handed_on() {
-    let bus = Bus::with(&[Daemon::Snippets]).await;
-    // The snippets daemon's session, read as if it were the clipboard
-    // daemon's: what the hub carries to it is none of what it reads.
-    let misreading = bus.join(Daemon::Snippets).await;
+async fn only_the_intended_receiver_dispatches_each_carried_family_and_explicit_target() {
+    let requests = [
+        (Daemon::Secrets, secret()),
+        (Daemon::Wm, WindowManagerRequest::WmListWindows.into()),
+        (
+            Daemon::Launcher,
+            LauncherRequest::LaunchUsage {
+                profile: None,
+                query: None,
+            }
+            .into(),
+        ),
+        (
+            Daemon::Clipboard,
+            ClipboardRequest::ClipboardClear { profile: work() }.into(),
+        ),
+        (Daemon::Input, InputRequest::InputStatus.into()),
+        (Daemon::Snippets, add()),
+    ];
+    let bus = Bus::with(&requests.each_ref().map(|(daemon, _)| *daemon)).await;
     let cli = bus.join(Principal::User).await;
-
-    let serving = tokio::spawn(async move {
-        let asked = misreading.asked::<ClipboardRequest>().await;
-        (asked.is_none(), misreading)
-    });
-    let refused = cli
-        .ask(&add(), SecurityLevel::Internal, WITHIN)
-        .await
-        .unwrap_err();
-    let AskError::Refused { refusal, detail } = refused else {
-        panic!("{refused:?}")
-    };
-    assert_eq!(
-        (refusal, detail.as_str()),
-        (Refusal::NotServed, "SnippetAdd")
-    );
-
+    for (daemon, own) in requests {
+        let server = bus.join(daemon).await;
+        tokio::time::timeout(WITHIN, bus.hub.in_session(daemon))
+            .await
+            .unwrap();
+        for request in [
+            own,
+            Request::Daemon {
+                daemon,
+                request: DaemonRequest::ConfigStatus,
+            },
+        ] {
+            assert_eq!(request.server(), daemon);
+            receive_as::<SecretsRequest>(&cli, &server, &request).await;
+            receive_as::<HubRequest>(&cli, &server, &request).await;
+            receive_as::<WindowManagerRequest>(&cli, &server, &request).await;
+            receive_as::<LauncherRequest>(&cli, &server, &request).await;
+            receive_as::<ClipboardRequest>(&cli, &server, &request).await;
+            receive_as::<InputRequest>(&cli, &server, &request).await;
+            receive_as::<SnippetsRequest>(&cli, &server, &request).await;
+        }
+        server.leave().await;
+    }
     cli.leave().await;
     bus.stop().await;
-    let (never_asked, misreading) = serving.await.expect("the daemon's task");
-    assert!(never_asked, "its session ended with nothing handed to it");
-    misreading.leave().await;
+}
+
+#[tokio::test]
+async fn deferred_launcher_questions_keep_identity_deadline_and_answer() {
+    use sesame_bus::v1::dialler::LauncherQuestion;
+    use sesame_types::v1::{LaunchExecuteRequest, LaunchTarget};
+
+    let bus = Bus::with(&[Daemon::Launcher, Daemon::Wm]).await;
+    let launcher = bus.join(Daemon::Launcher).await;
+    let wm = bus.join(Daemon::Wm).await;
+    let target = LaunchTarget::Entry {
+        id: "example".into(),
+    };
+    let launch = LauncherRequest::LaunchExecute {
+        request: LaunchExecuteRequest {
+            target,
+            profile: Some(work()),
+            tags: vec![],
+            launch_args: vec![],
+            uris: vec![],
+            activation_token: None,
+            query: Some("example".into()),
+        },
+    };
+    for request in [launch, LauncherRequest::KeyringUnlock { profile: work() }] {
+        let operation = request.name();
+        let message = Request::from(request);
+        let serve = async {
+            let received = launcher.asked::<LauncherRequest>().await.unwrap();
+            let deadline = received.deadline();
+            let asked = received.directed().continue_value().unwrap();
+            let question = asked.launcher();
+            tokio::task::yield_now().await;
+            match question {
+                LauncherQuestion::Launch(asked) => {
+                    assert_eq!(operation, "LaunchExecute");
+                    assert_eq!(asked.request().query.as_deref(), Some("example"));
+                    assert_eq!(asked.deadline(), deadline);
+                    assert_eq!(asked.asker().daemon_id(), wm.daemon_id());
+                    asked
+                        .refuse(Refusal::Failed, "launch unavailable")
+                        .await
+                        .unwrap();
+                }
+                LauncherQuestion::Unlock(asked) => {
+                    assert_eq!(operation, "KeyringUnlock");
+                    assert_eq!(asked.request(), &work());
+                    assert_eq!(asked.deadline(), deadline);
+                    assert_eq!(asked.asker().daemon_id(), wm.daemon_id());
+                    asked
+                        .refuse(Refusal::Failed, "unlock unavailable")
+                        .await
+                        .unwrap();
+                }
+                _ => panic!("unexpected immediate operation"),
+            }
+        };
+        let (answer, ()) = tokio::time::timeout(WITHIN, async {
+            tokio::join!(wm.ask(&message, SecurityLevel::Internal, WITHIN), serve)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            answer,
+            Err(AskError::Refused {
+                refusal: Refusal::Failed,
+                ..
+            })
+        ));
+    }
+    wm.leave().await;
+    launcher.leave().await;
+    bus.stop().await;
 }
 
 /// A request every daemon serves of itself reaches the daemon it names,
@@ -399,11 +543,14 @@ async fn a_request_every_daemon_serves_is_carried_to_the_daemon_it_names() {
         for _ in 0..2 {
             let asked = snippets.asked::<SnippetsRequest>().await.expect("asked");
             assert!(
-                matches!(asked.request, Served::OfItself(DaemonRequest::ConfigStatus)),
+                matches!(
+                    asked.request(),
+                    Served::OfItself(DaemonRequest::ConfigStatus)
+                ),
                 "{:?}",
-                asked.request
+                asked.request()
             );
-            askers.push(asked.asker.name.clone());
+            askers.push(Principal::named(&asked.asker().name).unwrap());
             asked
                 .refuse(Refusal::Failed, "no configuration is observed in this test")
                 .await
@@ -451,7 +598,10 @@ async fn a_request_every_daemon_serves_is_carried_to_the_daemon_it_names() {
         "{refused:?}"
     );
     let (askers, snippets) = serving.await.expect("the daemon's task");
-    assert_eq!(askers, ["user", Daemon::Profile.name()]);
+    assert_eq!(
+        askers,
+        [Principal::User, Principal::Daemon(Daemon::Profile)]
+    );
 
     // Asked of a daemon with no session, it is refused as any request is.
     let absent = cli
@@ -485,9 +635,9 @@ async fn the_hub_answers_its_own_requests_and_is_told_who_asked() {
         for _ in 0..2 {
             let asked = hub.asked().await.expect("asked");
             seen.push((
-                asked.asker.name.clone(),
-                asked.request.name(),
-                matches!(asked.request, Served::Own(_)),
+                Principal::named(&asked.asker().name).unwrap(),
+                asked.request().name(),
+                matches!(asked.request(), Served::Own(_)),
             ));
             asked
                 .reply(&Reply::ProfileList { profiles: vec![] })
@@ -514,8 +664,8 @@ async fn the_hub_answers_its_own_requests_and_is_told_who_asked() {
     assert_eq!(
         serving.await.expect("the hub's task"),
         [
-            ("user".to_owned(), "ProfileList", true),
-            ("user".to_owned(), "ConfigStatus", false)
+            (Principal::User, "ProfileList", true),
+            (Principal::User, "ConfigStatus", false)
         ]
     );
 
@@ -544,6 +694,16 @@ async fn a_request_is_refused_from_an_end_that_is_not_one_of_its_askers() {
     };
 
     // The clipboard daemon reads no secret, and rotates no key of the bus's.
+    let set = Request::from(SecretsRequest::SecretSet {
+        profile: work(),
+        key: "api".into(),
+        value: SensitiveBytes::try_from_slice(b"private").unwrap(),
+    });
+    let refused = clipboard
+        .ask(&set, SecurityLevel::Internal, WITHIN)
+        .await
+        .unwrap_err();
+    assert!(unauthorized(&refused), "{refused:?}");
     let refused = clipboard
         .ask(&secret(), SecurityLevel::Internal, WITHIN)
         .await
@@ -573,7 +733,10 @@ async fn a_request_is_refused_from_an_end_that_is_not_one_of_its_askers() {
     // neither refusal above reached it.
     let serving = tokio::spawn(async move {
         let asked = secrets.asked::<SecretsRequest>().await.expect("asked");
-        let seen = (asked.asker.name.clone(), asked.request.name());
+        let seen = (
+            Principal::named(&asked.asker().name).unwrap(),
+            asked.request().name(),
+        );
         asked.reply(&secrets_state()).await.expect("replied");
         (seen, secrets)
     });
@@ -582,7 +745,7 @@ async fn a_request_is_refused_from_an_end_that_is_not_one_of_its_askers() {
         .await
         .expect("carried and answered");
     let (seen, secrets) = serving.await.expect("the daemon's task");
-    assert_eq!(seen, (Daemon::Launcher.name().to_owned(), "SecretGet"));
+    assert_eq!(seen, (Principal::Daemon(Daemon::Launcher), "SecretGet"));
 
     clipboard.leave().await;
     launcher.leave().await;
@@ -597,7 +760,7 @@ async fn the_hub_asks_a_daemon_as_itself_and_is_told_when_the_daemon_is_absent()
 
     let serving = tokio::spawn(async move {
         let asked = secrets.asked::<SecretsRequest>().await.expect("asked");
-        let stated = asked.asker.name.clone();
+        let stated = Principal::named(&asked.asker().name).unwrap();
         asked.reply(&secrets_state()).await.expect("replied");
         (stated, secrets)
     });
@@ -611,9 +774,12 @@ async fn the_hub_asks_a_daemon_as_itself_and_is_told_when_the_daemon_is_absent()
         )
         .await
         .expect("answered");
-    assert!(matches!(reply, Reply::SecretsState { locked: true, .. }));
+    assert!(
+        matches!(reply, Reply::SecretsState { lock_state: VaultInventory::Known(states), active_profiles }
+        if states.is_empty() && active_profiles.is_empty())
+    );
     let (asker, secrets) = serving.await.expect("the daemon's task");
-    assert_eq!(asker, Daemon::Profile.name());
+    assert_eq!(asker, Principal::Daemon(Daemon::Profile));
 
     // A request of the hub's own is not one it can ask: `Hub::ask` takes
     // only what a daemon serves.
@@ -654,9 +820,9 @@ async fn an_event_is_carried_from_its_publisher_and_from_no_other_end() {
         to: to.into(),
         trigger_app: None,
     };
-    let stopped = |daemon_id, reason: &str| Event::DaemonStopped {
+    let stopped = |daemon_id| Event::DaemonStopped {
         daemon_id,
-        reason: reason.into(),
+        reason: sesame_types::v1::DaemonStop::Shutdown,
     };
     // The window manager does not speak for the input layers: refused. The
     // input daemon's own, told after it, is the first the subscriber and
@@ -681,26 +847,23 @@ async fn an_event_is_carried_from_its_publisher_and_from_no_other_end() {
 
     // The user publishes nothing, whatever the event.
     let cli = bus.join(Principal::User).await;
-    cli.publish(&stopped(cli.daemon_id(), "forged"), SecurityLevel::Internal)
+    cli.publish(&stopped(cli.daemon_id()), SecurityLevel::Internal)
         .await
         .expect("sent");
     // Nor does a daemon announce under an id that is not its own.
     input
-        .publish(
-            &stopped(DaemonId::new(), "another's"),
-            SecurityLevel::Internal,
-        )
+        .publish(&stopped(DaemonId::new()), SecurityLevel::Internal)
         .await
         .expect("sent");
     input
-        .publish(
-            &stopped(input.daemon_id(), "shutdown"),
-            SecurityLevel::Internal,
-        )
+        .publish(&stopped(input.daemon_id()), SecurityLevel::Internal)
         .await
         .expect("sent");
     let told = bus.hub.told().await.expect("told");
-    assert!(matches!(told.event, Event::DaemonStopped { reason, .. } if reason == "shutdown"));
+    assert_eq!(told.publisher, Daemon::Input);
+    assert!(
+        matches!(told.event, Event::DaemonStopped { daemon_id, .. } if daemon_id == input.daemon_id())
+    );
 
     cli.leave().await;
     input.leave().await;
@@ -739,6 +902,7 @@ async fn an_end_does_not_hear_the_event_it_told() {
     // The hub's own, published after, is the first the publisher hears.
     bus.hub
         .publish(&layer("second"), SecurityLevel::Internal)
+        .await
         .expect("published");
     let read = own.next().await.expect("an event").expect("decoded");
     assert!(
@@ -762,7 +926,7 @@ async fn an_event_told_before_leaving_is_carried() {
     let input = bus.join(Daemon::Input).await;
     let stopped = Event::DaemonStopped {
         daemon_id: input.daemon_id(),
-        reason: "shutdown".into(),
+        reason: sesame_types::v1::DaemonStop::Shutdown,
     };
     input
         .publish(&stopped, SecurityLevel::Internal)
@@ -774,7 +938,13 @@ async fn an_event_told_before_leaving_is_carried() {
         .await
         .expect("carried")
         .expect("told");
-    assert!(matches!(told.event, Event::DaemonStopped { reason, .. } if reason == "shutdown"));
+    assert!(matches!(
+        told.event,
+        Event::DaemonStopped {
+            reason: sesame_types::v1::DaemonStop::Shutdown,
+            ..
+        }
+    ));
     bus.stop().await;
 }
 
@@ -822,7 +992,13 @@ async fn a_request_above_its_askers_level_is_not_sent() {
 async fn an_end_does_not_join_where_no_hub_is() {
     let root = tempfile::tempdir().expect("a directory");
     let layout = Layout::under(root.path());
-    let refused = Dialler::join(&layout, Principal::User, Attempts::ONCE).await;
+    let refused = Dialler::join(
+        &Arc::new(Governance::start()),
+        &layout,
+        Principal::User,
+        Attempts::ONCE,
+    )
+    .await;
     assert!(
         matches!(
             refused,
@@ -860,6 +1036,7 @@ async fn the_hubs_event_reaches_subscribers_at_its_level_and_none_below() {
     let sealed = bus
         .hub
         .publish(&rotated("sealed"), SecurityLevel::SecretsOnly)
+        .await
         .expect("published");
     assert_eq!(
         (sealed.sent, sealed.missed),
@@ -869,6 +1046,7 @@ async fn the_hubs_event_reaches_subscribers_at_its_level_and_none_below() {
     let open = bus
         .hub
         .publish(&rotated("open"), SecurityLevel::Internal)
+        .await
         .expect("published");
     assert_eq!((open.sent, open.missed), (2, 0));
 
@@ -1350,11 +1528,19 @@ async fn a_daemon_is_announced_again_under_its_rotated_key_with_what_it_announce
     let announcement = DaemonAnnouncement {
         incarnation: uuid::Uuid::from_u128(7),
         version: "1.2.3".into(),
-        capabilities: vec!["snippets".into()],
+        capabilities: sesame_types::v1::BusCapabilities::new([
+            sesame_types::v1::BusCapability::Snippets,
+        ])
+        .unwrap(),
         confinement: Confinement::UnitOnly,
         process: sesame_types::v1::ProcessEnforcement {
             transport_io: sesame_types::v1::TransportIo::Ring,
             user_namespace: sesame_types::v1::UserNamespace::Private { mapped: 1 },
+            #[cfg(unix)]
+            custody_home: Some(
+                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/\xff").into(),
+            ),
+            #[cfg(not(unix))]
             custody_home: Some("/home/alice".into()),
             unit_unenforced: vec![],
             process_unenforced: vec![],
@@ -1398,6 +1584,17 @@ async fn a_daemon_is_announced_again_under_its_rotated_key_with_what_it_announce
     assert_eq!(daemon_id, snippets.daemon_id());
     assert_ne!(daemon_id, before);
     assert_eq!(again, announcement);
+
+    snippets.announce_stopped().await.unwrap();
+    let stopped = tokio::time::timeout(WITHIN, bus.hub.told())
+        .await
+        .unwrap()
+        .unwrap();
+    let Event::DaemonStopped { daemon_id, reason } = stopped.event else {
+        panic!("expected stop announcement");
+    };
+    assert_eq!(daemon_id, snippets.daemon_id());
+    assert_eq!(reason, sesame_types::v1::DaemonStop::Shutdown);
 
     snippets.leave().await;
     bus.stop().await;
@@ -1470,6 +1667,49 @@ async fn a_request_in_flight_when_its_daemons_key_is_rotated_is_answered_and_the
     bus.stop().await;
 }
 
+#[tokio::test]
+async fn cancelled_answers_on_retired_and_current_sessions_do_not_replay_requests() {
+    let bus = Bus::with(&[Daemon::Snippets]).await;
+    let snippets = bus.join(Daemon::Snippets).await;
+    let cli = bus.join(Principal::User).await;
+    let ask = || {
+        let client = cli.clone();
+        tokio::spawn(async move { client.ask(&add(), SecurityLevel::Internal, WITHIN).await })
+    };
+    tokio::time::timeout(WITHIN, async {
+        let first = ask();
+        let retired = own(&snippets).await;
+        let before = snippets.daemon_id();
+        let key = bus.hub.begin_rotation(Daemon::Snippets).await.unwrap();
+        bus.rotate_to(Daemon::Snippets, key, &snippets, before)
+            .await;
+        let second = ask();
+        let current = own(&snippets).await;
+        for (asked, waiting) in [(current, second), (retired, first)] {
+            assert_eq!(asked.request().name(), "SnippetAdd");
+            drop(asked);
+            assert!(matches!(waiting.await.unwrap(), Err(AskError::Unanswered)));
+        }
+        assert!(bus.hub.finalize_rotation(Daemon::Snippets));
+        let request = Request::from(SnippetsRequest::SnippetList { profile: work() });
+        let serve = async {
+            let asked = own(&snippets).await;
+            assert_eq!(asked.request().name(), "SnippetList");
+            asked
+                .reply(&Reply::SnippetList { snippets: vec![] })
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(cli.ask(&request, SecurityLevel::Internal, WITHIN), serve);
+        assert!(matches!(reply, Ok(Reply::SnippetList { snippets }) if snippets.is_empty()));
+    })
+    .await
+    .unwrap();
+    cli.leave().await;
+    snippets.leave().await;
+    bus.stop().await;
+}
+
 /// An event subscription follows its dialler across a key rotation: an
 /// event published after the swap is read from the same `Events`.
 #[tokio::test]
@@ -1503,6 +1743,7 @@ async fn a_subscription_follows_its_dialler_to_the_session_under_the_rotated_key
         loop {
             bus.hub
                 .publish(&complete, SecurityLevel::Internal)
+                .await
                 .expect("published");
             tokio::select! {
                 read = &mut next => break read,

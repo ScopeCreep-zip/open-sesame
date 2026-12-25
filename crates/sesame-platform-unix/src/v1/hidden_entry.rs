@@ -57,11 +57,11 @@ pub enum Ended {
 pub enum EntryError {
     #[error("there is no controlling terminal to read a password from")]
     NoTerminal,
-    #[error("the controlling terminal cannot be used: {0}")]
+    #[error("the controlling terminal cannot be used")]
     Terminal(#[source] Errno),
-    #[error("the signal handlers of a hidden entry cannot be set: {0}")]
+    #[error("the signal handlers of a hidden entry cannot be set")]
     Signals(#[source] io::Error),
-    #[error("reading the controlling terminal failed: {0}")]
+    #[error("reading the controlling terminal failed")]
     Read(#[source] Errno),
     #[error("what was typed is not UTF-8")]
     NotUtf8,

@@ -1,11 +1,9 @@
 //! `sesame status`: the vaults' lock state as the hub last heard it, the
 //! profiles, and the enforcement of every daemon; and the key rotation.
 
-use std::collections::BTreeMap;
-
 use crate::v1::style::Paint as _;
 use sesame_types::v1::{
-    Confinement, Connections, Daemon, DaemonEnforcement, HubRequest, Reply, SecurityLevel,
+    Connections, Daemon, DaemonEnforcement, EnforcementReport, HubRequest, Reply, SecurityLevel,
     TrustProfileName, VaultsObserved,
 };
 
@@ -14,11 +12,13 @@ use super::doctor::Status;
 use super::helpers::unexpected;
 use super::ipc::{Bus, rpc};
 
+mod report;
+
 /// What the hub answers `HubRequest::Status` with.
 pub(crate) struct HubStatus {
     pub(crate) default_profile: TrustProfileName,
     pub(crate) vaults: VaultsObserved,
-    pub(crate) enforcement: Vec<(Daemon, DaemonEnforcement)>,
+    pub(crate) enforcement: Vec<EnforcementReport>,
     pub(crate) connections: Connections,
 }
 
@@ -69,7 +69,7 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                         Ok(floor) => (floor, None),
                         Err(error) => (
                             sesame_config::v1::SandboxConfig::default(),
-                            Some(format!("{error:#}")),
+                            Some(super::diagnostic(&error)),
                         ),
                     };
                     print_text(vaults, default_profile, enforcement, &floor);
@@ -84,11 +84,16 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                         );
                     }
                 }
-                Err(error) => println!("Hub: {}", format!("unreachable: {error:#}").red().bold()),
+                Err(error) => println!(
+                    "Hub: {}",
+                    format!("unreachable: {}", super::diagnostic(error))
+                        .red()
+                        .bold()
+                ),
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                let helper = storage_helper(bus.layout());
+                let helper = storage_helper(bus).await;
                 println!("Storage helper:");
                 println!(
                     "  {} {}",
@@ -109,12 +114,12 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                     vaults,
                     enforcement,
                     ..
-                }) => status_json(vaults, default_profile, enforcement),
-                Err(error) => serde_json::json!({ "hub": { "error": format!("{error:#}") } }),
+                }) => status_json(vaults, default_profile, enforcement)?,
+                Err(error) => serde_json::json!({ "hub": { "error": super::diagnostic(error) } }),
             };
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                document["storage_helper"] = serde_json::json!(storage_helper(bus.layout()));
+                document["storage_helper"] = serde_json::to_value(storage_helper(bus).await)?;
             }
             println!("{}", serde_json::to_string_pretty(&document)?);
         }
@@ -125,31 +130,37 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
 /// The storage helper as this host shows it now, judged as the doctor's
 /// `platform.storage_helper` judges it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn storage_helper(layout: &sesame_layout::v1::Layout) -> super::doctor::Check {
+async fn storage_helper(bus: &Bus) -> super::doctor::Check {
     use super::doctor::platform::{observed_storage_helper, storage_helper_check};
-    storage_helper_check(layout, &observed_storage_helper(layout))
+    storage_helper_check(
+        bus.layout(),
+        &observed_storage_helper(bus.owner(), bus.layout()).await,
+    )
 }
 
 /// The enforcement `report` gives `daemon`; `None` when it is not connected.
 pub(crate) fn enforcement_of(
-    report: &[(Daemon, DaemonEnforcement)],
+    report: &[EnforcementReport],
     daemon: Daemon,
 ) -> Option<&DaemonEnforcement> {
     report
         .iter()
-        .find(|(reporter, _)| *reporter == daemon)
-        .map(|(_, enforcement)| enforcement)
+        .find(|entry| entry.daemon == daemon)
+        .map(|entry| &entry.enforcement)
 }
 
 fn print_text(
     vaults: &VaultsObserved,
     default_profile: &TrustProfileName,
-    enforcement: &[(Daemon, DaemonEnforcement)],
+    enforcement: &[EnforcementReport],
     floor: &sesame_config::v1::SandboxConfig,
 ) {
     let active_profiles: &[TrustProfileName] = match vaults {
         VaultsObserved::Unknown { reason } => {
-            println!("Vaults: {}", format!("unknown ({reason})").red().bold());
+            println!(
+                "Vaults: {}",
+                format!("unknown ({})", reason.description()).red().bold()
+            );
             &[]
         }
         VaultsObserved::Observed {
@@ -157,18 +168,25 @@ fn print_text(
             lock_state,
             active_profiles,
             unrenewed,
-            ..
         } => {
             let age = format!("as of {} s ago", observed_ms_ago / 1000);
             match lock_state {
-                Err(error) => println!("Vaults: {}", format!("unknown ({error})").red().bold()),
-                Ok(lock_state) if lock_state.is_empty() => {
+                sesame_types::v1::VaultInventory::Unavailable(error) => println!(
+                    "Vaults: {}",
+                    format!("unknown ({})", error.class()).red().bold()
+                ),
+                sesame_types::v1::VaultInventory::Known(lock_state) if lock_state.is_empty() => {
                     println!("Vaults: {} {}", "none found".dimmed(), age.dimmed());
                 }
-                Ok(lock_state) => print_vaults(lock_state, &age),
+                sesame_types::v1::VaultInventory::Known(lock_state) => {
+                    print_vaults(lock_state, &age);
+                }
             }
             if let Some(why) = unrenewed {
-                println!("  {}", format!("not renewed: {why}").yellow());
+                println!(
+                    "  {}",
+                    format!("not renewed: {}", why.description()).yellow()
+                );
             }
             active_profiles
         }
@@ -240,10 +258,14 @@ fn sandbox_line(
 }
 
 /// Each vault of `lock_state` with whether it is locked, as of `age`.
-fn print_vaults(lock_state: &BTreeMap<TrustProfileName, bool>, age: &str) {
+fn print_vaults(lock_state: &sesame_types::v1::VaultLocks, age: &str) {
     println!("Vaults ({}):", age.dimmed());
-    let width = lock_state.keys().map(|k| k.len()).max().unwrap_or_default();
-    for (profile, locked) in lock_state {
+    let width = lock_state
+        .iter()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or_default();
+    for (profile, locked) in lock_state.iter() {
         let state = if *locked {
             "locked".red().bold().to_string()
         } else {
@@ -260,67 +282,23 @@ fn print_vaults(lock_state: &BTreeMap<TrustProfileName, bool>, age: &str) {
 fn status_json(
     vaults: &VaultsObserved,
     default_profile: &TrustProfileName,
-    enforcement: &[(Daemon, DaemonEnforcement)],
-) -> serde_json::Value {
-    let daemons: Vec<serde_json::Value> = Daemon::ALL
-        .into_iter()
-        .map(|daemon| {
-            let reported = enforcement_of(enforcement, daemon);
-            serde_json::json!({
-                "daemon": daemon.name(),
-                "connected": reported.is_some(),
-                "confinement": reported.map(|enforcement| enforcement.confinement.kind()),
-                "sandbox": match reported.map(|enforcement| &enforcement.confinement) {
-                    Some(Confinement::Sandboxed(sandbox)) => serde_json::json!(sandbox),
-                    _ => serde_json::Value::Null,
-                },
-                "process": reported.map(|enforcement| &enforcement.process),
-            })
-        })
-        .collect();
-    let vaults = match vaults {
-        VaultsObserved::Observed {
-            observed_ms_ago,
-            lock_state,
-            active_profiles,
-            unrenewed,
-            ..
-        } => serde_json::json!({
-            "observed_ms_ago": observed_ms_ago,
-            "locked": lock_state.as_ref().ok(),
-            "error": lock_state.as_ref().err(),
-            "active_profiles": active_profiles,
-            "unrenewed": unrenewed,
-        }),
-        VaultsObserved::Unknown { reason } => serde_json::json!({ "unknown": reason }),
-    };
-    serde_json::json!({
-        "vaults": vaults,
-        "default_profile": default_profile,
-        "daemons": daemons,
-    })
+    enforcement: &[EnforcementReport],
+) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(report::Report::new(vaults, default_profile, enforcement))
 }
 
 /// `sesame status --rotate-keys`: start a key rotation of every principal.
 pub(crate) async fn cmd_rotate_keys(bus: &mut Bus) -> anyhow::Result<()> {
     let client = bus.joined().await?;
     match rpc(client, HubRequest::KeyRotation, SecurityLevel::Internal).await? {
-        Reply::KeyRotation { success: true, .. } => {
+        Reply::KeyRotation { error: None } => {
             println!(
                 "{} Key rotation initiated; it is finalized after its grace period.",
                 "✓".green().bold()
             );
             Ok(())
         }
-        Reply::KeyRotation {
-            success: false,
-            error,
-        } => anyhow::bail!(
-            "key rotation failed: {}",
-            error
-                .as_deref()
-                .unwrap_or("the profile daemon gave no reason")
-        ),
+        Reply::KeyRotation { error: Some(error) } => anyhow::bail!("key rotation failed: {error}"),
         other => Err(unexpected(&other)),
     }
 }
@@ -328,6 +306,7 @@ pub(crate) async fn cmd_rotate_keys(bus: &mut Bus) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::Confinement;
 
     /// A daemon in the initial user namespace with custody's home bound
     /// and every protection enforced.
@@ -365,14 +344,17 @@ mod tests {
         let none = floors(&[], &[]);
         let sandboxed = || {
             Confinement::Sandboxed(sesame_types::v1::SandboxEnforcement {
-                architecture: std::env::consts::ARCH.into(),
-                capabilities: vec!["BusClient".into()],
+                architecture: sesame_types::v1::Architecture::X86_64,
+                capabilities: sesame_types::v1::DaemonCapabilities::new([
+                    sesame_types::v1::DaemonCapability::BusClient,
+                ])
+                .unwrap(),
                 kernel: sesame_types::v1::KernelEnforcement {
                     landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
                     unenforced: vec![],
                 },
                 required: vec![],
-                allowed_calls: vec!["read".into()],
+                allowed_calls: 1,
             })
         };
         assert_eq!(
@@ -454,28 +436,42 @@ mod tests {
     #[test]
     fn the_json_status_lists_every_daemon_and_the_vaults_account() {
         let enforcement = sesame_types::v1::SandboxEnforcement {
-            architecture: "x86_64".into(),
-            capabilities: vec!["BusServer".into()],
+            architecture: sesame_types::v1::Architecture::X86_64,
+            capabilities: sesame_types::v1::DaemonCapabilities::new([
+                sesame_types::v1::DaemonCapability::BusServer,
+            ])
+            .unwrap(),
             kernel: sesame_types::v1::KernelEnforcement {
                 landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
                 unenforced: vec![],
             },
             required: vec![],
-            allowed_calls: vec!["accept4".into(), "read".into()],
+            allowed_calls: 2,
         };
         let report = [
-            (
-                Daemon::Profile,
-                reported(Confinement::Sandboxed(enforcement)),
-            ),
-            (Daemon::Launcher, reported(Confinement::UnitOnly)),
+            EnforcementReport {
+                daemon: Daemon::Profile,
+                enforcement: reported(Confinement::Sandboxed(enforcement)),
+            },
+            EnforcementReport {
+                daemon: Daemon::Launcher,
+                enforcement: reported(Confinement::UnitOnly),
+            },
+            EnforcementReport {
+                daemon: Daemon::Secrets,
+                enforcement: reported(Confinement::Unsupported),
+            },
         ];
         let work = TrustProfileName::try_from("work").unwrap();
         let unknown = VaultsObserved::Unknown {
-            reason: "no account yet".into(),
+            reason: sesame_types::v1::AccountFailure::Awaiting,
         };
-        let document = status_json(&unknown, &work, &report);
-        assert_eq!(document["vaults"]["unknown"], "no account yet");
+        let document = status_json(&unknown, &work, &report).unwrap();
+        assert_eq!(document["default_profile"], "work");
+        assert_eq!(
+            document["vaults"]["unknown"],
+            "the secrets daemon has given no account of its vaults since the profile daemon started"
+        );
         let daemons = document["daemons"].as_array().unwrap();
         assert_eq!(daemons.len(), Daemon::ALL.len());
         let entry = |daemon: Daemon| {
@@ -488,11 +484,18 @@ mod tests {
         let profile = entry(Daemon::Profile);
         assert_eq!(profile["confinement"], "sandboxed");
         assert_eq!(profile["sandbox"]["kernel"]["landlock"], "fully-enforced");
-        assert_eq!(profile["sandbox"]["allowed_calls"][0], "accept4");
+        assert_eq!(profile["sandbox"]["allowed_calls"], 2);
         let launcher = entry(Daemon::Launcher);
         assert_eq!(launcher["confinement"], "unit-only");
         assert!(launcher["sandbox"].is_null());
-        assert_eq!(launcher["process"]["custody_home"], "/home/alice");
+        assert_eq!(
+            launcher["process"]["custody_home"],
+            serde_json::json!({"utf8": "/home/alice"})
+        );
+        let unsupported = entry(Daemon::Secrets);
+        assert_eq!(unsupported["confinement"], "unsupported");
+        assert!(unsupported["sandbox"].is_null());
+        assert_eq!(unsupported["process"]["transport_io"], "ring");
         let wm = entry(Daemon::Wm);
         assert_eq!(wm["connected"], false);
         assert!(wm["confinement"].is_null());
@@ -500,12 +503,15 @@ mod tests {
 
         let observed = VaultsObserved::Observed {
             observed_ms_ago: 1500,
-            locked: true,
             active_profiles: vec![],
-            lock_state: Ok(BTreeMap::from([(work.clone(), true)])),
-            unrenewed: Some("sesame-daemon-secrets holds no session with the hub".into()),
+            lock_state: sesame_types::v1::VaultInventory::Known(
+                std::collections::BTreeMap::from([(work.clone(), true)])
+                    .try_into()
+                    .unwrap(),
+            ),
+            unrenewed: Some(sesame_types::v1::AccountFailure::Disconnected),
         };
-        let document = status_json(&observed, &work, &[]);
+        let document = status_json(&observed, &work, &[]).unwrap();
         assert_eq!(document["vaults"]["observed_ms_ago"], 1500);
         assert_eq!(document["vaults"]["locked"]["work"], true);
         assert_eq!(

@@ -42,7 +42,7 @@ pub struct Places<'a> {
 /// An effect that is not read.
 #[derive(Debug, thiserror::Error)]
 pub enum ObserveError {
-    #[error("{path}: {source}")]
+    #[error("cannot observe {path}")]
     Io {
         path: PathBuf,
         #[source]

@@ -108,7 +108,7 @@ pub trait Native: Send + Sync + 'static {
     /// # Errors
     ///
     /// They are not created now; they are at the next boot.
-    fn materialize_synthetic(&self) -> std::io::Result<()>;
+    fn materialize_synthetic(&self) -> Result<(), synthetic::MaterializationError>;
 
     /// Whether the synthetic directory `/name` exists, not following a
     /// link.
@@ -222,7 +222,7 @@ impl Native for System {
         mount::force_unmount_path(path)
     }
 
-    fn materialize_synthetic(&self) -> std::io::Result<()> {
+    fn materialize_synthetic(&self) -> Result<(), synthetic::MaterializationError> {
         synthetic::materialize()
     }
 

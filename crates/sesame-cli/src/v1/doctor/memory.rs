@@ -17,20 +17,25 @@ type DaemonCheck = fn(&Layout, &[(&'static str, u32)]) -> anyhow::Result<Check>;
 
 /// Check `id` over the running daemons, or the check reporting why none
 /// can be inspected.
-fn over_daemons(layout: &Layout, id: &str, check: DaemonCheck) -> Check {
-    match probe::inspectable_daemons(id, CATEGORY) {
+fn over_daemons(
+    layout: &Layout,
+    expected: probe::Expected<'_>,
+    id: &str,
+    check: DaemonCheck,
+) -> Check {
+    match probe::inspectable_daemons(expected, id, CATEGORY) {
         Err(check) => check,
         Ok(pids) => check(layout, &pids).unwrap_or_else(|e| Check::probe_failed(id, CATEGORY, &e)),
     }
 }
 
-pub fn checks(layout: &Layout) -> Vec<Check> {
+pub(super) fn checks(layout: &Layout, expected: probe::Expected<'_>) -> Vec<Check> {
     vec![
         backend_check(),
         secretmem_check(layout).unwrap_or_else(|e| Check::probe_failed(SECRETMEM_ID, CATEGORY, &e)),
-        over_daemons(layout, CORE_LIMIT_ID, core_limit_check),
-        over_daemons(layout, LOCK_LIMIT_ID, lock_limit_check),
-        over_daemons(layout, SWAP_ID, swap_check),
+        over_daemons(layout, expected, CORE_LIMIT_ID, core_limit_check),
+        over_daemons(layout, expected, LOCK_LIMIT_ID, lock_limit_check),
+        over_daemons(layout, expected, SWAP_ID, swap_check),
     ]
 }
 

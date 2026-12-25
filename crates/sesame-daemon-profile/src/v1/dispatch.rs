@@ -4,27 +4,32 @@
 //! configuration reloads, and reconciles its view of the vaults with the
 //! secrets daemon.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, TryReserveError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::audit::daemon_io;
 use anyhow::Context;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AnswerError, Asked};
 use sesame_bus::v1::hub::{Hub, RefusedSend, RefusedWhat, Told};
 use sesame_bus::v1::serve::Served;
 use sesame_daemon::v1::{ConfigApplicationState, Reload};
-use sesame_profile::v1::{AuditAction, ContextEngine, ContextSignal};
+use sesame_profile::v1::audit::provisioned::{ExchangeClock, RuntimeIo, Steps};
+use sesame_profile::v1::{AuditAction, ContextEngine, ContextSignal, OperationName, Refused};
+use sesame_types::v1::Principal;
 use sesame_types::v1::{
-    AuditMeters, Daemon, DaemonAnnouncement, DaemonEnforcement, DaemonId, DaemonRequest, Event,
-    HubRequest, ProfileAvailability, ProfileId, ProfileSummary, Reply, SecretsRequest,
-    SecurityLevel, TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName,
+    AccountFailure, AuditMeters, AuditReceipt, Daemon, DaemonAnnouncement, DaemonEnforcement,
+    DaemonId, DaemonRequest, DaemonUptime, EnforcementReport, Event, HubRequest,
+    ProfileAvailability, ProfileId, ProfileSummary, Reply, SecretsRequest, SecurityLevel,
+    TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName, VaultInventory,
     VaultsObserved,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use super::activation;
+use super::activation::Outcome;
 use super::audit::ProductionAudit;
 use super::key_rotation::PendingRotation;
 use super::runtime::KEY_ROTATION_GRACE;
@@ -61,15 +66,21 @@ impl Enforcements {
     /// that of each daemon of `connected` (in session with the hub now), in
     /// `Daemon::ALL` order. A daemon in session that announced nothing is
     /// absent.
-    pub(crate) fn report(&self, connected: &[Daemon]) -> Vec<(Daemon, DaemonEnforcement)> {
-        std::iter::once((Daemon::Profile, self.own.clone()))
-            .chain(Daemon::ALL.into_iter().filter_map(|daemon| {
-                (daemon != Daemon::Profile && connected.contains(&daemon))
-                    .then(|| self.announced.get(&daemon))
-                    .flatten()
-                    .map(|enforcement| (daemon, enforcement.clone()))
-            }))
-            .collect()
+    pub(crate) fn report(&self, connected: &[Daemon]) -> Vec<EnforcementReport> {
+        std::iter::once(EnforcementReport {
+            daemon: Daemon::Profile,
+            enforcement: self.own.clone(),
+        })
+        .chain(Daemon::ALL.into_iter().filter_map(|daemon| {
+            (daemon != Daemon::Profile && connected.contains(&daemon))
+                .then(|| self.announced.get(&daemon))
+                .flatten()
+                .map(|enforcement| EnforcementReport {
+                    daemon,
+                    enforcement: enforcement.clone(),
+                })
+        }))
+        .collect()
     }
 }
 
@@ -115,29 +126,23 @@ pub(crate) const ACCOUNT_STANDS_FOR: Duration = RECONCILE_INTERVAL.saturating_mu
 /// instant it is made at.
 pub(crate) struct Vaults {
     account: Option<Account>,
-    /// Why there is no account, or why the last request for one went
-    /// unanswered.
-    without: String,
-    /// Why the latest request went unanswered, until one is answered: the
-    /// account that stands is then the one before.
-    unrenewed: Option<String>,
+    /// Cleared on renewal. A stale account without a later failure expired.
+    failure: Option<AccountFailure>,
 }
 
 /// The secrets daemon's account of its vaults, given at `at`.
 struct Account {
     at: Instant,
-    locked: bool,
-    active: HashSet<TrustProfileName>,
-    lock_state: Result<BTreeMap<TrustProfileName, bool>, String>,
+    active: Vec<TrustProfileName>,
+    lock_state: VaultInventory,
 }
 
 impl Vaults {
     /// No account, for `reason`.
-    pub(crate) fn unknown(reason: impl Into<String>) -> Self {
+    pub(crate) fn unknown(reason: AccountFailure) -> Self {
         Self {
             account: None,
-            without: reason.into(),
-            unrenewed: None,
+            failure: Some(reason),
         }
     }
 
@@ -145,40 +150,40 @@ impl Vaults {
     fn told(
         &mut self,
         now: Instant,
-        locked: bool,
-        active_profiles: Vec<TrustProfileName>,
-        lock_state: Result<BTreeMap<TrustProfileName, bool>, String>,
+        mut active_profiles: Vec<TrustProfileName>,
+        lock_state: VaultInventory,
     ) {
+        active_profiles.sort_unstable();
+        active_profiles.dedup();
         self.account = Some(Account {
             at: now,
-            locked,
-            active: active_profiles.into_iter().collect(),
+            active: active_profiles,
             lock_state,
         });
-        self.unrenewed = None;
+        self.failure = None;
     }
 
     /// A request for the account went unanswered, for `reason`. The
     /// account before stands until its time is out, reported with the
     /// reason it is not renewed.
-    fn unanswered(&mut self, reason: String) {
-        self.unrenewed = Some(reason.clone());
-        self.without = reason;
+    fn unanswered(&mut self, reason: AccountFailure) {
+        self.failure = Some(reason);
     }
 
     /// Whatever was known is known no longer, for `reason`: the secrets
     /// daemon that gave the account is not the one running now.
-    fn forget(&mut self, reason: impl Into<String>) {
+    fn forget(&mut self, reason: AccountFailure) {
         *self = Self::unknown(reason);
     }
 
-    /// The secrets daemon announced that `profile`'s vault is unlocked.
-    fn unlocked(&mut self, profile: &TrustProfileName) {
-        if let Some(account) = &mut self.account {
-            account.locked = false;
-            if let Ok(lock_state) = &mut account.lock_state {
-                lock_state.insert(profile.clone(), false);
-            }
+    // Never keep an earlier unlocked observation after a failed update.
+    fn update(&mut self, profile: &TrustProfileName, locked: bool) {
+        if let Some(account) = &mut self.account
+            && let VaultInventory::Known(lock_state) = &mut account.lock_state
+            && lock_state.set(profile, locked).is_err()
+        {
+            tracing::error!("vault announcement storage unavailable");
+            self.forget(AccountFailure::Unanswered);
         }
     }
 
@@ -189,25 +194,19 @@ impl Vaults {
             return;
         };
         if profiles.is_empty() {
-            account.locked = true;
             account.active.clear();
-            if let Ok(lock_state) = &mut account.lock_state {
-                for locked in lock_state.values_mut() {
-                    *locked = true;
-                }
+            if let VaultInventory::Known(lock_state) = &mut account.lock_state {
+                lock_state.lock_all();
             }
             return;
         }
         for profile in profiles {
-            account.active.remove(profile);
-            if let Ok(lock_state) = &mut account.lock_state {
-                lock_state.insert(profile.clone(), true);
+            if let Ok(index) = account.active.binary_search(profile) {
+                account.active.remove(index);
             }
         }
-        if let Ok(lock_state) = &account.lock_state
-            && lock_state.values().all(|locked| *locked)
-        {
-            account.locked = true;
+        for profile in profiles {
+            self.update(profile, true);
         }
     }
 
@@ -222,26 +221,25 @@ impl Vaults {
     /// stands.
     fn is_active(&self, now: Instant, profile: &TrustProfileName) -> Option<bool> {
         self.standing(now)
-            .map(|account| account.active.contains(profile))
+            .map(|account| account.active.binary_search(profile).is_ok())
     }
 
     /// What is reported at `now`.
-    pub(crate) fn report(&self, now: Instant) -> VaultsObserved {
-        match self.standing(now) {
+    fn report(&self, now: Instant) -> Result<VaultsObserved, TryReserveError> {
+        Ok(match self.standing(now) {
             Some(account) => VaultsObserved::Observed {
                 observed_ms_ago: u64::try_from(
                     now.saturating_duration_since(account.at).as_millis(),
                 )
                 .unwrap_or(u64::MAX),
-                locked: account.locked,
-                active_profiles: account.active.iter().cloned().collect(),
-                lock_state: account.lock_state.clone(),
-                unrenewed: self.unrenewed.clone(),
+                active_profiles: TrustProfileName::retain_all(account.active.iter())?,
+                lock_state: VaultInventory::try_from(&account.lock_state)?,
+                unrenewed: self.failure,
             },
             None => VaultsObserved::Unknown {
-                reason: self.without.clone(),
+                reason: self.failure.unwrap_or(AccountFailure::Expired),
             },
-        }
+        })
     }
 }
 
@@ -282,11 +280,16 @@ pub(crate) struct Orchestrator {
     pub(crate) children: JoinSet<()>,
 }
 
+fn audit_principal(name: Option<&str>) -> anyhow::Result<Option<Principal>> {
+    name.map(|value| Principal::named(value).context("unrecognized audit principal"))
+        .transpose()
+}
+
 impl Orchestrator {
     /// Publish the hub's own `event` to every session subscribed to it and
     /// admitted at `Internal`. One that is not published is logged.
-    pub(crate) fn announce(&self, event: &Event) {
-        if let Err(error) = self.hub.publish(event, SecurityLevel::Internal) {
+    pub(crate) async fn announce(&self, event: &Event) {
+        if let Err(error) = self.hub.publish(event, SecurityLevel::Internal).await {
             tracing::error!(%error, event = event.name(), "an announcement is not published");
         }
     }
@@ -298,9 +301,14 @@ impl Orchestrator {
     /// When the record is not committed. The writer accepts no record
     /// after one it could not commit, so the daemon stops: it does not go
     /// on deciding what it cannot record.
-    pub(crate) fn record(&mut self, action: AuditAction) -> anyhow::Result<()> {
+    pub(crate) async fn record(
+        &mut self,
+        io: &impl Steps<Io: ExchangeClock>,
+        action: AuditAction,
+    ) -> anyhow::Result<()> {
         self.audit
-            .append(action)
+            .append(&io.step(), action)
+            .await
             .map(drop)
             .context("an audit record is not committed")
     }
@@ -330,11 +338,10 @@ impl Orchestrator {
         &mut self,
         question: Asked<Served<HubRequest>>,
     ) -> anyhow::Result<()> {
-        let (asker, request, _level, owed) = question.into_parts();
-        let name = request.name();
-        tracing::info!(request = name, asker = %asker.name, "request received");
+        let name = question.request().name();
+        tracing::info!(request = name, asker = %question.asker().name, "request received");
         let started = Instant::now();
-        let reply = match request {
+        let reply = match question.request() {
             Served::OfItself(DaemonRequest::ConfigStatus) => match self.application.status() {
                 Ok(status) => Reply::ConfigStatus {
                     daemon: Daemon::Profile,
@@ -342,19 +349,38 @@ impl Orchestrator {
                 },
                 Err(error) => {
                     tracing::error!(%error, "the configuration status is unavailable");
-                    let detail = format!("the configuration status is unavailable: {error:#}");
-                    given(owed.refuse(Refusal::Failed, &detail).await, name);
+                    given(
+                        question
+                            .refuse(Refusal::Failed, "configuration status unavailable")
+                            .await,
+                        name,
+                    );
                     return Ok(());
                 }
             },
             // The asker's id is its key's, as the hub admitted it: what a
             // request states of its requester is held to it.
             Served::Own(request) => {
-                self.answer(asker.daemon_id(), request, owed.deadline())
-                    .await?
+                match self
+                    .answer(question.asker().daemon_id(), request, question.deadline())
+                    .await
+                {
+                    Ok(reply) => reply,
+                    Err(error) if error.is::<TryReserveError>() => {
+                        tracing::error!(operation = name, "reply storage unavailable");
+                        given(
+                            question
+                                .refuse(Refusal::Failed, "reply storage unavailable")
+                                .await,
+                            name,
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         };
-        given(owed.reply(&reply).await, name);
+        given(question.reply(&reply).await, name);
         tracing::info!(
             request = name,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -368,28 +394,28 @@ impl Orchestrator {
     async fn answer(
         &mut self,
         sender: DaemonId,
-        request: HubRequest,
+        request: &HubRequest,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<Reply> {
+        let io = RuntimeIo::until(deadline);
         Ok(match request {
-            HubRequest::Status => self.status(deadline).await,
+            HubRequest::Status => self.status(deadline).await?,
             HubRequest::ProfileList => self.profile_list(),
-            HubRequest::ProfileTransition { intent } => Reply::ProfileTransition {
-                operation_id: intent.operation_id,
-                result: self.transition(&intent, sender, Asking::Execution).await,
-            },
-            HubRequest::ProfileTransitionLookup { intent } => Reply::ProfileTransition {
-                operation_id: intent.operation_id,
-                result: self.transition(&intent, sender, Asking::Lookup).await,
-            },
+            HubRequest::ProfileTransition { intent } => {
+                self.transition(&io, intent, sender, Asking::Execution)
+                    .await?
+            }
+            HubRequest::ProfileTransitionLookup { intent } => {
+                self.transition(&io, intent, sender, Asking::Lookup).await?
+            }
             HubRequest::ProfileReceiptLookup { intent } => Reply::ProfileReceipt {
                 operation_id: intent.operation_id,
-                result: self.receipt(&intent, sender),
+                result: self.receipt(&io, intent, sender).await.into(),
             },
             HubRequest::SetDefaultProfile { profile_name } => Reply::SetDefaultProfile {
-                success: self.set_default(&profile_name)?,
+                success: self.set_default(&io, profile_name).await?,
             },
-            HubRequest::KeyRotation => self.rotate_on_request().await?,
+            HubRequest::KeyRotation => self.rotate_on_request(&io).await?,
         })
     }
 
@@ -419,28 +445,31 @@ impl Orchestrator {
     /// retained execution is not current authorization.
     async fn transition(
         &mut self,
+        io: &impl ExchangeClock,
         intent: &TransitionIntent,
         sender: DaemonId,
         asking: Asking,
-    ) -> Result<TransitionStatus, TransitionFailure> {
-        self.admitted(intent, sender)?;
+    ) -> anyhow::Result<Reply> {
+        if let Err(failure) = self.admitted(intent, sender) {
+            return Ok(intent.answer(Err(failure)));
+        }
         let result = match asking {
-            Asking::Execution => self.execute(intent).await,
+            Asking::Execution => self.execute(io, intent).await,
             Asking::Lookup => {
                 let lookup = SecretsRequest::TransitionExecutionLookup {
-                    intent: intent.clone(),
+                    intent: TransitionIntent::try_from(intent)?,
                 };
-                match activation::ask(&self.hub, lookup).await {
-                    Ok(response) => intent.status_in(&response),
-                    Err(error) => {
-                        tracing::error!(%error, operation = %intent.operation_id, "the operation's lookup is not answered");
-                        Err(TransitionFailure::PersistenceUnavailable)
-                    }
-                }
+                let response = activation::ask_by(&self.hub, lookup, io.expires()).await;
+                activation::lookup_status(intent, response.as_ref().ok())
             }
         };
         self.reconcile_secrets_state().await;
-        result
+        match result {
+            Ok(status) => Ok(intent.answer(Ok(status))),
+            Err(Outcome::Refused(failure)) => Ok(intent.answer(Err(failure))),
+            Err(Outcome::Uncertain(reason)) => Ok(intent.answer_uncertain(reason)),
+            Err(Outcome::Storage(error)) => Err(error.into()),
+        }
     }
 
     /// Execute `intent`, announcing its beginning and its end.
@@ -451,46 +480,47 @@ impl Orchestrator {
     /// state, so no local view vetoes a revocation.
     async fn execute(
         &mut self,
+        io: &impl ExchangeClock,
         intent: &TransitionIntent,
-    ) -> Result<TransitionStatus, TransitionFailure> {
+    ) -> Result<TransitionStatus, Outcome> {
         if intent.desired == ProfileAvailability::Active {
             if let Err(error) = self.application.policy() {
                 tracing::warn!(%error, profile = %intent.profile, "activation denied: the accepted policy is not applied");
-                return Err(TransitionFailure::Unauthorized);
+                return Err(TransitionFailure::Unauthorized.into());
             }
             if !self.configured(&intent.profile, "activate") {
-                return Err(TransitionFailure::InvalidIntent);
+                return Err(TransitionFailure::InvalidIntent.into());
             }
         }
         let started = Instant::now();
-        self.announce(&activation::begun(intent));
-        let result = activation::execute(intent.clone(), &self.hub, &mut self.audit).await;
-        self.announce(&activation::ended(intent, &result, started.elapsed()));
+        self.announce(&activation::begun(intent)).await;
+        let result = activation::execute(io, intent, &self.hub, &mut self.audit).await;
+        self.announce(&activation::ended(intent, &result, started.elapsed()))
+            .await;
         match &result {
             Ok(status) => {
-                tracing::info!(profile = %intent.profile, desired = ?intent.desired, ?status, "profile transition executed");
+                tracing::info!(profile = %intent.profile, desired = ?intent.desired, ?status, "profile transition status received");
             }
-            Err(failure) => {
-                tracing::warn!(profile = %intent.profile, desired = ?intent.desired, ?failure, "profile transition not executed");
+            Err(Outcome::Refused(failure)) => {
+                tracing::warn!(profile = %intent.profile, desired = ?intent.desired, ?failure, "profile transition refused");
             }
+            Err(Outcome::Uncertain(_) | Outcome::Storage(_)) => {}
         }
         result
     }
 
-    /// The audit log's receipt of `intent`'s execution, as JSON, for the
+    /// The audit log's receipt of `intent`'s execution for the
     /// asker whose id is `sender`. Evidence of what happened; it conveys no
     /// authorization.
-    fn receipt(
+    async fn receipt(
         &mut self,
+        io: &impl ExchangeClock,
         intent: &TransitionIntent,
         sender: DaemonId,
-    ) -> Result<Vec<u8>, TransitionFailure> {
+    ) -> Result<AuditReceipt, TransitionFailure> {
         self.admitted(intent, sender)?;
-        match self.audit.execution_receipt(intent) {
-            Ok(Some(receipt)) => serde_json::to_vec(&receipt).map_err(|error| {
-                tracing::error!(%error, operation = %intent.operation_id, "the receipt is not encoded");
-                TransitionFailure::PersistenceUnavailable
-            }),
+        match self.audit.execution_receipt(io, intent).await {
+            Ok(Some(receipt)) => Ok(receipt.into()),
             Ok(None) => Err(TransitionFailure::PersistenceUnavailable),
             Err(error) => {
                 tracing::error!(%error, operation = %intent.operation_id, "the receipt is not retrieved");
@@ -529,15 +559,19 @@ impl Orchestrator {
     /// Make a configured profile the default: the context engine's default
     /// and the one `status` reports, recorded and announced when it
     /// changed.
-    fn set_default(&mut self, profile_name: &TrustProfileName) -> anyhow::Result<bool> {
+    async fn set_default(
+        &mut self,
+        io: &impl ExchangeClock,
+        profile_name: &TrustProfileName,
+    ) -> anyhow::Result<bool> {
         if !self.configured(profile_name, "set default") {
             return Ok(false);
         }
         tracing::info!(previous = %self.default_profile_name, new = %profile_name, "set default profile requested");
-        self.default_profile_name = profile_name.clone();
+        self.default_profile_name = TrustProfileName::try_from(profile_name)?;
         let current = ProfileId::of_profile(&self.install_ns, profile_name.as_ref());
         if let Some(previous) = self.context_engine.set_default(current) {
-            self.default_changed(previous, current)?;
+            self.default_changed(io, previous, current).await?;
         }
         Ok(true)
     }
@@ -545,9 +579,16 @@ impl Orchestrator {
     /// Record and announce the default profile's change from `previous` to
     /// `current` (the clipboard daemon files new entries under the
     /// default).
-    fn default_changed(&mut self, previous: ProfileId, current: ProfileId) -> anyhow::Result<()> {
-        self.record(AuditAction::DefaultProfileChanged { previous, current })?;
-        self.announce(&Event::DefaultProfileChanged { previous, current });
+    async fn default_changed(
+        &mut self,
+        io: &impl Steps<Io: ExchangeClock>,
+        previous: ProfileId,
+        current: ProfileId,
+    ) -> anyhow::Result<()> {
+        self.record(io, AuditAction::DefaultProfileChanged { previous, current })
+            .await?;
+        self.announce(&Event::DefaultProfileChanged { previous, current })
+            .await;
         Ok(())
     }
 
@@ -559,7 +600,7 @@ impl Orchestrator {
     /// # Errors
     ///
     /// When a changed default is not recorded.
-    pub(crate) fn reload(&mut self, reload: Reload) -> anyhow::Result<()> {
+    pub(crate) async fn reload(&mut self, reload: Reload) -> anyhow::Result<()> {
         let previous = ProfileId::of_profile(&self.install_ns, self.default_profile_name.as_ref());
         let config = &reload.snapshot.config;
         self.context_engine = super::context::context_engine(config, &self.install_ns);
@@ -570,11 +611,12 @@ impl Orchestrator {
             "context engine rebuilt from the reloaded configuration"
         );
         if let Some(event) = reload.applied_event(self.hub.daemon_id()) {
-            self.announce(&event);
+            self.announce(&event).await;
             let current =
                 ProfileId::of_profile(&self.install_ns, self.default_profile_name.as_ref());
             if current != previous {
-                self.default_changed(previous, current)?;
+                self.default_changed(&daemon_io(), previous, current)
+                    .await?;
             }
         }
         Ok(())
@@ -586,7 +628,7 @@ impl Orchestrator {
     /// # Errors
     ///
     /// When the change is not recorded.
-    pub(crate) fn context_changed(&mut self, signal: &ContextSignal) -> anyhow::Result<()> {
+    pub(crate) async fn context_changed(&mut self, signal: &ContextSignal) -> anyhow::Result<()> {
         let previous = self.context_engine.default_profile();
         let Some(current) = self
             .context_engine
@@ -606,7 +648,7 @@ impl Orchestrator {
                 "the context engine chose a profile that is not configured"
             );
         }
-        self.default_changed(previous, current)
+        self.default_changed(&daemon_io(), previous, current).await
     }
 
     /// Act on one event a daemon told the hub, which has carried it on to
@@ -635,7 +677,7 @@ impl Orchestrator {
                 }
             }
             Event::VaultUnlocked { profile } => {
-                self.vaults.unlocked(&profile);
+                self.vaults.update(&profile, false);
                 tracing::info!(%profile, "vault unlocked");
             }
             Event::VaultsLocked { profiles } => {
@@ -655,14 +697,14 @@ impl Orchestrator {
                 requester,
                 requester_name,
                 outcome,
-            } => self.record(AuditAction::SecretOperationAudited {
+            } => self.record(&daemon_io(), AuditAction::SecretOperationAudited {
                 action,
                 profile,
                 key,
                 requester,
-                requester_name,
+                requester_principal: audit_principal(requester_name.as_deref())?,
                 outcome,
-            })?,
+            }).await?,
             // Every other event is its subscribers': the profile daemon
             // does nothing with it. Named, so that an event added is
             // decided here.
@@ -730,9 +772,7 @@ impl Orchestrator {
         );
         // The account held is the run's before; this run has given none.
         if daemon == Daemon::Secrets {
-            self.vaults.forget(
-                "the secrets daemon started again and has given no account of its vaults yet",
-            );
+            self.vaults.forget(AccountFailure::Restarted);
             tracing::warn!(
                 audit = "security",
                 event_type = "vaults-account-forgotten",
@@ -753,16 +793,21 @@ impl Orchestrator {
             generation = reissued.generation,
             "the key before is revoked and a new key registered"
         );
-        self.record(AuditAction::KeyRevoked {
-            daemon_name: daemon.name().into(),
-            reason: "crash-restart-detected".into(),
-            generation: reissued.generation,
-        })?;
+        self.record(
+            &daemon_io(),
+            AuditAction::KeyRevoked {
+                daemon,
+                reason: sesame_types::v1::KeyRevocation::DaemonRestarted,
+                generation: reissued.generation,
+            },
+        )
+        .await?;
         self.announce(&Event::KeyRotationPending {
             daemon_name: daemon.name().into(),
             new_pubkey: reissued.key,
             grace_period_s: KEY_ROTATION_GRACE,
-        });
+        })
+        .await;
         Ok(())
     }
 
@@ -773,34 +818,43 @@ impl Orchestrator {
     /// # Errors
     ///
     /// When the record is not committed.
-    pub(crate) fn refused(&mut self, refused: RefusedSend) -> anyhow::Result<()> {
-        let (operation, asked_of) = match refused.what {
-            RefusedWhat::Request { name, server } => (name, Some(server.name().to_owned())),
-            RefusedWhat::Event { name } => (name, None),
+    pub(crate) async fn refused(&mut self, refused: RefusedSend) -> anyhow::Result<()> {
+        let sender_principal = audit_principal(refused.principal.as_deref())?;
+        let (what, asked_of) = match refused.what {
+            RefusedWhat::Request { name, server } => (
+                Refused::Operation {
+                    name: OperationName::try_from(name)?,
+                },
+                Some(server),
+            ),
+            RefusedWhat::Event { name } => (
+                Refused::Operation {
+                    name: OperationName::try_from(name)?,
+                },
+                None,
+            ),
             // The session itself, closed for what it kept sending: each
             // refusal before it has its own record here.
-            RefusedWhat::Session { refusals } => {
-                tracing::warn!(refusals, "a session is closed for the refusals it caused");
-                (
-                    "session closed: more refusals than a session may cause",
-                    None,
-                )
-            }
+            RefusedWhat::Session { refusals } => (Refused::SessionClosed { refusals }, None),
         };
         tracing::warn!(
             audit = "access-denied",
             sender = %refused.sender,
-            sender_name = ?refused.principal,
-            operation,
+            ?sender_principal,
+            refused = ?what,
             asked_of = ?asked_of,
             "the bus refused what an end may not send"
         );
-        self.record(AuditAction::BusSendRefused {
-            sender: refused.sender,
-            sender_name: refused.principal,
-            operation: operation.to_owned(),
-            asked_of,
-        })
+        self.record(
+            &daemon_io(),
+            AuditAction::BusSendRefused {
+                sender: refused.sender,
+                sender_principal,
+                refused: what,
+                asked_of,
+            },
+        )
+        .await
     }
 
     /// The status reply: the secrets daemon's account of its vaults, asked
@@ -813,27 +867,27 @@ impl Orchestrator {
     /// holds none is known now, and the account before is reported with
     /// that. One in session is asked within half of what is left, which
     /// leaves the other half for this answer to reach its asker.
-    async fn status(&mut self, deadline: tokio::time::Instant) -> Reply {
+    async fn status(&mut self, deadline: tokio::time::Instant) -> Result<Reply, TryReserveError> {
         if self.hub.connected().contains(&Daemon::Secrets) {
             let now = tokio::time::Instant::now();
             let left = deadline.saturating_duration_since(now);
             let asked =
                 activation::ask_by(&self.hub, SecretsRequest::SecretsState, now + left / 2).await;
-            self.account_renewed(asked);
+            self.account_renewed(asked.map_err(|_| AccountFailure::Unanswered));
         } else {
-            self.account_renewed(Err(format!(
-                "{} holds no session with the hub",
-                Daemon::Secrets
-            )));
+            self.account_renewed(Err(AccountFailure::Disconnected));
         }
         let uptime_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Reply::Status {
-            default_profile: self.default_profile_name.clone(),
-            daemon_uptimes_ms: vec![(self.hub.daemon_id(), uptime_ms)],
-            vaults: self.vaults.report(Instant::now()),
+        Ok(Reply::Status {
+            default_profile: TrustProfileName::try_from(&self.default_profile_name)?,
+            daemon_uptimes_ms: vec![DaemonUptime {
+                daemon_id: self.hub.daemon_id(),
+                uptime_ms,
+            }],
+            vaults: self.vaults.report(Instant::now())?,
             enforcement: self.enforcements.report(&self.hub.connected()),
             connections: self.hub.connections(Some(self.audit_meters.measured())),
-        }
+        })
     }
 
     /// Ask the secrets daemon for its account of its vaults and keep it.
@@ -843,30 +897,26 @@ impl Orchestrator {
     /// locked nor that a profile is still active.
     pub(crate) async fn reconcile_secrets_state(&mut self) {
         let asked = activation::ask(&self.hub, SecretsRequest::SecretsState).await;
-        self.account_renewed(asked);
+        self.account_renewed(asked.map_err(|_| AccountFailure::Unanswered));
     }
 
     /// Keep the secrets daemon's answer to a state request as its account,
     /// or record why it is not renewed.
-    fn account_renewed(&mut self, asked: Result<Reply, String>) {
+    fn account_renewed(&mut self, asked: Result<Reply, AccountFailure>) {
         let unanswered = match asked {
             Ok(Reply::SecretsState {
-                locked,
                 active_profiles,
                 lock_state,
             }) => {
                 self.vaults
-                    .told(Instant::now(), locked, active_profiles, lock_state);
+                    .told(Instant::now(), active_profiles, lock_state);
                 return;
             }
-            Ok(other) => format!(
-                "the secrets daemon answered its state request with {}",
-                other.name()
-            ),
-            Err(error) => format!("the secrets daemon did not answer: {error}"),
+            Ok(_) => AccountFailure::WrongReply,
+            Err(failure) => failure,
         };
         tracing::warn!(
-            reason = unanswered,
+            reason = unanswered.description(),
             "the secrets daemon's account of its vaults is not renewed"
         );
         self.vaults.unanswered(unanswered);
@@ -885,6 +935,21 @@ enum Asking {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn audit_identity_preserves_the_user_and_refuses_unknown_names() {
+        assert_eq!(audit_principal(None).unwrap(), None);
+        assert_eq!(
+            audit_principal(Some("user")).unwrap(),
+            Some(Principal::User)
+        );
+        assert_eq!(
+            audit_principal(Some("sesame-daemon-launcher")).unwrap(),
+            Some(Principal::Daemon(Daemon::Launcher))
+        );
+        assert!(audit_principal(Some("unknown")).is_err());
+    }
 
     fn profile(name: &str) -> TrustProfileName {
         TrustProfileName::try_from(name).unwrap()
@@ -894,23 +959,23 @@ mod tests {
     fn told_at(vaults: &mut Vaults, at: Instant) {
         vaults.told(
             at,
-            false,
             vec![profile("work")],
-            Ok(BTreeMap::from([
-                (profile("work"), false),
-                (profile("home"), true),
-            ])),
+            VaultInventory::Known(
+                BTreeMap::from([(profile("work"), false), (profile("home"), true)])
+                    .try_into()
+                    .unwrap(),
+            ),
         );
     }
 
     #[test]
     fn with_no_account_the_vaults_are_not_known_and_no_profile_is_said_active_or_inactive() {
-        let vaults = Vaults::unknown("no account yet");
+        let vaults = Vaults::unknown(AccountFailure::Awaiting);
         let now = Instant::now();
         assert_eq!(
-            vaults.report(now),
+            vaults.report(now).unwrap(),
             VaultsObserved::Unknown {
-                reason: "no account yet".into()
+                reason: AccountFailure::Awaiting
             }
         );
         assert_eq!(vaults.is_active(now, &profile("work")), None);
@@ -919,33 +984,36 @@ mod tests {
     #[test]
     fn an_account_is_reported_with_its_age_while_it_stands_and_not_after() {
         let given = Instant::now();
-        let mut vaults = Vaults::unknown("no account yet");
+        let mut vaults = Vaults::unknown(AccountFailure::Awaiting);
         told_at(&mut vaults, given);
 
         let later = given + Duration::from_secs(40);
+        let report = vaults.report(later).unwrap();
+        assert_eq!(report.locked(), Some(false));
         let VaultsObserved::Observed {
             observed_ms_ago,
-            locked,
             active_profiles,
             ..
-        } = vaults.report(later)
+        } = report
         else {
             panic!("an account 40 s old stands");
         };
-        assert_eq!((observed_ms_ago, locked), (40_000, false));
+        assert_eq!(observed_ms_ago, 40_000);
         assert_eq!(active_profiles, [profile("work")]);
         assert_eq!(vaults.is_active(later, &profile("work")), Some(true));
         assert_eq!(vaults.is_active(later, &profile("home")), Some(false));
 
         let at_the_bound = given + ACCOUNT_STANDS_FOR;
         assert!(matches!(
-            vaults.report(at_the_bound),
+            vaults.report(at_the_bound).unwrap(),
             VaultsObserved::Observed { .. }
         ));
         let past = at_the_bound + Duration::from_millis(1);
         assert!(matches!(
-            vaults.report(past),
-            VaultsObserved::Unknown { .. }
+            vaults.report(past).unwrap(),
+            VaultsObserved::Unknown {
+                reason: AccountFailure::Expired
+            }
         ));
         assert_eq!(vaults.is_active(past, &profile("work")), None);
     }
@@ -953,20 +1021,23 @@ mod tests {
     #[test]
     fn an_unanswered_request_leaves_the_account_standing_and_names_why_once_it_does_not() {
         let given = Instant::now();
-        let mut vaults = Vaults::unknown("no account yet");
+        let mut vaults = Vaults::unknown(AccountFailure::Awaiting);
         told_at(&mut vaults, given);
-        vaults.unanswered("the secrets daemon did not answer: timeout".into());
-        assert!(
-            matches!(
-                vaults.report(given + Duration::from_secs(31)),
-                VaultsObserved::Observed { locked: false, .. }
-            ),
+        vaults.unanswered(AccountFailure::Unanswered);
+        assert_eq!(
+            vaults
+                .report(given + Duration::from_secs(31))
+                .unwrap()
+                .locked(),
+            Some(false),
             "one request unanswered establishes nothing"
         );
         assert_eq!(
-            vaults.report(given + ACCOUNT_STANDS_FOR + Duration::from_secs(1)),
+            vaults
+                .report(given + ACCOUNT_STANDS_FOR + Duration::from_secs(1))
+                .unwrap(),
             VaultsObserved::Unknown {
-                reason: "the secrets daemon did not answer: timeout".into()
+                reason: AccountFailure::Unanswered
             }
         );
     }
@@ -977,18 +1048,15 @@ mod tests {
     #[test]
     fn a_standing_account_states_why_it_is_not_renewed_until_it_is() {
         let given = Instant::now();
-        let mut vaults = Vaults::unknown("no account yet");
-        let unrenewed = |vaults: &Vaults| match vaults.report(given) {
+        let mut vaults = Vaults::unknown(AccountFailure::Awaiting);
+        let unrenewed = |vaults: &Vaults| match vaults.report(given).unwrap() {
             VaultsObserved::Observed { unrenewed, .. } => unrenewed,
             other @ VaultsObserved::Unknown { .. } => panic!("no account stands: {other:?}"),
         };
         told_at(&mut vaults, given);
         assert_eq!(unrenewed(&vaults), None);
-        vaults.unanswered("sesame-daemon-secrets holds no session with the hub".into());
-        assert_eq!(
-            unrenewed(&vaults).as_deref(),
-            Some("sesame-daemon-secrets holds no session with the hub")
-        );
+        vaults.unanswered(AccountFailure::Disconnected);
+        assert_eq!(unrenewed(&vaults), Some(AccountFailure::Disconnected));
         told_at(&mut vaults, given);
         assert_eq!(unrenewed(&vaults), None);
     }
@@ -996,13 +1064,13 @@ mod tests {
     #[test]
     fn a_secrets_daemon_that_started_again_has_given_no_account() {
         let given = Instant::now();
-        let mut vaults = Vaults::unknown("no account yet");
+        let mut vaults = Vaults::unknown(AccountFailure::Awaiting);
         told_at(&mut vaults, given);
-        vaults.forget("started again");
+        vaults.forget(AccountFailure::Restarted);
         assert_eq!(
-            vaults.report(given),
+            vaults.report(given).unwrap(),
             VaultsObserved::Unknown {
-                reason: "started again".into()
+                reason: AccountFailure::Restarted
             }
         );
     }
@@ -1010,41 +1078,49 @@ mod tests {
     #[test]
     fn what_the_secrets_daemon_announces_changes_the_account_it_gave() {
         let given = Instant::now();
-        let mut vaults = Vaults::unknown("no account yet");
+        let mut vaults = Vaults::unknown(AccountFailure::Awaiting);
         told_at(&mut vaults, given);
 
-        vaults.unlocked(&profile("home"));
+        vaults.update(&profile("home"), false);
         vaults.locked(&[profile("work")]);
+        let report = vaults.report(given).unwrap();
+        assert_eq!(report.locked(), Some(false), "home is unlocked");
         let VaultsObserved::Observed {
-            locked,
             active_profiles,
             lock_state,
             ..
-        } = vaults.report(given)
+        } = report
         else {
             panic!("the account stands");
         };
-        assert!(!locked, "home is unlocked");
         assert!(active_profiles.is_empty(), "work is locked: not active");
         assert_eq!(
             lock_state,
-            Ok(BTreeMap::from([
-                (profile("work"), true),
-                (profile("home"), false)
-            ]))
+            VaultInventory::Known(
+                BTreeMap::from([(profile("work"), true), (profile("home"), false)])
+                    .try_into()
+                    .unwrap()
+            )
         );
 
         vaults.locked(&[]);
-        assert!(matches!(
-            vaults.report(given),
-            VaultsObserved::Observed { locked: true, .. }
-        ));
+        assert_eq!(vaults.report(given).unwrap().locked(), Some(true));
+        vaults.told(
+            given,
+            vec![profile("work")],
+            VaultInventory::Unavailable(sesame_types::v1::InventoryFailure::Io),
+        );
+        vaults.update(&profile("home"), false);
+        assert_eq!(vaults.report(given).unwrap().locked(), None);
+        vaults.locked(&[]);
+        assert_eq!(vaults.report(given).unwrap().locked(), None);
+        assert_eq!(vaults.is_active(given, &profile("work")), Some(false));
 
-        let mut none = Vaults::unknown("no account yet");
-        none.unlocked(&profile("work"));
+        let mut none = Vaults::unknown(AccountFailure::Awaiting);
+        none.update(&profile("work"), false);
         none.locked(&[]);
         assert!(
-            matches!(none.report(given), VaultsObserved::Unknown { .. }),
+            matches!(none.report(given).unwrap(), VaultsObserved::Unknown { .. }),
             "an announcement is no account"
         );
     }
@@ -1088,7 +1164,7 @@ mod tests {
         let announcement = |confinement: Confinement, mapped| DaemonAnnouncement {
             incarnation: uuid::Uuid::from_u128(1),
             version: "0".into(),
-            capabilities: vec![],
+            capabilities: sesame_types::v1::BusCapabilities::default(),
             confinement,
             process: process(mapped),
         };
@@ -1099,17 +1175,32 @@ mod tests {
         assert_eq!(
             enforcements.report(&[Daemon::Launcher, Daemon::Wm, Daemon::Snippets]),
             [
-                (Daemon::Profile, own.clone()),
-                (Daemon::Wm, enforcement(Confinement::Unsupported, 2)),
-                (Daemon::Launcher, enforcement(Confinement::UnitOnly, 1)),
+                EnforcementReport {
+                    daemon: Daemon::Profile,
+                    enforcement: own.clone()
+                },
+                EnforcementReport {
+                    daemon: Daemon::Wm,
+                    enforcement: enforcement(Confinement::Unsupported, 2)
+                },
+                EnforcementReport {
+                    daemon: Daemon::Launcher,
+                    enforcement: enforcement(Confinement::UnitOnly, 1)
+                },
             ],
             "a daemon in session that announced nothing (snippets) is absent"
         );
         assert_eq!(
             enforcements.report(&[Daemon::Wm]),
             [
-                (Daemon::Profile, own),
-                (Daemon::Wm, enforcement(Confinement::Unsupported, 2))
+                EnforcementReport {
+                    daemon: Daemon::Profile,
+                    enforcement: own
+                },
+                EnforcementReport {
+                    daemon: Daemon::Wm,
+                    enforcement: enforcement(Confinement::Unsupported, 2)
+                }
             ],
             "a daemon no longer in session (launcher) is absent"
         );

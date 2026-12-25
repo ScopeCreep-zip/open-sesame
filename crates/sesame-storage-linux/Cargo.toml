@@ -21,9 +21,7 @@ sesame-storage-backend = { workspace = true }
 # fchown, fchmod).
 rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true }
-# The canonical form the evidence digest is taken over.
-serde_json = { workspace = true }
-blake3 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }

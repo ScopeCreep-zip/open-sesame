@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// configuration file error is built here, so each names its file the same
 /// way.
 pub(crate) fn path_error(path: &Path, detail: impl std::fmt::Display) -> sesame_types::v1::Error {
-    sesame_types::v1::Error::Config(format!("{}: {detail}", path.display()))
+    sesame_types::v1::Error::Config(format!("{}: {detail}", path.display()).into())
 }
 
 /// Whether `path` exists. A failure to determine it (permission denied on
@@ -420,7 +420,7 @@ impl Capture {
             merge_layer(&mut merged, layer);
         }
         let mut config: Config = merged.try_into().map_err(|e| {
-            sesame_types::v1::Error::Config(format!("merged configuration is invalid: {e}"))
+            sesame_types::v1::Error::Config(format!("merged configuration is invalid: {e}").into())
         })?;
         floors.apply(&mut config);
         let errors: Vec<String> = crate::v1::validate(&config)
@@ -429,7 +429,7 @@ impl Capture {
             .map(|d| d.message)
             .collect();
         if !errors.is_empty() {
-            return Err(sesame_types::v1::Error::Config(errors.join("; ")));
+            return Err(sesame_types::v1::Error::Config(errors.join("; ").into()));
         }
         Ok(config)
     }
@@ -553,20 +553,14 @@ impl Floors {
 /// at every depth, and any other value the layer sets replaces the lower
 /// one. `config_version` keeps the highest. The floors are not merged
 /// here: `Floors` takes them from every layer.
-fn merge_layer(merged: &mut toml::Table, layer: toml::Table) {
-    for (key, value) in layer {
-        match (key.as_str(), merged.get_mut(&key), value) {
-            ("config_version", Some(toml::Value::Integer(lower)), toml::Value::Integer(higher)) => {
-                *lower = (*lower).max(higher);
-            }
-            (_, Some(toml::Value::Table(lower)), toml::Value::Table(higher)) => {
-                merge_tables(lower, higher);
-            }
-            (_, _, value) => {
-                merged.insert(key, value);
-            }
-        }
+fn merge_layer(merged: &mut toml::Table, mut layer: toml::Table) {
+    if let (Some(toml::Value::Integer(lower)), Some(toml::Value::Integer(higher))) = (
+        merged.get("config_version"),
+        layer.get_mut("config_version"),
+    ) {
+        *higher = (*higher).max(*lower);
     }
+    merge_tables(merged, layer);
 }
 
 /// Merge `higher` into `lower`: tables recursively, other values replace.
@@ -828,7 +822,7 @@ mod tests {
                 config.global.sandbox.require_process.protections(),
                 [Untraceable]
             );
-            assert!(config.global.sandbox.require_unit.protections().is_empty());
+            assert_eq!(config.global.sandbox.require_unit.protections(), []);
         }
         assert_eq!(
             merged(&[empty, stated])
@@ -1011,7 +1005,10 @@ mod tests {
     #[test]
     fn extensions_config_defaults_in_config() {
         let config = Config::default();
-        assert!(config.extensions.policy.allowed_registries.is_empty());
+        assert_eq!(
+            config.extensions.policy.allowed_registries,
+            Vec::<String>::new()
+        );
         assert!(!config.extensions.policy.require_signature);
     }
 
@@ -1024,7 +1021,10 @@ mod tests {
         "#;
         let parsed: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(parsed.agents.default.agent_type, "human");
-        assert!(parsed.extensions.policy.allowed_registries.is_empty());
+        assert_eq!(
+            parsed.extensions.policy.allowed_registries,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -1082,9 +1082,9 @@ mod tests {
         }
         let config = merged(&[written_before]);
         assert_eq!(config.profiles["default"].wm.dwell_ms, 250);
-        assert!(
-            retired_keys(&toml::from_str("[profiles.work.wm]\ndwell_ms = 400\n").unwrap())
-                .is_empty()
+        assert_eq!(
+            retired_keys(&toml::from_str("[profiles.work.wm]\ndwell_ms = 400\n").unwrap()),
+            Vec::<String>::new()
         );
     }
 
@@ -1098,9 +1098,16 @@ mod tests {
     }
 
     #[test]
-    fn the_configuration_version_keeps_the_highest() {
-        let config = merged(&["config_version = 4\n", "config_version = 3\n"]);
-        assert_eq!(config.config_version, 4);
+    fn only_the_root_configuration_version_keeps_the_highest() {
+        let one = "config_version = 4\n[nested]\nconfig_version = 4\n";
+        let two = "config_version = 3\n[nested]\nconfig_version = 3\n";
+        for (lower, higher, nested) in [(one, two, 3), (two, one, 4)] {
+            let mut table = toml::from_str(lower).unwrap();
+            merge_layer(&mut table, toml::from_str(higher).unwrap());
+            assert_eq!(table["config_version"].as_integer(), Some(4));
+            assert_eq!(table["nested"]["config_version"].as_integer(), Some(nested));
+            assert_eq!(merged(&[lower, higher]).config_version, 4);
+        }
     }
 
     #[test]
