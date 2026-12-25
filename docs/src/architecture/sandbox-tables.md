@@ -56,7 +56,7 @@ is refused that call during the work without it on every CI architecture.
 | `Sqlite` | `pwrite64`, `pread64`, `fsync`, `unlink`, `geteuid`, `newfstatat` |
 | `PrivateDirs` | `mkdir`, `fchmod`, `fsync`, `geteuid` |
 | `AtomicFiles` | `fchmod`, `renameat`, `fsync`, `unlink`, `mkdir` |
-| `AuditLog` | none |
+| `AuditLog` | `pread64` |
 | `Custody` | none |
 
 | Table | Call | The code path that makes it |
@@ -139,7 +139,7 @@ is refused that call during the work without it on every CI architecture.
 | `Sqlite` | `pwrite64`, `pread64`, `fsync`, `unlinkat`, `geteuid`, `newfstatat` |
 | `PrivateDirs` | `mkdirat`, `fchmod`, `fsync`, `geteuid` |
 | `AtomicFiles` | `fchmod`, `renameat`, `fsync`, `unlinkat`, `mkdirat` |
-| `AuditLog` | none |
+| `AuditLog` | `pread64` |
 | `Custody` | none |
 
 | Table | Call | The code path that makes it |

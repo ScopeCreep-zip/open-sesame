@@ -43,6 +43,7 @@ pub use config_watch::{ConfigWatch, watch_config};
 pub use enforcement::process_enforcement;
 pub use event_loop::{EventLoop, Wake, Watchdog};
 pub use reload::{ConfigApplicationState, Reload};
+pub use sesame_bus::v1::carried::Refusal;
 #[cfg(unix)]
 pub use signals::reload_signal;
 pub use signals::{Shutdown, ShutdownSignal};
@@ -60,12 +61,11 @@ use std::sync::Arc;
 /// The connection future is boxed: the Secret Service handshake is a deep
 /// state machine, and inlined into a caller's future (the window manager's event
 /// loop) it exceeds the compiler's layout query depth.
-#[must_use]
 pub fn credential_store() -> BoxFuture<'static, Option<Arc<dyn CredentialStore>>> {
     Box::pin(async {
         #[cfg(target_os = "linux")]
         {
-            match sesame_platform_linux::v1::keyring::SecretServiceStore::connect().await {
+            match sesame_platform_linux_bus::v1::keyring::SecretServiceStore::connect().await {
                 Ok(store) => Some(Arc::new(store) as Arc<dyn CredentialStore>),
                 Err(e) => {
                     tracing::info!(error = %e, "platform credential store unavailable");
@@ -114,6 +114,24 @@ pub fn confine(
     daemon: sesame_types::v1::Daemon,
     build: Build,
 ) -> anyhow::Result<sesame_types::v1::Confinement> {
+    #[cfg(target_os = "linux")]
+    {
+        sandbox::apply(layout, config, daemon, build)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = build;
+        fix_process(layout, config, daemon)?;
+        tracing::warn!(%daemon, "In-process sandbox unsupported on this platform");
+        Ok(sesame_types::v1::Confinement::Unsupported)
+    }
+}
+
+fn fix_process(
+    layout: &Layout,
+    config: &sesame_config::v1::Config,
+    daemon: sesame_types::v1::Daemon,
+) -> anyhow::Result<()> {
     let process = enforcement::fix(layout).context("Failed to read process enforcement")?;
     tracing::info!(%daemon, process = %process.fields(daemon), "process enforcement");
     let sandbox = &config.global.sandbox;
@@ -140,16 +158,7 @@ pub fn confine(
             "process protections not enforced"
         );
     }
-    #[cfg(target_os = "linux")]
-    {
-        sandbox::apply(layout, config, daemon, build)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (layout, build);
-        tracing::warn!(%daemon, "In-process sandbox unsupported on this platform");
-        Ok(sesame_types::v1::Confinement::Unsupported)
-    }
+    Ok(())
 }
 
 /// Hold this process to `nofile` open files and to the locked memory
@@ -207,9 +216,10 @@ pub fn prepare_resources(config: &sesame_config::v1::Config, nofile: u64) -> any
 /// created, or the configuration cannot be loaded.
 pub fn startup(
     daemon: sesame_types::v1::Daemon,
+    owner: &Arc<sesame_types::v1::exact::driver::Governance>,
 ) -> anyhow::Result<(Layout, sesame_config::v1::Config)> {
     let helper_unenforced =
-        service::enter(daemon).with_context(|| format!("Failed to start {daemon}"))?;
+        service::enter(daemon, owner).with_context(|| format!("Failed to start {daemon}"))?;
     // Stated once by the process that runs the daemon: the process that
     // stands for a service does not return from `enter`, and the service's
     // own executes itself once inside it before it does.

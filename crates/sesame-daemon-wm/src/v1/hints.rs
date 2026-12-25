@@ -246,7 +246,7 @@ mod tests {
         let bindings = BTreeMap::from([("x".to_owned(), binding(&["Firefox"], None))]);
         assert_eq!(keys_for_app("org.mozilla.firefox", &bindings), ['x']);
         assert_eq!(keys_for_app("firefox", &bindings), ['x']);
-        assert!(keys_for_app("ghostty", &bindings).is_empty());
+        assert_eq!(keys_for_app("ghostty", &bindings), Vec::<char>::new());
     }
 
     /// The issue's own sequence: keys follow the order apps are opened, and
@@ -371,7 +371,7 @@ mod tests {
             "case-insensitive"
         );
         assert_eq!(members(Some('g'), &apps, &bindings), [1]);
-        assert!(members(Some('z'), &apps, &bindings).is_empty());
+        assert_eq!(members(Some('z'), &apps, &bindings), Vec::<usize>::new());
         assert_eq!(
             members(None, &apps, &bindings),
             [0, 1, 2, 3, 4],
@@ -384,9 +384,12 @@ mod tests {
         let mut ghostty = binding(&["ghostty"], Some("ghostty"));
         ghostty.enabled = false;
         let bindings = BTreeMap::from([("t".to_owned(), ghostty)]);
-        assert!(keys_for_app("ghostty", &bindings).is_empty());
+        assert_eq!(keys_for_app("ghostty", &bindings), Vec::<char>::new());
         assert!(binding_for_key('t', &bindings).is_none());
-        assert!(members(Some('t'), &["ghostty"], &bindings).is_empty());
+        assert_eq!(
+            members(Some('t'), &["ghostty"], &bindings),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

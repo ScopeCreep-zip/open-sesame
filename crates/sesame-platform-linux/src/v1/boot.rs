@@ -17,7 +17,7 @@ const READ_BOUND: u64 = 38;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BootIdError {
-    #[error("reading {BOOT_ID_PATH}: {0}")]
+    #[error("cannot read {BOOT_ID_PATH}")]
     Read(#[source] std::io::Error),
     #[error("{BOOT_ID_PATH} is not one canonical UUID followed by a newline")]
     Malformed,
@@ -61,10 +61,10 @@ fn parse(text: &[u8]) -> Result<[u8; 16], BootIdError> {
         digits.push(digit);
     }
     let mut bytes = [0_u8; 16];
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        let [high, low] = pair else {
-            return Err(BootIdError::Malformed);
-        };
+    let (pairs, []) = digits.as_chunks::<2>() else {
+        return Err(BootIdError::Malformed);
+    };
+    for (byte, &[high, low]) in bytes.iter_mut().zip(pairs) {
         *byte = (high << 4) | low;
     }
     Ok(bytes)

@@ -74,9 +74,9 @@ pub enum CodeIdentityError {
     SigningInformation(i32),
     #[error("validated signing information lacks or mistypes {0}")]
     MissingField(&'static str),
-    #[error("signing identifier {actual:?} is not {expected:?}")]
+    #[error("signing identifier does not match {expected}")]
     Identifier { actual: String, expected: String },
-    #[error("Team ID {actual:?} is not {expected:?}")]
+    #[error("Team ID does not match {expected}")]
     Team { actual: String, expected: String },
     #[error("code is ad-hoc signed")]
     AdHoc,
@@ -257,9 +257,14 @@ mod tests {
 
     #[test]
     fn foreign_identifier_is_sanitized_in_the_error() {
-        let Err(CodeIdentityError::Identifier { actual, .. }) =
-            policy().check(info("evil\n\x1b[2Jid", TEAM, kSecCodeSignatureRuntime, 3))
-        else {
+        let error = policy()
+            .check(info("evil\n\x1b[2Jid", TEAM, kSecCodeSignatureRuntime, 3))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("signing identifier does not match {ID}")
+        );
+        let CodeIdentityError::Identifier { actual, .. } = error else {
             panic!("expected identifier mismatch");
         };
         assert!(!actual.chars().any(char::is_control));

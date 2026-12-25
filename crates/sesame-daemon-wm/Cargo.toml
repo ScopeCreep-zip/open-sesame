@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.sesame]
+runtime = "tokio"
+
 [lints]
 workspace = true
 
@@ -31,7 +34,8 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-sesame-platform-linux = { workspace = true, features = ["cosmic"] }
+sesame-platform-linux = { workspace = true }
+sesame-platform-linux-bus = { workspace = true, features = ["cosmic"] }
 smithay-client-toolkit = { workspace = true }
 wayland-client = { workspace = true }
 wayland-protocols = { workspace = true }

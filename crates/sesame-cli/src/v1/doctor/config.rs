@@ -7,7 +7,7 @@ use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::AskError;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    ConfigConsumerStatus, ConfigRevision, DaemonRequest, Reply, Request, SecurityLevel, WatchStatus,
+    ConfigConsumerStatus, ConfigRevision, DaemonRequest, Reply, Request, SecurityLevel,
 };
 
 use super::{Check, Status};
@@ -43,19 +43,18 @@ fn convergence(
                  Remediation: `systemctl --user restart {unit}`."
             ),
         ),
-        Ok(_) => match &status.observation.watch {
-            WatchStatus::Native => (
+        Ok(_) => match status.observation.watch.degradation() {
+            None => (
                 Status::Pass,
                 "state=converged watch=native".to_owned(),
                 EXPECTED.to_owned(),
             ),
-            WatchStatus::Degraded(errors) => (
+            Some(reason) => (
                 Status::Warn,
                 "state=converged watch=timer".to_owned(),
                 format!(
-                    "{EXPECTED} Cause: {}. Impact: a change applies at the next timer \
-                     reconciliation.",
-                    errors.join("; ")
+                    "{EXPECTED} Cause: {reason}. Impact: a change applies at the next timer \
+                     reconciliation."
                 ),
             ),
         },
@@ -76,15 +75,15 @@ fn server_absent(error: &anyhow::Error) -> bool {
 
 /// One check per daemon, and a failed `config.sources` check when the
 /// sources cannot be read or change while the daemons are asked.
-pub(super) async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
-    let daemons = match super::probe::expected_daemons() {
+pub(super) async fn checks(
+    bus: &mut Bus,
+    layout: &Layout,
+    applicable: super::probe::Expected<'_>,
+) -> Vec<Check> {
+    let daemons = match applicable {
         Ok(daemons) => daemons,
         Err(error) => {
-            return vec![Check::probe_failed(
-                "config.applicability",
-                CATEGORY,
-                &error,
-            )];
+            return vec![Check::probe_failed("config.applicability", CATEGORY, error)];
         }
     };
     let sources_failed = |error: sesame_types::v1::Error| {
@@ -103,7 +102,7 @@ pub(super) async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
         Err(error) => return vec![Check::probe_failed("config.bus", CATEGORY, &error)],
     };
     let mut checks = Vec::new();
-    for daemon in daemons {
+    for &daemon in daemons {
         let id = format!("config.{}.convergence", daemon.short_name());
         let response = crate::v1::ipc::rpc(
             client,
@@ -155,7 +154,10 @@ pub(super) async fn checks(bus: &mut Bus, layout: &Layout) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sesame_types::v1::{ConfigApplication, ConfigStatus, ReconcileStatus};
+    use sesame_types::v1::{
+        ApplicationFailure, ConfigApplication, ConfigStatus, ReconcileStatus, RestartField,
+        WatchStatus,
+    };
 
     fn current() -> ConfigConsumerStatus {
         let revision = ConfigRevision([1; 32]);
@@ -186,7 +188,7 @@ mod tests {
                 EXPECTED.to_owned()
             )
         );
-        status.observation.watch = WatchStatus::Degraded(vec!["watch limit".into()]);
+        status.observation.watch = WatchStatus::Registration;
         let (warned, value, description) = convergence(&status, revision, UNIT);
         assert_eq!(
             (warned, value.as_str()),
@@ -195,7 +197,7 @@ mod tests {
         assert_eq!(
             description,
             format!(
-                "{EXPECTED} Cause: watch limit. Impact: a change applies at the next timer \
+                "{EXPECTED} Cause: directory watch registration failed. Impact: a change applies at the next timer \
                  reconciliation."
             )
         );
@@ -228,8 +230,8 @@ mod tests {
         let revision = ConfigRevision([1; 32]);
         for observation in [
             ReconcileStatus::Pending,
-            ReconcileStatus::Rejected("invalid policy".into()),
-            ReconcileStatus::Unreadable("permission denied".into()),
+            ReconcileStatus::Rejected,
+            ReconcileStatus::Unreadable,
         ] {
             let mut status = current();
             status.observation.reconciliation = observation;
@@ -247,11 +249,11 @@ mod tests {
             },
             ConfigApplication::Rejected {
                 revision,
-                reason: "resource unavailable".into(),
+                reason: ApplicationFailure::ResourceLost,
             },
             ConfigApplication::RestartRequired {
                 revision,
-                fields: vec!["crypto".into()],
+                fields: vec![RestartField::Crypto],
             },
         ] {
             let mut status = current();

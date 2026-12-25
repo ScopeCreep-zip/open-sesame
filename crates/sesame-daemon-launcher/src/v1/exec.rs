@@ -32,7 +32,7 @@
 //! is not is refused, never passed on altered.
 
 use freedesktop_desktop_entry::DesktopEntry;
-use sesame_types::v1::LaunchDenial;
+use sesame_types::v1::{ExecError, LaunchDenial};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -98,9 +98,7 @@ pub fn invocations(
             .ok_or_else(|| LaunchDenial::ActionNotFound {
                 action: action.to_owned(),
             })?,
-        None => entry
-            .exec()
-            .ok_or_else(|| invalid("the entry has no Exec"))?,
+        None => entry.exec().ok_or_else(|| invalid(ExecError::Missing))?,
     };
     let mut words = split(exec)?;
     let has_code = |codes: &[char]| {
@@ -127,23 +125,21 @@ pub fn invocations(
         file: entry
             .path
             .to_str()
-            .ok_or_else(|| invalid("the entry's file path is not UTF-8"))?,
+            .ok_or_else(|| invalid(ExecError::PathEncoding))?,
     };
     batches
         .into_iter()
         .map(|batch| {
             let mut argv = expand(&words, &batch, &values)?;
             let Some(program) = argv.first() else {
-                return Err(invalid("the command is empty"));
+                return Err(invalid(ExecError::Empty));
             };
             if program.contains('=') {
-                return Err(invalid(&format!(
-                    "the command starts with the variable assignment '{program}'"
-                )));
+                return Err(invalid(ExecError::Assignment));
             }
             argv.extend(launch_args.iter().cloned());
             if argv.iter().any(|arg| arg.contains('\0')) {
-                return Err(invalid("an argument holds a NUL character"));
+                return Err(invalid(ExecError::Nul));
             }
             Ok(Invocation { argv, uris: batch })
         })
@@ -219,9 +215,10 @@ fn executable(path: &Path) -> Option<bool> {
     Some(accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok())
 }
 
-fn invalid(reason: &str) -> LaunchDenial {
+fn invalid(reason: ExecError) -> LaunchDenial {
     LaunchDenial::ExecInvalid {
-        reason: reason.to_owned(),
+        reason,
+        terminal: None,
     }
 }
 
@@ -257,10 +254,10 @@ fn split(exec: &str) -> Result<Vec<Word>, LaunchDenial> {
                 let mut quoted = Some(std::mem::take(word));
                 loop {
                     match chars.next() {
-                        None => return Err(invalid("an unmatched double quote")),
+                        None => return Err(invalid(ExecError::UnmatchedQuote)),
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            None => return Err(invalid("an unmatched double quote")),
+                            None => return Err(invalid(ExecError::UnmatchedQuote)),
                             Some(e @ ('"' | '`' | '$' | '\\')) => literal(&mut quoted, e),
                             Some(other) => {
                                 literal(&mut quoted, '\\');
@@ -351,7 +348,7 @@ fn local_path(uri: &str) -> Result<String, LaunchDenial> {
         Ok(None) => Ok(uri.to_owned()),
         Err(reason) => Err(LaunchDenial::UriInvalid {
             uri: uri.to_owned(),
-            reason: reason.to_string(),
+            reason,
         }),
     }
 }
@@ -538,12 +535,14 @@ pub(crate) mod tests {
 
     #[test]
     fn malformed_command_lines_are_refused() {
-        for exec in ["app \"unterminated", "VAR=1 app", "%u", ""] {
+        for (exec, reason) in [
+            ("app \"unterminated", ExecError::UnmatchedQuote),
+            ("PRIVATE=private-marker app", ExecError::Assignment),
+            ("%u", ExecError::Empty),
+            ("", ExecError::Empty),
+        ] {
             let result = run(&format!("Exec={exec}\n"), None, &[]);
-            assert!(
-                matches!(result, Err(LaunchDenial::ExecInvalid { .. })),
-                "{exec}: {result:?}"
-            );
+            assert_eq!(result.unwrap_err(), invalid(reason));
         }
         assert!(matches!(
             run("DBusActivatable=true\n", None, &[]),
@@ -565,7 +564,7 @@ pub(crate) mod tests {
             run("Exec=viewer %f\n", None, &[remote]).unwrap_err(),
             LaunchDenial::UriInvalid {
                 uri: remote.into(),
-                reason: "names another host".into()
+                reason: sesame_types::v1::FileUriError::AnotherHost
             }
         );
         assert_eq!(

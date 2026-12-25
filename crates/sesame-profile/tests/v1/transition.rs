@@ -2,7 +2,7 @@ use sesame_profile::v1::AuditAction;
 use sesame_profile::v1::transition::{TransitionPhase, TransitionRecord, TransitionReplay};
 use sesame_types::v1::{
     DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionIntent,
-    TransitionOutcome, TrustProfileName,
+    TransitionOutcome, TransitionUncertainty, TrustProfileName,
 };
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ fn lost_acknowledgement_stays_pending_until_exact_execution_evidence() {
     replay
         .apply(&TransitionRecord::Unresolved {
             operation_id: intent.operation_id,
-            reason: "response lost".into(),
+            reason: TransitionUncertainty::Unanswered,
         })
         .unwrap();
     assert_eq!(replay.pending().count(), 1);
@@ -134,7 +134,7 @@ fn committed_execution_resolves_lost_response_and_preserves_exact_evidence() {
     replay
         .apply(&TransitionRecord::Unresolved {
             operation_id: intent.operation_id,
-            reason: "response lost".into(),
+            reason: TransitionUncertainty::Unanswered,
         })
         .unwrap();
     let action = AuditAction::ProfileTransitionExecuted {
@@ -142,10 +142,20 @@ fn committed_execution_resolves_lost_response_and_preserves_exact_evidence() {
     };
     replay.apply_action(&action).unwrap();
     replay.apply_action(&action).unwrap();
+    let AuditAction::ProfileTransitionExecuted { execution: source } = &action else {
+        panic!("expected execution");
+    };
+    let retained = replay.execution(intent.operation_id).unwrap();
+    assert_ne!(
+        retained.intent.profile.as_ptr(),
+        source.intent.profile.as_ptr()
+    );
+    drop(action);
+    assert_eq!(retained, &execution);
     replay
         .apply(&TransitionRecord::Unresolved {
             operation_id: intent.operation_id,
-            reason: "later retry lost contact".into(),
+            reason: TransitionUncertainty::Unanswered,
         })
         .unwrap();
     assert_eq!(replay.pending().count(), 0);

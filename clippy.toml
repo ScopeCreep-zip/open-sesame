@@ -3,6 +3,13 @@
 # location-bearing input anywhere else re-derives the layout and bypasses the
 # test root, so it fails the build.
 disallowed-methods = [
+  { path = "serde_json::from_slice", reason = "use sesame_types::v1::archive for exact recursive duplicate rejection" },
+  { path = "serde_json::from_reader", reason = "bound the record before sesame_types::v1::archive decodes it" },
+  { path = "serde_json::from_str", reason = "use sesame_types::v1::archive" },
+  { path = "serde_json::from_value", reason = "use sesame_types::v1::archive" },
+  { path = "serde_json::Deserializer::from_slice", reason = "use sesame_types::v1::archive" },
+  { path = "serde_json::Deserializer::from_str", reason = "use sesame_types::v1::archive" },
+  { path = "serde_json::Deserializer::from_reader", reason = "use sesame_types::v1::archive" },
   { path = "dirs::config_dir", reason = "use sesame_layout::v1::Layout" },
   { path = "dirs::config_local_dir", reason = "use sesame_layout::v1::Layout" },
   { path = "dirs::cache_dir", reason = "use sesame_layout::v1::Layout" },

@@ -29,10 +29,14 @@ impl Authority {
 
 impl OperationAuthorizer for Authority {
     fn authorize(&self, request: OperationAuthorization<'_>) -> Result<(), AuthorizationError> {
+        assert!(request.evidence.proof.is_none());
         self.asked.lock().unwrap().push((
             request.principal.effective_uid().as_raw(),
             request.asked,
-            request.evidence.clone(),
+            AuthorizationEvidence {
+                interaction: request.evidence.interaction,
+                proof: None,
+            },
         ));
         (self.outcome)()
     }
@@ -61,8 +65,18 @@ fn interactive() -> AuthorizationEvidence {
 /// `authority`.
 fn custodian(authority: Arc<Authority>) -> (CustodyRoot, AuditCustodian) {
     let temporary = CustodyRoot::new();
-    let service = AuditCustodian::new(temporary.held(), authority);
+    let service =
+        AuditCustodian::new(Arc::new(Governance::start()), temporary.held(), authority).unwrap();
     (temporary, service)
+}
+
+fn reopen(temporary: &CustodyRoot) -> AuditCustodian {
+    AuditCustodian::new(
+        Arc::new(Governance::start()),
+        temporary.held(),
+        Authority::answering(granted),
+    )
+    .unwrap()
 }
 
 fn history(signer: &AuditAuthority) -> (AuditGenesis, AuditCheckpoint) {
@@ -98,6 +112,14 @@ fn stored(temporary: &CustodyRoot, uid: u32, genesis: &AuditGenesis) -> std::pat
         .join(genesis.installation_id.to_string())
 }
 
+fn history_directory(temporary: &CustodyRoot, genesis: &AuditGenesis) -> TrustedDirectory {
+    let root = temporary.held();
+    root.open_directory(&effective_uid().to_string(), root.policy())
+        .unwrap()
+        .open_directory(&genesis.installation_id.to_string(), root.policy())
+        .unwrap()
+}
+
 /// A custodian holding one enrolled history of this user's.
 fn fixture() -> (
     CustodyRoot,
@@ -110,9 +132,55 @@ fn fixture() -> (
     let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let (genesis, initial) = history(&signer);
     service
-        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .execute(&principal(effective_uid()), &enroll(&genesis, &initial))
         .unwrap();
     (temporary, service, signer, genesis, initial)
+}
+
+#[tokio::test]
+async fn runtime_entry_is_refused_before_authorization_or_locking() {
+    let (ready, receive) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let (_root, service, _, genesis, _) = fixture();
+        let service = Arc::new(service);
+        let retained = request(&genesis, CustodyOperation::Retained);
+        assert!(ready.send((Arc::clone(&service), genesis)).is_ok());
+        wait.blocking_recv().unwrap();
+        service
+            .execute(&principal(effective_uid()), &retained)
+            .unwrap();
+    });
+    let (service, genesis) = receive.await.unwrap();
+    let retained = request(&genesis, CustodyOperation::Retained);
+    assert!(matches!(
+        service.execute(&principal(effective_uid()), &retained),
+        Err(CustodyServiceError::RuntimeContext)
+    ));
+    drop(service);
+    resume.send(()).unwrap();
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn locking_one_history_leaves_another_available_and_misses_release_capacity() {
+    let (_root, service, signer, genesis, _) = fixture();
+    let uid = effective_uid();
+    let slot = service.slot((uid, genesis.installation_id)).unwrap();
+    let _busy = slot.lock().unwrap();
+    let (other, initial) = history(&signer);
+    let client = principal(uid);
+    let lookup = request(&other, CustodyOperation::Retained);
+    assert!(matches!(
+        service.execute(&client, &lookup),
+        Err(CustodyServiceError::NotEnrolled { .. })
+    ));
+    assert_eq!(service.histories.lock().unwrap().len(), 1);
+    service.execute(&client, &enroll(&other, &initial)).unwrap();
+    service.execute(&client, &lookup).unwrap();
+    assert_eq!(service.histories.lock().unwrap().len(), 2);
 }
 
 /// Enrollment asks the helper's authority for the audit enrollment right,
@@ -130,7 +198,7 @@ fn an_enrollment_is_authorized_about_the_admitted_uid_and_answered_with_what_is_
         custody_authority,
         checkpoint,
     } = service
-        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .execute(&principal(effective_uid()), &enroll(&genesis, &initial))
         .unwrap()
     else {
         panic!("an enrollment is answered with what is retained");
@@ -152,7 +220,7 @@ fn an_enrollment_is_authorized_about_the_admitted_uid_and_answered_with_what_is_
         service
             .execute(
                 &principal(effective_uid()),
-                request(&genesis, CustodyOperation::Retained)
+                &request(&genesis, CustodyOperation::Retained)
             )
             .is_ok()
     );
@@ -180,7 +248,7 @@ fn an_enrollment_the_authority_refuses_writes_nothing() {
         let (temporary, service) = custodian(Authority::answering(outcome));
         let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
         let (genesis, initial) = history(&signer);
-        match service.execute(&principal(effective_uid()), enroll(&genesis, &initial)) {
+        match service.execute(&principal(effective_uid()), &enroll(&genesis, &initial)) {
             Err(CustodyServiceError::Authorization(error)) => assert_eq!(error.refusal, refusal),
             other => panic!("expected a refusal of class {refusal:?}: {other:?}"),
         }
@@ -211,7 +279,7 @@ fn a_history_is_stored_under_its_owner_and_reached_by_no_other_uid() {
     assert!(matches!(
         service.execute(
             &principal(other),
-            request(&genesis, CustodyOperation::Retained)
+            &request(&genesis, CustodyOperation::Retained)
         ),
         Err(CustodyServiceError::NotEnrolled { installation })
             if installation == genesis.installation_id
@@ -220,7 +288,7 @@ fn a_history_is_stored_under_its_owner_and_reached_by_no_other_uid() {
         custody_authority: others,
         ..
     } = service
-        .execute(&principal(other), enroll(&genesis, &initial))
+        .execute(&principal(other), &enroll(&genesis, &initial))
         .unwrap()
     else {
         panic!("an enrollment is answered with what is retained");
@@ -236,7 +304,7 @@ fn a_history_is_stored_under_its_owner_and_reached_by_no_other_uid() {
     } = service
         .execute(
             &principal(owner),
-            request(&genesis, CustodyOperation::Retained),
+            &request(&genesis, CustodyOperation::Retained),
         )
         .unwrap()
     else {
@@ -270,17 +338,17 @@ fn an_account_at_its_bound_enrolls_no_further_installation() {
     }
     let (last, last_initial) = history(&signer);
     service
-        .execute(&principal(owner), enroll(&last, &last_initial))
+        .execute(&principal(owner), &enroll(&last, &last_initial))
         .unwrap();
     let (refused, refused_initial) = history(&signer);
     assert!(matches!(
-        service.execute(&principal(owner), enroll(&refused, &refused_initial)),
+        service.execute(&principal(owner), &enroll(&refused, &refused_initial)),
         Err(CustodyServiceError::OwnerCapacity)
     ));
     assert!(!stored(&temporary, owner, &refused).exists());
     assert!(
         service
-            .execute(&principal(owner), enroll(&last, &last_initial))
+            .execute(&principal(owner), &enroll(&last, &last_initial))
             .is_ok(),
         "an enrolled installation is answered at the bound"
     );
@@ -288,7 +356,7 @@ fn an_account_at_its_bound_enrolls_no_further_installation() {
         service
             .execute(
                 &principal(owner.wrapping_add(1)),
-                enroll(&refused, &refused_initial)
+                &enroll(&refused, &refused_initial)
             )
             .is_ok(),
         "the bound is each account's own"
@@ -304,11 +372,12 @@ fn an_enrollment_asked_again_is_answered_alike_and_another_genesis_is_refused() 
     let directory = stored(&temporary, effective_uid(), &genesis);
     let names = ["custody.seed", "enrollment.json", "checkpoints.jsonl"];
     let before = names.map(|name| std::fs::read(directory.join(name)).unwrap());
+    let enrollment = enroll(&genesis, &initial);
     let first = service
-        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .execute(&principal(effective_uid()), &enrollment)
         .unwrap();
     let second = service
-        .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+        .execute(&principal(effective_uid()), &enrollment)
         .unwrap();
     assert_eq!(
         serde_json::to_vec(&first).unwrap(),
@@ -325,7 +394,7 @@ fn an_enrollment_asked_again_is_answered_alike_and_another_genesis_is_refused() 
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
-            enroll(&foreign, &foreign_initial)
+            &enroll(&foreign, &foreign_initial)
         ),
         Err(CustodyServiceError::Enrollment(_))
     ));
@@ -347,7 +416,7 @@ fn an_enrollment_of_another_installations_genesis_is_refused() {
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
-            AuditCustodyRequest {
+            &AuditCustodyRequest {
                 installation_id: named,
                 operation: CustodyOperation::Enroll {
                     genesis: genesis.clone(),
@@ -359,6 +428,170 @@ fn an_enrollment_of_another_installations_genesis_is_refused() {
         Err(CustodyServiceError::WrongInstallation)
     ));
     assert!(!temporary.path().join(effective_uid().to_string()).exists());
+    assert!(authority.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn enrollment_rejects_a_changed_log_id_and_matches_custody() {
+    let (temporary, service, _, genesis, _) = fixture();
+    let directory = history_directory(&temporary, &genesis);
+    let scope = service.owner.scope::<Wire>();
+    let original = directory
+        .read_file(ENROLLMENT, scope.file_bytes())
+        .unwrap()
+        .unwrap();
+    let mut wire: Wire = sesame_types::v1::archive::decode_local(&scope, &original).unwrap();
+    let retained = Enrollment::try_from(&wire).unwrap();
+    wire.genesis.log_id = Uuid::nil();
+    assert!(matches!(
+        Enrollment::try_from(&wire),
+        Err(CustodyServiceError::Evidence(_))
+    ));
+    let CustodyResult::Retained {
+        genesis: held,
+        custody_authority,
+        ..
+    } = service
+        .execute(
+            &principal(effective_uid()),
+            &request(&genesis, CustodyOperation::Retained),
+        )
+        .unwrap()
+    else {
+        panic!("expected retained custody");
+    };
+    assert_eq!(retained.genesis, held);
+    assert_eq!(retained.origin, held.digest());
+    assert_eq!(retained.custody_authority, custody_authority);
+}
+
+#[test]
+fn custody_storage_refusal_is_internal() {
+    let failure = String::new().try_reserve(usize::MAX).unwrap_err();
+    let error = CustodyServiceError::from(failure);
+    assert_eq!(
+        crate::v1::session::custody_error(&error).code,
+        sesame_storage_protocol::v1::HelperErrorCode::Internal
+    );
+}
+
+#[test]
+fn enrollment_limits_output_and_never_reflects_rejected_fields() {
+    let (temporary, service, _signer, genesis, _initial) = fixture();
+    let owner = effective_uid();
+    let directory = history_directory(&temporary, &genesis);
+    drop(service);
+    let service = reopen(&temporary);
+    let scope = service.owner.scope::<Wire>();
+    let original = directory
+        .read_file(ENROLLMENT, scope.file_bytes())
+        .unwrap()
+        .unwrap();
+    let record: Wire = sesame_types::v1::archive::decode_local(&scope, &original).unwrap();
+    let mut buffer = vec![0; original.len()];
+    assert_eq!(
+        sesame_types::v1::archive::encode_into(&record, &mut buffer).unwrap(),
+        original
+    );
+    let short = sesame_types::v1::archive::encode_into(&record, &mut buffer[1..])
+        .map_err(CustodyServiceError::from)
+        .unwrap_err();
+    assert!(matches!(short, CustodyServiceError::Encoding(_)));
+    assert_eq!(
+        sesame_types::v1::PrivateCause::decoder_position(&short),
+        None
+    );
+    for size in [31, 33] {
+        let mut document: serde_json::Value = sesame_types::v1::archive::decode(&original).unwrap();
+        document["custody_authority"] = serde_json::json!(vec![0; size]);
+        directory
+            .replace_file(ENROLLMENT, &serde_json::to_vec(&document).unwrap())
+            .unwrap();
+        assert!(matches!(
+            service.execute(
+                &principal(owner),
+                &request(&genesis, CustodyOperation::Retained)
+            ),
+            Err(CustodyServiceError::Encoding(_))
+        ));
+    }
+    directory
+        .replace_file(ENROLLMENT, br#"{"private-field":true}"#)
+        .unwrap();
+    let read = || {
+        service
+            .execute(
+                &principal(owner),
+                &request(&genesis, CustodyOperation::Retained),
+            )
+            .unwrap_err()
+    };
+    let (error, silent) = sesame_logging::v1::capture_log(tracing::Level::WARN, read);
+    assert_eq!(silent, "");
+    let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+        crate::v1::session::handle_custody_failure(&principal(owner), &error)
+    });
+    let private = std::error::Error::source(&error).unwrap();
+    assert!(private.is::<sesame_types::v1::PrivateCause>());
+    assert!(private.source().is_none());
+    let (class, line, column) = sesame_types::v1::PrivateCause::decoder_position(&error).unwrap();
+    assert_eq!(class, sesame_types::v1::archive::Class::Data);
+    assert_eq!(line, 1);
+    assert!(column > 0);
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains("class=Data"));
+    assert!(log.contains("line=1"));
+    assert!(log.contains(&format!("column={column}")));
+    assert!(!log.contains("private"));
+    assert_eq!(error.to_string(), "invalid audit custody enrollment record");
+    assert!(!format!("{error:?} {error}").contains("private"));
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"code":"Internal"}"#
+    );
+    directory.replace_file(ENROLLMENT, &original).unwrap();
+    service
+        .execute(
+            &principal(owner),
+            &request(&genesis, CustodyOperation::Retained),
+        )
+        .unwrap();
+}
+
+#[test]
+fn checkpoint_decode_failure_reaches_only_the_handling_boundary() {
+    let (temporary, service, _, genesis, _) = fixture();
+    let owner = effective_uid();
+    let directory = history_directory(&temporary, &genesis);
+    drop(service);
+    let invalid = b"{\"private-checkpoint\":!}\n";
+    directory.replace_file(FILES.journal, invalid).unwrap();
+    let service = reopen(&temporary);
+    let client = principal(owner);
+    let (error, silent) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+        service
+            .execute(&client, &request(&genesis, CustodyOperation::Retained))
+            .unwrap_err()
+    });
+    assert_eq!(silent, "");
+    let (class, line, column) = sesame_types::v1::PrivateCause::decoder_position(&error).unwrap();
+    let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+        crate::v1::session::handle_custody_failure(&client, &error)
+    });
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains(&format!("class={class:?} line={line} column={column}")));
+    assert_eq!(
+        reply.code,
+        sesame_storage_protocol::v1::HelperErrorCode::Conflict
+    );
+    assert!(!format!("{log} {error:?} {reply:?}").contains("private-checkpoint"));
+    assert_eq!(
+        directory
+            .read_file(FILES.journal, u64::try_from(invalid.len()).unwrap())
+            .unwrap()
+            .unwrap(),
+        invalid
+    );
 }
 
 /// A record stored under one uid that names another owner is refused
@@ -374,11 +607,11 @@ fn a_record_that_names_another_owner_than_its_directory_is_refused() {
         temporary.path().join(other.to_string()),
     )
     .unwrap();
-    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    let service = reopen(&temporary);
     assert!(matches!(
         service.execute(
             &principal(other),
-            request(&genesis, CustodyOperation::Retained)
+            &request(&genesis, CustodyOperation::Retained)
         ),
         Err(CustodyServiceError::ForeignPrincipal)
     ));
@@ -396,7 +629,7 @@ fn retained_checkpoint_is_native_principal_bound_before_and_after_cache_admissio
     };
     assert!(unenrolled(service.execute(
         &principal(effective_uid().wrapping_add(1)),
-        request(&genesis, CustodyOperation::Retained)
+        &request(&genesis, CustodyOperation::Retained)
     )));
     let CustodyResult::Retained {
         checkpoint,
@@ -405,7 +638,7 @@ fn retained_checkpoint_is_native_principal_bound_before_and_after_cache_admissio
     } = service
         .execute(
             &principal(effective_uid()),
-            request(&genesis, CustodyOperation::Retained),
+            &request(&genesis, CustodyOperation::Retained),
         )
         .unwrap()
     else {
@@ -415,7 +648,7 @@ fn retained_checkpoint_is_native_principal_bound_before_and_after_cache_admissio
     assert_ne!(custody_authority, genesis.authority);
     assert!(unenrolled(service.execute(
         &principal(effective_uid().wrapping_add(1)),
-        request(&genesis, CustodyOperation::Retained)
+        &request(&genesis, CustodyOperation::Retained)
     )));
 }
 
@@ -428,7 +661,7 @@ fn an_unenrolled_history_and_the_nil_installation_are_refused_by_their_class() {
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
-            AuditCustodyRequest {
+            &AuditCustodyRequest {
                 installation_id: absent,
                 operation: CustodyOperation::Retained,
             }
@@ -438,7 +671,7 @@ fn an_unenrolled_history_and_the_nil_installation_are_refused_by_their_class() {
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
-            AuditCustodyRequest {
+            &AuditCustodyRequest {
                 installation_id: Uuid::nil(),
                 operation: CustodyOperation::Retained,
             }
@@ -452,15 +685,15 @@ fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
     let (temporary, service, signer, genesis, initial) = fixture();
     let digest = link_digest(genesis.digest(), genesis.digest(), 1, b"exact-record").unwrap();
     let next = AuditCheckpoint::create(&genesis, 1, digest, &signer).unwrap();
-    let operation = CustodyOperation::Commit {
-        expected: initial.clone(),
-        next: next.clone(),
-    };
+    let commit = request(
+        &genesis,
+        CustodyOperation::Commit {
+            expected: initial.clone(),
+            next,
+        },
+    );
     let CustodyResult::Acknowledged(first) = service
-        .execute(
-            &principal(effective_uid()),
-            request(&genesis, operation.clone()),
-        )
+        .execute(&principal(effective_uid()), &commit)
         .unwrap()
     else {
         panic!("expected durable acknowledgement");
@@ -468,9 +701,9 @@ fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
     let path = stored(&temporary, effective_uid(), &genesis).join("checkpoints.jsonl");
     let length = std::fs::metadata(&path).unwrap().len();
     drop(service);
-    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    let service = reopen(&temporary);
     let CustodyResult::Acknowledged(retry) = service
-        .execute(&principal(effective_uid()), request(&genesis, operation))
+        .execute(&principal(effective_uid()), &commit)
         .unwrap()
     else {
         panic!("expected retained acknowledgement");
@@ -482,7 +715,7 @@ fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
         service
             .execute(
                 &principal(effective_uid()),
-                request(
+                &request(
                     &genesis,
                     CustodyOperation::Commit {
                         expected: initial,
@@ -506,18 +739,18 @@ fn partial_checkpoint_tail_is_rejected_and_preserved_without_reenrollment() {
     file.sync_all().unwrap();
     let original = std::fs::read(&path).unwrap();
     drop(service);
-    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    let service = reopen(&temporary);
     assert!(
         service
             .execute(
                 &principal(effective_uid()),
-                request(&genesis, CustodyOperation::Retained)
+                &request(&genesis, CustodyOperation::Retained)
             )
             .is_err()
     );
     assert!(
         service
-            .execute(&principal(effective_uid()), enroll(&genesis, &initial))
+            .execute(&principal(effective_uid()), &enroll(&genesis, &initial))
             .is_err()
     );
     assert_eq!(std::fs::read(path).unwrap(), original);
@@ -538,11 +771,11 @@ fn symlinked_private_authority_is_rejected() {
     )
     .unwrap();
     drop(service);
-    let service = AuditCustodian::new(temporary.held(), Authority::answering(granted));
+    let service = reopen(&temporary);
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
-            request(&genesis, CustodyOperation::Retained)
+            &request(&genesis, CustodyOperation::Retained)
         ),
         Err(CustodyServiceError::Files(
             CustodyError::SymbolicLink { .. }

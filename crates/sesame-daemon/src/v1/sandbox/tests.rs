@@ -12,7 +12,7 @@ fn paths(rules: &[LandlockRule]) -> Vec<PathBuf> {
 fn every_table() -> Vec<(String, &'static [Call])> {
     std::iter::once(("runtime".to_owned(), runtime_calls()))
         .chain(
-            Capability::ALL
+            DaemonCapability::ALL
                 .iter()
                 .map(|capability| (format!("{capability:?}"), capability.calls())),
         )
@@ -21,32 +21,32 @@ fn every_table() -> Vec<(String, &'static [Call])> {
 
 // -- The tables ---------------------------------------------------------------
 
-/// `Capability::ALL` names every capability once.
+/// `DaemonCapability::ALL` names every capability once.
 #[test]
 fn every_capability_is_listed() {
-    let listed: BTreeSet<Capability> = Capability::ALL.iter().copied().collect();
-    assert_eq!(listed.len(), Capability::ALL.len(), "ALL repeats one");
-    for capability in Capability::ALL {
+    let listed: BTreeSet<DaemonCapability> = DaemonCapability::ALL.iter().copied().collect();
+    assert_eq!(listed.len(), DaemonCapability::ALL.len(), "ALL repeats one");
+    for capability in DaemonCapability::ALL {
         // An exhaustive match: a new capability fails to build until it is
         // in ALL as well.
         match capability {
-            Capability::BusClient
-            | Capability::BusServer
-            | Capability::ConfigRead
-            | Capability::ConfigWrite
-            | Capability::Notify
-            | Capability::SshAgent
-            | Capability::SystemBus
-            | Capability::Wayland
-            | Capability::SelectionReceive
-            | Capability::Overlay
-            | Capability::Cache
-            | Capability::MruStack
-            | Capability::Sqlite
-            | Capability::PrivateDirs
-            | Capability::AtomicFiles
-            | Capability::AuditLog
-            | Capability::Custody => {}
+            DaemonCapability::BusClient
+            | DaemonCapability::BusServer
+            | DaemonCapability::ConfigRead
+            | DaemonCapability::ConfigWrite
+            | DaemonCapability::Notify
+            | DaemonCapability::SshAgent
+            | DaemonCapability::SystemBus
+            | DaemonCapability::Wayland
+            | DaemonCapability::SelectionReceive
+            | DaemonCapability::Overlay
+            | DaemonCapability::Cache
+            | DaemonCapability::MruStack
+            | DaemonCapability::Sqlite
+            | DaemonCapability::PrivateDirs
+            | DaemonCapability::AtomicFiles
+            | DaemonCapability::AuditLog
+            | DaemonCapability::Custody => {}
         }
     }
 }
@@ -56,7 +56,7 @@ fn every_capability_is_listed() {
 /// one it lacks.
 #[test]
 fn the_custody_capability_allows_what_custody_states_it_calls() {
-    let allowed = allowed_calls(&[Capability::Custody]);
+    let allowed = allowed_calls(&[DaemonCapability::Custody]);
     for call in sesame_platform_unix::v1::custody::SYSCALLS {
         if native_syscall(call).is_ok() {
             assert!(allowed.contains(call), "Custody lacks {call}");
@@ -70,8 +70,8 @@ fn the_custody_capability_allows_what_custody_states_it_calls() {
 #[test]
 fn custody_is_declared_by_the_daemons_that_keep_a_directory_in_it() {
     for daemon in Daemon::ALL {
-        let keeps =
-            declared(daemon).is_some_and(|declared| declared.always.contains(&Capability::Custody));
+        let keeps = declared(daemon)
+            .is_some_and(|declared| declared.always.contains(&DaemonCapability::Custody));
         assert_eq!(
             keeps,
             matches!(daemon, Daemon::Profile | Daemon::Secrets),
@@ -88,7 +88,7 @@ fn the_audit_log_capability_grants_the_helpers_and_the_journals_sockets_where_th
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     assert!(
-        Capability::AuditLog
+        DaemonCapability::AuditLog
             .rules(&layout, Daemon::Profile)
             .unwrap()
             .is_empty()
@@ -96,7 +96,7 @@ fn the_audit_log_capability_grants_the_helpers_and_the_journals_sockets_where_th
     let socket = layout.storage_helper_socket().unwrap().to_path_buf();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     std::fs::write(&socket, b"").unwrap();
-    let rules = Capability::AuditLog
+    let rules = DaemonCapability::AuditLog
         .rules(&layout, Daemon::Profile)
         .unwrap();
     assert_eq!(paths(&rules), [socket.as_path()]);
@@ -104,7 +104,7 @@ fn the_audit_log_capability_grants_the_helpers_and_the_journals_sockets_where_th
     let journal = layout.journal_socket().unwrap().to_path_buf();
     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
     std::fs::write(&journal, b"").unwrap();
-    let rules = Capability::AuditLog
+    let rules = DaemonCapability::AuditLog
         .rules(&layout, Daemon::Profile)
         .unwrap();
     assert_eq!(paths(&rules), [socket, journal]);
@@ -116,7 +116,7 @@ fn the_audit_log_capability_grants_the_helpers_and_the_journals_sockets_where_th
 fn only_the_profile_daemon_declares_the_audit_log() {
     for daemon in sesame_types::v1::Daemon::ALL {
         let keeps = declared(daemon)
-            .is_some_and(|declared| declared.always.contains(&Capability::AuditLog));
+            .is_some_and(|declared| declared.always.contains(&DaemonCapability::AuditLog));
         assert_eq!(
             keeps,
             daemon == sesame_types::v1::Daemon::Profile,
@@ -181,7 +181,7 @@ fn the_start_gate_is_in_no_table() {
     type Table = (
         &'static str,
         &'static [Call],
-        fn(Capability) -> &'static [Call],
+        fn(DaemonCapability) -> &'static [Call],
     );
     let tables: [Table; 2] = [
         ("x86_64", x86_64::RUNTIME, x86_64::calls),
@@ -189,7 +189,7 @@ fn the_start_gate_is_in_no_table() {
     ];
     for (arch, runtime, calls) in tables {
         for call in runtime.iter().chain(
-            Capability::ALL
+            DaemonCapability::ALL
                 .iter()
                 .flat_map(|capability| calls(*capability)),
         ) {
@@ -200,10 +200,14 @@ fn the_start_gate_is_in_no_table() {
 
 #[test]
 fn allowlists_are_the_runtime_and_the_capabilities_once_each() {
-    let allowed = allowed_calls(&[Capability::Sqlite, Capability::Sqlite, Capability::Cache]);
+    let allowed = allowed_calls(&[
+        DaemonCapability::Sqlite,
+        DaemonCapability::Sqlite,
+        DaemonCapability::Cache,
+    ]);
     let mut expected: Vec<&str> = runtime_calls()
         .iter()
-        .chain(Capability::Sqlite.calls())
+        .chain(DaemonCapability::Sqlite.calls())
         .map(|c| c.name)
         .collect();
     expected.sort_unstable();
@@ -258,14 +262,15 @@ fn every_sandboxed_daemon_declares_its_capabilities() {
                 let headless = declared.capabilities(Build::Headless, true);
                 let desktop = declared.capabilities(Build::Desktop, false);
                 let session = declared.capabilities(Build::Desktop, true);
-                assert!(!headless.contains(&Capability::SystemBus));
-                assert!(desktop.contains(&Capability::SystemBus));
-                assert!(!desktop.contains(&Capability::Wayland));
-                assert!(session.contains(&Capability::Wayland));
+                assert!(!headless.contains(&DaemonCapability::SystemBus));
+                assert!(desktop.contains(&DaemonCapability::SystemBus));
+                assert!(!desktop.contains(&DaemonCapability::Wayland));
+                assert!(session.contains(&DaemonCapability::Wayland));
             }
             (_, Some(declared)) => {
-                assert!(declared.desktop.is_empty() && declared.wayland_session.is_empty());
-                assert!(!declared.always.is_empty());
+                assert_eq!(declared.desktop, [], "{daemon}");
+                assert_eq!(declared.wayland_session, [], "{daemon}");
+                assert_ne!(declared.always, [], "{daemon}");
             }
         }
     }
@@ -291,7 +296,7 @@ fn bus_client_rules_come_from_the_layout_and_the_transports_statement() {
         layout.bus_socket().unwrap(),
     ];
     expected.extend(session_read_paths());
-    let rules = Capability::BusClient
+    let rules = DaemonCapability::BusClient
         .rules(&layout, Daemon::Snippets)
         .unwrap();
     assert_eq!(paths(&rules), expected);
@@ -308,7 +313,7 @@ fn a_bus_client_is_granted_its_own_key_directory_and_no_other_principals() {
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     for daemon in Daemon::ALL {
-        let granted = paths(&Capability::BusClient.rules(&layout, daemon).unwrap());
+        let granted = paths(&DaemonCapability::BusClient.rules(&layout, daemon).unwrap());
         let own = layout.principal_keys_dir(daemon.name()).unwrap();
         assert!(granted.contains(&own), "{daemon}");
         let others = Daemon::ALL
@@ -337,7 +342,7 @@ fn bus_server_rules_are_the_runtime_directory_and_the_transports_statement() {
     let layout = Layout::under(root.path());
     let mut expected = vec![layout.runtime_dir().unwrap()];
     expected.extend(session_read_paths());
-    let rules = Capability::BusServer
+    let rules = DaemonCapability::BusServer
         .rules(&layout, Daemon::Profile)
         .unwrap();
     assert_eq!(paths(&rules), expected);
@@ -352,8 +357,8 @@ fn bus_server_rules_are_the_runtime_directory_and_the_transports_statement() {
 fn the_bus_capabilities_allow_what_the_transport_states_a_session_calls() {
     use sesame_bus::v1::confinement::{dialler_calls, hub_calls};
     for (capability, stated) in [
-        (Capability::BusClient, dialler_calls()),
-        (Capability::BusServer, hub_calls()),
+        (DaemonCapability::BusClient, dialler_calls()),
+        (DaemonCapability::BusServer, hub_calls()),
     ] {
         let allowed = allowed_calls(&[capability]);
         for call in stated {
@@ -377,14 +382,14 @@ fn io_uring_is_the_transports_for_a_session_and_nothing_otherwise() {
         registrations: io_uring_registrations(),
         flags: io_uring_flags(),
     };
-    for session in [Capability::BusClient, Capability::BusServer] {
+    for session in [DaemonCapability::BusClient, DaemonCapability::BusServer] {
         assert_eq!(
-            io_uring_allowance(&[Capability::ConfigRead, session]),
+            io_uring_allowance(&[DaemonCapability::ConfigRead, session]),
             transports
         );
     }
     assert_eq!(
-        io_uring_allowance(&[Capability::ConfigRead, Capability::Sqlite]),
+        io_uring_allowance(&[DaemonCapability::ConfigRead, DaemonCapability::Sqlite]),
         IoUringAllowance::NONE
     );
     for daemon in Daemon::ALL {
@@ -408,7 +413,7 @@ fn io_uring_is_the_transports_for_a_session_and_nothing_otherwise() {
 fn wayland_rules_grant_the_socket_alone() {
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
-    let rules = Capability::Wayland
+    let rules = DaemonCapability::Wayland
         .rules(&layout, Daemon::Snippets)
         .unwrap();
     assert_eq!(paths(&rules), [layout.wayland_socket().unwrap()]);
@@ -421,7 +426,7 @@ fn overlay_rules_come_from_the_layout() {
     let layout = Layout::under(root.path());
     assert_eq!(
         paths(
-            &Capability::Overlay
+            &DaemonCapability::Overlay
                 .rules(&layout, Daemon::Snippets)
                 .unwrap()
         ),
@@ -471,14 +476,14 @@ fn config_rules_grant_the_config_dir() {
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     layout.bootstrap().unwrap();
-    let rules = Capability::ConfigRead
+    let rules = DaemonCapability::ConfigRead
         .rules(&layout, Daemon::Snippets)
         .unwrap();
     let mut expected = vec![layout.config_dir().unwrap()];
     expected.extend(layout.config_read_roots().unwrap());
     assert_eq!(paths(&rules), expected);
     assert!(matches!(rules[0].access, FsAccess::ReadOnly));
-    let write = Capability::ConfigWrite
+    let write = DaemonCapability::ConfigWrite
         .rules(&layout, Daemon::Snippets)
         .unwrap();
     assert_eq!(paths(&write), expected);
@@ -491,7 +496,7 @@ fn replacing_config_symlink_targets_never_changes_declared_authority() {
     let layout = Layout::under(root.path());
     layout.bootstrap().unwrap();
     let before = paths(
-        &Capability::ConfigRead
+        &DaemonCapability::ConfigRead
             .rules(&layout, Daemon::Snippets)
             .unwrap(),
     );
@@ -503,7 +508,7 @@ fn replacing_config_symlink_targets_never_changes_declared_authority() {
         std::fs::write(&target, "[profiles.work]\n").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let granted = paths(
-            &Capability::ConfigRead
+            &DaemonCapability::ConfigRead
                 .rules(&layout, Daemon::Snippets)
                 .unwrap(),
         );
@@ -514,7 +519,7 @@ fn replacing_config_symlink_targets_never_changes_declared_authority() {
     }
     assert_eq!(
         paths(
-            &Capability::ConfigRead
+            &DaemonCapability::ConfigRead
                 .rules(&layout, Daemon::Snippets)
                 .unwrap()
         ),
@@ -527,7 +532,7 @@ fn notify_rule_only_for_existing_filesystem_sockets() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("notify");
     let with = |value: &std::ffi::OsStr| {
-        Capability::Notify
+        DaemonCapability::Notify
             .rules(
                 &Layout::new(sesame_layout::v1::Environment {
                     notify_socket: Some(value.to_owned()),
@@ -559,7 +564,7 @@ fn ssh_agent_rules_grant_both_ends_of_a_link() {
         ..sesame_layout::v1::Environment::default()
     });
     let granted = paths(
-        &Capability::SshAgent
+        &DaemonCapability::SshAgent
             .rules(&layout, Daemon::Snippets)
             .unwrap(),
     );

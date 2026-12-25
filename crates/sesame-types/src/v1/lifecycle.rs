@@ -5,12 +5,16 @@ use uuid::Uuid;
 
 use super::{DaemonId, Error, ProfileId, Reply, Result, TrustProfileName};
 
+/// Wire variants: 0 `Active`, 1 `Inactive`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum ProfileAvailability {
-    Active,
-    Inactive,
+    Active = 0,
+    Inactive = 1,
 }
 
+/// Wire keys: 0 `operation_id`, 1 `target`, 2 `profile` (ruled name), 3 `requested_by`,
+/// 4 `desired`, 5 `compensates`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransitionIntent {
@@ -22,7 +26,48 @@ pub struct TransitionIntent {
     pub compensates: Option<Uuid>,
 }
 
+/// The two independently persisted columns of one lifecycle operation.
+pub enum LifecycleRecord {}
+
+impl super::exact::driver::Contract for LifecycleRecord {
+    const BYTES: usize = 4096;
+}
+
+impl super::archive::Record for TransitionIntent {
+    type Limits = LifecycleRecord;
+}
+
+impl super::archive::Record for TransitionExecution {
+    type Limits = LifecycleRecord;
+}
+
+impl super::exact::Payload for TransitionIntent {
+    type Storage = Vec<u8>;
+}
+
 impl TransitionIntent {
+    /// Correlate an execution or lookup outcome to this operation.
+    #[must_use]
+    pub fn answer(
+        &self,
+        result: std::result::Result<TransitionStatus, TransitionFailure>,
+    ) -> Reply {
+        self.correlated(result.into())
+    }
+
+    /// Keep an unconfirmed outcome distinct from an executor refusal.
+    #[must_use]
+    pub fn answer_uncertain(&self, reason: TransitionUncertainty) -> Reply {
+        self.correlated(TransitionResult::Uncertain(reason))
+    }
+
+    fn correlated(&self, result: TransitionResult) -> Reply {
+        Reply::ProfileTransition {
+            operation_id: self.operation_id,
+            result,
+        }
+    }
+
     /// Validate operation, target, requester, and compensation identities.
     ///
     /// # Errors
@@ -68,56 +113,59 @@ impl TransitionIntent {
     /// the one reading of a transition's answer, for the hub reading the
     /// secrets daemon's and for every asker reading the hub's.
     ///
-    /// # Errors
-    ///
-    /// `PersistenceUnavailable` for a reply that is no transition's, or an
-    /// execution that does not validate; `Conflict` for a reply of another
-    /// operation, or a status retaining another intent; the failure the
-    /// reply states otherwise.
-    pub fn status_in(
+    /// `Conflict` for unrelated or contradictory evidence. Only a correlated
+    /// refusal can establish that the executor's store was unavailable.
+    #[must_use]
+    pub fn status_in<'reply>(
         &self,
-        reply: &Reply,
-    ) -> std::result::Result<TransitionStatus, TransitionFailure> {
+        reply: &'reply Reply,
+    ) -> TransitionResult<&'reply TransitionStatus> {
         let Reply::ProfileTransition {
             operation_id,
             result,
         } = reply
         else {
-            return Err(TransitionFailure::PersistenceUnavailable);
+            return TransitionResult::Refused(TransitionFailure::Conflict);
         };
         if *operation_id != self.operation_id {
-            return Err(TransitionFailure::Conflict);
+            return TransitionResult::Refused(TransitionFailure::Conflict);
         }
         match result {
-            Ok(TransitionStatus::Executed(execution)) if execution.intent == *self => {
-                execution
-                    .validate()
-                    .map_err(|_| TransitionFailure::PersistenceUnavailable)?;
-                Ok(TransitionStatus::Executed(execution.clone()))
+            TransitionResult::Reported(status @ TransitionStatus::Executed(execution))
+                if execution.intent == *self && execution.validate().is_ok() =>
+            {
+                TransitionResult::Reported(status)
             }
-            Ok(TransitionStatus::Interrupted {
-                intent: retained,
-                executor,
-            }) if retained == self && !executor.as_uuid().is_nil() => {
-                Ok(TransitionStatus::Interrupted {
-                    intent: retained.clone(),
-                    executor: *executor,
-                })
+            TransitionResult::Reported(
+                status @ TransitionStatus::Interrupted {
+                    intent: retained,
+                    executor,
+                },
+            ) if retained == self && !executor.as_uuid().is_nil() => {
+                TransitionResult::Reported(status)
             }
-            Ok(TransitionStatus::Unknown) => Ok(TransitionStatus::Unknown),
-            Ok(_) => Err(TransitionFailure::Conflict),
-            Err(failure) => Err(failure.clone()),
+            TransitionResult::Reported(status @ TransitionStatus::Unknown) => {
+                TransitionResult::Reported(status)
+            }
+            TransitionResult::Reported(
+                TransitionStatus::Executed(_) | TransitionStatus::Interrupted { .. },
+            ) => TransitionResult::Refused(TransitionFailure::Conflict),
+            TransitionResult::Refused(failure) => TransitionResult::Refused(failure.clone()),
+            TransitionResult::Uncertain(reason) => TransitionResult::Uncertain(*reason),
         }
     }
 }
 
+/// Wire variants: 0 `Applied`, 1 `Rejected`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum TransitionOutcome {
-    Applied,
-    Rejected,
+    Applied = 0,
+    Rejected = 1,
 }
 
 /// Historical evidence never grants a new live authorization.
+/// Wire keys: 0 `intent`, 1 `executor`, 2 `actual`, 3 `outcome`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransitionExecution {
@@ -125,6 +173,10 @@ pub struct TransitionExecution {
     pub executor: DaemonId,
     pub actual: ProfileAvailability,
     pub outcome: TransitionOutcome,
+}
+
+impl super::exact::Payload for TransitionExecution {
+    type Storage = Vec<u8>;
 }
 
 impl TransitionExecution {
@@ -148,22 +200,68 @@ impl TransitionExecution {
 }
 
 /// Unknown is absence of an admitted operation, never a storage read failure.
+/// Wire variants: 0 `Unknown`, 1 `Interrupted` (0 `intent`, 1 `executor`), 2 `Executed` (0 `execution`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
 pub enum TransitionStatus {
-    Unknown,
+    Unknown = 0,
     Interrupted {
         intent: TransitionIntent,
         executor: DaemonId,
-    },
-    Executed(TransitionExecution),
+    } = 1,
+    Executed(TransitionExecution) = 2,
 }
 
+/// Wire variants: 0 `Reported` (0 `status`), 1 `Refused` (0 `failure`),
+/// 2 `Uncertain` (0 `reason`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
+pub enum TransitionResult<S = TransitionStatus> {
+    Reported(S) = 0,
+    Refused(TransitionFailure) = 1,
+    Uncertain(TransitionUncertainty) = 2,
+}
+
+impl From<std::result::Result<TransitionStatus, TransitionFailure>> for TransitionResult {
+    fn from(result: std::result::Result<TransitionStatus, TransitionFailure>) -> Self {
+        match result {
+            Ok(status) => Self::Reported(status),
+            Err(failure) => Self::Refused(failure),
+        }
+    }
+}
+
+/// Wire variants: 0 `Unanswered`, 1 `NoTimeToConfirm`, 2 `Unknown`, 3 `Interrupted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TransitionUncertainty {
+    Unanswered = 0,
+    NoTimeToConfirm = 1,
+    Unknown = 2,
+    Interrupted = 3,
+}
+
+impl std::fmt::Display for TransitionUncertainty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unanswered => "the executor did not answer the lookup",
+            Self::NoTimeToConfirm => "insufficient time to confirm execution",
+            Self::Unknown => "the secrets daemon holds no record of the transition",
+            Self::Interrupted => "the transition was interrupted in the secrets daemon",
+        })
+    }
+}
+
+/// Wire variants: 0 `Conflict`, 1 `Unauthorized`, 2 `InvalidIntent`, 3 `PersistenceUnavailable`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum TransitionFailure {
-    Conflict,
-    Unauthorized,
-    InvalidIntent,
-    PersistenceUnavailable,
+    Conflict = 0,
+    Unauthorized = 1,
+    InvalidIntent = 2,
+    PersistenceUnavailable = 3,
 }
 
 /// Why a transition failed, as its asker, the hub's announcement and the
@@ -180,7 +278,7 @@ impl std::fmt::Display for TransitionFailure {
                 "the intent is not valid: its profile is not configured, or its target is not \
                  that profile in this installation"
             }
-            Self::PersistenceUnavailable => "the transition's outcome is not known or not recorded",
+            Self::PersistenceUnavailable => "transition persistence is unavailable",
         })
     }
 }
@@ -201,9 +299,35 @@ mod tests {
     }
 
     fn reply(intent: &TransitionIntent, status: TransitionStatus) -> Reply {
-        Reply::ProfileTransition {
-            operation_id: intent.operation_id,
-            result: Ok(status),
+        intent.answer(Ok(status))
+    }
+
+    #[test]
+    fn receipt_refusals_require_the_exact_operation() {
+        let intent = intent();
+        let refused = |operation_id, failure| Reply::ProfileReceipt {
+            operation_id,
+            result: super::super::ReceiptResult::Refused { failure },
+        };
+        for (answer, expected) in [
+            (
+                refused(intent.operation_id, TransitionFailure::Unauthorized),
+                TransitionFailure::Unauthorized,
+            ),
+            (
+                refused(
+                    intent.operation_id,
+                    TransitionFailure::PersistenceUnavailable,
+                ),
+                TransitionFailure::PersistenceUnavailable,
+            ),
+            (
+                refused(Uuid::nil(), TransitionFailure::PersistenceUnavailable),
+                TransitionFailure::Conflict,
+            ),
+            (Reply::WmActivateOverlay, TransitionFailure::Conflict),
+        ] {
+            assert_eq!(intent.receipt_in(&answer).unwrap_err(), expected);
         }
     }
 
@@ -214,10 +338,24 @@ mod tests {
             intent: intent.clone(),
             executor: DaemonId::new(),
         };
-        assert_eq!(
-            intent.status_in(&reply(&intent, status.clone())),
-            Ok(status)
-        );
+        let message = reply(&intent, status);
+        let TransitionResult::Reported(borrowed) = intent.status_in(&message) else {
+            panic!("expected interrupted status");
+        };
+        let retained = TransitionStatus::try_from(borrowed).unwrap();
+        let Reply::ProfileTransition {
+            result: TransitionResult::Reported(TransitionStatus::Interrupted { intent: source, .. }),
+            ..
+        } = &message
+        else {
+            panic!("expected interrupted evidence");
+        };
+        let TransitionStatus::Interrupted { intent: copy, .. } = &retained else {
+            panic!("expected interrupted status");
+        };
+        assert_ne!(copy.profile.as_ptr(), source.profile.as_ptr());
+        drop(message);
+        assert_eq!(copy, &intent);
     }
 
     #[test]
@@ -231,7 +369,7 @@ mod tests {
         });
         assert_eq!(
             intent.status_in(&reply(&intent, status.clone())),
-            Ok(status)
+            TransitionResult::Reported(&status)
         );
     }
 
@@ -246,14 +384,14 @@ mod tests {
         };
         assert_eq!(
             intent.status_in(&reply(&intent, status)),
-            Err(TransitionFailure::Conflict)
+            TransitionResult::Refused(TransitionFailure::Conflict)
         );
         let message = reply(&substituted, TransitionStatus::Unknown);
         let mut different = intent.clone();
         different.operation_id = Uuid::new_v4();
         assert_eq!(
             different.status_in(&message),
-            Err(TransitionFailure::Conflict)
+            TransitionResult::Refused(TransitionFailure::Conflict)
         );
     }
 
@@ -268,7 +406,7 @@ mod tests {
         });
         assert_eq!(
             intent.status_in(&reply(&intent, status)),
-            Err(TransitionFailure::PersistenceUnavailable)
+            TransitionResult::Refused(TransitionFailure::Conflict)
         );
     }
 
@@ -277,7 +415,58 @@ mod tests {
         let intent = intent();
         assert_eq!(
             intent.status_in(&Reply::WmActivateOverlay),
-            Err(TransitionFailure::PersistenceUnavailable)
+            TransitionResult::Refused(TransitionFailure::Conflict)
         );
+        let refusal = intent.answer(Err(TransitionFailure::PersistenceUnavailable));
+        assert_eq!(
+            intent.status_in(&refusal),
+            TransitionResult::Refused(TransitionFailure::PersistenceUnavailable)
+        );
+    }
+
+    #[test]
+    fn uncertainty_requires_a_correlated_complete_reply() {
+        use crate::v1::{BorrowedReply, MessageStorage, exact};
+        let mut request = intent();
+        request.operation_id = Uuid::from_u128(7);
+        for (reason, code) in [
+            (TransitionUncertainty::Unanswered, 0),
+            (TransitionUncertainty::NoTimeToConfirm, 1),
+            (TransitionUncertainty::Unknown, 2),
+            (TransitionUncertainty::Interrupted, 3),
+        ] {
+            let answer = request.answer_uncertain(reason);
+            let MessageStorage::Public(message) = answer.storage() else {
+                panic!("uncertainty carries no private body");
+            };
+            let mut bytes = [
+                4, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 2, code,
+            ];
+            assert_eq!(exact::encode(&message).unwrap(), bytes);
+            let view = BorrowedReply::inspect(&bytes).unwrap();
+            let retained = view
+                .protect::<std::collections::TryReserveError>(
+                    |_| panic!("unexpected private bytes"),
+                    |_| panic!("unexpected private text"),
+                )
+                .unwrap();
+            assert_eq!(
+                request.status_in(&retained),
+                TransitionResult::Uncertain(reason)
+            );
+            assert_eq!(
+                intent().status_in(&retained),
+                TransitionResult::Refused(TransitionFailure::Conflict)
+            );
+            assert!(BorrowedReply::inspect(&bytes[..19]).is_err());
+            let mut suffixed = bytes.to_vec();
+            suffixed.push(0);
+            assert!(BorrowedReply::inspect(&suffixed).is_err());
+            let mut unknown_result = bytes;
+            unknown_result[18] = 3;
+            assert!(BorrowedReply::inspect(&unknown_result).is_err());
+            bytes[19] = 4;
+            assert!(BorrowedReply::inspect(&bytes).is_err());
+        }
     }
 }

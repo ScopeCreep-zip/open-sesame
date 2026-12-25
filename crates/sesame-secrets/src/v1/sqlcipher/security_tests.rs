@@ -46,7 +46,15 @@ fn cipher_capability_inspection_failure_is_propagated() {
     let mut connection = Connection::open_in_memory().unwrap();
     connection.authorizer(Some(deny_cipher_version)).unwrap();
     let error = configuration::secure(&connection).unwrap_err();
-    assert!(error.to_string().contains("support verification failed"));
+    assert_eq!(error.category(), sesame_types::v1::ErrorClass::Io);
+    assert_eq!(
+        native_source(&error)
+            .sqlite_error()
+            .unwrap()
+            .extended_code
+            .get(),
+        rusqlite::ffi::SQLITE_AUTH
+    );
 }
 
 fn deny_cipher_version(context: AuthContext<'_>) -> Authorization {

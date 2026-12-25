@@ -7,8 +7,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use sesame_daemon::v1::sandbox::{Call, Capability, Need, aarch64, declared, x86_64};
+use sesame_daemon::v1::sandbox::{Call, Grants, Need, aarch64, declared, x86_64};
 use sesame_types::v1::Daemon;
+use sesame_types::v1::DaemonCapability;
 
 /// The rendered file, relative to the workspace root; included by
 /// `docs/src/architecture/sandbox-model.md`.
@@ -18,7 +19,7 @@ pub(super) const OUTPUT: &str = "docs/src/architecture/sandbox-tables.md";
 struct Table {
     arch: &'static str,
     runtime: &'static [Call],
-    calls: fn(Capability) -> &'static [Call],
+    calls: fn(DaemonCapability) -> &'static [Call],
 }
 
 const TABLES: [Table; 2] = [
@@ -40,7 +41,7 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
-fn names(capabilities: &[Capability]) -> String {
+fn names(capabilities: &[DaemonCapability]) -> String {
     capabilities
         .iter()
         .map(|c| format!("`{c:?}`"))
@@ -72,7 +73,7 @@ fn render() -> String {
          <!-- markdownlint-disable-file MD041 -->\n\n",
     );
     out.push_str("### Capabilities\n\n| Capability | Grants |\n| --- | --- |\n");
-    for capability in Capability::ALL {
+    for capability in DaemonCapability::ALL {
         let _ = writeln!(out, "| `{capability:?}` | {} |", cell(capability.grants()));
     }
     out.push_str("\n### Daemons\n\n| Daemon | Capabilities |\n| --- | --- |\n");
@@ -107,7 +108,7 @@ fn render() -> String {
             arch = table.arch
         );
         let _ = writeln!(out, "| runtime | {} |", proven(table.runtime));
-        for capability in Capability::ALL {
+        for capability in DaemonCapability::ALL {
             let calls = (table.calls)(capability);
             if !calls.is_empty() {
                 let _ = writeln!(out, "| `{capability:?}` | {} |", proven(calls));
@@ -115,7 +116,7 @@ fn render() -> String {
         }
         out.push_str("\n| Table | Call | The code path that makes it |\n| --- | --- | --- |\n");
         let tables = std::iter::once(("runtime".to_owned(), table.runtime)).chain(
-            Capability::ALL
+            DaemonCapability::ALL
                 .iter()
                 .map(|c| (format!("`{c:?}`"), (table.calls)(*c))),
         );
@@ -174,7 +175,7 @@ mod tests {
     #[test]
     fn every_capability_and_every_daemon_has_its_row() {
         let rendered = render();
-        for capability in Capability::ALL {
+        for capability in DaemonCapability::ALL {
             assert!(
                 rendered.contains(&format!("| `{capability:?}` | ")),
                 "{capability:?}"

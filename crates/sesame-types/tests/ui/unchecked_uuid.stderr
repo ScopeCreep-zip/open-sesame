@@ -1,0 +1,13 @@
+error[E0277]: the trait bound `Observed: From<Uuid>` is not satisfied
+ --> tests/ui/unchecked_uuid.rs:7:41
+  |
+7 |     let _: Observed = uuid::Uuid::nil().into();
+  |                                         ^^^^ unsatisfied trait bound
+  |
+help: the trait `From<Uuid>` is not implemented for `Observed`
+ --> tests/ui/unchecked_uuid.rs:4:1
+  |
+4 | sesame_types::v1_uuid_identifier!(Observed, reject(Nil), observed, bare);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: required for `Uuid` to implement `Into<Observed>`
+  = note: this error originates in the macro `sesame_types::v1_uuid_identifier` (in Nightly builds, run with -Z macro-backtrace for more info)

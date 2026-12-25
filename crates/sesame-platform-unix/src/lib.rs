@@ -6,8 +6,7 @@
 //! name service.
 //!
 //! OS-specific extensions (Landlock, APFS, systemd, `LaunchDaemon`, etc.)
-//! live in `sesame-platform-linux` and `sesame-platform-macos`, which do
-//! not link this crate.
+//! live in `sesame-platform-linux` and `sesame-platform-macos`.
 //!
 //! `v1::test_seams` (feature `test-seams`) is the one directory custody
 //! accepts for tests, which every crate keeping its files through custody
@@ -15,9 +14,9 @@
 //!
 //! `v1::custody`, `v1::publication`, `v1::process` and `v1::test_seams`
 //! each forbid `unsafe`, which nothing inside them can lift. `v1::account` and
-//! `v1::hidden_entry` are under the workspace's `deny`, with an exception
+//! `v1::hidden_entry` and `v1::execution` are under the workspace's `deny`, with an exception
 //! stated on each call into the C library that has no safe form: the
-//! name-service interface, and `sigaction(2)`.
+//! name-service interface, `sigaction(2)` and guarded execution.
 #![cfg(unix)]
 #![cfg_attr(
     not(test),

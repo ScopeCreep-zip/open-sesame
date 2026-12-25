@@ -34,20 +34,22 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
 use serde::{Deserialize, Serialize};
 use sesame_storage_backend::v1::specification::{self, AccountResolver, OwnerAccount};
 use sesame_storage_backend::v1::{
-    ActionOutcome, BackendError, ConditionResult, DerivedPlan, NativeAction, StorageBackend,
-    Verification,
+    ActionOutcome, BackendError, ConditionResult, DerivedPlan, InvalidIntent, NativeAction,
+    NativeIntent, StorageBackend, Verification,
 };
-use sesame_storage_types::v1::diagnostic::{DiagnosticSeverity, StorageDiagnostic};
+use sesame_storage_types::v1::diagnostic::{NonDirectory, StorageDiagnostic};
 use sesame_storage_types::v1::identity::StorageIdentity;
 use sesame_storage_types::v1::operation::ActionId;
-use sesame_storage_types::v1::plan::{Digest, InterruptionRequirement, OperationId, StorageEffect};
+use sesame_storage_types::v1::plan::{InterruptionRequirement, OperationId, StorageEffect};
 use sesame_storage_types::v1::policy::{ConflictResolution, WorkspaceStorageSpec};
 use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
+use sesame_storage_types::v1::specification::PermissionMode;
 use sesame_storage_types::v1::state::{
     BootIntegrationState, EncryptionState, MountState, OwnershipState, StorageAvailability,
     StorageHealth, StorageIdentityState, WorkspaceStorageCapabilities, WorkspaceStorageState,
 };
 use sesame_types::v1::CANONICAL_WORKSPACE_MOUNT;
+use sesame_types::v1::exact::identifier::LINUX_NAME_MAX as NAME_MAX;
 
 const BACKEND_VERSION: &str = "linux-directory-v3";
 
@@ -55,8 +57,10 @@ const BACKEND_VERSION: &str = "linux-directory-v3";
 /// are set on its handle: the creating account's alone.
 const STAGING_MODE: u32 = 0o700;
 
-/// Longest file name the kernel takes (`NAME_MAX`).
-const NAME_MAX: usize = 255;
+#[cfg(test)]
+std::thread_local! {
+    static RECLAIMED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
 
 // ============================================================================
 // Native types
@@ -74,7 +78,7 @@ pub enum Node {
     },
     /// Anything else, including a symlink; never followed.
     Other {
-        file_type: String,
+        file_type: NonDirectory,
     },
 }
 
@@ -87,6 +91,10 @@ pub struct LinuxEvidence {
     requested_mode: u32,
     /// What the specification says of a directory already at the entry.
     existing: ConflictResolution,
+}
+
+impl sesame_types::v1::exact::Payload for LinuxEvidence {
+    type Storage = Vec<u8>;
 }
 
 /// Exact native action. Carries no path: the target is fixed, and a
@@ -135,6 +143,117 @@ pub enum LinuxCondition {
         gid: u32,
         mode: u32,
     },
+}
+
+impl sesame_types::v1::exact::Payload for LinuxAction {
+    type Storage = Vec<u8>;
+}
+
+impl sesame_types::v1::exact::Payload for LinuxCondition {
+    type Storage = Vec<u8>;
+}
+
+fn staging_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= NAME_MAX && !name.contains(['/', '\0'])
+}
+
+impl NativeIntent for LinuxAction {
+    type Durable = Self;
+
+    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+        Ok(match *self {
+            Self::CreateDirectory {
+                ref staging,
+                uid,
+                gid,
+                mode,
+            } => Self::CreateDirectory {
+                staging: sesame_types::v1::own_text(staging)?,
+                uid,
+                gid,
+                mode,
+            },
+            Self::SetOwner {
+                uid,
+                gid,
+                found_uid,
+                found_gid,
+            } => Self::SetOwner {
+                uid,
+                gid,
+                found_uid,
+                found_gid,
+            },
+            Self::SetMode { mode, found_mode } => Self::SetMode { mode, found_mode },
+        })
+    }
+
+    fn durable(&self) -> &Self {
+        self
+    }
+
+    fn replay(value: Self) -> Result<Self, InvalidIntent> {
+        let valid = match &value {
+            Self::CreateDirectory { staging, mode, .. } => {
+                staging_component(staging) && *mode <= 0o7777
+            }
+            Self::SetMode { mode, found_mode } => *mode <= 0o7777 && *found_mode <= 0o7777,
+            Self::SetOwner { .. } => true,
+        };
+        valid.then_some(value).ok_or(InvalidIntent)
+    }
+
+    fn reclaim(self) {
+        if let Self::CreateDirectory { staging, .. } = self {
+            drop(staging);
+            #[cfg(test)]
+            RECLAIMED.with(|counts| {
+                let mut values = counts.get();
+                values[0] += 1;
+                counts.set(values);
+            });
+        }
+    }
+}
+
+impl NativeIntent for LinuxCondition {
+    type Durable = Self;
+
+    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+        const { assert!(!std::mem::needs_drop::<LinuxCondition>()) }
+        Ok(self.clone())
+    }
+
+    fn durable(&self) -> &Self {
+        self
+    }
+
+    fn replay(value: Self) -> Result<Self, InvalidIntent> {
+        match value {
+            Self::Mode { mode } | Self::Provisioned { mode, .. } if mode > 0o7777 => {
+                Err(InvalidIntent)
+            }
+            Self::Absent
+            | Self::Directory
+            | Self::Owner { .. }
+            | Self::Mode { .. }
+            | Self::Provisioned { .. } => Ok(value),
+        }
+    }
+
+    fn reclaim(self) {
+        const { assert!(!std::mem::needs_drop::<LinuxCondition>()) }
+        #[cfg(test)]
+        RECLAIMED.with(|counts| {
+            let mut values = counts.get();
+            match self {
+                Self::Absent => values[1] += 1,
+                Self::Directory => values[2] += 1,
+                Self::Owner { .. } | Self::Mode { .. } | Self::Provisioned { .. } => {}
+            }
+            counts.set(values);
+        });
+    }
 }
 
 /// One step of a plan, before an operation names it.
@@ -274,7 +393,9 @@ impl<R: AccountResolver> LinuxBackend<R> {
         owner: OwnerAccount,
         mode: u32,
     ) -> Result<(), BackendError> {
-        match rustix::fs::mkdirat(parent, staging, Mode::from_raw_mode(STAGING_MODE)) {
+        let mode = workspace_mode("mode workspace staging directory", mode)?;
+        let staging_mode = workspace_mode("mode workspace staging directory", STAGING_MODE)?;
+        match rustix::fs::mkdirat(parent, staging, staging_mode) {
             Ok(()) => {}
             // The name is this operation's: a directory already under it is
             // what an attempt of the same operation left when it stopped.
@@ -291,7 +412,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                         ),
                     }
                 })?;
-                rustix::fs::mkdirat(parent, staging, Mode::from_raw_mode(STAGING_MODE))
+                rustix::fs::mkdirat(parent, staging, staging_mode)
                     .map_err(|errno| io_error("mkdirat workspace staging directory", errno))?;
             }
             Err(errno) => return Err(io_error("mkdirat workspace staging directory", errno)),
@@ -319,7 +440,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
         parent: &OwnedFd,
         staging: &str,
         owner: OwnerAccount,
-        mode: u32,
+        mode: Mode,
     ) -> Result<(), BackendError> {
         // The handle is to the directory just made: not a symlink put in
         // its place, and not another filesystem mounted over it.
@@ -339,7 +460,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
         .map_err(|errno| io_error("fchown workspace staging directory", errno))?;
         // After the owner: a change of owner clears set-ID bits, and the
         // mode set here is the one the directory is published with.
-        rustix::fs::fchmod(directory.as_fd(), Mode::from_raw_mode(mode))
+        rustix::fs::fchmod(directory.as_fd(), mode)
             .map_err(|errno| io_error("fchmod workspace staging directory", errno))?;
         rustix::fs::renameat_with(
             parent,
@@ -385,17 +506,23 @@ impl<R: AccountResolver> LinuxBackend<R> {
         match rustix::fs::statat(&parent, self.entry.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => {
                 let file_type = FileType::from_raw_mode(stat.st_mode);
-                if file_type == FileType::Directory {
-                    Ok(Node::Directory {
-                        uid: stat.st_uid,
-                        gid: stat.st_gid,
-                        mode: stat.st_mode & 0o7777,
-                    })
-                } else {
-                    Ok(Node::Other {
-                        file_type: format!("{file_type:?}"),
-                    })
-                }
+                let file_type = match file_type {
+                    FileType::Directory => {
+                        return Ok(Node::Directory {
+                            uid: stat.st_uid,
+                            gid: stat.st_gid,
+                            mode: stat.st_mode & 0o7777,
+                        });
+                    }
+                    FileType::RegularFile => NonDirectory::RegularFile,
+                    FileType::Symlink => NonDirectory::Symlink,
+                    FileType::Fifo => NonDirectory::Fifo,
+                    FileType::Socket => NonDirectory::Socket,
+                    FileType::CharacterDevice => NonDirectory::CharacterDevice,
+                    FileType::BlockDevice => NonDirectory::BlockDevice,
+                    FileType::Unknown => NonDirectory::Unknown,
+                };
+                Ok(Node::Other { file_type })
             }
             Err(rustix::io::Errno::NOENT) => Ok(Node::Absent),
             Err(rustix::io::Errno::ACCESS) => Err(BackendError::Inaccessible {
@@ -449,9 +576,12 @@ impl<R: AccountResolver> LinuxBackend<R> {
         }
     }
 
-    fn state(&self, evidence: &LinuxEvidence) -> WorkspaceStorageState {
+    fn state(
+        evidence: &LinuxEvidence,
+        expected_mode: PermissionMode,
+    ) -> Result<WorkspaceStorageState, BackendError> {
         let owner = evidence.owner;
-        match &evidence.node {
+        Ok(match &evidence.node {
             Node::Absent => state(
                 StorageAvailability::Absent,
                 OwnershipState::Unknown,
@@ -462,47 +592,45 @@ impl<R: AccountResolver> LinuxBackend<R> {
                 StorageAvailability::Conflicting,
                 OwnershipState::NotApplicable,
                 StorageHealth::Error,
-                vec![StorageDiagnostic::new(
-                    "linux.workspace.not-directory",
-                    DiagnosticSeverity::Error,
-                    format!(
-                        "{} is a {file_type}, not a directory",
-                        self.mount_point().display()
-                    ),
-                )],
+                vec![StorageDiagnostic::NotDirectory { kind: *file_type }],
             ),
             Node::Directory { uid, gid, mode } => {
-                let owner_correct = *uid == owner.uid && *gid == owner.gid;
-                let mode_correct = *mode == evidence.requested_mode;
-                let ownership = if owner_correct {
-                    OwnershipState::Correct
-                } else {
-                    OwnershipState::Incorrect {
-                        expected_owner: format!("{}:{}", owner.uid, owner.gid),
-                        actual_owner: format!("{uid}:{gid}"),
-                    }
+                let ownership = owner.ownership(expected_mode, *uid, *gid, *mode)?;
+                let OwnershipState::Incorrect {
+                    expected_owner,
+                    actual_owner,
+                    actual_mode,
+                    ..
+                } = ownership
+                else {
+                    return Ok(state(
+                        if ownership == OwnershipState::Correct {
+                            StorageAvailability::Available
+                        } else {
+                            StorageAvailability::Degraded
+                        },
+                        ownership,
+                        if ownership == OwnershipState::Correct {
+                            StorageHealth::Healthy
+                        } else {
+                            StorageHealth::Unknown
+                        },
+                        Vec::new(),
+                    ));
                 };
                 let mut diagnostics = Vec::new();
-                if !mode_correct {
-                    diagnostics.push(StorageDiagnostic::new(
-                        "linux.workspace.mode",
-                        DiagnosticSeverity::Warning,
-                        format!("mode is {mode:o}, expected {:o}", evidence.requested_mode),
-                    ));
+                if expected_mode != actual_mode {
+                    diagnostics.push(StorageDiagnostic::Mode {
+                        expected: expected_mode,
+                        actual: actual_mode,
+                    });
                 }
-                if owner_correct && mode_correct {
-                    state(
-                        StorageAvailability::Available,
-                        ownership,
-                        StorageHealth::Healthy,
-                        diagnostics,
-                    )
-                } else if !owner_correct && evidence.existing == ConflictResolution::Reject {
-                    diagnostics.push(StorageDiagnostic::new(
-                        "linux.workspace.foreign-owner",
-                        DiagnosticSeverity::Error,
-                        self.foreign_owner(*uid, *gid, owner),
-                    ));
+                if expected_owner != actual_owner && evidence.existing == ConflictResolution::Reject
+                {
+                    diagnostics.push(StorageDiagnostic::ForeignOwner {
+                        expected: expected_owner,
+                        actual: actual_owner,
+                    });
                     state(
                         StorageAvailability::Conflicting,
                         ownership,
@@ -518,7 +646,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                     )
                 }
             }
-        }
+        })
     }
 }
 
@@ -547,14 +675,15 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
             requested_mode,
             existing,
         };
-        Ok((self.state(&evidence), evidence))
-    }
-
-    fn evidence_digest(&self, evidence: &Self::Evidence) -> Result<Digest, BackendError> {
-        let bytes = serde_json::to_vec(evidence).map_err(|error| BackendError::Encoding {
-            detail: error.to_string(),
-        })?;
-        Ok(Digest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+        let mut observed = Self::state(&evidence, spec.root_mode)?;
+        if observed.availability != StorageAvailability::Absent {
+            observed.mount = MountState::DirectoryTarget {
+                path: (&spec.mount_point)
+                    .try_into()
+                    .map_err(BackendError::Reservation)?,
+            };
+        }
+        Ok((observed, evidence))
     }
 
     fn derive_plan(
@@ -570,7 +699,7 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
             Node::Other { file_type } => {
                 return Err(BackendError::Inconsistent {
                     detail: format!(
-                        "{} is a {file_type}, not a directory; nothing is planned; remove \
+                        "{} is a {file_type:?}, not a directory; nothing is planned; remove \
                          it or name another mount point",
                         self.mount_point().display()
                     ),
@@ -691,8 +820,7 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
             } => {
                 // A journaled staging name is one file name, so the journal
                 // directs the creation nowhere but beside the entry.
-                if staging.is_empty() || staging.contains('/') || staging == "." || staging == ".."
-                {
+                if !staging_component(staging) {
                     return Err(BackendError::Inconsistent {
                         detail: format!(
                             "journaled staging name {staging:?} is not one file name; the \
@@ -752,7 +880,8 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
                 if actual == *mode {
                     // Already the mode asked for: a repeated action.
                 } else if actual == *found_mode {
-                    rustix::fs::fchmod(entry.as_fd(), Mode::from_raw_mode(*mode))
+                    let mode = workspace_mode("mode workspace entry", *mode)?;
+                    rustix::fs::fchmod(entry.as_fd(), mode)
                         .map_err(|errno| io_error("fchmod workspace entry", errno))?;
                 } else {
                     return Err(BackendError::Inconsistent {
@@ -766,9 +895,7 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
                 }
             }
         }
-        Ok(ActionOutcome::Executed {
-            detail: format!("{action:?}"),
-        })
+        Ok(ActionOutcome::Executed)
     }
 
     fn inspect_condition(
@@ -782,7 +909,6 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
         let satisfied = Self::evaluate(&node, condition);
         Ok(ConditionResult {
             satisfied,
-            detail: format!("{condition:?} against {node:?}: {satisfied}"),
             observed_identity: None,
         })
     }
@@ -804,11 +930,6 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
         Ok(Verification {
             state,
             all_satisfied,
-            detail: if all_satisfied {
-                "workspace directory has the requested owner and mode".into()
-            } else {
-                "workspace directory does not have the requested owner and mode".into()
-            },
         })
     }
 }
@@ -820,6 +941,9 @@ fn native_action(
     precondition: LinuxCondition,
     postcondition: LinuxCondition,
 ) -> Result<NativeAction<LinuxAction, LinuxCondition>, BackendError> {
+    let action = action.into();
+    let precondition = precondition.into();
+    let postcondition = postcondition.into();
     Ok(NativeAction {
         action_id: ActionId::new(id).map_err(|error| BackendError::Inconsistent {
             detail: format!("action id {id:?}: {error}"),
@@ -831,6 +955,13 @@ fn native_action(
         recovery: RecoveryPolicy::RetryIfPreconditionsUnchanged,
         convergence: ConvergencePolicy::IMMEDIATE,
     })
+}
+
+/// `bits` as the native mode, refused as the local I/O step `operation`
+/// before anything is created or changed.
+fn workspace_mode(operation: &'static str, bits: u32) -> Result<Mode, BackendError> {
+    sesame_platform_unix::v1::publication::permissions(bits)
+        .map_err(|source| BackendError::Io { operation, source })
 }
 
 fn io_error(operation: &'static str, errno: rustix::io::Errno) -> BackendError {
@@ -879,10 +1010,31 @@ mod tests {
 
     use sesame_storage_backend::v1::conformance;
     use sesame_storage_types::v1::policy::WorkspaceMountPoint;
+    use sesame_storage_types::v1::state::DirectoryOwner;
 
     use super::*;
 
     struct Fixed(Option<OwnerAccount>);
+
+    #[test]
+    fn rejected_identifier_retires_the_unpublished_creation() {
+        let make = |id| {
+            native_action(
+                id,
+                StorageEffect::CreateStorage,
+                creation("unpublished", 0o700),
+                LinuxCondition::Absent,
+                LinuxCondition::Directory,
+            )
+        };
+        RECLAIMED.set([0; 3]);
+        assert!(matches!(make(""), Err(BackendError::Inconsistent { .. })));
+        assert_eq!(RECLAIMED.get(), [1; 3]);
+        let accepted = make("create").unwrap();
+        assert_eq!(RECLAIMED.get(), [1; 3]);
+        drop(accepted);
+        assert_eq!(RECLAIMED.get(), [2; 3]);
+    }
 
     impl AccountResolver for Fixed {
         fn resolve(&self, _name: &str) -> Result<Option<OwnerAccount>, BackendError> {
@@ -918,7 +1070,7 @@ mod tests {
             sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
         );
         spec.mount_point = WorkspaceMountPoint::new(&mount).unwrap();
-        spec.root_mode = mode;
+        spec.root_mode = mode.try_into().unwrap();
         Fixture {
             _temp: temp,
             mount,
@@ -1061,14 +1213,11 @@ mod tests {
                 .backend
                 .plan_actions(&plan.native_plan, operation)
                 .unwrap();
-            let [
-                NativeAction {
-                    action: LinuxAction::CreateDirectory { staging, .. },
-                    ..
-                },
-            ] = actions.as_slice()
-            else {
+            let [entry] = actions.as_slice() else {
                 panic!("one creation is planned, got {actions:?}");
+            };
+            let LinuxAction::CreateDirectory { staging, .. } = entry.action.as_ref() else {
+                panic!("expected a directory creation, got {entry:?}");
             };
             staging.clone()
         };
@@ -1130,7 +1279,19 @@ mod tests {
     #[test]
     fn a_journaled_staging_name_that_is_not_one_file_name_creates_nothing() {
         let f = fixture(0o755);
-        for staging in ["", ".", "..", "a/b", "/etc"] {
+        for staging in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/etc",
+            "a\0b",
+            &"x".repeat(NAME_MAX + 1),
+        ] {
+            assert_eq!(
+                LinuxAction::replay(creation(staging, 0o755)),
+                Err(InvalidIntent)
+            );
             assert!(
                 matches!(
                     f.backend.apply_action(&creation(staging, 0o755), None),
@@ -1139,7 +1300,29 @@ mod tests {
                 "{staging:?}"
             );
         }
-        assert!(beside(&f).is_empty());
+        assert_eq!(beside(&f), Vec::<String>::new());
+    }
+
+    /// A mode outside the permission bits is refused as the local mode
+    /// step, with the platform's cause, before the staging directory or the
+    /// workspace entry exists.
+    #[test]
+    fn an_invalid_mode_is_refused_before_anything_is_created() {
+        let f = fixture(0o755);
+        for mode in [0o10_755, u32::MAX] {
+            let error = f
+                .backend
+                .apply_action(&creation(".staging", mode), None)
+                .unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Io {
+                    operation: "mode workspace staging directory",
+                    source,
+                } if source.kind() == std::io::ErrorKind::InvalidInput),
+                "{error:?}"
+            );
+            assert_eq!(beside(&f), Vec::<String>::new());
+        }
     }
 
     #[test]
@@ -1150,13 +1333,12 @@ mod tests {
 
         let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
         assert_eq!(state.availability, StorageAvailability::Conflicting);
-        assert!(
-            state
-                .diagnostics
-                .iter()
-                .any(|diagnostic| format!("{diagnostic:?}").contains("AdoptIfValid")),
-            "the diagnostic names what resolves it: {:?}",
-            state.diagnostics
+        assert_eq!(
+            state.diagnostics,
+            [StorageDiagnostic::ForeignOwner {
+                expected: DirectoryOwner::new(another().uid, another().gid),
+                actual: DirectoryOwner::new(me().uid, me().gid),
+            }]
         );
         let refused = f.backend.derive_plan(&f.spec, &evidence).unwrap_err();
         assert!(
@@ -1188,13 +1370,8 @@ mod tests {
         converge(&f);
         let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
         assert_eq!(state.health, StorageHealth::Healthy);
-        assert!(
-            f.backend
-                .derive_plan(&f.spec, &evidence)
-                .unwrap()
-                .effects
-                .is_empty()
-        );
+        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
+        assert_eq!(plan.effects, []);
     }
 
     #[test]
@@ -1204,6 +1381,13 @@ mod tests {
         std::fs::set_permissions(&f.mount, std::fs::Permissions::from_mode(0o777)).unwrap();
         let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
         assert_eq!(state.availability, StorageAvailability::Degraded);
+        assert_eq!(
+            state.diagnostics,
+            [StorageDiagnostic::Mode {
+                expected: f.spec.root_mode,
+                actual: PermissionMode::new(0o777).unwrap(),
+            }]
+        );
         let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
         assert_eq!(plan.effects, [StorageEffect::RepairPermissions]);
     }
@@ -1216,7 +1400,16 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&target, &f.mount).unwrap();
         let (state, evidence) = f.backend.inspect(&f.spec).unwrap();
+        assert_eq!(state.mount.inspected_path(), Some(f.mount.as_path()));
+        let verified = f.backend.verify_final(&f.spec, None).unwrap();
+        assert_eq!(verified.state.mount, state.mount);
         assert_eq!(state.availability, StorageAvailability::Conflicting);
+        assert_eq!(
+            state.diagnostics,
+            [StorageDiagnostic::NotDirectory {
+                kind: NonDirectory::Symlink
+            }]
+        );
         assert!(f.backend.derive_plan(&f.spec, &evidence).is_err());
         assert!(matches!(
             f.backend.apply_action(
@@ -1303,15 +1496,13 @@ mod tests {
     }
 
     #[test]
-    fn evidence_digest_changes_with_the_node() {
+    fn evidence_changes_with_the_node() {
         let f = fixture(0o755);
         let (_, before) = f.backend.inspect(&f.spec).unwrap();
         converge(&f);
         let (_, after) = f.backend.inspect(&f.spec).unwrap();
-        assert_ne!(
-            f.backend.evidence_digest(&before).unwrap(),
-            f.backend.evidence_digest(&after).unwrap()
-        );
+        assert_eq!(before.node, Node::Absent);
+        assert!(matches!(after.node, Node::Directory { mode: 0o755, .. }));
     }
 
     #[test]
@@ -1373,7 +1564,7 @@ mod tests {
         }
         for action in actions {
             let json = serde_json::to_string(&action).unwrap();
-            let back: LinuxAction = serde_json::from_str(&json).unwrap();
+            let back: LinuxAction = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
             assert_eq!(back, action, "{json}");
             assert!(!json.contains('/'), "no path in {json}");
         }
@@ -1403,7 +1594,7 @@ mod tests {
         }
         for condition in conditions {
             let json = serde_json::to_string(&condition).unwrap();
-            let back: LinuxCondition = serde_json::from_str(&json).unwrap();
+            let back: LinuxCondition = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
             assert_eq!(back, condition, "{json}");
         }
     }

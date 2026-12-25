@@ -16,13 +16,12 @@ sesame-storage-types = { workspace = true }
 sesame-types = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }
-# The protocol's one encoding: a request and its response are each one
-# JSON record (`call`).
-serde_json = { workspace = true }
+thiserror = { workspace = true }
 # Both records of a call are wiped when it is over: one may hold a plan
 # token, an authorization proof or an attach credential.
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# The authorization proof also round-trips through a binary format.
-postcard = { workspace = true }
+sesame-types = { workspace = true, features = ["test-seams"] }
+trybuild = { workspace = true }
+serde_json = { workspace = true }

@@ -16,10 +16,10 @@ pub mod convention;
 pub mod discover;
 mod env;
 pub mod forge;
-pub mod format;
 pub mod git;
 pub mod inspection;
 mod layout;
+pub mod listing;
 pub mod net;
 pub mod normalize;
 pub mod platform;
@@ -54,7 +54,7 @@ pub enum WorkspaceError {
     /// The workspace root does not exist and this user may not create
     /// it. Nothing is created with privilege by this crate.
     #[error(
-        "workspace root {root} does not exist and this user cannot create it ({source}); \
+        "workspace root {root} does not exist and this user cannot create it; \
          a root that takes privilege is established by the storage helper at the \
          canonical workspace mount, or choose a root this user can create"
     )]
@@ -67,7 +67,7 @@ pub enum WorkspaceError {
     /// The workspace root exists and this user may not write in it. Its
     /// owner and mode are left as they are.
     #[error(
-        "workspace root {root} exists and this user cannot write in it ({source}); \
+        "workspace root {root} exists and this user cannot write in it; \
          nothing about it is changed; a root that is handed to a user with privilege \
          is the storage helper's, at the canonical workspace mount"
     )]
@@ -109,7 +109,7 @@ pub enum WorkspaceError {
     Config(#[from] sesame_types::v1::Error),
 
     /// I/O error.
-    #[error("IO error: {0}")]
+    #[error("workspace I/O failed")]
     Io(#[from] std::io::Error),
 
     /// The requested profile was not found.
@@ -127,7 +127,7 @@ pub enum WorkspaceError {
     /// A directory inside the workspace layout is not in canonical
     /// (lowercase) form. Resolve with `sesame workspace normalize`.
     #[error(
-        "non-canonical workspace directory {path}: {source}\n\
+        "non-canonical workspace directory {path}\n\
          resolve with: sesame workspace normalize --apply"
     )]
     NonCanonical {
@@ -166,7 +166,7 @@ pub enum WorkspaceError {
 
 /// An I/O failure on a path (`WorkspaceError::io_at`).
 #[derive(Debug, thiserror::Error)]
-#[error("{}: {source}", path.display())]
+#[error("cannot access {}", path.display())]
 struct IoAtPath {
     path: std::path::PathBuf,
     #[source]

@@ -66,6 +66,9 @@ jobs:
       - name: Run QA tasks
         run: mise run ci:qa
 
+      - name: Check isolated runtime selection
+        run: mise exec -- cargo run --locked -p xtask -- check-runtimes
+
   # Each package built as the release builds it, installed in its
   # distribution's systemd container, and its units run. Release runs only
   # when this workflow succeeds, so no version is tagged whose packages do

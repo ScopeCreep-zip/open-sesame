@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.sesame]
+runtime = "tokio"
+
 [[bin]]
 name = "sesame"
 path = "src/main.rs"
@@ -41,7 +44,7 @@ sesame-crypto = { workspace = true }
 sesame-workspace = { workspace = true }
 sesame-storage-types = { workspace = true }
 sesame-storage-protocol = { workspace = true }
-# process: the program `sesame env` and `sesame workspace shell` run.
+sesame-storage-tokio = { workspace = true, features = ["helper"] }
 tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
 clap = { workspace = true }
@@ -63,16 +66,18 @@ rustix = { workspace = true, features = ["param", "system", "process", "fs"] }
 [target.'cfg(unix)'.dependencies]
 # signal(2): the default SIGPIPE action restored before the runtime starts.
 libc = { workspace = true }
-# A password typed at the controlling terminal (v1::hidden_entry).
+# Hidden terminal input and guarded child execution.
 sesame-platform-unix = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sesame-platform-linux = { workspace = true }
+sesame-platform-linux-bus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sesame-platform-macos = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile = { workspace = true }
@@ -118,36 +123,136 @@ systemd-units = { enable = true, start = true, restart-after-upgrade = true }
 
 assets = [
   # The command line and the headless daemons
-  ["target/release/sesame", "/usr/bin/sesame", "755"],
-  ["target/release/sesame-daemon-profile", "/usr/bin/sesame-daemon-profile", "755"],
-  ["target/release/sesame-daemon-secrets", "/usr/bin/sesame-daemon-secrets", "755"],
-  ["target/release/sesame-daemon-launcher", "/usr/bin/sesame-daemon-launcher", "755"],
-  ["target/release/sesame-daemon-snippets", "/usr/bin/sesame-daemon-snippets", "755"],
+  [
+    "target/release/sesame",
+    "/usr/bin/sesame",
+    "755",
+  ],
+  [
+    "target/release/sesame-daemon-profile",
+    "/usr/bin/sesame-daemon-profile",
+    "755",
+  ],
+  [
+    "target/release/sesame-daemon-secrets",
+    "/usr/bin/sesame-daemon-secrets",
+    "755",
+  ],
+  [
+    "target/release/sesame-daemon-launcher",
+    "/usr/bin/sesame-daemon-launcher",
+    "755",
+  ],
+  [
+    "target/release/sesame-daemon-snippets",
+    "/usr/bin/sesame-daemon-snippets",
+    "755",
+  ],
   # The storage helper and its system artifacts
-  ["target/release/sesame-storage-helper", "/usr/bin/sesame-storage-helper", "755"],
-  ["../../target/helper/*.socket", "/usr/lib/systemd/system/", "644"],
-  ["../../target/helper/*.service", "/usr/lib/systemd/system/", "644"],
-  ["../../target/helper/*.conf", "/usr/lib/tmpfiles.d/", "644"],
-  ["../../target/helper/*.policy", "/usr/share/polkit-1/actions/", "644"],
-  ["../../target/helper/*.preset", "/usr/lib/systemd/system-preset/", "644"],
-  ["../../target/helper/product-identity.json", "/usr/share/open-sesame/product-identity.json", "644"],
+  [
+    "target/release/sesame-storage-helper",
+    "/usr/bin/sesame-storage-helper",
+    "755",
+  ],
+  [
+    "../../target/helper/*.socket",
+    "/usr/lib/systemd/system/",
+    "644",
+  ],
+  [
+    "../../target/helper/*.service",
+    "/usr/lib/systemd/system/",
+    "644",
+  ],
+  [
+    "../../target/helper/*.conf",
+    "/usr/lib/tmpfiles.d/",
+    "644",
+  ],
+  [
+    "../../target/helper/*.policy",
+    "/usr/share/polkit-1/actions/",
+    "644",
+  ],
+  [
+    "../../target/helper/*.preset",
+    "/usr/lib/systemd/system-preset/",
+    "644",
+  ],
+  [
+    "../../target/helper/product-identity.json",
+    "/usr/share/open-sesame/product-identity.json",
+    "644",
+  ],
   # The headless user units and their preset
-  ["../../contrib/systemd/open-sesame-headless.target", "/usr/lib/systemd/user/open-sesame-headless.target", "644"],
-  ["../../contrib/systemd/open-sesame-profile.service", "/usr/lib/systemd/user/open-sesame-profile.service", "644"],
-  ["../../contrib/systemd/open-sesame-secrets.service", "/usr/lib/systemd/user/open-sesame-secrets.service", "644"],
-  ["../../contrib/systemd/open-sesame-launcher.service", "/usr/lib/systemd/user/open-sesame-launcher.service", "644"],
-  ["../../contrib/systemd/open-sesame-snippets.service", "/usr/lib/systemd/user/open-sesame-snippets.service", "644"],
-  ["../../contrib/systemd/user-preset/90-open-sesame.preset", "/usr/lib/systemd/user-preset/90-open-sesame.preset", "644"],
+  [
+    "../../contrib/systemd/open-sesame-headless.target",
+    "/usr/lib/systemd/user/open-sesame-headless.target",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/open-sesame-profile.service",
+    "/usr/lib/systemd/user/open-sesame-profile.service",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/open-sesame-secrets.service",
+    "/usr/lib/systemd/user/open-sesame-secrets.service",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/open-sesame-launcher.service",
+    "/usr/lib/systemd/user/open-sesame-launcher.service",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/open-sesame-snippets.service",
+    "/usr/lib/systemd/user/open-sesame-snippets.service",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/user-preset/90-open-sesame.preset",
+    "/usr/lib/systemd/user-preset/90-open-sesame.preset",
+    "644",
+  ],
   # Every man page: the command's and each subcommand's
-  ["../../target/man/*.1.gz", "/usr/share/man/man1/", "644"],
+  [
+    "../../target/man/*.1.gz",
+    "/usr/share/man/man1/",
+    "644",
+  ],
   # Shell completions
-  ["../../target/completions/sesame.bash", "/usr/share/bash-completion/completions/sesame", "644"],
-  ["../../target/completions/_sesame", "/usr/share/zsh/vendor-completions/_sesame", "644"],
-  ["../../target/completions/sesame.fish", "/usr/share/fish/vendor_completions.d/sesame.fish", "644"],
-  ["../../target/completions/sesame.elv", "/usr/share/elvish/lib/sesame.elv", "644"],
-  ["../../target/completions/sesame.nu", "/usr/share/nushell/vendor/autoload/sesame.nu", "644"],
+  [
+    "../../target/completions/sesame.bash",
+    "/usr/share/bash-completion/completions/sesame",
+    "644",
+  ],
+  [
+    "../../target/completions/_sesame",
+    "/usr/share/zsh/vendor-completions/_sesame",
+    "644",
+  ],
+  [
+    "../../target/completions/sesame.fish",
+    "/usr/share/fish/vendor_completions.d/sesame.fish",
+    "644",
+  ],
+  [
+    "../../target/completions/sesame.elv",
+    "/usr/share/elvish/lib/sesame.elv",
+    "644",
+  ],
+  [
+    "../../target/completions/sesame.nu",
+    "/usr/share/nushell/vendor/autoload/sesame.nu",
+    "644",
+  ],
   # Example configuration
-  ["../../config.example.toml", "/usr/share/doc/open-sesame/config.example.toml", "644"],
+  [
+    "../../config.example.toml",
+    "/usr/share/doc/open-sesame/config.example.toml",
+    "644",
+  ],
 ]
 
 [package.metadata.generate-rpm]

@@ -1,6 +1,6 @@
 [package]
 name = "sesame-platform-linux"
-description = "Linux API wrappers: Wayland toplevel protocols, D-Bus (NetworkManager), Secret Service credential store, Landlock, seccomp, systemd notify, kernel-attested seqpacket peers"
+description = "Linux process, sandbox, service notification and kernel-attested socket primitives"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,21 +15,6 @@ default = []
 # What the tests of this crate's clients share with its own: a listener a
 # test binds as its user (v1::seqpacket::listening).
 test-seams = []
-desktop = [
-  "dep:wayland-client",
-  "dep:wayland-backend",
-  "dep:wayland-sys",
-  "dep:wayland-protocols",
-  "dep:wayland-protocols-wlr",
-  "dep:wl-clipboard-rs",
-]
-cosmic = [
-  "desktop",
-  "dep:cosmic-client-toolkit",
-  "dep:cosmic-protocols",
-  "dep:cosmic-theme",
-  "dep:cosmic-config",
-]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Always available (headless-safe)
@@ -38,55 +23,32 @@ sesame-layout = { workspace = true }
 # Root's uid as this process reads it, which a root service's listener is
 # held to (v1::seqpacket).
 sesame-platform-unix = { workspace = true }
-zbus = { workspace = true }
-ashpd = { workspace = true }
-oo7 = { workspace = true }
 landlock = { workspace = true }
 libseccomp = { workspace = true }
 sd-notify = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
 # fs: fstat, fstatfs, openat, the controlling terminal; process: prctl,
 # rlimits, pidfd_open, pidfd_send_signal; event: poll; net: AF_UNIX for the
 # seccomp socket-family rule, the seqpacket client, socket options; pipe:
 # the authentication agent's notify pipe; termios: isatty; thread: gettid,
 # no_new_privs; io_uring: the entries of the io_uring restriction; system:
-# uname, the running kernel's release.
-rustix = { workspace = true, features = ["fs", "process", "event", "net", "pipe", "termios", "thread", "io_uring", "system"] }
-# v1::peer and v1::membership::handle: getsockopt, recvmsg, send, ioctl,
+# uname, the running kernel's release; stdio: install null stdin at exec.
+rustix = { workspace = true, features = ["fs", "process", "event", "net", "pipe", "termios", "thread", "io_uring", "system", "stdio"] }
+# v1::process borrows guarded argument and environment bytes through execvpe.
+zeroize = { workspace = true }
+# v1::process, v1::peer and v1::membership::handle: execvpe, getsockopt, recvmsg, send, ioctl,
 # getsockname, name_to_handle_at and open_by_handle_at, with the kernel
 # structures they fill.
 libc = { workspace = true }
 # v1::peer::abi and v1::membership: socket-option numbers and filesystem
 # magic numbers libc does not export.
 linux-raw-sys = { workspace = true, features = ["general", "net"] }
-futures-util = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
-
-# Desktop-only (optional, behind `desktop` feature)
-wayland-client = { workspace = true, optional = true }
-# Every Wayland client runs on libwayland-client, loaded with dlopen(3) by
-# its soname. sandbox::apply_sandbox loads it (wayland-sys) while the
-# process is unconfined: no library is resolved inside the sandbox, and the
-# Wayland grant is the compositor socket alone.
-wayland-backend = { workspace = true, optional = true, features = ["client_system", "dlopen"] }
-wayland-sys = { workspace = true, optional = true, features = ["client", "dlopen"] }
-wayland-protocols = { workspace = true, optional = true }
-wayland-protocols-wlr = { workspace = true, optional = true }
-wl-clipboard-rs = { workspace = true, optional = true }
-
-# GPL-3.0 gated: feature-flagged to isolate license obligation
-cosmic-client-toolkit = { workspace = true, optional = true }
-cosmic-protocols = { workspace = true, optional = true }
-cosmic-theme = { workspace = true, optional = true }
-cosmic-config = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# tests/v1/secret_service.rs: a Secret Service run in-process.
-oo7-daemon = { workspace = true }
 # v1::polkit_agent's tests: a pseudo-terminal for the agent to prompt on.
 rustix = { workspace = true, features = ["pty", "termios", "fs"] }

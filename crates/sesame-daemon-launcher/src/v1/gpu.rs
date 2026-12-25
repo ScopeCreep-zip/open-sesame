@@ -1,11 +1,11 @@
 //! The GPU a `PrefersNonDefaultGPU=true` entry runs on, chosen from
-//! switcheroo-control's GPUs (`sesame_platform_linux::v1::switcheroo`) as
+//! switcheroo-control's GPUs (`sesame_platform_linux_bus::v1::switcheroo`) as
 //! cosmic-launch's `gpu::Preference::NonDefault` chooses: nothing when the
 //! default GPU is discrete already, else the first discrete GPU, else the
 //! first non-default one. The chosen GPU's variables join the launch's
 //! environment; a single-GPU machine reports no GPUs and sets nothing.
 
-use sesame_platform_linux::v1::switcheroo::Gpu;
+use sesame_platform_linux_bus::v1::switcheroo::Gpu;
 
 /// The variables that select the GPU a non-default-GPU entry runs on;
 /// empty when the default GPU is the one to use.
@@ -58,10 +58,9 @@ mod tests {
 
     #[test]
     fn a_discrete_default_or_a_single_gpu_sets_nothing() {
-        assert!(
-            non_default_environment(&[gpu("nvidia", true, true), gpu("intel", false, false)])
-                .is_empty()
-        );
-        assert!(non_default_environment(&[]).is_empty());
+        let gpus = [gpu("nvidia", true, true), gpu("intel", false, false)];
+        let empty: [(String, String); 0] = [];
+        assert_eq!(non_default_environment(&gpus), empty);
+        assert_eq!(non_default_environment(&[]), empty);
     }
 }

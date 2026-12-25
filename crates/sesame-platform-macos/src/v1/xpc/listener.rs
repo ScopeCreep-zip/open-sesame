@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sesame_types::v1::{APPLE_TEAM_ID, CLI_SIGNING_ID, HELPER_MACH_SERVICE};
+use sesame_types::v1::{APPLE_TEAM_ID, CLI_SIGNING_ID, GuardedRecord, HELPER_MACH_SERVICE};
 
 use super::code_identity::ValidatedCodePolicy;
 use super::message;
@@ -53,7 +53,9 @@ impl MacOsAdmissionEvidence {
 
 /// One queue-confined helper session.
 pub trait AuthenticatedRecordHandler: Send + 'static {
-    fn handle(&mut self, record: &[u8]) -> Vec<u8>;
+    /// `None` terminates the connection without publishing a reply.
+    /// The handler's owner retains its cleanup policy through XPC publication.
+    fn handle(&mut self, record: &[u8]) -> Option<GuardedRecord>;
 }
 
 /// Constructs a helper session after the first message proves the complete
@@ -106,10 +108,12 @@ impl LibXpcListener {
             .ok_or_else(|| ListenerError::Setup("could not create listener queue".into()))?;
         let service = CString::new(HELPER_MACH_SERVICE)
             .map_err(|_| ListenerError::Setup("generated Mach service contains NUL".into()))?;
-        let listener = RawConnection::listener(&service, &queue)
-            .ok_or_else(|| ListenerError::Setup("could not create Mach-service listener".into()))?;
+        // Releasing the last reference to an inactive connection is undefined
+        // (connection.h:353–355). Finish fallible policy setup before creation.
         let listener_requirement = PeerRequirement::team_identity(CLI_SIGNING_ID)
             .map_err(|error| ListenerError::Setup(error.to_string()))?;
+        let listener = RawConnection::listener(&service, &queue)
+            .ok_or_else(|| ListenerError::Setup("could not create Mach-service listener".into()))?;
         listener.set_peer_requirement(listener_requirement.raw());
 
         let factory: Arc<dyn ConnectionFactory> = Arc::from(factory);
@@ -273,25 +277,20 @@ fn handle_peer_event(state: &Rc<RefCell<PeerState>>, event: BorrowedObject<'_>) 
             }
         };
     }
-    let largest_record = peer.largest_record;
-    let record = match message::record(event, largest_record) {
-        Ok(value) => value,
-        Err(_) => return,
+    let peer = &mut *peer;
+    let (Some(connection), Some(session)) = (&peer.connection, &mut peer.session) else {
+        cancel_peer(peer);
+        return;
     };
-    let response = peer
-        .session
-        .as_mut()
-        .expect("admitted session exists")
-        .handle(record);
-    let reply = match message::encode_reply(event, &response, largest_record) {
-        Ok(value) => value,
-        Err(_) => {
-            cancel_peer(&mut peer);
-            return;
-        }
-    };
-    if let Some(connection) = peer.connection.as_ref() {
-        connection.send(&reply);
+    if message::respond(
+        event,
+        peer.largest_record,
+        |record| session.handle(record),
+        |reply| connection.send(reply),
+    )
+    .is_none()
+    {
+        cancel_peer(peer);
     }
 }
 

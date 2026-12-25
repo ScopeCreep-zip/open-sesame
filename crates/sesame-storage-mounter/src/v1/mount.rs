@@ -20,7 +20,7 @@
 //! automount path is derived from the name `diskutil` currently reports
 //! for the UUID-resolved volume.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use sesame_storage_enrollment::v1::store::Enrollment;
@@ -35,9 +35,6 @@ use uuid::Uuid;
 
 use super::error::MounterError;
 
-/// Where macOS automounts a volume named `name`.
-const AUTOMOUNT_ROOT: &str = "/Volumes";
-
 /// What the mounter did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountOutcome {
@@ -48,10 +45,6 @@ pub enum MountOutcome {
     Mounted { unmounted_automount: bool },
 }
 
-fn diskutil(error: impl std::error::Error + Send + Sync + 'static) -> MounterError {
-    MounterError::DiskUtil(Box::new(error))
-}
-
 /// The enrolled volume as `diskutil` currently lists it, after every
 /// identity and availability check.
 struct ResolvedVolume {
@@ -60,9 +53,9 @@ struct ResolvedVolume {
 }
 
 fn resolve(enrollment: &Enrollment) -> Result<ResolvedVolume, MounterError> {
-    let listing = DiskUtilApfsList::query().map_err(diskutil)?;
-    let volume = *enrollment.volume_uuid.as_uuid();
-    let expected_container = *enrollment.container_uuid.as_uuid();
+    let listing = DiskUtilApfsList::query()?;
+    let volume = *enrollment.volume_uuid().as_uuid();
+    let expected_container = *enrollment.container_uuid().as_uuid();
     let located = apfs::volume_by_uuid(&listing, volume)
         .ok_or(MounterError::EnrolledVolumeMissing { volume })?;
     let container = located
@@ -112,7 +105,7 @@ fn wait_for_mount_point(mount_point: &Path) -> Result<(), MounterError> {
 
 /// Whether the enrolled volume, and only it, is at `path`.
 fn holds_enrolled(path: &Path, expected: Uuid) -> Result<bool, MounterError> {
-    match mount::inspect_path(path).map_err(diskutil)? {
+    match mount::inspect_path(path)? {
         MountedAt::Nothing => Ok(false),
         MountedAt::Volume { volume_uuid, .. } if volume_uuid == expected => Ok(true),
         MountedAt::Volume { volume_uuid, .. } => Err(MounterError::MountPointOccupied {
@@ -129,18 +122,14 @@ fn holds_enrolled(path: &Path, expected: Uuid) -> Result<bool, MounterError> {
 /// If the enrolled volume was automounted at `/Volumes/<name>`, unmount
 /// it there. Anything else at that path is left alone.
 fn unmount_automount(resolved: &ResolvedVolume, expected: Uuid) -> Result<bool, MounterError> {
-    let Some(name) = resolved.name.as_deref() else {
+    let Some(automount) =
+        mount::automount(resolved.name.as_deref(), expected, mount::inspect_path)?
+    else {
         return Ok(false);
     };
-    let automount = PathBuf::from(AUTOMOUNT_ROOT).join(name);
-    match mount::inspect_path(&automount).map_err(diskutil)? {
-        MountedAt::Volume { volume_uuid, .. } if volume_uuid == expected => {
-            tracing::info!(path = %automount.display(), "enrolled volume is automounted; unmounting");
-            mount::unmount_path(&automount).map_err(diskutil)?;
-            Ok(true)
-        }
-        MountedAt::Nothing | MountedAt::Volume { .. } | MountedAt::Unidentified => Ok(false),
-    }
+    tracing::info!(%expected, "enrolled volume is automounted; unmounting");
+    mount::unmount_path(&automount)?;
+    Ok(true)
 }
 
 /// Poll the mount point until the enrolled volume is there.
@@ -171,15 +160,16 @@ fn converge(mount_point: &Path, expected: Uuid) -> Result<(), MounterError> {
 /// See [`MounterError`]. A foreign mount at the mount point is refused,
 /// never unmounted.
 pub fn ensure_mounted(enrollment: &Enrollment) -> Result<MountOutcome, MounterError> {
-    let expected = *enrollment.volume_uuid.as_uuid();
+    let expected = *enrollment.volume_uuid().as_uuid();
+    let destination = enrollment.mount_point();
     let resolved = resolve(enrollment)?;
-    wait_for_mount_point(&enrollment.mount_point)?;
-    if holds_enrolled(&enrollment.mount_point, expected)? {
+    wait_for_mount_point(destination)?;
+    if holds_enrolled(destination, expected)? {
         return Ok(MountOutcome::AlreadyMounted);
     }
     let unmounted_automount = unmount_automount(&resolved, expected)?;
-    mount::mount_by_uuid(expected, &enrollment.mount_point).map_err(diskutil)?;
-    converge(&enrollment.mount_point, expected)?;
+    mount::mount_by_uuid(expected, destination)?;
+    converge(destination, expected)?;
     Ok(MountOutcome::Mounted {
         unmounted_automount,
     })

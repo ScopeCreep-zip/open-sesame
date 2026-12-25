@@ -4,10 +4,15 @@ use super::ids::{AppId, CompositorWorkspaceId, MonitorId, ProfileId, WindowId};
 
 /// A toplevel window as the compositor reports it. A field the reporting
 /// source does not observe is `None`, never a placeholder value.
+/// Wire keys: 0 `id`, 1 `app_id`, 2 `title` (opaque UTF-8), 3 `workspace_id`,
+/// 4 `monitor_id`, 5 `geometry`, 6 `is_focused`, 7 `is_minimized`,
+/// 8 `is_fullscreen`, 9 `profile_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Window {
     pub id: WindowId,
     pub app_id: AppId,
+    #[serde(with = "super::exact::opaque")]
     pub title: String,
     pub workspace_id: Option<CompositorWorkspaceId>,
     pub monitor_id: Option<MonitorId>,
@@ -38,7 +43,9 @@ impl Window {
     }
 }
 
+/// Wire keys: 0 `x`, 1 `y`, 2 `width`, 3 `height`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Geometry {
     pub x: i32,
     pub y: i32,
@@ -46,7 +53,9 @@ pub struct Geometry {
     pub height: u32,
 }
 
+/// Wire keys: 0 `top`, 1 `right`, 2 `bottom`, 3 `left`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Padding {
     pub top: u32,
     pub right: u32,

@@ -46,19 +46,19 @@ const ACTIVATION_VARIABLES: [&str; 4] = [
 
 /// Why the activated listener is unusable. Every variant is fatal at
 /// startup; there is no fallback transport.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum ListenerError {
     #[error("socket activation variable {0} is missing or not UTF-8")]
     MissingVariable(&'static str),
-    #[error("LISTEN_PID {actual} is not this process ({expected})")]
+    #[error("LISTEN_PID is not this process ({expected})")]
     WrongProcess { actual: String, expected: u32 },
-    #[error("LISTEN_PIDFDID {actual} is not this process's pidfs identity ({expected})")]
+    #[error("LISTEN_PIDFDID is not this process's pidfs identity ({expected})")]
     WrongProcessIdentity { actual: String, expected: u64 },
-    #[error("LISTEN_FDS is {0}; exactly one descriptor is required")]
+    #[error("LISTEN_FDS must specify exactly one descriptor")]
     DescriptorCount(String),
-    #[error("activation descriptor name {actual:?} is not {expected:?}")]
+    #[error("activation descriptor name does not match {}", .expected.escape_debug())]
     WrongName { actual: String, expected: String },
-    #[error("activation descriptor 3 is not open: {0}")]
+    #[error("activation descriptor 3 is not open")]
     NotOpen(#[source] io::Error),
     #[error("listener is not AF_UNIX")]
     NotUnix,
@@ -70,17 +70,23 @@ pub enum ListenerError {
     NotCloexec,
     #[error("listener is bound to an abstract or unnamed address")]
     NotFilesystem,
-    #[error("listener is bound to {actual:?}, expected {expected:?}")]
+    #[error("listener is bound outside the expected socket path {}", .expected.as_os_str().as_bytes().escape_ascii())]
     WrongPath { actual: PathBuf, expected: PathBuf },
-    #[error("socket path {path:?}: {reason}")]
+    #[error("socket path {}: {reason}", .path.as_os_str().as_bytes().escape_ascii())]
     UnsafeCustody { path: PathBuf, reason: &'static str },
+    #[error("socket path {}: cannot be inspected", .path.as_os_str().as_bytes().escape_ascii())]
+    Inspection {
+        path: PathBuf,
+        #[source]
+        cause: sesame_types::v1::PrivateCause,
+    },
     #[error("socket option {option} is {actual}, required {required}")]
     WrongOption {
         option: &'static str,
         actual: c_int,
         required: c_int,
     },
-    #[error("socket option {option} is unsupported by this kernel: {source}")]
+    #[error("socket option {option} is unsupported by this kernel")]
     UnsupportedOption {
         option: &'static str,
         #[source]
@@ -88,6 +94,12 @@ pub enum ListenerError {
     },
     #[error(transparent)]
     Peer(#[from] PeerError),
+}
+
+impl std::fmt::Debug for ListenerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Adopt the single socket-activation descriptor and consume the
@@ -471,7 +483,13 @@ fn validate_custody(path: &Path) -> Result<(), ListenerError> {
     if !path.is_absolute() {
         return Err(unsafe_path(path, "not absolute"));
     }
-    let node = fs::symlink_metadata(path).map_err(|_| unsafe_path(path, "cannot be inspected"))?;
+    let inspect = |path: &Path| {
+        fs::symlink_metadata(path).map_err(|error| ListenerError::Inspection {
+            path: path.to_owned(),
+            cause: sesame_types::v1::PrivateCause::new(error),
+        })
+    };
+    let node = inspect(path)?;
     if !node.file_type().is_socket() {
         return Err(unsafe_path(path, "is not a socket"));
     }
@@ -483,8 +501,7 @@ fn validate_custody(path: &Path) -> Result<(), ListenerError> {
     }
     let mut ancestor = path.parent();
     while let Some(directory) = ancestor {
-        let metadata = fs::symlink_metadata(directory)
-            .map_err(|_| unsafe_path(directory, "cannot be inspected"))?;
+        let metadata = inspect(directory)?;
         if !metadata.file_type().is_dir() {
             return Err(unsafe_path(directory, "is not a directory"));
         }
@@ -539,21 +556,41 @@ mod tests {
     fn listener_bound_elsewhere_is_rejected_before_custody() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("helper.sock");
-        let socket = rustix::net::socket_with(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::SEQPACKET,
-            rustix::net::SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        let address = rustix::net::SocketAddrUnix::new(&path).unwrap();
-        rustix::net::bind(&socket, &address).unwrap();
-        rustix::net::listen(&socket, 1).unwrap();
+        let socket = listening_seqpacket(directory.path());
         assert!(matches!(
             validate(socket.as_fd(), Path::new("/run/other.sock")),
             Err(ListenerError::WrongPath { .. })
         ));
         assert_eq!(bound_path(socket.as_fd()).unwrap(), path);
+    }
+
+    #[test]
+    fn custody_diagnostics_escape_native_bytes_and_retain_inspection_errno() {
+        let path = Path::new(OsStr::from_bytes(b"relative\n\x1b\xff\\socket"));
+        let unsafe_path = validate_custody(path).unwrap_err();
+        let escaped = r"socket path relative\n\x1b\xff\\socket: not absolute";
+        assert_eq!(unsafe_path.to_string(), escaped);
+        assert_eq!(format!("{unsafe_path:?}"), escaped);
+        let directory = tempfile::tempdir().unwrap();
+        let absent = directory.path().join(path);
+        let failure = validate_custody(&absent).unwrap_err();
+        assert_eq!(
+            sesame_types::v1::PrivateCause::errno(&failure),
+            Some(libc::ENOENT)
+        );
+        assert!(
+            failure
+                .to_string()
+                .ends_with(r"relative\n\x1b\xff\\socket: cannot be inspected")
+        );
+        let wrong = ListenerError::WrongPath {
+            actual: "private-marker".into(),
+            expected: absent,
+        };
+        for rendered in [wrong.to_string(), format!("{wrong:?}")] {
+            assert!(!rendered.contains("private-marker"));
+            assert!(!rendered.chars().any(char::is_control));
+        }
     }
 
     #[test]
@@ -613,7 +650,7 @@ mod tests {
         let socket = listening_seqpacket(directory.path());
         let held = hold_options(socket.as_fd()).unwrap();
         assert_eq!(held.set, ["SO_PASSPIDFD", SO_PASSRIGHTS]);
-        assert!(held.unsupported.is_empty());
+        assert_eq!(held.unsupported, Vec::<&str>::new());
         for SocketOption {
             option,
             name,
@@ -722,6 +759,21 @@ mod tests {
     #[test]
     fn activation_mismatches_are_rejected() {
         let name = "workspace-helper";
+        for supplied in [
+            activation("private-marker", None, "1", name),
+            activation("4242", Some("private-marker"), "1", name),
+            activation("4242", None, "private-marker", name),
+            activation("4242", None, "1", "private-marker"),
+        ] {
+            let failure = check_activation(&supplied, OWN, name).unwrap_err();
+            assert!(!format!("{failure} {failure:?}").contains("private-marker"));
+        }
+        let error = check_activation(&activation("4242", None, "1", "private-marker"), OWN, name)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "activation descriptor name does not match workspace-helper"
+        );
         assert!(matches!(
             check_activation(&activation("4243", None, "1", name), OWN, name),
             Err(ListenerError::WrongProcess { .. })

@@ -129,9 +129,7 @@ fn load_from(path: &Path) -> std::io::Result<MruState> {
         Err(e) => return Err(e),
     };
     lock_shared(&file)?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
-    Ok(parse(&contents))
+    read_locked(&mut file)
 }
 
 /// Promote `target` in the stack at `path` under an exclusive lock,
@@ -260,7 +258,7 @@ mod tests {
     #[test]
     fn parse_empty() {
         let state = parse("");
-        assert!(state.stack.is_empty());
+        assert_eq!(state.stack, Vec::<String>::new());
         assert!(state.current().is_none());
         assert!(state.previous().is_none());
     }
@@ -426,7 +424,8 @@ mod tests {
 
         let live: std::collections::HashSet<String> = std::collections::HashSet::new();
         prune_from(&path, &live).unwrap();
-        assert!(stack(&path).is_empty());
+        assert_eq!(stack(&path), Vec::<String>::new());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
     #[test]
@@ -453,7 +452,7 @@ mod tests {
             ["A"].iter().map(ToString::to_string).collect();
         prune_from(&path, &live).unwrap();
         assert!(!path.exists());
-        assert!(stack(&path).is_empty());
+        assert_eq!(stack(&path), Vec::<String>::new());
     }
 
     #[test]

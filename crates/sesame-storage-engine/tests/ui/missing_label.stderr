@@ -1,0 +1,16 @@
+error: no rules expected `,`
+ --> tests/ui/missing_label.rs:5:43
+  |
+5 | refusals! { Required => "required", Failed, }
+  |                                           ^ no rules expected this token in macro call
+  |
+ ::: tests/ui/../../src/v1/authentication/refusals.rs
+  |
+  | macro_rules! refusals {
+  | --------------------- when calling this macro
+  |
+note: while trying to match `=>`
+ --> tests/ui/../../src/v1/authentication/refusals.rs
+  |
+  |     ($( $(#[$doc:meta])* $variant:ident => $class:literal, )+) => {
+  |                                         ^^

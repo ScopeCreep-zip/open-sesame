@@ -26,31 +26,50 @@ pub const ENROLLMENT_SCHEMA_VERSION: u32 = 1;
 /// Upper bound on the enrollment file size.
 pub const MAX_ENROLLMENT_BYTES: u64 = 16 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Document<L, P> {
+    schema_version: u32,
+    container_uuid: ResourceUuid,
+    volume_uuid: ResourceUuid,
+    volume_label: L,
+    mount_point: P,
+}
+
+/// The APFS pair and destination admitted by the store's custody and mount policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enrollment {
-    pub schema_version: u32,
-    pub container_uuid: ResourceUuid,
-    pub volume_uuid: ResourceUuid,
-    /// Display label only; never used to select a volume.
-    pub volume_label: String,
-    pub mount_point: PathBuf,
+    container_uuid: ResourceUuid,
+    volume_uuid: ResourceUuid,
+    volume_label: String,
+    mount_point: PathBuf,
 }
 
 impl Enrollment {
-    /// Create APFS boot enrollment from validated shared storage identity.
-    ///
-    /// # Errors
-    /// Rejects identities belonging to other storage mechanisms.
-    pub fn new(
-        identity: &StorageIdentity,
-        volume_label: &str,
-        mount_point: &Path,
-    ) -> Result<Self, EnrollmentError> {
+    #[must_use]
+    pub const fn container_uuid(&self) -> ResourceUuid {
+        self.container_uuid
+    }
+
+    #[must_use]
+    pub const fn volume_uuid(&self) -> ResourceUuid {
+        self.volume_uuid
+    }
+
+    #[must_use]
+    pub fn mount_point(&self) -> &Path {
+        &self.mount_point
+    }
+}
+
+impl<'a> TryFrom<&'a EnrolledVolume> for Document<&'a str, &'a Path> {
+    type Error = EnrollmentError;
+
+    fn try_from(volume: &'a EnrolledVolume) -> Result<Self, Self::Error> {
         let StorageIdentity::Apfs {
             container_uuid,
             volume_uuid,
-        } = identity
+        } = &volume.identity
         else {
             return Err(EnrollmentError::NotApfs);
         };
@@ -58,16 +77,21 @@ impl Enrollment {
             schema_version: ENROLLMENT_SCHEMA_VERSION,
             container_uuid: *container_uuid,
             volume_uuid: *volume_uuid,
-            volume_label: volume_label.to_owned(),
-            mount_point: mount_point.to_path_buf(),
+            volume_label: &volume.label,
+            mount_point: &volume.mount_point,
         })
     }
+}
 
-    #[must_use]
-    pub const fn identity(&self) -> StorageIdentity {
-        StorageIdentity::Apfs {
-            container_uuid: self.container_uuid,
-            volume_uuid: self.volume_uuid,
+impl From<Enrollment> for EnrolledVolume {
+    fn from(enrollment: Enrollment) -> Self {
+        Self {
+            identity: StorageIdentity::Apfs {
+                container_uuid: enrollment.container_uuid,
+                volume_uuid: enrollment.volume_uuid,
+            },
+            label: enrollment.volume_label,
+            mount_point: enrollment.mount_point,
         }
     }
 }
@@ -76,22 +100,20 @@ impl Enrollment {
 pub enum EnrollmentError {
     #[error("APFS boot enrollment requires an APFS storage identity")]
     NotApfs,
-    #[error("enrollment custody: {0}")]
+    #[error("enrollment custody failed")]
     Custody(#[from] CustodyError),
     #[error("enrollment at {path} is not UTF-8")]
     Encoding { path: PathBuf },
     #[error("unsupported enrollment schema version {version} at {path}")]
     Schema { path: PathBuf, version: u32 },
-    #[error("enrollment parse error at {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: toml::de::Error,
-    },
-    #[error("enrollment mount point {actual} is not the canonical {expected}")]
-    MountPoint { actual: PathBuf, expected: PathBuf },
-    #[error("enrollment serialization failed: {0}")]
-    Serialize(#[from] toml::ser::Error),
+    #[error("invalid enrollment at {path}")]
+    Parse { path: PathBuf },
+    #[error("enrollment mount point differs from the canonical {expected}")]
+    MountPoint { expected: PathBuf },
+    #[error("enrollment serialization failed")]
+    Serialize,
+    #[error("enrollment exceeds the file size limit")]
+    TooLarge,
 }
 
 /// Enrollment file inside a custody-verified state directory.
@@ -141,6 +163,18 @@ impl EnrollmentStore {
         Ok(TrustedDirectory::open(&self.directory, self.policy)?)
     }
 
+    fn existing(&self) -> Result<Option<TrustedDirectory>, EnrollmentError> {
+        match self.open() {
+            Ok(directory) => Ok(Some(directory)),
+            Err(EnrollmentError::Custody(CustodyError::Io { source, .. }))
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Load the enrollment, or `None` if none has been written.
     ///
     /// # Errors
@@ -148,30 +182,29 @@ impl EnrollmentStore {
     /// Custody violations, non-UTF-8 or malformed contents, unsupported
     /// schema, or a non-canonical mount point.
     pub fn load(&self) -> Result<Option<Enrollment>, EnrollmentError> {
-        let directory = match self.open() {
-            Ok(directory) => directory,
-            // The state directory is installed with the helper. A host
-            // where it is absent has no enrollment; every other failure
-            // to open it is a failure.
-            Err(EnrollmentError::Custody(CustodyError::Io { source, .. }))
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+        let Some(directory) = self.existing()? else {
+            return Ok(None);
         };
         let Some(bytes) = directory.read_file(&self.file_name, MAX_ENROLLMENT_BYTES)? else {
             return Ok(None);
         };
-        let text = String::from_utf8(bytes)
+        let text = std::str::from_utf8(&bytes)
             .map_err(|_| EnrollmentError::Encoding { path: self.path() })?;
-        let enrollment: Enrollment =
-            toml::from_str(&text).map_err(|source| EnrollmentError::Parse {
+        let document: Document<String, PathBuf> =
+            toml::from_str(text).map_err(|_| EnrollmentError::Parse { path: self.path() })?;
+        if document.schema_version != ENROLLMENT_SCHEMA_VERSION {
+            return Err(EnrollmentError::Schema {
                 path: self.path(),
-                source,
-            })?;
-        self.check(&enrollment)?;
-        Ok(Some(enrollment))
+                version: document.schema_version,
+            });
+        }
+        self.check_mount(&document.mount_point)?;
+        Ok(Some(Enrollment {
+            container_uuid: document.container_uuid,
+            volume_uuid: document.volume_uuid,
+            volume_label: document.volume_label,
+            mount_point: document.mount_point,
+        }))
     }
 
     /// Durably record `enrollment`: created no-clobber when absent,
@@ -181,9 +214,17 @@ impl EnrollmentStore {
     ///
     /// Custody violations, serialization failure, or a non-canonical mount
     /// point (nothing is written).
-    pub fn save(&self, enrollment: &Enrollment) -> Result<(), EnrollmentError> {
-        self.check(enrollment)?;
-        let contents = toml::to_string_pretty(enrollment)?;
+    fn save(&self, enrollment: &EnrolledVolume) -> Result<(), EnrollmentError> {
+        let document = Document::try_from(enrollment)?;
+        self.check_mount(document.mount_point)?;
+        let limit = usize::try_from(MAX_ENROLLMENT_BYTES).map_err(|_| EnrollmentError::TooLarge)?;
+        if document.volume_label.len() > limit || document.mount_point.as_os_str().len() > limit {
+            return Err(EnrollmentError::TooLarge);
+        }
+        let contents = toml::to_string_pretty(&document).map_err(|_| EnrollmentError::Serialize)?;
+        if contents.len() > limit {
+            return Err(EnrollmentError::TooLarge);
+        }
         let directory = self.open()?;
         match directory.create_file(&self.file_name, contents.as_bytes()) {
             Ok(()) => Ok(()),
@@ -202,29 +243,15 @@ impl EnrollmentStore {
     /// or a file of another owner in its place is never removed), or the
     /// failed removal.
     pub fn remove(&self) -> Result<bool, EnrollmentError> {
-        let directory = match self.open() {
-            Ok(directory) => directory,
-            // As in `load`: no state directory, no enrollment.
-            Err(EnrollmentError::Custody(CustodyError::Io { source, .. }))
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
+        let Some(directory) = self.existing()? else {
+            return Ok(false);
         };
         Ok(directory.remove_file(&self.file_name)?)
     }
 
-    fn check(&self, enrollment: &Enrollment) -> Result<(), EnrollmentError> {
-        if enrollment.schema_version != ENROLLMENT_SCHEMA_VERSION {
-            return Err(EnrollmentError::Schema {
-                path: self.path(),
-                version: enrollment.schema_version,
-            });
-        }
-        if enrollment.mount_point != self.canonical_mount {
+    fn check_mount(&self, mount: &Path) -> Result<(), EnrollmentError> {
+        if mount.as_os_str() != self.canonical_mount.as_os_str() {
             return Err(EnrollmentError::MountPoint {
-                actual: enrollment.mount_point.clone(),
                 expected: self.canonical_mount.clone(),
             });
         }
@@ -237,20 +264,12 @@ impl EnrollmentStore {
 impl EnrollmentRecord for EnrollmentStore {
     fn load(&self) -> Result<Option<EnrolledVolume>, BackendError> {
         Self::load(self)
-            .map(|enrollment| {
-                enrollment.map(|enrollment| EnrolledVolume {
-                    identity: enrollment.identity(),
-                    label: enrollment.volume_label,
-                    mount_point: enrollment.mount_point,
-                })
-            })
+            .map(|enrollment| enrollment.map(EnrolledVolume::from))
             .map_err(|error| self.inaccessible(error))
     }
 
     fn record(&self, volume: &EnrolledVolume) -> Result<(), BackendError> {
-        Enrollment::new(&volume.identity, &volume.label, &volume.mount_point)
-            .and_then(|enrollment| self.save(&enrollment))
-            .map_err(|error| self.inaccessible(error))
+        self.save(volume).map_err(|error| self.inaccessible(error))
     }
 
     fn forget(&self) -> Result<(), BackendError> {
@@ -297,9 +316,20 @@ mod tests {
         }
     }
 
-    fn enrollment() -> Enrollment {
-        Enrollment::new(&test_identity(), "Workspace", Path::new("/workspace")).unwrap()
+    fn enrollment() -> EnrolledVolume {
+        EnrolledVolume {
+            identity: test_identity(),
+            label: "Workspace".into(),
+            mount_point: PathBuf::from("/workspace"),
+        }
     }
+
+    const VALID: &str = r#"schema_version = 1
+container_uuid = "c621463f-3a0e-4b83-b07c-3e3f1a12b7d9"
+volume_uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+volume_label = "Workspace"
+mount_point = "/workspace"
+"#;
 
     /// A state directory custody accepts, and a store over it.
     fn store() -> (CustodyRoot, PathBuf, EnrollmentStore) {
@@ -315,10 +345,21 @@ mod tests {
     }
 
     #[test]
-    fn round_trip() {
-        let (_temp, _path, store) = store();
-        store.save(&enrollment()).unwrap();
-        assert_eq!(store.load().unwrap(), Some(enrollment()));
+    fn the_boot_reader_admits_the_literal_schema_one_pair() {
+        let (_temp, path, store) = store();
+        written(&path, VALID.as_bytes());
+        let admitted = store.load().unwrap().unwrap();
+        assert_eq!(admitted.mount_point(), Path::new("/workspace"));
+        let StorageIdentity::Apfs {
+            container_uuid,
+            volume_uuid,
+        } = test_identity()
+        else {
+            panic!("expected APFS");
+        };
+        assert_eq!(admitted.container_uuid(), container_uuid);
+        assert_eq!(admitted.volume_uuid(), volume_uuid);
+        assert_eq!(EnrolledVolume::from(admitted), enrollment());
     }
 
     #[test]
@@ -342,6 +383,7 @@ mod tests {
         EnrollmentRecord::forget(&store).unwrap();
         EnrollmentRecord::forget(&store).unwrap();
         assert_eq!(EnrollmentRecord::load(&store).unwrap(), None);
+        assert!(!store.remove().unwrap());
     }
 
     #[test]
@@ -372,14 +414,13 @@ mod tests {
     #[test]
     fn the_record_a_backend_keeps_is_the_stores_file() {
         let (_temp, _path, store) = store();
-        let volume = EnrolledVolume {
-            identity: test_identity(),
-            label: "Workspace".into(),
-            mount_point: PathBuf::from("/workspace"),
-        };
+        let volume = enrollment();
         store.record(&volume).unwrap();
         assert_eq!(EnrollmentRecord::load(&store).unwrap(), Some(volume));
-        assert_eq!(store.load().unwrap(), Some(enrollment()));
+        assert_eq!(
+            store.load().unwrap().map(EnrolledVolume::from),
+            Some(enrollment())
+        );
         assert_eq!(store.location(), store.path());
     }
 
@@ -404,11 +445,14 @@ mod tests {
         let (_temp, path, store) = store();
         store.save(&enrollment()).unwrap();
         let mut second = enrollment();
-        second.volume_uuid =
+        let StorageIdentity::Apfs { volume_uuid, .. } = &mut second.identity else {
+            panic!("expected APFS");
+        };
+        *volume_uuid =
             ResourceUuid::new(Uuid::parse_str("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF").unwrap())
                 .unwrap();
         store.save(&second).unwrap();
-        assert_eq!(store.load().unwrap(), Some(second));
+        assert_eq!(EnrollmentRecord::load(&store).unwrap(), Some(second));
         let names: Vec<_> = std::fs::read_dir(&path)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -426,32 +470,40 @@ mod tests {
     }
 
     #[test]
-    fn wrong_schema_version_is_rejected_on_load_and_save() {
+    fn the_writer_owns_the_version_and_the_reader_rejects_another() {
         let (_temp, path, store) = store();
-        let mut stale = enrollment();
-        stale.schema_version = 999;
-        let contents = toml::to_string_pretty(&stale).unwrap();
-        std::fs::write(path.join(FILE), contents).unwrap();
-        std::fs::set_permissions(path.join(FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+        written(
+            &path,
+            VALID
+                .replace("schema_version = 1", "schema_version = 999")
+                .as_bytes(),
+        );
         assert!(matches!(
             store.load(),
             Err(EnrollmentError::Schema { version: 999, .. })
         ));
-        assert!(matches!(
-            store.save(&stale),
-            Err(EnrollmentError::Schema { version: 999, .. })
-        ));
+        store.save(&enrollment()).unwrap();
+        assert_eq!(EnrollmentRecord::load(&store).unwrap(), Some(enrollment()));
+        assert!(
+            std::fs::read_to_string(store.path())
+                .unwrap()
+                .starts_with("schema_version = 1\n")
+        );
     }
 
     #[test]
     fn non_canonical_mount_point_is_never_written() {
         let (_temp, _path, store) = store();
-        let foreign =
-            Enrollment::new(&test_identity(), "Workspace", Path::new("/elsewhere")).unwrap();
-        assert!(matches!(
-            store.save(&foreign),
-            Err(EnrollmentError::MountPoint { .. })
-        ));
+        for mount in ["/elsewhere", "/workspace/", "/workspace/.", "//workspace"] {
+            let foreign = EnrolledVolume {
+                mount_point: mount.into(),
+                ..enrollment()
+            };
+            assert!(matches!(
+                store.save(&foreign),
+                Err(EnrollmentError::MountPoint { .. })
+            ));
+        }
         assert!(store.load().unwrap().is_none());
     }
 
@@ -485,11 +537,11 @@ mod tests {
     #[test]
     fn unknown_fields_are_rejected() {
         let (_temp, path, store) = store();
-        let mut contents = toml::to_string_pretty(&enrollment()).unwrap();
-        contents.push_str("extra = true\n");
-        std::fs::write(path.join(FILE), contents).unwrap();
-        std::fs::set_permissions(path.join(FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(store.load(), Err(EnrollmentError::Parse { .. })));
+        written(&path, format!("{VALID}private_marker = true\n").as_bytes());
+        let error = store.load().unwrap_err();
+        assert!(matches!(error, EnrollmentError::Parse { .. }));
+        assert!(std::error::Error::source(&error).is_none());
+        assert!(!format!("{error} {error:?}").contains("private_marker"));
     }
 
     /// Write `contents` as the enrollment file, mode `0600`.
@@ -511,7 +563,7 @@ mod tests {
     #[test]
     fn a_nil_or_malformed_resource_identity_is_a_parse_error() {
         let (_temp, path, store) = store();
-        let valid = toml::to_string_pretty(&enrollment()).unwrap();
+        let valid = VALID;
         for (identity, replacement) in [
             (
                 "C621463F-3A0E-4B83-B07C-3E3F1A12B7D9",
@@ -534,8 +586,29 @@ mod tests {
     }
 
     #[test]
-    fn identity_extraction() {
-        assert_eq!(enrollment().identity(), test_identity());
+    fn oversized_replacements_leave_the_last_readable_enrollment_intact() {
+        let (_temp, _path, store) = store();
+        let mut volume = enrollment();
+        store.save(&volume).unwrap();
+        let size = std::fs::read(store.path()).unwrap().len();
+        volume.label.push_str(&"x".repeat(16_384 - size));
+        store.save(&volume).unwrap();
+        let admitted = std::fs::read(store.path()).unwrap();
+        assert_eq!(admitted.len(), 16_384);
+        let mut larger = volume.clone();
+        larger.label.push('x');
+        for label in [larger.label, "\0".repeat(4096), "x".repeat(16_385)] {
+            let rejected = EnrolledVolume {
+                label,
+                ..enrollment()
+            };
+            assert!(matches!(
+                store.save(&rejected),
+                Err(EnrollmentError::TooLarge)
+            ));
+            assert_eq!(std::fs::read(store.path()).unwrap(), admitted);
+        }
+        assert_eq!(EnrollmentRecord::load(&store).unwrap(), Some(volume));
     }
 
     #[test]

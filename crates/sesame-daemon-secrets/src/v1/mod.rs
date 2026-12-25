@@ -50,6 +50,10 @@ pub(crate) mod test_support {
     use std::path::Path;
     use std::time::Duration;
 
+    pub(crate) fn transition_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + sesame_types::v1::TRANSITION_REPLY_TIMEOUT
+    }
+
     /// The profile named `name`.
     pub(crate) fn profile(name: &str) -> TrustProfileName {
         TrustProfileName::try_from(name).unwrap()
@@ -74,7 +78,11 @@ pub(crate) mod test_support {
 
     /// A `VaultState` under `root` with no vault unlocked.
     pub(crate) fn empty_vault_state(root: &Path) -> VaultState {
-        VaultState::new(Layout::under(root), Duration::from_mins(1))
+        VaultState::new(
+            Layout::under(root),
+            Duration::from_mins(1),
+            std::sync::Arc::new(sesame_types::v1::exact::driver::Governance::start()),
+        )
     }
 
     /// A `VaultState` under `root` with `names` unlocked under the test

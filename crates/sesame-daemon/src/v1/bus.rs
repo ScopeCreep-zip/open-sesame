@@ -2,9 +2,12 @@
 
 use anyhow::Context;
 use sesame_bus::v1::carried::Refusal;
-use sesame_bus::v1::dialler::{Attempts, Dialler, Owed};
+use sesame_bus::v1::dialler::{Asked, Attempts, Dialler};
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{Confinement, Daemon, DaemonAnnouncement, Event, Reply, SecurityLevel};
+use sesame_types::v1::{
+    BusCapabilities, BusCapability, Confinement, Daemon, DaemonAnnouncement, Event, Reply,
+    SecurityLevel,
+};
 
 /// A daemon on the bus: which daemon (its name is its principal and its
 /// keypair's), its version, and its capabilities.
@@ -12,7 +15,7 @@ use sesame_types::v1::{Confinement, Daemon, DaemonAnnouncement, Event, Reply, Se
 pub struct DaemonIdentity {
     pub daemon: Daemon,
     pub version: &'static str,
-    pub capabilities: &'static [&'static str],
+    pub capabilities: &'static [BusCapability],
 }
 
 /// This process's incarnation: made on first use and the same for the
@@ -30,15 +33,20 @@ impl DaemonIdentity {
     /// # Panics
     ///
     /// Before [`crate::v1::confine`] has run.
-    #[must_use]
-    pub fn announcement(&self, confinement: Confinement) -> DaemonAnnouncement {
-        DaemonAnnouncement {
+    /// # Errors
+    /// Refuses repeated capabilities, invalid build identifiers or unavailable storage.
+    pub fn announcement(&self, confinement: Confinement) -> anyhow::Result<DaemonAnnouncement> {
+        use sesame_types::v1::{exact, own_text};
+        exact::identifier::build::admit(self.version).map_err(anyhow::Error::msg)?;
+        let capabilities =
+            BusCapabilities::new(self.capabilities.iter().copied()).map_err(anyhow::Error::msg)?;
+        Ok(DaemonAnnouncement {
             incarnation: incarnation(),
-            version: self.version.to_owned(),
-            capabilities: self.capabilities.iter().map(|&c| c.to_owned()).collect(),
+            version: own_text(self.version)?,
+            capabilities,
             confinement,
             process: crate::v1::enforcement::process_enforcement().clone(),
-        }
+        })
     }
 }
 
@@ -52,10 +60,19 @@ impl DaemonIdentity {
 ///
 /// When the hub's endpoint or the daemon's key cannot be read (the profile
 /// daemon is not running), or the hub admits no session under that key.
-pub async fn connect_bus(layout: &Layout, identity: &DaemonIdentity) -> anyhow::Result<Dialler> {
-    Dialler::join(layout, identity.daemon.into(), Attempts::BESIDE_THE_HUB)
-        .await
-        .with_context(|| format!("{} did not join the bus", identity.daemon))
+pub async fn connect_bus(
+    owner: &std::sync::Arc<sesame_types::v1::exact::driver::Governance>,
+    layout: &Layout,
+    identity: &DaemonIdentity,
+) -> anyhow::Result<Dialler> {
+    Dialler::join(
+        owner,
+        layout,
+        identity.daemon.into(),
+        Attempts::BESIDE_THE_HUB,
+    )
+    .await
+    .with_context(|| format!("{} did not join the bus", identity.daemon))
 }
 
 /// Announce that `identity`'s daemon started (`DaemonStarted`), confined by
@@ -68,10 +85,14 @@ pub async fn announce_started(
     identity: &DaemonIdentity,
     confinement: Confinement,
 ) {
-    if let Err(error) = client
-        .announce_started(identity.announcement(confinement))
-        .await
-    {
+    let announcement = match identity.announcement(confinement) {
+        Ok(announcement) => announcement,
+        Err(error) => {
+            tracing::error!(%error, "invalid daemon announcement");
+            return;
+        }
+    };
+    if let Err(error) = client.announce_started(announcement).await {
         tracing::warn!(event = "DaemonStarted", %error, "bus publish failed");
     }
 }
@@ -79,9 +100,12 @@ pub async fn announce_started(
 /// Give `reply` as the answer `owed`. An answer the session does not take
 /// (it ended, or the reply is larger than a message) is logged with the
 /// reply's name: the session tells the asker its request went unanswered.
-pub async fn answer(owed: Owed, reply: &Reply) {
-    if let Err(error) = owed.reply(reply).await {
-        tracing::warn!(reply = reply.name(), %error, "a request's answer was not taken by the session");
+pub fn answer<R>(owed: Asked<R>, reply: &Reply) -> impl std::future::Future<Output = ()> {
+    let send = owed.reply(reply);
+    async move {
+        if let Err(error) = send.await {
+            tracing::warn!(reply = reply.name(), %error, "a request's answer was not taken by the session");
+        }
     }
 }
 
@@ -89,7 +113,7 @@ pub async fn answer(owed: Owed, reply: &Reply) {
 /// whoever reads the asker's error: the answer to a request this daemon
 /// serves and could not carry out. A refusal the session does not take is
 /// logged: the session tells the asker its request went unanswered.
-pub async fn refuse(owed: Owed, refusal: Refusal, detail: &str) {
+pub async fn refuse<R>(owed: Asked<R>, refusal: Refusal, detail: &str) {
     if let Err(error) = owed.refuse(refusal, detail).await {
         tracing::warn!(%refusal, %error, "a request's refusal was not taken by the session");
     }
@@ -105,7 +129,7 @@ pub async fn tell(client: &Dialler, event: &Event, level: SecurityLevel) {
 
 /// Announce that the daemon is stopping. A failed publication is logged.
 pub async fn announce_stopped(client: &Dialler) {
-    if let Err(error) = client.announce_stopped("shutdown").await {
+    if let Err(error) = client.announce_stopped().await {
         tracing::warn!(event = "DaemonStopped", %error, "bus publish failed");
     }
 }

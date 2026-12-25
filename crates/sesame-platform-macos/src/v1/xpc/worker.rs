@@ -30,7 +30,7 @@ use std::rc::Weak;
 use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
-use sesame_types::v1::{APPLE_TEAM_ID, HELPER_MACH_SERVICE, HELPER_SIGNING_ID};
+use sesame_types::v1::{APPLE_TEAM_ID, GuardedRecord, HELPER_MACH_SERVICE, HELPER_SIGNING_ID};
 
 use super::code_identity::ValidatedCodePolicy;
 use super::connection::{Active, Cancelling, Connection};
@@ -54,14 +54,16 @@ pub(crate) const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 // Commands
 // ============================================================================
 
+type ExchangeResult = Result<GuardedRecord, WorkerError>;
+
 pub(crate) enum WorkerCommand {
     Connect {
         completion: SyncSender<Result<(), WorkerError>>,
     },
     Exchange {
         generation: u64,
-        request: Vec<u8>,
-        completion: SyncSender<Result<Vec<u8>, WorkerError>>,
+        request: GuardedRecord,
+        completion: SyncSender<ExchangeResult>,
     },
     Timeout {
         generation: u64,
@@ -117,6 +119,19 @@ pub enum WorkerFailureKind {
     Unavailable,
 }
 
+impl From<message::RecordShapeError> for WorkerError {
+    fn from(error: message::RecordShapeError) -> Self {
+        use message::RecordShapeError;
+        match error {
+            RecordShapeError::Allocation => Self::Unavailable,
+            RecordShapeError::NotDictionary(_)
+            | RecordShapeError::EntryCount(_)
+            | RecordShapeError::MissingRecord
+            | RecordShapeError::Size { .. } => Self::Envelope(error.to_string()),
+        }
+    }
+}
+
 impl WorkerError {
     #[must_use]
     pub const fn kind(&self) -> WorkerFailureKind {
@@ -158,7 +173,7 @@ enum Link {
 /// A request whose reply has not yet been delivered.
 struct InFlight {
     generation: u64,
-    completion: SyncSender<Result<Vec<u8>, WorkerError>>,
+    completion: SyncSender<ExchangeResult>,
 }
 
 pub(crate) struct QueueState {
@@ -199,7 +214,7 @@ impl QueueState {
     }
 
     /// Deliver `result` to the in-flight request iff it is `generation`.
-    fn complete_once(&mut self, generation: u64, result: Result<Vec<u8>, WorkerError>) {
+    fn complete_once(&mut self, generation: u64, result: ExchangeResult) {
         if self
             .inflight
             .as_ref()
@@ -339,8 +354,7 @@ fn execute_connect(
         }
         Link::None => {}
     }
-    let outcome = connect(&mut state);
-    let _ = completion.send(outcome);
+    let _ = completion.send(connect(&mut state));
 }
 
 fn connect(state: &mut QueueState) -> Result<(), WorkerError> {
@@ -383,8 +397,8 @@ fn connect(state: &mut QueueState) -> Result<(), WorkerError> {
 fn execute_exchange(
     state_cell: &RefCell<QueueState>,
     generation: u64,
-    request: Vec<u8>,
-    completion: SyncSender<Result<Vec<u8>, WorkerError>>,
+    request: GuardedRecord,
+    completion: SyncSender<ExchangeResult>,
 ) {
     let mut state = borrow_mut(state_cell);
     if state.unusable || state.shutting_down {
@@ -395,10 +409,10 @@ fn execute_exchange(
         let _ = completion.send(Err(WorkerError::Busy));
         return;
     }
-    let message = match message::encode_request(&request, state.largest_record) {
+    let message = match message::encode_request(request, state.largest_record) {
         Ok(message) => message,
         Err(error) => {
-            let _ = completion.send(Err(WorkerError::Envelope(error.to_string())));
+            let _ = completion.send(Err(error.into()));
             return;
         }
     };
@@ -472,8 +486,10 @@ fn handle_reply(
             })
             .and_then(|()| {
                 message::record(reply, largest_record)
-                    .map(<[u8]>::to_vec)
-                    .map_err(|error| WorkerError::Envelope(error.to_string()))
+                    .map_err(WorkerError::from)
+                    .and_then(|bytes| {
+                        GuardedRecord::try_from(bytes).map_err(|_| WorkerError::Unavailable)
+                    })
             }),
         _ => Err(WorkerError::Unusable),
     };
@@ -583,12 +599,7 @@ mod tests {
         }
     }
 
-    fn inflight(
-        generation: u64,
-    ) -> (
-        InFlight,
-        std::sync::mpsc::Receiver<Result<Vec<u8>, WorkerError>>,
-    ) {
+    fn inflight(generation: u64) -> (InFlight, std::sync::mpsc::Receiver<ExchangeResult>) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         (
             InFlight {
@@ -604,7 +615,7 @@ mod tests {
         let mut state = detached_state();
         let (flight, receiver) = inflight(42);
         state.inflight = Some(flight);
-        state.complete_once(99, Ok(vec![]));
+        state.complete_once(99, Ok(GuardedRecord::try_from(&b"late"[..]).unwrap()));
         assert!(state.inflight.is_some());
         assert!(receiver.try_recv().is_err());
     }
@@ -614,11 +625,52 @@ mod tests {
         let mut state = detached_state();
         let (flight, receiver) = inflight(7);
         state.inflight = Some(flight);
-        state.complete_once(7, Ok(vec![1, 2, 3]));
-        state.complete_once(7, Ok(vec![9]));
+        let reply = GuardedRecord::try_from(&b"first"[..]).unwrap();
+        let address = reply.as_ref().as_ptr();
+        state.complete_once(7, Ok(reply));
+        state.complete_once(7, Ok(GuardedRecord::try_from(&b"second"[..]).unwrap()));
         assert!(state.inflight.is_none());
-        assert_eq!(receiver.try_recv().unwrap().unwrap(), vec![1, 2, 3]);
+        let received = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(received.as_ref().as_ptr(), address);
+        assert_eq!(received.as_ref(), b"first", "wrong generation");
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn timeout_retires_the_exchange_before_acknowledgement() {
+        let state = RefCell::new(detached_state());
+        let (flight, receiver) = inflight(7);
+        state.borrow_mut().inflight = Some(flight);
+        let (ack, acknowledged) = std::sync::mpsc::sync_channel(1);
+        execute_timeout(&state, 7, ack);
+        assert_eq!(acknowledged.try_recv(), Ok(()));
+        assert!(matches!(receiver.try_recv(), Ok(Err(WorkerError::Timeout))));
+        assert!(state.borrow().unusable);
+        state
+            .borrow_mut()
+            .complete_once(7, Ok(GuardedRecord::try_from(&b"late"[..]).unwrap()));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        let (send, result) = std::sync::mpsc::sync_channel(1);
+        execute_exchange(
+            &state,
+            8,
+            GuardedRecord::try_from(&b"new"[..]).unwrap(),
+            send,
+        );
+        assert!(matches!(result.try_recv(), Ok(Err(WorkerError::Unusable))));
+    }
+
+    #[test]
+    fn receiver_loss_consumes_the_pending_delivery() {
+        let mut state = detached_state();
+        let (flight, receiver) = inflight(9);
+        state.inflight = Some(flight);
+        drop(receiver);
+        state.complete_once(9, Ok(GuardedRecord::try_from(&b"reply"[..]).unwrap()));
+        assert!(state.inflight.is_none());
     }
 
     #[test]
@@ -659,7 +711,7 @@ mod tests {
         let (exchange, exchange_rx) = std::sync::mpsc::sync_channel(1);
         reject_command(WorkerCommand::Exchange {
             generation: 1,
-            request: vec![],
+            request: GuardedRecord::try_from(&b"request"[..]).unwrap(),
             completion: exchange,
         });
         assert!(matches!(
@@ -685,7 +737,30 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_after_incomplete_setup_releases_the_queue() {
+        let queue = RawDispatchQueue::serial(c"open-sesame.test.setup").unwrap();
+        let state = RefCell::new(QueueState::new(Weak::new(), queue, 64));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        execute_shutdown(&state, sender);
+        assert_eq!(receiver.try_recv(), Ok(ShutdownOutcome::AlreadyInvalidated));
+        assert!(state.borrow().queue.is_none());
+    }
+
+    #[test]
     fn every_failure_kind_is_classified() {
+        use message::RecordShapeError;
+        assert_eq!(
+            WorkerError::from(RecordShapeError::Allocation).kind(),
+            WorkerFailureKind::Unavailable
+        );
+        for error in [
+            RecordShapeError::NotDictionary(message::XpcKindName::Data),
+            RecordShapeError::EntryCount(2),
+            RecordShapeError::MissingRecord,
+            RecordShapeError::Size { len: 2, largest: 1 },
+        ] {
+            assert_eq!(WorkerError::from(error).kind(), WorkerFailureKind::Framing);
+        }
         assert_eq!(WorkerError::Busy.kind(), WorkerFailureKind::Interrupted);
         assert_eq!(
             WorkerError::Identity(String::new()).kind(),

@@ -170,7 +170,7 @@ mod tests {
         let text = Folded::new("Visual Studio-Code 2");
         let words: Vec<&str> = text.words().into_iter().map(|w| &text.text()[w]).collect();
         assert_eq!(words, ["visual", "studio", "code", "2"]);
-        assert!(Folded::new(" -- ").words().is_empty());
+        assert_eq!(Folded::new(" -- ").words(), []);
     }
 
     /// A match in the folded text highlights the source characters it came
@@ -188,6 +188,6 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0], 8..13);
         assert_eq!(&text.source()[ranges[0].clone()], "café");
-        assert!(text.source_ranges([99]).is_empty());
+        assert_eq!(text.source_ranges([99]), []);
     }
 }

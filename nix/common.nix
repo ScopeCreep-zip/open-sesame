@@ -14,6 +14,7 @@ let
   # rust-toolchain.toml's [toolchain] table: the one toolchain pin.
   toolchainSpec = (builtins.fromTOML (builtins.readFile ../rust-toolchain.toml)).toolchain;
   toolchain = rust-bin.fromRustupToolchain toolchainSpec;
+  matrix = builtins.fromTOML (builtins.readFile ./packages.toml);
 
   # The build and test flags naming each crate of a list.
   packageFlags = lib.concatMap (crate: [
@@ -44,10 +45,7 @@ in
   # The same toolchain plus the editor components, for the devshell.
   devToolchain = rust-bin.fromRustupToolchain (
     lib.recursiveUpdate toolchainSpec {
-      components = toolchainSpec.components ++ [
-        "rust-src"
-        "rust-analyzer"
-      ];
+      components = toolchainSpec.components ++ [ "rust-analyzer" ];
     }
   );
 
@@ -62,6 +60,7 @@ in
       ../Cargo.toml
       ../Cargo.lock
       ../rust-toolchain.toml
+      ./packages.toml
       ../config.example.toml
       ../.cargo
       ../contrib
@@ -89,7 +88,8 @@ in
     };
   };
 
-  inherit packageFlags testsOutsideTheSandbox;
+  inherit matrix packageFlags testsOutsideTheSandbox;
+  buildFlags = selection: packageFlags selection.packages ++ selection.flags;
 
   # The test flags of a package's own crates, less those the sandbox cannot
   # run; every failure reported, not the first. Refused when none is left:

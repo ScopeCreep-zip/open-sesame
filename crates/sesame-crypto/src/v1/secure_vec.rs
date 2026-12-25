@@ -253,7 +253,7 @@ mod tests {
         assert!(sv.is_empty());
         assert_eq!(sv.len(), 0);
         assert_eq!(sv.char_count(), 0);
-        assert_eq!(sv.as_bytes(), &[]);
+        assert_eq!(sv.as_bytes(), b"");
     }
 
     #[test]

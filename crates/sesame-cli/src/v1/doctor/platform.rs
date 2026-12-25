@@ -400,7 +400,7 @@ pub(crate) fn storage_helper_verdict(
                 format!(
                     "state=serving version={} capabilities={capabilities} {}",
                     hello.helper_version,
-                    enforced("helper", HelperProtection::ALL, &hello.unenforced)
+                    enforced("helper", &HelperProtection::ALL, &hello.unenforced)
                 ),
                 hello.unenforced.clone(),
                 describe(&hello.unenforced),
@@ -518,11 +518,14 @@ fn measured_kernel() -> String {
 /// path `layout` names. That path is read only where no socket is bound,
 /// to tell a helper that is installed and not started from none at all.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn observed_storage_helper(layout: &Layout) -> StorageHelper {
+pub(crate) async fn observed_storage_helper(
+    owner: &sesame_types::v1::exact::driver::Governance,
+    layout: &Layout,
+) -> StorageHelper {
     use sesame_profile::v1::audit::remote::helper_installed;
     match helper_installed(layout) {
-        Ok(true) => match crate::v1::storage::observer(layout).hello() {
-            Ok(hello) => StorageHelper::Serving(hello.clone()),
+        Ok(true) => match crate::v1::storage::observer(owner, layout).hello().await {
+            Ok(hello) => StorageHelper::Serving(hello),
             Err(error) => StorageHelper::NotServing(error.to_string()),
         },
         Ok(false) => unbound_storage_helper(layout),
@@ -597,7 +600,11 @@ pub(crate) type StorageHelper = ();
 
 /// On a platform with no storage helper, nothing is observed of one.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn observed_storage_helper(_layout: &Layout) -> StorageHelper {}
+pub(crate) async fn observed_storage_helper(
+    _owner: &sesame_types::v1::exact::driver::Governance,
+    _layout: &Layout,
+) -> StorageHelper {
+}
 
 /// The platform checks; `helper` is the storage helper as this host shows
 /// it ([`observed_storage_helper`]).
@@ -893,7 +900,7 @@ mod tests {
     #[test]
     fn a_kernel_below_the_floor_fails_and_one_without_a_floor_warns() {
         use sesame_types::v1::SandboxProtection::{Filesystem, PathnameSockets, Scopes, Udp};
-        use sesame_types::v1::{Condition, Floor, SandboxProtection};
+        use sesame_types::v1::{Floor, SandboxProtection};
         let floor = |protections: &[SandboxProtection]| Floor::from(protections);
         let (status, description) =
             landlock_verdict(&[PathnameSockets, Udp], &floor(&[PathnameSockets]));
@@ -923,7 +930,7 @@ mod tests {
         );
 
         assert_eq!(
-            landlock_verdict(SandboxProtection::ALL, &Floor::default()).0,
+            landlock_verdict(&SandboxProtection::ALL, &Floor::default()).0,
             Status::Warn,
             "no Landlock and no floor"
         );
@@ -932,7 +939,7 @@ mod tests {
             (Status::Pass, KERNEL_EXPECTED.to_owned())
         );
         assert_eq!(
-            landlock_verdict(SandboxProtection::ALL, &floor(&[Filesystem])).0,
+            landlock_verdict(&SandboxProtection::ALL, &floor(&[Filesystem])).0,
             Status::Fail
         );
         assert_eq!(

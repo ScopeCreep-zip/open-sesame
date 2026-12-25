@@ -110,9 +110,7 @@ impl ConfigState {
                 observation: uuid::Uuid::new_v4(),
                 status: ConfigStatus {
                     reconciliation: ReconcileStatus::Pending,
-                    watch: WatchStatus::Degraded(vec![
-                        "watch registration has not completed".into(),
-                    ]),
+                    watch: WatchStatus::Pending,
                 },
             })),
         }
@@ -124,9 +122,9 @@ impl ConfigState {
             .read()
             .map(|state| view(&state))
             .map_err(|error| {
-                sesame_types::v1::Error::Config(format!(
-                    "configuration state lock poisoned: {error}"
-                ))
+                sesame_types::v1::Error::Config(
+                    format!("configuration state lock poisoned: {error}").into(),
+                )
             })
     }
 
@@ -153,7 +151,7 @@ impl ConfigState {
             revision: state.revision,
             config: state.config.clone(),
             installation: state.installation.clone(),
-            status: state.status.clone(),
+            status: state.status,
         })
     }
 
@@ -163,7 +161,7 @@ impl ConfigState {
     ///
     /// The configuration publication lock is poisoned.
     pub fn status(&self) -> sesame_types::v1::Result<ConfigStatus> {
-        self.view(|state| state.status.clone())
+        self.view(|state| state.status)
     }
 
     fn reconciliation(&self, status: ReconcileStatus) {
@@ -196,8 +194,8 @@ struct Reconciliation {
     /// The layers last reconciled (applied or rejected); `None` before the
     /// first reconciliation, which therefore always loads.
     last: Option<(Capture, ReconcileStatus)>,
-    /// The last unreadable-layers message, logged once until it changes.
-    unreadable: Option<String>,
+    /// Repeated native failures are reported once per class and errno.
+    unreadable: Option<(&'static str, Option<i32>)>,
     on_reload: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -222,12 +220,15 @@ impl Reconciliation {
         let capture = match Capture::of(&self.layout) {
             Ok(capture) => capture,
             Err(e) => {
-                let message = e.to_string();
-                self.current
-                    .reconciliation(ReconcileStatus::Unreadable(message.clone()));
-                if self.unreadable.as_ref() != Some(&message) {
-                    warn!(error = %message, "configuration layers unreadable, keeping the current configuration");
-                    self.unreadable = Some(message);
+                let class = e.class();
+                let errno = sesame_types::v1::PrivateCause::errno(&e);
+                self.current.reconciliation(ReconcileStatus::Unreadable);
+                if self.unreadable != Some((class, errno)) {
+                    warn!(
+                        class,
+                        errno, "configuration layers unreadable, keeping the current configuration"
+                    );
+                    self.unreadable = Some((class, errno));
                 }
                 return Outcome::Unreadable;
             }
@@ -237,7 +238,7 @@ impl Reconciliation {
             && previous == &capture
         {
             if recovered {
-                self.current.reconciliation(status.clone());
+                self.current.reconciliation(*status);
             }
             return Outcome::Unchanged;
         }
@@ -260,9 +261,12 @@ impl Reconciliation {
         {
             Ok(candidate) => candidate,
             Err(e) => {
-                warn!(error = %e, "configuration reload rejected, keeping the current configuration");
-                self.current
-                    .reconciliation(ReconcileStatus::Rejected(e.to_string()));
+                warn!(
+                    class = e.class(),
+                    errno = sesame_types::v1::PrivateCause::errno(&e),
+                    "configuration reload rejected, keeping the current configuration"
+                );
+                self.current.reconciliation(ReconcileStatus::Rejected);
                 return Outcome::Rejected;
             }
         };
@@ -327,8 +331,11 @@ impl Arming {
             match create(self.wake.clone()) {
                 Ok(watcher) => self.watcher = Some(watcher),
                 Err(e) => {
-                    warn!(error = %e, "native configuration watcher unavailable; timer reconciliation remains active");
-                    self.state.watch(WatchStatus::Degraded(vec![e.to_string()]));
+                    warn!(
+                        errno = sesame_types::v1::PrivateCause::errno(&e),
+                        "native configuration watcher unavailable; timer reconciliation remains active"
+                    );
+                    self.state.watch(WatchStatus::Unavailable);
                     return;
                 }
             }
@@ -339,14 +346,17 @@ impl Arming {
         let dirs = match LayerSpec::of(&self.layout).and_then(|spec| spec.directories()) {
             Ok(dirs) => dirs,
             Err(e) => {
-                warn!(error = %e, "configuration directories cannot be placed, reconciling on the timer");
-                self.state.watch(WatchStatus::Degraded(vec![e.to_string()]));
+                warn!(
+                    class = e.class(),
+                    errno = sesame_types::v1::PrivateCause::errno(&e),
+                    "configuration directories cannot be placed, reconciling on the timer"
+                );
+                self.state.watch(WatchStatus::Layout);
                 return;
             }
         };
         let wanted: BTreeSet<PathBuf> = dirs.iter().filter_map(|d| watch_target(d)).collect();
         self.failed.retain(|dir| wanted.contains(dir));
-        let mut errors = Vec::new();
         // Registrations attach to filesystem objects, not path spellings.
         // Re-register even unchanged paths to recover replacement/remount
         // and backend invalidation when its notification was lost.
@@ -360,17 +370,19 @@ impl Arming {
                     self.armed.insert(dir);
                 }
                 Err(e) => {
-                    errors.push(format!("{}: {e}", dir.display()));
-                    if self.failed.insert(dir.clone()) {
-                        warn!(path = %dir.display(), error = %e, "cannot watch configuration directory, reconciling it on the timer");
+                    if self.failed.insert(dir) {
+                        warn!(
+                            errno = sesame_types::v1::PrivateCause::errno(&e),
+                            "cannot watch configuration directory, reconciling it on the timer"
+                        );
                     }
                 }
             }
         }
-        self.state.watch(if errors.is_empty() {
+        self.state.watch(if self.failed.is_empty() {
             WatchStatus::Native
         } else {
-            WatchStatus::Degraded(errors)
+            WatchStatus::Registration
         });
     }
 }
@@ -394,7 +406,10 @@ fn native_watcher(wake: SyncSender<Wake>) -> notify::Result<RecommendedWatcher> 
         match res {
             Ok(event) if !is_content_event(&event) => return,
             Ok(_) => {}
-            Err(e) => warn!(error = %e, "filesystem watcher error; registrations will be renewed"),
+            Err(e) => warn!(
+                errno = sesame_types::v1::PrivateCause::errno(&e),
+                "filesystem watcher error; registrations will be renewed"
+            ),
         }
         // A full channel already contains a wake covering this event.
         let _ = wake.try_send(Wake::Event);
@@ -490,9 +505,9 @@ impl ConfigWatcher {
                 }
             })
             .map_err(|e| {
-                sesame_types::v1::Error::Config(format!(
-                    "failed to start the config reconciliation: {e}"
-                ))
+                sesame_types::v1::Error::Config(
+                    format!("failed to start the config reconciliation: {e}").into(),
+                )
             })?;
         Ok((
             Self {
@@ -554,7 +569,7 @@ mod tests {
         assert!(arming.watcher.is_none());
         assert!(matches!(
             arming.state.status().unwrap().watch,
-            WatchStatus::Degraded(_)
+            WatchStatus::Unavailable
         ));
         let (mut reconciliation, state) = reconciliation(&layout);
         std::fs::write(layout.config_file().unwrap(), "[profiles.work]\n").unwrap();
@@ -668,7 +683,7 @@ mod tests {
     fn a_config_file_created_after_the_watcher_starts_reloads() {
         let (_root, layout) = layout();
         let (_watcher, state, rx) = watcher(&layout);
-        assert!(profiles(&state).is_empty());
+        assert_eq!(profiles(&state), Vec::<String>::new());
 
         std::fs::write(layout.config_file().unwrap(), "[profiles.default]\n").unwrap();
 
@@ -691,7 +706,7 @@ mod tests {
 
         rx.recv_timeout(WITHIN)
             .expect("no reload after a layer was removed");
-        assert!(profiles(&state).is_empty());
+        assert_eq!(profiles(&state), Vec::<String>::new());
     }
 
     /// A drop-in directory created after the watcher starts is armed, and
@@ -806,7 +821,7 @@ mod tests {
         assert_eq!(reconciliation.run(), Outcome::Rejected);
         assert!(matches!(
             current.status().unwrap().reconciliation,
-            ReconcileStatus::Rejected(_)
+            ReconcileStatus::Rejected
         ));
         assert_eq!(profiles(&current), ["work"]);
         assert_eq!(reconciliation.run(), Outcome::Unchanged);

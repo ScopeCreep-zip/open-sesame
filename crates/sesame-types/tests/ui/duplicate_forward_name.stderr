@@ -1,0 +1,12 @@
+error[E0080]: evaluation panicked: duplicate configuration name
+  --> tests/ui/../../src/v1/configuration_names.rs
+   |
+   |                     assert!(distinct(name.as_bytes(), other.as_bytes()), "duplicate configuration name");
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+   |
+  ::: tests/ui/duplicate_forward_name.rs:13:1
+   |
+13 | configuration_names!(@forward Right { Admin => RIGHT, Destroy => RIGHT });
+   | ------------------------------------------------------------------------- in this macro invocation
+   |
+   = note: this error originates in the macro `$crate::panic::panic_2021` which comes from the expansion of the macro `configuration_names` (in Nightly builds, run with -Z macro-backtrace for more info)

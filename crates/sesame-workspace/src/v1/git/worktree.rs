@@ -240,7 +240,8 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(rewrites.is_empty());
+        assert_eq!(rewrites, []);
+        assert_eq!(WorktreeLink::of_repository(&main).unwrap(), links);
     }
 
     #[test]

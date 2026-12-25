@@ -11,16 +11,18 @@ use serde::{Deserialize, Serialize};
 use super::KeyCombo;
 
 /// One overlay activation.
+/// Wire variants: 0 `Forward`, 1 `Backward`, 2 `Launcher`, 3 `LauncherBackward`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum OverlayRequest {
     /// The window switcher, next window first.
-    Forward,
+    Forward = 0,
     /// The window switcher, previous window first.
-    Backward,
+    Backward = 1,
     /// The launcher with the window list.
-    Launcher,
+    Launcher = 2,
     /// The launcher, previous window first.
-    LauncherBackward,
+    LauncherBackward = 3,
 }
 
 impl OverlayRequest {
@@ -122,11 +124,16 @@ mod tests {
 
     #[test]
     fn every_carrier_round_trips_to_the_same_request() {
-        for request in OverlayRequest::ALL {
+        for (code, request) in [
+            (0, OverlayRequest::Forward),
+            (1, OverlayRequest::Backward),
+            (2, OverlayRequest::Launcher),
+            (3, OverlayRequest::LauncherBackward),
+        ] {
             assert_eq!(OverlayRequest::from_id(request.id()), Some(request));
-            let wire = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(crate::v1::exact::encode(&request).unwrap(), [code]);
             assert_eq!(
-                postcard::from_bytes::<OverlayRequest>(&wire).unwrap(),
+                crate::v1::exact::decode::<OverlayRequest>(&[code]).unwrap(),
                 request
             );
             assert_eq!(
@@ -176,7 +183,6 @@ mod tests {
     fn an_unknown_id_or_discriminant_is_no_activation() {
         assert_eq!(OverlayRequest::from_id(""), None);
         assert_eq!(OverlayRequest::from_id("overlay-sideways"), None);
-        let past_last = postcard::to_allocvec(&4_u32).unwrap();
-        assert!(postcard::from_bytes::<OverlayRequest>(&past_last).is_err());
+        assert!(crate::v1::exact::decode::<OverlayRequest>(&[4]).is_err());
     }
 }

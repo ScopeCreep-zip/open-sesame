@@ -5,9 +5,7 @@
 //! or establish that an observed resource is still the mutation target.
 //! Native inspection, policy evaluation, and execution belong to consumers.
 
-pub mod activation;
 pub mod authorization;
-pub mod credential;
 pub mod diagnostic;
 pub mod digest;
 pub mod effect;
@@ -27,7 +25,7 @@ pub mod session;
 pub mod specification;
 pub mod state;
 
-pub use diagnostic::{DiagnosticSeverity, DiagnosticValue, StorageDiagnostic};
+pub use diagnostic::{DiagnosticSeverity, StorageDiagnostic};
 pub use digest::ContentDigest;
 pub use effect::ScopedEffect;
 pub use error::{TransportErrorKind, WorkspaceStorageError};
@@ -43,16 +41,14 @@ pub use plan::{
 };
 pub use policy::{
     AdoptionPolicy, AvailabilityPolicy, ConflictResolution, DestructionPolicy,
-    EncryptionEnforcement, EncryptionPolicy, EncryptionScope, MountPointError, SpecificationError,
-    UnlockPolicy, WorkspaceMountPoint, WorkspaceStorageSpec,
+    EncryptionEnforcement, EncryptionPolicy, EncryptionScope, MountPointError, UnlockPolicy,
+    WorkspaceMountPoint, WorkspaceStorageSpec,
 };
 pub use recovery::{
     ConvergencePolicy, ConvergencePolicyError, OperatorAttestation, RecoveryPolicy,
 };
-pub use resource::{CreationDiscovery, CreationDiscriminator, CreationMarker};
 pub use specification::{StorageConfiguration, StorageRequest, StorageShape};
 pub use state::{
-    BootIntegrationState, EncryptionState, Inspection, MountState, OwnershipObservation,
-    OwnershipState, StorageAvailability, StorageHealth, StorageIdentityState, StorageInspection,
-    UnlockState, WorkspaceStorageCapabilities, WorkspaceStorageState,
+    BootIntegrationState, EncryptionState, MountState, OwnershipState, StorageAvailability,
+    StorageHealth, StorageIdentityState, WorkspaceStorageCapabilities, WorkspaceStorageState,
 };

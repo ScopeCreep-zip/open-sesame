@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 use sesame_types::v1::{Floor, Level, Minimum};
 use std::collections::BTreeMap;
 
+mod written;
+
 // The domain schema modules' types, at this module's path.
 pub use crate::v1::schema_agents::{
     AgentConfig, AgentsConfig, ExtensionsConfig, ExtensionsPolicyConfig,
 };
 pub use crate::v1::schema_crypto::CryptoConfigToml;
-pub use crate::v1::schema_installation::{InstallationConfig, MachineBindingConfig};
+pub use crate::v1::schema_installation::InstallationConfig;
 pub use crate::v1::schema_peripheral::{AuditConfig, ClipboardConfig, InputConfig, LauncherConfig};
 pub use crate::v1::schema_secrets::{AuthConfig, SecretsConfig};
 pub use crate::v1::schema_wm::{LaunchProfile, WmConfig, WmKeyBinding};
@@ -92,6 +94,7 @@ impl Config {
 #[serde(default)]
 pub struct GlobalConfig {
     /// Default trust profile on startup.
+    #[serde(with = "written::profile")]
     pub default_profile: sesame_types::v1::TrustProfileName,
 
     /// IPC bus configuration.
@@ -104,6 +107,7 @@ pub struct GlobalConfig {
     /// opens it backward. The window switcher keeps the desktop's own
     /// Alt+Tab. Bound through COSMIC's shortcut config or the
     /// `GlobalShortcuts` portal (`sesame setup-keybinding`, the launcher).
+    #[serde(with = "written::shortcut")]
     pub launcher_key: sesame_types::v1::KeyCombo,
 
     /// The daemons' kernel sandbox.
@@ -329,14 +333,18 @@ pub struct AuditCustodyConfig {
 pub struct SandboxConfig {
     /// The protections the kernel must enforce (`pathname-sockets`,
     /// `scopes`, ...).
+    #[serde(with = "written::floor")]
     pub require: Floor<sesame_types::v1::SandboxProtection>,
     /// The namespace protections that must be in effect (`system`,
     /// `home`, `session-bus`, `network`).
+    #[serde(with = "written::floor")]
     pub require_unit: Floor<sesame_types::v1::UnitProtection>,
     /// The process protections that must be in effect (`untraceable`).
+    #[serde(with = "written::floor")]
     pub require_process: Floor<sesame_types::v1::ProcessProtection>,
     /// What the storage helper must give: `serving`, `listener-options`,
     /// `descriptor-refusal`.
+    #[serde(with = "written::floor")]
     pub require_helper: Floor<sesame_types::v1::HelperProtection>,
 }
 
@@ -402,7 +410,9 @@ impl Default for LogConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileConfig {
+    #[serde(with = "written::profile")]
     pub name: sesame_types::v1::TrustProfileName,
+    #[serde(with = "written::parent")]
     pub extends: Option<sesame_types::v1::TrustProfileName>,
     pub color: Option<String>,
     pub icon: Option<String>,
@@ -500,14 +510,21 @@ mod tests {
     }
 
     #[test]
-    fn the_sandbox_floor_is_read_and_defaults_to_none() {
+    fn sandbox_floors_default_to_no_required_protections() {
         let sandbox = Config::default().global.sandbox;
-        assert!(sandbox.require.protections().is_empty());
+        assert_eq!(sandbox.require.protections(), []);
+        assert_eq!(sandbox.require_unit.protections(), []);
+        assert_eq!(sandbox.require_process.protections(), []);
+        assert_eq!(sandbox.require_helper.protections(), []);
         assert_eq!(sandbox.require.origin(), "default");
         assert_eq!(
             sandbox.require.hold(sesame_types::v1::Condition::ALL, ""),
             Ok(())
         );
+    }
+
+    #[test]
+    fn the_sandbox_floor_is_read() {
         let config: Config =
             toml::from_str("[global.sandbox]\nrequire = [\"pathname-sockets\", \"scopes\"]\n")
                 .unwrap();
@@ -533,22 +550,14 @@ mod tests {
     }
 
     #[test]
-    fn the_unit_floor_is_read_and_defaults_to_none() {
+    fn the_unit_floor_is_read() {
         use sesame_types::v1::UnitProtection::{Network, SessionBus};
-        assert!(
-            Config::default()
-                .global
-                .sandbox
-                .require_unit
-                .protections()
-                .is_empty()
-        );
         let config: Config =
             toml::from_str("[global.sandbox]\nrequire_unit = [\"session-bus\", \"network\"]\n")
                 .unwrap();
         let sandbox = &config.global.sandbox;
         assert_eq!(sandbox.require_unit.protections(), [SessionBus, Network]);
-        assert!(sandbox.require.protections().is_empty());
+        assert_eq!(sandbox.require.protections(), []);
         // The floor fails by what it names and the process lacks, under
         // its own key.
         assert_eq!(sandbox.require_unit.hold(&[], ""), Ok(()));
@@ -571,16 +580,8 @@ mod tests {
     }
 
     #[test]
-    fn the_process_floor_is_read_and_defaults_to_none() {
+    fn the_process_and_helper_floors_are_read() {
         use sesame_types::v1::ProcessProtection::Untraceable;
-        assert!(
-            Config::default()
-                .global
-                .sandbox
-                .require_process
-                .protections()
-                .is_empty()
-        );
         let config: Config = toml::from_str(
             "[global.sandbox]\nrequire_process = [\"untraceable\"]\n\
              require_helper = [\"descriptor-refusal\", \"serving\"]\n",
@@ -595,7 +596,7 @@ mod tests {
                 sesame_types::v1::HelperProtection::Serving
             ]
         );
-        assert!(sandbox.require_unit.protections().is_empty());
+        assert_eq!(sandbox.require_unit.protections(), []);
         assert!(
             toml::from_str::<Config>("[global.sandbox]\nrequire_helper = [\"untraceable\"]\n")
                 .is_err()

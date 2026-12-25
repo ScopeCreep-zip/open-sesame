@@ -1,0 +1,24 @@
+# Shared by the derivations, the resolved graph check and xtask check-runtimes.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[headless]
+packages = [
+  "sesame-cli",
+  "sesame-daemon-profile",
+  "sesame-daemon-secrets",
+  "sesame-daemon-launcher",
+  "sesame-daemon-snippets",
+  "sesame-storage-helper",
+  "xtask",
+]
+flags = ["--no-default-features"]
+
+[desktop]
+packages = [
+  "sesame-cli",
+  "sesame-daemon-wm",
+  "sesame-daemon-clipboard",
+  "sesame-daemon-input",
+  "xtask",
+]
+flags = []

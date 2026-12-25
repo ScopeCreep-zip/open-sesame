@@ -72,6 +72,10 @@ struct InternalizedAuthorization<'a, A: AuthorizationServices> {
 
 impl<A: AuthorizationServices> InternalizedAuthorization<'_, A> {
     fn destroy(mut self) -> Result<(), abi::OsStatus> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Result<(), abi::OsStatus> {
         match self.handle.take() {
             Some(handle) => match self.api.free(handle, abi::FREE_FLAGS) {
                 abi::SUCCESS => Ok(()),
@@ -84,14 +88,11 @@ impl<A: AuthorizationServices> InternalizedAuthorization<'_, A> {
 
 impl<A: AuthorizationServices> Drop for InternalizedAuthorization<'_, A> {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let status = self.api.free(handle, abi::FREE_FLAGS);
-            if status != abi::SUCCESS {
-                tracing::error!(
-                    status,
-                    "AuthorizationFree(DESTROY_RIGHTS) failed during drop"
-                );
-            }
+        if let Err(status) = self.release() {
+            tracing::error!(
+                status,
+                "AuthorizationFree(DESTROY_RIGHTS) failed during drop"
+            );
         }
     }
 }
@@ -242,7 +243,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
-        Internalize([u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH]),
+        Internalize,
         CopyRights {
             handle: u32,
             right: String,
@@ -288,10 +289,11 @@ mod tests {
             &self,
             external_form: &[u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH],
         ) -> (abi::OsStatus, Option<u32>) {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(Call::Internalize(*external_form));
+            assert!(
+                external_form == proof().as_bytes(),
+                "unexpected external form"
+            );
+            self.calls.lock().unwrap().push(Call::Internalize);
             self.internalize
         }
 
@@ -339,7 +341,7 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                Call::Internalize([0x5A; AUTHORIZATION_EXTERNAL_FORM_LENGTH]),
+                Call::Internalize,
                 Call::CopyRights {
                     handle: HANDLE,
                     right: AuthorizationRight::Administrative.name().to_owned(),
@@ -554,9 +556,9 @@ mod tests {
         }
     }
 
-    fn evidence(proof: Option<&AuthorizationExternalFormBytes>) -> AuthorizationEvidence {
+    fn evidence(proof: Option<AuthorizationExternalFormBytes>) -> AuthorizationEvidence {
         AuthorizationEvidence {
-            proof: proof.cloned(),
+            proof,
             interaction: AuthorizationInteraction::Refused,
         }
     }
@@ -564,7 +566,7 @@ mod tests {
     fn authorize(
         validator: QueuedValidator,
         requirement: AuthorizationRequirement,
-        proof: Option<&AuthorizationExternalFormBytes>,
+        proof: Option<AuthorizationExternalFormBytes>,
     ) -> (Result<(), AuthorizationError>, Vec<AuthorizationRight>) {
         ask(validator, AuthorizationAsk::Workspace(requirement), proof)
     }
@@ -572,7 +574,7 @@ mod tests {
     fn ask(
         validator: QueuedValidator,
         asked: AuthorizationAsk,
-        proof: Option<&AuthorizationExternalFormBytes>,
+        proof: Option<AuthorizationExternalFormBytes>,
     ) -> (Result<(), AuthorizationError>, Vec<AuthorizationRight>) {
         let principal = AuthenticatedClient::test_default();
         let authorizer = MacOsOperationAuthorizer::new(validator);
@@ -593,7 +595,7 @@ mod tests {
             None,
         );
         assert_eq!(result, Ok(()));
-        assert!(seen.is_empty());
+        assert_eq!(seen, []);
     }
 
     #[test]
@@ -603,7 +605,7 @@ mod tests {
         let proof = proof();
         for (requirement, proof) in [
             (AuthorizationRequirement::None, None),
-            (AuthorizationRequirement::Administrative, Some(&proof)),
+            (AuthorizationRequirement::Administrative, Some(proof)),
         ] {
             assert_eq!(
                 authorizer.authorize(OperationAuthorization {
@@ -614,7 +616,7 @@ mod tests {
                 Err(AuthorizationError::UnsupportedEvidence)
             );
         }
-        assert!(authorizer.validator.seen.lock().unwrap().is_empty());
+        assert_eq!(authorizer.validator.seen.into_inner().unwrap(), []);
     }
 
     /// The helper never interacts with the user on macOS, so a request
@@ -635,7 +637,7 @@ mod tests {
             }),
             Err(AuthorizationError::UnsupportedEvidence)
         );
-        assert!(authorizer.validator.seen.lock().unwrap().is_empty());
+        assert_eq!(authorizer.validator.seen.into_inner().unwrap(), []);
     }
 
     #[test]
@@ -644,10 +646,10 @@ mod tests {
         let (result, seen) = authorize(
             QueuedValidator::new(Ok(())),
             AuthorizationRequirement::None,
-            Some(&proof),
+            Some(proof),
         );
         assert_eq!(result, Err(AuthorizationError::Unexpected));
-        assert!(seen.is_empty());
+        assert_eq!(seen, []);
     }
 
     #[test]
@@ -658,13 +660,12 @@ mod tests {
         ] {
             let (result, seen) = authorize(QueuedValidator::new(Ok(())), requirement, None);
             assert_eq!(result, Err(AuthorizationError::Required), "{requirement:?}");
-            assert!(seen.is_empty());
+            assert_eq!(seen, []);
         }
     }
 
     #[test]
     fn authorizer_validates_helper_derived_right() {
-        let proof = proof();
         for (requirement, right) in [
             (
                 AuthorizationRequirement::Administrative,
@@ -675,7 +676,8 @@ mod tests {
                 AuthorizationRight::Destructive,
             ),
         ] {
-            let (result, seen) = authorize(QueuedValidator::new(Ok(())), requirement, Some(&proof));
+            let (result, seen) =
+                authorize(QueuedValidator::new(Ok(())), requirement, Some(proof()));
             assert_eq!(result, Ok(()));
             assert_eq!(seen, vec![right]);
         }
@@ -690,16 +692,15 @@ mod tests {
         };
         let (result, seen) = ask(QueuedValidator::new(Ok(())), asked, None);
         assert_eq!(result, Err(AuthorizationError::Required));
-        assert!(seen.is_empty());
+        assert_eq!(seen, []);
         let proof = proof();
-        let (result, seen) = ask(QueuedValidator::new(Ok(())), asked, Some(&proof));
+        let (result, seen) = ask(QueuedValidator::new(Ok(())), asked, Some(proof));
         assert_eq!(result, Ok(()));
         assert_eq!(seen, vec![AuthorizationRight::AuditEnrollment]);
     }
 
     #[test]
     fn authorizer_preserves_validator_outcome() {
-        let proof = proof();
         for outcome in [
             AuthorizationError::Denied,
             AuthorizationError::Cancelled,
@@ -709,7 +710,7 @@ mod tests {
             let (result, _) = authorize(
                 QueuedValidator::new(Err(outcome.clone())),
                 AuthorizationRequirement::Destructive,
-                Some(&proof),
+                Some(proof()),
             );
             assert_eq!(result, Err(outcome));
         }

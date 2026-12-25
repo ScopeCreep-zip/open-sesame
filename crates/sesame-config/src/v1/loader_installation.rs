@@ -32,10 +32,27 @@ pub(crate) fn parse_installation(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> sesame_types::v1::Result<crate::v1::InstallationConfig> {
-    let installation: crate::v1::InstallationConfig = toml::from_str(utf8(path, bytes)?)
-        .map_err(|e| path_error(path, format!("cannot parse: {e}")))?;
-    installation.identity().map_err(|e| path_error(path, e))?;
-    Ok(installation)
+    let input = utf8(path, bytes)?;
+    toml::from_str(input).map_err(|error| {
+        const DETAIL: &str = "invalid installation identity";
+        let Some(span) = error.span() else {
+            return path_error(path, DETAIL);
+        };
+        let Some(prefix) = input.get(..span.start) else {
+            return path_error(path, format_args!("{DETAIL} at bytes {span:?}"));
+        };
+        let line = prefix.matches('\n').count() + 1;
+        let column = prefix
+            .rsplit_once('\n')
+            .map_or(prefix, |(_, last)| last)
+            .chars()
+            .count()
+            + 1;
+        path_error(
+            path,
+            format_args!("{DETAIL} at line {line}, column {column}"),
+        )
+    })
 }
 
 /// The machine ID from `Layout::machine_id_file`, or `None` when the
@@ -69,9 +86,8 @@ pub fn write_installation(
     config: &crate::v1::schema::InstallationConfig,
 ) -> sesame_types::v1::Result<()> {
     let path = layout.installation_file()?;
-    let contents = toml::to_string_pretty(config).map_err(|e| {
-        sesame_types::v1::Error::Config(format!("failed to serialize installation config: {e}"))
-    })?;
+    let contents = toml::to_string_pretty(config)
+        .map_err(|_| path_error(&path, "cannot encode installation identity"))?;
     let mut transaction = crate::v1::Transaction::for_update(layout)?;
     transaction.read(&path)?;
     transaction.write(&path, contents.as_bytes())?;
@@ -94,7 +110,11 @@ mod tests {
         write_installation(&layout, &config).unwrap();
         assert!(layout.installation_file().unwrap().is_file());
         let parsed = load_installation(&layout).unwrap().unwrap();
-        assert_eq!(parsed.identity().unwrap(), config.identity().unwrap());
+        assert_eq!(parsed, config);
+        assert_eq!(
+            sesame_types::v1::InstallationId::from(&parsed),
+            sesame_types::v1::InstallationId::from(&config)
+        );
     }
 
     #[test]
@@ -129,8 +149,18 @@ mod tests {
         let layout = Layout::under(dir.path());
         let path = layout.installation_file().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "id = 7\n").unwrap();
+        std::fs::write(&path, "# café\r\nid = 'private-invalid-id'\n").unwrap();
         let err = load_installation(&layout).unwrap_err().to_string();
         assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(!err.contains("private-invalid-id"));
+        assert!(err.contains("line 2, column 6"), "{err}");
+        assert_eq!(
+            crate::v1::loader::Capture::of(&layout)
+                .unwrap()
+                .installation()
+                .unwrap_err()
+                .to_string(),
+            err
+        );
     }
 }

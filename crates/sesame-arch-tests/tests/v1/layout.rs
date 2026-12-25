@@ -43,11 +43,68 @@ fn orphan_suites_fail_until_an_entry_point_reaches_them() {
         "#[path = \"v1/suite.rs\"] mod v1;",
     )
     .expect("entry");
-    assert!(
-        source_wiring::inspect(directory.path(), &[tests.join("v1_suite.rs")])
-            .expect("inspection")
-            .is_empty()
+    assert_eq!(
+        source_wiring::inspect(directory.path(), &[tests.join("v1_suite.rs")]).expect("inspection"),
+        []
     );
+}
+
+#[test]
+fn only_registered_ui_cases_are_reachable_through_a_test_target() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let tests = directory.path().join("tests");
+    std::fs::create_dir_all(tests.join("ui")).expect("cases");
+    let entry = tests.join("v1_ui.rs");
+    for name in ["registered", "orphan"] {
+        std::fs::write(tests.join(format!("ui/{name}.rs")), "fn main() {}").expect("case");
+    }
+    std::fs::write(
+        &entry,
+        r#"#[test] fn contracts() {
+            trybuild::TestCases::new().compile_fail("tests/ui/registered.rs");
+        }
+        #[test] fn unrelated() {
+            unrelated::TestCases::new().compile_fail("tests/ui/orphan.rs");
+        }"#,
+    )
+    .expect("suite");
+    let findings = source_wiring::inspect(directory.path(), &[entry]).expect("inspection");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].rule, "unreachable-source");
+    assert_eq!(findings[0].path, tests.join("ui/orphan.rs"));
+}
+
+#[test]
+fn a_refusal_requires_its_own_unconditional_executable_test() {
+    let directory = tempfile::tempdir().unwrap();
+    let tests = directory.path().join("tests");
+    std::fs::create_dir_all(tests.join("ui")).unwrap();
+    let entry = tests.join("v1_ui.rs");
+    let case = tests.join("ui/refused.rs");
+    std::fs::write(&case, "fn main() {}").unwrap();
+    let call = r#"trybuild::TestCases::new().compile_fail("tests/ui/refused.rs");"#;
+    for source in [
+        format!("#[test] #[ignore] fn ignored() {{ {call} }}"),
+        format!("#[cfg(any())] #[test] fn disabled() {{ {call} }}"),
+        format!("#[test] #[should_panic] fn inverted() {{ {call} }}"),
+        format!("#[test] fn skipped() {{ return; {call} }}"),
+        format!("#[test] fn grouped() {{ {call} {call} }}"),
+        format!(
+            "#[test] fn accepted() {{ {} }}",
+            call.replace("compile_fail", "pass")
+        ),
+        format!("#[test] fn conditional() {{ #[cfg(any())] {call} }}"),
+    ] {
+        std::fs::write(&entry, &source).unwrap();
+        let findings =
+            source_wiring::inspect(directory.path(), std::slice::from_ref(&entry)).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|d| d.rule == "unreachable-source" && d.path == case),
+            "{source}: {findings:?}"
+        );
+    }
 }
 
 #[test]
@@ -72,10 +129,9 @@ fn custom_nested_target_resolves_modules_from_its_directory() {
     let entry = src.join("runner.rs");
     std::fs::write(&entry, "mod worker; fn main() {}").expect("target");
     std::fs::write(src.join("worker.rs"), "fn work() {}").expect("module");
-    assert!(
-        source_wiring::inspect(directory.path(), &[entry])
-            .expect("inspection")
-            .is_empty()
+    assert_eq!(
+        source_wiring::inspect(directory.path(), &[entry]).expect("inspection"),
+        []
     );
 }
 

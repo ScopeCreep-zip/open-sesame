@@ -51,14 +51,7 @@ let
 
   # The headless package: the command line, the headless daemons and the
   # storage helper, built without the desktop feature.
-  binaryCrates = [
-    "sesame-cli"
-    "sesame-daemon-profile"
-    "sesame-daemon-secrets"
-    "sesame-daemon-launcher"
-    "sesame-daemon-snippets"
-    "sesame-storage-helper"
-  ];
+  selection = common.matrix.headless;
 
   expectedBinaries = [
     "sesame"
@@ -89,6 +82,8 @@ let
   canRun = stdenv.hostPlatform.emulatorAvailable buildPackages;
   run = stdenv.hostPlatform.emulator buildPackages;
 in
+assert lib.assertMsg (builtins.elem stdenv.hostPlatform.rust.cargoShortTarget common.matrix.targets)
+  "open-sesame: target missing from nix/packages.toml";
 assert lib.assertMsg canRun
   "open-sesame: the storage helper renders its system units at build time and cannot run on this build platform";
 common.rustPlatform.buildRustPackage {
@@ -123,10 +118,10 @@ common.rustPlatform.buildRustPackage {
 
   # Built with desktop features disabled; the repository tool beside them,
   # so the pages describe this build's commands.
-  cargoBuildFlags = common.packageFlags (binaryCrates ++ [ "xtask" ]) ++ [ "--no-default-features" ];
+  cargoBuildFlags = common.buildFlags selection;
   # The package's own crates' tests, less those the sandbox cannot run
   # (`common.testsOutsideTheSandbox`).
-  cargoTestFlags = common.packageTestFlags binaryCrates ++ [ "--no-default-features" ];
+  cargoTestFlags = common.packageTestFlags selection.packages ++ selection.flags;
 
   preCheck = ''
     export HOME=$(mktemp -d)

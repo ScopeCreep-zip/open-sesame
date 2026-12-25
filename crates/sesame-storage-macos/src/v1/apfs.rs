@@ -12,9 +12,9 @@ use super::diskutil::{ApfsContainer, ApfsVolume, DiskUtilApfsList, DiskUtilError
 /// Why a name does not select one volume of a listing.
 #[derive(Debug, thiserror::Error)]
 pub enum ApfsError {
-    #[error("no APFS volume named {0:?}")]
+    #[error("no APFS volume has the requested name")]
     VolumeNotFound(String),
-    #[error("multiple APFS volumes are named {label:?}: {uuids:?}")]
+    #[error("multiple APFS volumes have the requested name")]
     AmbiguousLabel { label: String, uuids: Vec<Uuid> },
 }
 
@@ -207,6 +207,12 @@ mod tests {
     #[test]
     fn missing_name_is_not_found() {
         let listing = DiskUtilApfsList::parse(EMPTY).unwrap();
+        assert_eq!(
+            unique_volume_named(&listing, "private-marker")
+                .unwrap_err()
+                .to_string(),
+            "no APFS volume has the requested name"
+        );
         assert!(matches!(
             unique_volume_named(&listing, "Workspace"),
             Err(ApfsError::VolumeNotFound(_))

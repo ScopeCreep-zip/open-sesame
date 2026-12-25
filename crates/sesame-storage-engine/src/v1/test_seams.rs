@@ -7,6 +7,39 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::traits::{Clock, Entropy, EntropyError};
+use sesame_storage_backend::v1::{BackendError, NativeIntent, StorageBackend};
+use sesame_types::v1::exact::{DecodeOwned, Encode};
+
+pub(crate) mod backend;
+
+/// A prepare/apply pair whose sole mutation fails with the supplied native
+/// cause. Both observations agree and the precondition survives the failure.
+#[must_use]
+pub fn failing_application(
+    cause: BackendError,
+) -> impl StorageBackend<
+    Action: NativeIntent<Durable: Encode + DecodeOwned>,
+    Condition: NativeIntent<Durable: Encode + DecodeOwned>,
+> {
+    use sesame_storage_types::v1::plan::StorageEffect;
+    use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
+
+    let backend = backend::FakeBackend::new();
+    for _ in 0..2 {
+        backend.queue_inspection(b"unchanged");
+        let mut create = backend::action(
+            "create",
+            StorageEffect::CreateStorage,
+            RecoveryPolicy::RetryIfPreconditionsUnchanged,
+        );
+        create.convergence = ConvergencePolicy::IMMEDIATE;
+        backend.queue_plan(backend::derived(vec![create]));
+        backend.queue_condition("create.post", false);
+        backend.queue_condition("create.pre", true);
+    }
+    backend.queue_execution("create", Err(cause));
+    backend
+}
 
 /// Deterministic clock: time moves only through `advance` and `sleep`.
 /// Wall time starts at the Unix epoch.

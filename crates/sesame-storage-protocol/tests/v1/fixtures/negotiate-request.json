@@ -2,7 +2,7 @@
   "request_id": "fixture-negotiate",
   "operation": {
     "Negotiate": {
-      "protocol_version": 3,
+      "protocol_version": 6,
       "client_version": "1.18.0"
     }
   }

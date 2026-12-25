@@ -99,6 +99,23 @@ pub fn is_file_name(name: &OsStr) -> bool {
         || bytes.contains(&0))
 }
 
+pub(super) const PERMISSION_BITS: u32 = 0o7777;
+
+/// Convert permission and special bits to the platform's `mode_t`.
+///
+/// # Errors
+///
+/// Reject file types and excess bits before creation. Rustix reserves
+/// every bit for external flags, so `Mode::from_bits` accepts them too.
+pub fn permissions(bits: u32) -> io::Result<Mode> {
+    if bits & !PERMISSION_BITS != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    rustix::fs::RawMode::try_from(bits)
+        .map(Mode::from_bits_retain)
+        .map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
 /// Publish `contents` as `name` in `directory` with permission bits
 /// `mode`, and synchronize the directory.
 ///
@@ -137,20 +154,40 @@ pub fn publish_with<E>(
     check: impl FnOnce(BorrowedFd<'_>) -> Result<(), E>,
     sync_directory: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
 ) -> Result<(), PublishError<E>> {
+    publish_using(
+        directory,
+        name,
+        |file| file.write_all(contents),
+        mode,
+        existing,
+        check,
+        sync_directory,
+    )
+}
+
+/// Stream into the checked temporary under the same publication protocol.
+pub(super) fn publish_using<E>(
+    directory: BorrowedFd<'_>,
+    name: &OsStr,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    mode: u32,
+    existing: Existing,
+    check: impl FnOnce(BorrowedFd<'_>) -> Result<(), E>,
+    sync_directory: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
+) -> Result<(), PublishError<E>> {
     if !is_file_name(name) {
         return Err(PublishError::InvalidName);
     }
+    let mode = permissions(mode).map_err(|error| not_published("mode", error))?;
     let (temporary, descriptor) = create_temporary(directory, name, mode, || {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     })?;
     let placed = (|| {
         // The creation mode is filtered by the umask.
-        fchmod(&descriptor, Mode::from_raw_mode(mode))
-            .map_err(|errno| not_published("fchmod", errno))?;
+        fchmod(&descriptor, mode).map_err(|errno| not_published("fchmod", errno))?;
         check(descriptor.as_fd()).map_err(PublishError::Rejected)?;
         let mut file = File::from(descriptor);
-        file.write_all(contents)
-            .map_err(|source| not_published("write", source))?;
+        write(&mut file).map_err(|source| not_published("write", source))?;
         sync_file(&file).map_err(|source| not_published("fsync", source))?;
         place(directory, &temporary, name, existing)
     })();
@@ -220,7 +257,7 @@ fn temporary_name(name: &OsStr, pid: u32, sequence: u64) -> Vec<u8> {
 fn create_temporary<E>(
     directory: BorrowedFd<'_>,
     name: &OsStr,
-    mode: u32,
+    mode: Mode,
     mut next_sequence: impl FnMut() -> u64,
 ) -> Result<(Vec<u8>, OwnedFd), PublishError<E>> {
     let pid = std::process::id();
@@ -233,7 +270,7 @@ fn create_temporary<E>(
             directory,
             candidate.as_slice(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(mode),
+            mode,
         ) {
             Ok(descriptor) => return Ok((candidate, descriptor)),
             Err(Errno::EXIST) => {}
@@ -299,6 +336,40 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn permissions_preserve_only_permission_bits() {
+        assert_eq!(permissions(0o600).unwrap().as_raw_mode(), 0o600);
+        assert_eq!(permissions(0o7777).unwrap().as_raw_mode(), 0o7777);
+        assert_eq!(
+            permissions(0o10600).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn invalid_permissions_leave_the_destination_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(temp.path());
+        let path = temp.path().join("state");
+        std::fs::write(&path, b"original").unwrap();
+        for bits in [0o100_600, 0x1_0180, u32::MAX] {
+            let result = publish(
+                dir.as_fd(),
+                OsStr::new("state"),
+                b"replacement",
+                bits,
+                Existing::Replace,
+                accept,
+            );
+            assert!(
+                matches!(result, Err(PublishError::NotPublished { source, .. })
+                if source.kind() == io::ErrorKind::InvalidInput)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            assert_eq!(names(temp.path()), [OsStr::new("state")]);
+        }
     }
 
     #[test]
@@ -409,7 +480,7 @@ mod tests {
         }
         let mut sequence = 0;
         let (temporary, descriptor) =
-            create_temporary::<Infallible>(dir.as_fd(), name, 0o600, || {
+            create_temporary::<Infallible>(dir.as_fd(), name, permissions(0o600).unwrap(), || {
                 sequence += 1;
                 sequence - 1
             })
@@ -431,7 +502,7 @@ mod tests {
         let taken = temporary_name(name, std::process::id(), 7);
         std::fs::write(temp.path().join(OsStr::from_bytes(&taken)), b"").unwrap();
         assert!(matches!(
-            create_temporary::<Infallible>(dir.as_fd(), name, 0o600, || 7),
+            create_temporary::<Infallible>(dir.as_fd(), name, permissions(0o600).unwrap(), || 7),
             Err(PublishError::TemporaryNameExhausted)
         ));
     }
@@ -454,6 +525,6 @@ mod tests {
                 Err(PublishError::InvalidName)
             ));
         }
-        assert!(names(temp.path()).is_empty());
+        assert_eq!(names(temp.path()), Vec::<std::ffi::OsString>::new());
     }
 }

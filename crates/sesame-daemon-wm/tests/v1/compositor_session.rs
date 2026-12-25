@@ -69,8 +69,9 @@ fn the_compositor_backend_lists_windows() {
         .wayland_socket()
         .expect("$WAYLAND_DISPLAY and $XDG_RUNTIME_DIR name the compositor socket");
     let (activations, _reported) = tokio::sync::mpsc::unbounded_channel();
-    let backend = sesame_platform_linux::v1::compositor::detect_compositor(&socket, &activations)
-        .expect("a compositor with the COSMIC or the wlr toplevel protocols");
+    let backend =
+        sesame_platform_linux_bus::v1::compositor::detect_compositor(&socket, &activations)
+            .expect("a compositor with the COSMIC or the wlr toplevel protocols");
     assert!(
         ["cosmic", "wlr"].contains(&backend.name()),
         "{}",

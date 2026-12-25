@@ -2,25 +2,39 @@
 //! also its bus identity (its keypair name) and its seccomp profile name.
 
 /// A PDS daemon.
+/// Wire variants: 0 `Profile`, 1 `Secrets`, 2 `Wm`, 3 `Launcher`, 4 `Clipboard`,
+/// 5 `Input`, 6 `Snippets`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[repr(u8)]
 pub enum Daemon {
     /// The bus server and profile orchestrator.
-    Profile,
+    Profile = 0,
     /// The secrets broker.
-    Secrets,
+    Secrets = 1,
     /// The window switcher overlay.
-    Wm,
+    Wm = 2,
     /// The application launcher.
-    Launcher,
+    Launcher = 3,
     /// The clipboard history.
-    Clipboard,
+    Clipboard = 4,
     /// The keyboard capture.
-    Input,
+    Input = 5,
     /// The snippets.
-    Snippets,
+    Snippets = 6,
 }
+
+// Each executable name is also the bus identity and the keypair name.
+configuration_names!(Daemon {
+    Profile => "sesame-daemon-profile",
+    Secrets => "sesame-daemon-secrets",
+    Wm => "sesame-daemon-wm",
+    Launcher => "sesame-daemon-launcher",
+    Clipboard => "sesame-daemon-clipboard",
+    Input => "sesame-daemon-input",
+    Snippets => "sesame-daemon-snippets",
+});
 
 impl Daemon {
     /// The prefix every daemon's name carries (a test holds it).
@@ -164,36 +178,61 @@ impl Daemon {
 
     /// The log filter of every daemon's service (`RUST_LOG`).
     pub const LOG_FILTER: &'static str = "info";
+}
 
-    /// Every daemon.
-    pub const ALL: [Self; 7] = [
-        Self::Profile,
-        Self::Secrets,
-        Self::Wm,
-        Self::Launcher,
-        Self::Clipboard,
-        Self::Input,
-        Self::Snippets,
+/// A session identity. A recorded identity alone grants no clearance.
+/// Wire variants: 0 `Daemon` (0 `daemon`), 1 `User`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
+pub enum Principal {
+    Daemon(Daemon) = 0,
+    /// The CLI uses the user's own key. Confined daemons only receive their own key.
+    User = 1,
+}
+
+impl Principal {
+    /// The hub issues keys to every daemon except itself, and to the user.
+    pub const ADMITTED: [Self; 7] = [
+        Self::Daemon(Daemon::Secrets),
+        Self::Daemon(Daemon::Wm),
+        Self::Daemon(Daemon::Launcher),
+        Self::Daemon(Daemon::Clipboard),
+        Self::Daemon(Daemon::Input),
+        Self::Daemon(Daemon::Snippets),
+        Self::User,
     ];
 
-    /// The daemon's name: its executable, bus identity, and keypair name.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Profile => "sesame-daemon-profile",
-            Self::Secrets => "sesame-daemon-secrets",
-            Self::Wm => "sesame-daemon-wm",
-            Self::Launcher => "sesame-daemon-launcher",
-            Self::Clipboard => "sesame-daemon-clipboard",
-            Self::Input => "sesame-daemon-input",
-            Self::Snippets => "sesame-daemon-snippets",
+            Self::Daemon(daemon) => daemon.name(),
+            Self::User => "user",
         }
     }
 
-    /// The daemon named `name`, `None` for any other name.
     #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|daemon| daemon.name() == name)
+    pub fn named(name: &str) -> Option<Self> {
+        if name == Self::User.name() {
+            Some(Self::User)
+        } else {
+            Daemon::named(name).map(Self::Daemon)
+        }
+    }
+
+    /// Clearance assigned at key registration.
+    #[must_use]
+    pub const fn clearance(self) -> super::SecurityLevel {
+        match self {
+            Self::Daemon(daemon) => daemon.clearance(),
+            Self::User => super::SecurityLevel::SecretsOnly,
+        }
+    }
+}
+
+impl From<Daemon> for Principal {
+    fn from(daemon: Daemon) -> Self {
+        Self::Daemon(daemon)
     }
 }
 
@@ -244,10 +283,92 @@ impl std::fmt::Display for Daemon {
     }
 }
 
+// Only distinct members travel; bit positions are an inline storage detail.
+macro_rules! members {
+    ($set:ident, $member:ident, $description:literal, $($name:ident = $code:literal => $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+        #[repr(u8)]
+        pub enum $member { $($name = $code),+ }
+
+        configuration_names!($member { $($name => $label),+ });
+        const _: () = assert!($member::ALL.len() <= u32::BITS as usize);
+
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct $set(u32);
+
+        impl super::exact::Members for $set {
+            type Item = $member;
+
+            fn insert(&mut self, item: Self::Item) -> bool {
+                let previous = self.0;
+                self.0 |= 1 << (item as u8);
+                self.0 != previous
+            }
+
+            fn members(&self) -> impl Iterator<Item = Self::Item> + '_ {
+                $member::ALL.into_iter().filter(|item| self.0 & (1 << (*item as u8)) != 0)
+            }
+        }
+
+        impl $set {
+            /// # Errors
+            /// Rejects repeated declarations before reporting the set.
+            pub fn new(items: impl IntoIterator<Item = $member>) -> Result<Self, &'static str> {
+                use super::exact::Members;
+                let mut set = Self::default();
+                for item in items {
+                    if !set.insert(item) {
+                        return Err(concat!("repeated ", $description));
+                    }
+                }
+                Ok(set)
+            }
+
+            pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+                super::exact::Members::members(self).map($member::name)
+            }
+        }
+
+        impl serde::Serialize for $set {
+            fn serialize<S: serde::Serializer>(&self, writer: S) -> Result<S::Ok, S::Error> {
+                serde::Serialize::serialize(&super::exact::Distinct(*self), writer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $set {
+            fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+                let super::exact::Distinct(set) = serde::Deserialize::deserialize(reader)?;
+                Ok(set)
+            }
+        }
+    };
+}
+
+members!(BusCapabilities, BusCapability, "bus capability",
+    Wm = 0 => "wm", WindowSwitcher = 1 => "window-switcher",
+    Launcher = 2 => "launcher", FuzzySearch = 3 => "fuzzy-search",
+    Clipboard = 4 => "clipboard", History = 5 => "history",
+    Input = 6 => "input", Snippets = 7 => "snippets",
+    Expansion = 8 => "expansion", Secrets = 9 => "secrets",
+    SandboxProbe = 10 => "sandbox-probe",
+);
+
+members!(DaemonCapabilities, DaemonCapability, "daemon capability",
+    BusClient = 0 => "BusClient", BusServer = 1 => "BusServer",
+    ConfigRead = 2 => "ConfigRead", ConfigWrite = 3 => "ConfigWrite",
+    Notify = 4 => "Notify", SshAgent = 5 => "SshAgent", SystemBus = 6 => "SystemBus",
+    Wayland = 7 => "Wayland", SelectionReceive = 8 => "SelectionReceive",
+    Overlay = 9 => "Overlay", Cache = 10 => "Cache", MruStack = 11 => "MruStack",
+    Sqlite = 12 => "Sqlite", PrivateDirs = 13 => "PrivateDirs", AtomicFiles = 14 => "AtomicFiles",
+    AuditLog = 15 => "AuditLog", Custody = 16 => "Custody",
+);
+
 /// What a daemon announces of itself on the bus (`DaemonStarted`): sent at
 /// startup and again by its client after each key rotation, so the two
 /// are the same value.
+/// Wire keys: 0 `incarnation`, 1 `version`, 2 `capabilities`, 3 `confinement`, 4 `process`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonAnnouncement {
     /// The process's incarnation: made once when the process starts and
     /// the same in every announcement it sends. A daemon's id is its
@@ -255,9 +376,10 @@ pub struct DaemonAnnouncement {
     /// incarnation is the reverse. A daemon announced under an incarnation
     /// other than the one it last announced has started again.
     pub incarnation: uuid::Uuid,
+    #[serde(with = "super::exact::identifier::build")]
     pub version: String,
     /// Its bus capabilities.
-    pub capabilities: Vec<String>,
+    pub capabilities: BusCapabilities,
     /// What it runs confined by, as it applied it.
     pub confinement: super::Confinement,
     /// What its process runs under beside its confinement, read before its
@@ -270,17 +392,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capability_sets_refuse_duplicates_and_unknown_members() {
+        use crate::v1::{archive, exact};
+        assert_eq!(
+            BusCapabilities::new([BusCapability::Wm; 2]),
+            Err("repeated bus capability")
+        );
+        assert_eq!(
+            DaemonCapabilities::new([DaemonCapability::Notify; 2]),
+            Err("repeated daemon capability")
+        );
+        for bytes in [b"\x02\x01\x01".as_slice(), b"\x01\x11", b"\x02\x00"] {
+            assert!(exact::decode::<BusCapabilities>(bytes).is_err());
+            assert!(exact::decode::<DaemonCapabilities>(bytes).is_err());
+        }
+        assert!(archive::decode::<BusCapabilities>(br#"["Wm","Wm"]"#).is_err());
+        assert!(archive::decode::<DaemonCapabilities>(br#"["Notify","Notify"]"#).is_err());
+        assert_eq!(
+            exact::decode::<BusCapabilities>(b"\x02\x01\x00")
+                .unwrap()
+                .names()
+                .collect::<Vec<_>>(),
+            ["wm", "window-switcher"]
+        );
+        assert_eq!(
+            exact::decode::<DaemonCapabilities>(b"\x02\x10\x00")
+                .unwrap()
+                .names()
+                .collect::<Vec<_>>(),
+            ["BusClient", "Custody"]
+        );
+    }
+
+    #[test]
     fn names_are_distinct_and_resolve_back() {
         let mut names: Vec<&str> = Daemon::ALL.iter().map(|d| d.name()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), Daemon::ALL.len());
         for daemon in Daemon::ALL {
-            assert_eq!(Daemon::from_name(daemon.name()), Some(daemon));
+            assert_eq!(Daemon::named(daemon.name()), Some(daemon));
             assert_eq!(daemon.to_string(), daemon.name());
         }
-        assert_eq!(Daemon::from_name("sesame-daemon-unknown"), None);
-        assert_eq!(Daemon::from_name("daemon-profile"), None);
+        assert_eq!(Daemon::named("sesame-daemon-unknown"), None);
+        assert_eq!(Daemon::named("daemon-profile"), None);
     }
 
     /// Every daemon and account has one unit of the system's service

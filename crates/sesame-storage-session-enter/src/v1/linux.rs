@@ -3,49 +3,49 @@
 //! The socket is `sesame_platform_linux::v1::seqpacket`'s and the call is
 //! `sesame_storage_protocol::v1::call`'s, as for every client of the
 //! helper. What is the stage's own: it requires the attachment capability
-//! and nothing else, its records are an attachment's size at most, and an
-//! acknowledgement must be of this boot.
+//! and nothing else, and an acknowledgement must be of this boot.
+//! The private handoff has ended before this helper exchange begins.
 
 use std::path::Path;
 
 use sesame_platform_linux::v1::boot;
 use sesame_platform_linux::v1::seqpacket::{self, ClientError, Connection};
-use sesame_storage_protocol::v1::session::{
-    AttachRequest, AttachResponse, MAX_ATTACH_MESSAGE_SIZE,
-};
+use sesame_storage_protocol::v1::session::{AttachRequest, AttachResponse};
 use sesame_storage_protocol::v1::{
     self as helper, CallError, HelperCall, HelperCapability, HelperErrorCode, Incompatible,
     NegotiationError,
 };
 use sesame_storage_types::v1::ids::BootId;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{LINUX_HELPER_SOCKET_PATH, STAGE_EXCHANGE_TIMEOUT};
 
 use super::StageConnection;
 
 pub struct LinuxConnection {
+    owner: Governance,
     connection: Connection,
     boot_id: BootId,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionError {
-    #[error("stage helper connection: {0}")]
-    Connection(ClientError),
+    #[error("stage helper connection failed")]
+    Connection(#[from] ClientError),
     #[error("invalid stage attachment message")]
-    Encoding,
+    Encoding(#[source] CallError<ClientError>),
     #[error("stage helper protocol is incompatible")]
-    Version,
+    Version(#[source] Incompatible),
     #[error("stage helper did not advertise attachment")]
-    Capability,
+    Capability(#[source] Incompatible),
     #[error("stage helper returned an unrelated response")]
     Correlation,
     #[error("stage helper returned an unexpected result")]
-    Result,
+    Result(#[source] helper::UnexpectedResult),
     /// The helper's code and no more: its message may describe native
     /// state and does not enter the stage's diagnostics.
     #[error("stage attachment denied: {0}")]
     Denied(HelperErrorCode),
-    #[error("the current boot identity: {0}")]
+    #[error("current boot identity unavailable")]
     BootIdentity(#[source] boot::BootIdError),
     #[error("the kernel's boot identity is the nil UUID")]
     NilBoot,
@@ -53,22 +53,16 @@ pub enum ConnectionError {
     BootMismatch,
 }
 
-impl From<ClientError> for ConnectionError {
-    fn from(error: ClientError) -> Self {
-        Self::Connection(error)
-    }
-}
-
 impl From<CallError<ClientError>> for ConnectionError {
     fn from(error: CallError<ClientError>) -> Self {
         match error {
             CallError::Exchange(connection) => Self::Connection(connection),
             CallError::Framing(_) | CallError::RequestTooLarge | CallError::ResponseTooLarge => {
-                Self::Encoding
+                Self::Encoding(error)
             }
             CallError::Uncorrelated => Self::Correlation,
             CallError::Helper(refusal) => Self::Denied(refusal.code),
-            CallError::Unexpected(_) => Self::Result,
+            CallError::Unexpected(result) => Self::Result(result),
         }
     }
 }
@@ -76,8 +70,8 @@ impl From<CallError<ClientError>> for ConnectionError {
 impl From<Incompatible> for ConnectionError {
     fn from(incompatible: Incompatible) -> Self {
         match incompatible {
-            Incompatible::Version { .. } => Self::Version,
-            Incompatible::Missing(_) => Self::Capability,
+            Incompatible::Version { .. } => Self::Version(incompatible),
+            Incompatible::Missing(_) => Self::Capability(incompatible),
         }
     }
 }
@@ -86,25 +80,25 @@ impl LinuxConnection {
     /// Establish and negotiate the installed root-owned helper connection.
     /// # Errors
     /// Returns socket, peer identity, boot identity, or protocol negotiation failures.
-    pub fn installed() -> Result<Self, ConnectionError> {
-        Self::over(seqpacket::connect_to_root(
-            Path::new(LINUX_HELPER_SOCKET_PATH),
-            STAGE_EXCHANGE_TIMEOUT,
-            MAX_ATTACH_MESSAGE_SIZE,
-        )?)
+    pub fn installed(owner: Governance) -> Result<Self, ConnectionError> {
+        Self::over(
+            owner,
+            seqpacket::connect_to_root(
+                Path::new(LINUX_HELPER_SOCKET_PATH),
+                STAGE_EXCHANGE_TIMEOUT,
+                helper::MAX_MESSAGE_SIZE,
+            )?,
+        )
     }
 
     /// The stage's connection over `connection`, a socket to the helper
     /// whose listener was verified: this boot's identity read, and the
     /// helper required to attach.
-    fn over(connection: Connection) -> Result<Self, ConnectionError> {
+    fn over(owner: Governance, mut connection: Connection) -> Result<Self, ConnectionError> {
         let boot_id = current_boot()?;
-        let mut connection = Self {
-            connection,
-            boot_id,
-        };
         helper::negotiate(
-            |record| connection.connection.exchange(record),
+            &helper::HelperRpc::new(&owner).with_send_capacity(connection.capacity()),
+            |record| connection.exchange(record),
             "stage-negotiate",
             env!("CARGO_PKG_VERSION"),
             &[HelperCapability::Attach],
@@ -113,7 +107,11 @@ impl LinuxConnection {
             NegotiationError::Call(call) => ConnectionError::from(call),
             NegotiationError::Incompatible(incompatible) => ConnectionError::from(incompatible),
         })?;
-        Ok(connection)
+        Ok(Self {
+            owner,
+            connection,
+            boot_id,
+        })
     }
 
     fn call<R: HelperCall>(
@@ -122,6 +120,7 @@ impl LinuxConnection {
         request: R,
     ) -> Result<R::Response, ConnectionError> {
         Ok(helper::call(
+            &helper::HelperRpc::new(&self.owner).with_send_capacity(self.connection.capacity()),
             |record| self.connection.exchange(record),
             request_id,
             request,

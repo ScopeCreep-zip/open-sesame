@@ -9,13 +9,50 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// A storage operation step, independent of the backend and its native arguments.
+/// Wire variants: 0 `Inspect`, 1 `DerivePlan`, 2 `PlanActions`, 3 `InspectCondition`,
+/// 4 `ApplyAction`, 5 `VerifyFinal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Step {
+    Inspect = 0,
+    DerivePlan = 1,
+    PlanActions = 2,
+    InspectCondition = 3,
+    ApplyAction = 4,
+    VerifyFinal = 5,
+}
+
+impl Step {
+    /// Public label shared by progress, backend conformance and coordinator errors.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspection",
+            Self::DerivePlan => "plan derivation",
+            Self::PlanActions => "action materialization",
+            Self::InspectCondition => "condition inspection",
+            Self::ApplyAction => "action execution",
+            Self::VerifyFinal => "verification",
+        }
+    }
+}
+
 /// Longest accepted action identifier.
 pub const MAX_ACTION_ID_LENGTH: usize = 128;
 
 /// Stable identifier of one action within an operation's intent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[serde(try_from = "String")]
 pub struct ActionId(String);
+
+impl TryFrom<&Self> for ActionId {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(id: &Self) -> Result<Self, Self::Error> {
+        sesame_types::v1::own_text(id.as_str()).map(Self)
+    }
+}
 
 /// Why an action identifier was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -74,25 +111,79 @@ impl fmt::Display for ActionId {
     }
 }
 
+/// Wire variants: 0 plan consumption, 1 verification, 2 unmet postconditions,
+/// 3 manual intervention, 4 application, 5 fresh authorization,
+/// 6 indeterminate, 7 inspection, 8 changed precondition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OperationFailure {
+    PlanConsumption = 0,
+    Verification = 1,
+    PostconditionsUnmet = 2,
+    ManualIntervention = 3,
+    Application = 4,
+    FreshAuthorization = 5,
+    Indeterminate = 6,
+    Inspection = 7,
+    PreconditionChanged = 8,
+}
+
 /// Durable state of one operation.
+/// Wire variants: 0 `Established`, 1 `PendingAuthorization` (0 `action_id`),
+/// 2 `Recovering` (0 `action_id`), 3 `RecoveryRequired` (0 `reason`),
+/// 4 `Completed`, 5 `Failed` (0 `reason`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
 pub enum OperationState {
     /// Complete intent is durable; actions may be executing.
-    Established,
+    Established = 0,
     /// Recovery paused before `action_id` until an authenticated
     /// client supplies fresh authorization.
-    PendingAuthorization { action_id: ActionId },
+    PendingAuthorization { action_id: ActionId } = 1,
     /// Fresh authorization was validated; `action_id` is executing.
-    Recovering { action_id: ActionId },
+    Recovering { action_id: ActionId } = 2,
     /// Execution stopped in a state that needs recovery.
-    RecoveryRequired { reason: Option<String> },
+    RecoveryRequired { reason: OperationFailure } = 3,
     /// Every postcondition and final verification holds.
-    Completed,
+    Completed = 4,
     /// The operation failed with verified postconditions.
-    Failed { reason: Option<String> },
+    Failed { reason: OperationFailure } = 5,
+}
+
+impl TryFrom<&Self> for OperationState {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(state: &Self) -> Result<Self, Self::Error> {
+        Ok(match state {
+            Self::Established => Self::Established,
+            Self::Completed => Self::Completed,
+            Self::PendingAuthorization { action_id } => Self::PendingAuthorization {
+                action_id: ActionId::try_from(action_id)?,
+            },
+            Self::Recovering { action_id } => Self::Recovering {
+                action_id: ActionId::try_from(action_id)?,
+            },
+            Self::RecoveryRequired { reason } => Self::RecoveryRequired { reason: *reason },
+            Self::Failed { reason } => Self::Failed { reason: *reason },
+        })
+    }
 }
 
 impl OperationState {
+    /// Stable state name without action identifiers or retained failure details.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Established => "established",
+            Self::PendingAuthorization { .. } => "pending-authorization",
+            Self::Recovering { .. } => "recovering",
+            Self::RecoveryRequired { .. } => "recovery-required",
+            Self::Completed => "completed",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
     /// Whether the operation still needs recovery or authorization.
     #[must_use]
     pub const fn is_incomplete(&self) -> bool {
@@ -113,6 +204,7 @@ impl OperationState {
 }
 
 /// Durable status of one operation as reported by the helper.
+/// Wire keys: 0 `operation_id`, 1 `state`, 2 `pending_interruption`, 3 `authorization`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationStatus {
@@ -191,9 +283,13 @@ mod tests {
             OperationState::Established,
             OperationState::PendingAuthorization { action_id: a("x") },
             OperationState::Recovering { action_id: a("x") },
-            OperationState::RecoveryRequired { reason: None },
+            OperationState::RecoveryRequired {
+                reason: OperationFailure::Indeterminate,
+            },
             OperationState::Completed,
-            OperationState::Failed { reason: None },
+            OperationState::Failed {
+                reason: OperationFailure::Application,
+            },
         ]
     }
 
@@ -214,8 +310,81 @@ mod tests {
     ];
 
     #[test]
+    fn retained_states_own_every_identifier_and_reason() {
+        fn text(state: &OperationState) -> Option<&str> {
+            match state {
+                OperationState::Established
+                | OperationState::Completed
+                | OperationState::RecoveryRequired { .. }
+                | OperationState::Failed { .. } => None,
+                OperationState::PendingAuthorization { action_id }
+                | OperationState::Recovering { action_id } => Some(action_id.as_str()),
+            }
+        }
+        for state in every_state() {
+            let retained = OperationState::try_from(&state).unwrap();
+            assert_eq!(retained, state);
+            if let Some(original) = text(&state) {
+                assert_ne!(text(&retained).unwrap().as_ptr(), original.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn both_failure_states_refuse_narratives_and_unknown_classes() {
+        use sesame_types::v1::{archive, exact};
+        for (code, class) in [
+            (0, OperationFailure::PlanConsumption),
+            (1, OperationFailure::Verification),
+            (2, OperationFailure::PostconditionsUnmet),
+            (3, OperationFailure::ManualIntervention),
+            (4, OperationFailure::Application),
+            (5, OperationFailure::FreshAuthorization),
+            (6, OperationFailure::Indeterminate),
+            (7, OperationFailure::Inspection),
+            (8, OperationFailure::PreconditionChanged),
+        ] {
+            assert_eq!(class as u8, code);
+            assert_eq!(
+                exact::decode::<OperationState>(&[3, code]).unwrap(),
+                OperationState::RecoveryRequired { reason: class }
+            );
+            assert_eq!(
+                exact::decode::<OperationState>(&[5, code]).unwrap(),
+                OperationState::Failed { reason: class }
+            );
+        }
+        for tag in [3, 5] {
+            for invalid in [&[tag][..], &[tag, 9], &[tag, 1, 1], &[tag, 1, b'x']] {
+                assert!(exact::decode::<OperationState>(invalid).is_err());
+            }
+        }
+        for invalid in [
+            br#"{"Failed":{"reason":"private"}}"#.as_slice(),
+            br#"{"RecoveryRequired":{"reason":"private"}}"#,
+            br#"{"RecoveryRequired":{"reason":null}}"#,
+            br#"{"RecoveryRequired":{}}"#,
+            br#"{"Failed":{"reason":null}}"#,
+            br#"{"Failed":{}}"#,
+        ] {
+            assert!(archive::decode::<OperationState>(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn transition_table_is_exact() {
         let states = every_state();
+        assert_eq!(
+            states.iter().map(OperationState::name).collect::<Vec<_>>(),
+            [
+                "established",
+                "pending-authorization",
+                "recovering",
+                "recovery-required",
+                "completed",
+                "failed"
+            ]
+        );
         for (from_index, from) in states.iter().enumerate() {
             for (to_index, to) in states.iter().enumerate() {
                 assert_eq!(
@@ -260,10 +429,10 @@ mod tests {
     fn reasons_do_not_affect_legality() {
         assert!(legal_transition(
             Some(&OperationState::RecoveryRequired {
-                reason: Some("disk".into())
+                reason: OperationFailure::Inspection
             }),
             &OperationState::Failed {
-                reason: Some("other".into())
+                reason: OperationFailure::Verification
             }
         ));
     }
@@ -272,7 +441,9 @@ mod tests {
     fn terminal_states_are_final() {
         for terminal in [
             OperationState::Completed,
-            OperationState::Failed { reason: None },
+            OperationState::Failed {
+                reason: OperationFailure::Application,
+            },
         ] {
             assert!(terminal.is_terminal());
             for next in every_state() {
@@ -289,9 +460,9 @@ mod tests {
             ActionId::new("a".repeat(MAX_ACTION_ID_LENGTH + 1)),
             Err(ActionIdError::TooLong)
         );
-        assert!(serde_json::from_str::<ActionId>("\"../x\"").is_err());
+        assert!(sesame_types::v1::archive::decode::<ActionId>(br#""../x""#).is_err());
         assert_eq!(
-            serde_json::from_str::<ActionId>("\"create-volume.0\"").unwrap(),
+            sesame_types::v1::archive::decode::<ActionId>(br#""create-volume.0""#).unwrap(),
             a("create-volume.0")
         );
     }

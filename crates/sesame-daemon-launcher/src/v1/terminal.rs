@@ -91,8 +91,11 @@ pub fn prefix(choice: &Choice<'_>) -> Result<Vec<String>, LaunchDenial> {
 /// names the terminal.
 fn wrap(entry: &Entry, locales: &[String]) -> Result<Vec<String>, LaunchDenial> {
     let mut prefix = exec::invocations(&entry.desktop, None, &[], &[], locales)
-        .map_err(|denial| LaunchDenial::ExecInvalid {
-            reason: format!("terminal {}: {denial}", entry.id()),
+        .map_err(|mut denial| {
+            if let LaunchDenial::ExecInvalid { terminal, .. } = &mut denial {
+                *terminal = Some(entry.id().to_owned());
+            }
+            denial
         })?
         .into_iter()
         .next()
@@ -115,10 +118,7 @@ fn exec_arg(terminal: &Entry) -> Option<String> {
         return Some(arg.to_owned());
     }
     let program = terminal.program();
-    match KNOWN
-        .iter()
-        .find(|(known, _)| Some(*known) == program.as_deref())
-    {
+    match KNOWN.iter().find(|(known, _)| Some(*known) == program) {
         Some((_, arg)) => arg.map(str::to_owned),
         None => Some("-e".to_owned()),
     }
@@ -285,9 +285,12 @@ mod tests {
             "neither the role nor the first terminal entry"
         );
         let broken = prefix_in(&catalog, Some("z.broken"), &[], &tools);
-        assert!(
-            matches!(&broken, Err(LaunchDenial::ExecInvalid { reason }) if reason.contains("terminal z.broken")),
-            "{broken:?}"
+        assert_eq!(
+            broken.unwrap_err(),
+            LaunchDenial::ExecInvalid {
+                reason: sesame_types::v1::ExecError::UnmatchedQuote,
+                terminal: Some("z.broken".into()),
+            }
         );
     }
 

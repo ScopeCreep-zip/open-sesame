@@ -18,6 +18,7 @@ pub mod account;
     target_os = "ios"
 ))]
 pub mod custody;
+pub mod execution;
 pub mod hidden_entry;
 pub mod process;
 pub mod publication;

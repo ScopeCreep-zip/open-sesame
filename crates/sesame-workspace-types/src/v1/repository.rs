@@ -31,7 +31,7 @@ const GIT_URL_SUFFIX: &str = ".git";
 /// that differ only in case are different remote spellings. Use
 /// `RepoDir::from_remote` to compare placements.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(into = "String")]
+#[serde(transparent)]
 pub struct RepositoryName {
     name: String,
 }
@@ -48,7 +48,7 @@ impl<'de> serde::Deserialize<'de> for RepositoryName {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        RepositoryName::new(&s).map_err(serde::de::Error::custom)
+        Self::from_spelling(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -64,14 +64,13 @@ impl RepositoryName {
     /// Returns `ValidationError` for empty, malformed, non-ASCII,
     /// unsafe, or reserved input.
     pub fn new(input: &str) -> Result<Self, ValidationError> {
+        Self::from_spelling(strip_git_suffix(input))
+    }
+
+    // Only URL input has a transport suffix. A serialized identity already
+    // contains the forge spelling, which can itself end in `.git`.
+    fn from_spelling(name: &str) -> Result<Self, ValidationError> {
         const KIND: &str = "repository name";
-
-        let name = if input.eq_ignore_ascii_case(GIT_DIR_NAME) {
-            input
-        } else {
-            strip_git_suffix(input)
-        };
-
         validate_component(KIND, name, LeadingDotPolicy::Allow)?;
 
         if name.eq_ignore_ascii_case(GIT_DIR_NAME) {
@@ -86,7 +85,7 @@ impl RepositoryName {
         })
     }
 
-    /// The repository name in its remote spelling, without `.git` suffix.
+    /// The repository name in its remote spelling, without the URL suffix.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.name
@@ -249,25 +248,27 @@ mod tests {
         let original = RepositoryName::new("NixPkgs").unwrap();
         let json = serde_json::to_string(&original).unwrap();
         assert_eq!(json, "\"NixPkgs\"");
-        let parsed: RepositoryName = serde_json::from_str(&json).unwrap();
+        let parsed: RepositoryName = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
         assert_eq!(original, parsed);
     }
 
     #[test]
-    fn serde_strips_git_suffix() {
-        let parsed: RepositoryName = serde_json::from_str("\"repo.git\"").unwrap();
-        assert_eq!(parsed.as_str(), "repo");
+    fn decoding_a_name_never_strips_a_second_url_suffix() {
+        let parsed: RepositoryName = sesame_types::v1::archive::decode(br#""repo.git""#).unwrap();
+        assert_eq!(parsed, RepositoryName::new("repo.git.git").unwrap());
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), r#""repo.git""#);
+        assert!(sesame_types::v1::archive::decode::<RepositoryName>(br#"".Git""#).is_err());
     }
 
     #[test]
     fn serde_accepts_leading_dot() {
-        let parsed: RepositoryName = serde_json::from_str("\".github\"").unwrap();
+        let parsed: RepositoryName = sesame_types::v1::archive::decode(br#"".github""#).unwrap();
         assert_eq!(parsed.as_str(), ".github");
     }
 
     #[test]
     fn serde_rejects_invalid() {
-        let result: Result<RepositoryName, _> = serde_json::from_str("\"\"");
+        let result: Result<RepositoryName, _> = sesame_types::v1::archive::decode(br#""""#);
         assert!(result.is_err());
     }
 }

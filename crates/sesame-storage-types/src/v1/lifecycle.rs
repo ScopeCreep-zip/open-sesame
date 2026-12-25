@@ -7,16 +7,18 @@ pub use super::resource::ResourceRef;
 pub use super::scope::EffectScope;
 
 /// The requested lifecycle result. Destruction is not media sanitization.
+/// Wire variants: 0 `Present`, 1 `DetachedPreserveData`, 2 `Destroyed`, 3 `Replaced`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum RequestedOutcome {
     /// Ensure the requested storage and integration exist.
-    Present,
+    Present = 0,
     /// Remove management while retaining data, identity, and unlock recovery.
-    DetachedPreserveData,
+    DetachedPreserveData = 1,
     /// Remove the identified storage and its data.
-    Destroyed,
+    Destroyed = 2,
     /// Destroy the identified storage and provision its replacement.
-    Replaced,
+    Replaced = 3,
 }
 
 #[cfg(test)]
@@ -37,10 +39,11 @@ mod tests {
     #[test]
     fn unresolved_resource_carries_a_validated_producer_not_a_dummy_identity() {
         let reference: ResourceRef<String> =
-            serde_json::from_str(r#"{"CreatedBy":{"action_id":"create-volume"}}"#).unwrap();
+            sesame_types::v1::archive::decode(br#"{"CreatedBy":{"action_id":"create-volume"}}"#)
+                .unwrap();
         assert!(matches!(reference, ResourceRef::CreatedBy { .. }));
-        let invalid = serde_json::from_str::<ResourceRef<String>>(
-            r#"{"CreatedBy":{"action_id":"../foreign"}}"#,
+        let invalid = sesame_types::v1::archive::decode::<ResourceRef<String>>(
+            br#"{"CreatedBy":{"action_id":"../foreign"}}"#,
         );
         assert!(invalid.is_err());
     }

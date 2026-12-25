@@ -30,17 +30,34 @@ pub enum TransportErrorKind {
     Authentication,
 }
 
+impl TransportErrorKind {
+    /// Stable labels for client diagnostics.
+    #[must_use]
+    pub const fn class(self) -> &'static str {
+        match self {
+            Self::Unavailable => "Unavailable",
+            Self::Interrupted => "Interrupted",
+            Self::Timeout => "Timeout",
+            Self::Framing => "Framing",
+            Self::Mismatch => "Mismatch",
+            Self::Authentication => "Authentication",
+        }
+    }
+}
+
 /// Errors from workspace storage inspection, planning, application,
 /// recovery, and verification.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceStorageError {
     /// The mount point specification is invalid.
-    #[error("invalid mount point: {0}")]
+    #[error("invalid mount point")]
     InvalidMountPoint(#[from] super::policy::MountPointError),
 
     // --- Helper error codes (one variant each) ---
-    #[error("helper protocol incompatible: {detail}")]
-    ProtocolIncompatible { detail: String },
+    #[error("helper rejected the client protocol version")]
+    HelperProtocolIncompatible,
+    #[error("helper authorization policy reached no decision")]
+    HelperAuthorizationFailed,
     #[error("protocol negotiation has not completed")]
     NotNegotiated,
     #[error("helper does not offer this capability")]
@@ -59,53 +76,59 @@ pub enum WorkspaceStorageError {
     AuthorizationExpired,
     #[error("authorization was supplied but not required")]
     UnexpectedAuthorization,
-    #[error("stale plan: {detail}")]
-    StalePlan { detail: String },
-    #[error("storage conflict: {detail}")]
-    Conflict { detail: String },
-    /// A condition on the helper's host that no change to the request
-    /// meets (an administrator's step, named in `detail`).
-    #[error("precondition unmet: {detail}")]
-    PreconditionUnmet { detail: String },
+    #[error("stale plan")]
+    StalePlan,
+    #[error("storage conflict")]
+    Conflict,
+    #[error("helper host precondition unmet")]
+    PreconditionUnmet,
     #[error("another mutation or recovery is in progress")]
     MutationBusy,
-    #[error("operation awaits fresh authorization: {detail}")]
-    PendingAuthorization { detail: String },
-    #[error("operation requires recovery: {detail}")]
-    RecoveryRequired { detail: String },
+    #[error("operation awaits fresh authorization")]
+    PendingAuthorization,
+    #[error("operation requires recovery")]
+    RecoveryRequired,
     #[error("unknown operation")]
     UnknownOperation,
-    #[error("unsupported: {detail}")]
-    Unsupported { detail: String },
-    #[error("helper internal error: {detail}")]
-    Internal { detail: String },
-    #[error("invalid request: {detail}")]
-    InvalidRequest { detail: String },
-    #[error("helper I/O error: {detail}")]
-    HelperIo { detail: String },
+    #[error("unsupported storage operation")]
+    Unsupported,
+    #[error("helper internal error")]
+    Internal,
+    #[error("invalid request")]
+    InvalidRequest,
+    #[error("helper I/O error")]
+    HelperIo,
 
     // --- Client-side ---
+    #[error("storage client allocation refused")]
+    Reservation(#[from] std::collections::TryReserveError),
+    #[error("helper protocol incompatible")]
+    ProtocolIncompatible(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("operation {operation_id} is not awaiting authorization")]
+    NotPendingAuthorization { operation_id: OperationId },
     /// No user interaction is available to authorize.
     #[error("authorization requires user interaction, which is unavailable")]
     AuthorizationUnavailable,
     /// The platform authorization service failed.
-    #[error("authorization failed: {detail}")]
-    AuthorizationFailed { detail: String },
+    #[error("authorization failed")]
+    AuthorizationFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The helper reported a transition the state machine forbids.
-    #[error("helper reported illegal transition for {operation_id}: {from:?} -> {to:?}")]
+    #[error("helper reported illegal transition for {operation_id}: {} -> {}",
+        .from.as_ref().map_or("absent", OperationState::name), .to.name())]
     IllegalStateTransition {
         operation_id: OperationId,
         from: Option<OperationState>,
         to: OperationState,
     },
     /// Communication with the helper failed.
-    #[error("helper transport {kind:?}: {detail}")]
+    #[error("helper transport {}", .kind.class())]
     Transport {
         kind: TransportErrorKind,
-        detail: String,
+        #[source]
+        cause: Box<dyn std::error::Error + Send + Sync>,
     },
     /// A local I/O error.
-    #[error("I/O error at {path}: {source}")]
+    #[error("I/O error at {path}")]
     Io {
         path: PathBuf,
         #[source]
@@ -135,11 +158,44 @@ mod tests {
     }
 
     #[test]
+    fn illegal_transitions_never_render_retained_reasons() {
+        use super::OperationState;
+        let operation_id = super::OperationId::generate();
+        for (from, name) in [
+            (None, "absent"),
+            (
+                Some(OperationState::Failed {
+                    reason: crate::v1::operation::OperationFailure::Verification,
+                }),
+                "failed",
+            ),
+        ] {
+            let error = WorkspaceStorageError::IllegalStateTransition {
+                operation_id,
+                from,
+                to: OperationState::RecoveryRequired {
+                    reason: crate::v1::operation::OperationFailure::Inspection,
+                },
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "helper reported illegal transition for {operation_id}: {name} -> recovery-required"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn transport_error_is_not_a_filesystem_error() {
         let error = WorkspaceStorageError::Transport {
             kind: TransportErrorKind::Timeout,
-            detail: "no reply".into(),
+            cause: "no reply".into(),
         };
         assert!(!error.to_string().contains("/workspace"));
+        assert_eq!(
+            sesame_types::v1::Diagnostic(&error).to_string(),
+            "helper transport Timeout: no reply"
+        );
     }
 }

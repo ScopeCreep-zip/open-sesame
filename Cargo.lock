@@ -2869,6 +2869,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
 
 [[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
 name = "governor"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5240,11 +5246,11 @@ dependencies = [
  "blake3",
  "bytes",
  "hex",
- "postcard",
  "rekindle-transport-ipc",
  "rustix 1.1.6",
  "serde",
  "sesame-layout",
+ "sesame-logging",
  "sesame-types",
  "tempfile",
  "thiserror 2.0.21",
@@ -5278,10 +5284,12 @@ dependencies = [
  "sesame-logging",
  "sesame-memory",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
  "sesame-platform-macos",
  "sesame-platform-unix",
  "sesame-profile",
  "sesame-storage-protocol",
+ "sesame-storage-tokio",
  "sesame-storage-types",
  "sesame-types",
  "sesame-workspace",
@@ -5337,13 +5345,14 @@ dependencies = [
  "parking_lot 0.12.5",
  "rusqlite",
  "rustix 1.1.6",
- "serde_json",
  "sesame-bus",
  "sesame-config",
  "sesame-layout",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
  "sesame-platform-unix",
  "sesame-storage-protocol",
+ "sesame-storage-tokio",
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
@@ -5365,6 +5374,7 @@ dependencies = [
  "sesame-layout",
  "sesame-logging",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
  "sesame-types",
  "tempfile",
  "tokio",
@@ -5397,8 +5407,6 @@ dependencies = [
  "anyhow",
  "clap",
  "freedesktop-desktop-entry",
- "futures-util",
- "postcard",
  "rustix 1.1.6",
  "serde",
  "sesame-auth",
@@ -5409,12 +5417,13 @@ dependencies = [
  "sesame-layout",
  "sesame-logging",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
+ "sesame-platform-unix",
  "sesame-types",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
- "zbus",
  "zeroize",
 ]
 
@@ -5426,13 +5435,13 @@ dependencies = [
  "clap",
  "rustix 1.1.6",
  "serde",
- "serde_json",
  "sesame-bus",
  "sesame-config",
  "sesame-daemon",
  "sesame-layout",
  "sesame-logging",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
  "sesame-platform-unix",
  "sesame-profile",
  "sesame-types",
@@ -5453,7 +5462,6 @@ dependencies = [
  "governor",
  "rusqlite",
  "serde",
- "serde_json",
  "sesame-auth",
  "sesame-bus",
  "sesame-config",
@@ -5506,6 +5514,7 @@ dependencies = [
  "sesame-layout",
  "sesame-logging",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
  "sesame-types",
  "smithay-client-toolkit 0.21.1",
  "tempfile",
@@ -5575,22 +5584,36 @@ dependencies = [
 name = "sesame-platform-linux"
 version = "1.29.3"
 dependencies = [
+ "landlock",
+ "libc",
+ "libseccomp",
+ "linux-raw-sys 0.12.1",
+ "rustix 1.1.6",
+ "sd-notify",
+ "sesame-layout",
+ "sesame-platform-unix",
+ "sesame-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "sesame-platform-linux-bus"
+version = "1.29.3"
+dependencies = [
  "ashpd",
  "cosmic-client-toolkit",
  "cosmic-config",
  "cosmic-protocols",
  "cosmic-theme",
  "futures-util",
- "landlock",
- "libc",
- "libseccomp",
- "linux-raw-sys 0.12.1",
  "oo7",
  "oo7-daemon",
  "rustix 1.1.6",
- "sd-notify",
- "sesame-layout",
- "sesame-platform-unix",
+ "sesame-platform-linux",
  "sesame-types",
  "tempfile",
  "thiserror 2.0.21",
@@ -5604,6 +5627,7 @@ dependencies = [
  "wayland-sys",
  "wl-clipboard-rs",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -5657,6 +5681,7 @@ dependencies = [
  "sesame-platform-macos",
  "sesame-platform-unix",
  "sesame-storage-protocol",
+ "sesame-storage-tokio",
  "sesame-types",
  "tempfile",
  "thiserror 2.0.21",
@@ -5688,8 +5713,8 @@ name = "sesame-storage-backend"
 version = "1.29.3"
 dependencies = [
  "serde",
- "serde_json",
  "sesame-storage-types",
+ "sesame-types",
  "thiserror 2.0.21",
 ]
 
@@ -5707,6 +5732,7 @@ dependencies = [
  "sesame-types",
  "thiserror 2.0.21",
  "tracing",
+ "trybuild",
  "uuid",
 ]
 
@@ -5738,6 +5764,7 @@ dependencies = [
  "sesame-layout",
  "sesame-logging",
  "sesame-platform-linux",
+ "sesame-platform-linux-bus",
  "sesame-platform-macos",
  "sesame-platform-unix",
  "sesame-product-identity",
@@ -5763,10 +5790,10 @@ dependencies = [
 name = "sesame-storage-linux"
 version = "1.29.3"
 dependencies = [
- "blake3",
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sesame-platform-unix",
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
@@ -5777,7 +5804,6 @@ dependencies = [
 name = "sesame-storage-macos"
 version = "1.29.3"
 dependencies = [
- "blake3",
  "plist",
  "rustix 1.1.6",
  "serde",
@@ -5788,6 +5814,7 @@ dependencies = [
  "sesame-storage-types",
  "sesame-types",
  "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
@@ -5808,11 +5835,12 @@ dependencies = [
 name = "sesame-storage-protocol"
 version = "1.29.3"
 dependencies = [
- "postcard",
  "serde",
  "serde_json",
  "sesame-storage-types",
  "sesame-types",
+ "thiserror 2.0.21",
+ "trybuild",
  "uuid",
  "zeroize",
 ]
@@ -5831,7 +5859,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
- "zeroize",
+]
+
+[[package]]
+name = "sesame-storage-tokio"
+version = "1.29.3"
+dependencies = [
+ "sesame-storage-protocol",
+ "tokio",
 ]
 
 [[package]]
@@ -5843,7 +5878,9 @@ dependencies = [
  "sesame-product-identity",
  "sesame-types",
  "thiserror 2.0.21",
+ "trybuild",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5861,6 +5898,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "toml",
+ "trybuild",
  "uuid",
  "zeroize",
 ]
@@ -5893,6 +5931,7 @@ version = "1.29.3"
 dependencies = [
  "serde",
  "serde_json",
+ "sesame-types",
  "thiserror 2.0.21",
 ]
 
@@ -6336,6 +6375,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "target-tuple"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
+
+[[package]]
 name = "temp-dir"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6352,6 +6397,15 @@ dependencies = [
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "termcolor"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
+dependencies = [
+ "winapi-util",
 ]
 
 [[package]]
@@ -6688,6 +6742,21 @@ dependencies = [
  "memchr",
  "nom",
  "petgraph",
+]
+
+[[package]]
+name = "trybuild"
+version = "1.0.128"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bd7cc68bc02c186badf1590aeb00882eb8349d397f952517ffb4d2273d38db1"
+dependencies = [
+ "glob",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "target-tuple",
+ "termcolor",
+ "toml",
 ]
 
 [[package]]

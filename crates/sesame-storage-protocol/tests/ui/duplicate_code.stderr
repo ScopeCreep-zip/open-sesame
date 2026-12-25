@@ -1,0 +1,29 @@
+error[E0081]: discriminant value `0` assigned more than once
+ --> tests/ui/../../src/v1/capabilities.rs
+  |
+  |         pub enum HelperCapability {
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+ ::: tests/ui/duplicate_code.rs:5:34
+  |
+5 | capabilities! { enum { Inspect = 0, Plan = 0 } }
+  | ------------------------------------------------
+  | |                                |         |
+  | |                                |         `0` assigned here
+  | |                                `0` assigned here
+  | in this macro invocation
+  |
+  = note: this error originates in the macro `capabilities` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0080]: evaluation panicked: assertion failed: *first as usize == index
+ --> tests/ui/../../src/v1/capabilities.rs
+  |
+  |                 assert!(*first as usize == index);
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+  |
+ ::: tests/ui/duplicate_code.rs:5:1
+  |
+5 | capabilities! { enum { Inspect = 0, Plan = 0 } }
+  | ------------------------------------------------ in this macro invocation
+  |
+  = note: this error originates in the macro `assert` which comes from the expansion of the macro `capabilities` (in Nightly builds, run with -Z macro-backtrace for more info)

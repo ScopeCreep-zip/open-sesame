@@ -27,8 +27,8 @@ fn process_exit_recovers_hot_journal_without_losing_admission() {
     {
         let _no_spawn = no_spawn();
         let mut custody = open(&path).unwrap();
-        custody.admit(&intent, executor).unwrap();
-        drop(custody);
+        super::run(custody.admit(&intent, executor, super::deadline())).unwrap();
+        super::run(custody.shutdown()).unwrap();
     }
     let mut child = {
         // No test holds custody while the child is between fork and exec.
@@ -59,11 +59,12 @@ fn process_exit_recovers_hot_journal_without_losing_admission() {
         &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
     );
     let _no_spawn = no_spawn();
-    let reopened = open(&path).unwrap();
+    let mut reopened = open(&path).unwrap();
     assert_eq!(
-        reopened.lookup(&intent).unwrap(),
+        super::run(reopened.lookup(&intent, super::deadline())).unwrap(),
         TransitionStatus::Interrupted { intent, executor }
     );
+    super::run(reopened.shutdown()).unwrap();
     assert!(
         !journal.exists(),
         "successful recovery must remove the rollback journal"

@@ -1,0 +1,12 @@
+error: only negotiation may omit a capability
+ --> tests/ui/../../src/v1/helper_calls.rs
+  |
+  |     (@gate $operation:ident []) => { compile_error!("only negotiation may omit a capability") };
+  |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+ ::: tests/ui/missing_gate.rs:6:68
+  |
+6 |     let _: Option<sesame_storage_protocol::v1::HelperCapability> = helper_calls!(@gate Apply []);
+  |                                                                    ----------------------------- in this macro invocation
+  |
+  = note: this error originates in the macro `helper_calls` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -17,6 +17,9 @@ sesame-product-identity = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
+sesame-types = { workspace = true, features = ["test-seams"] }
+trybuild = { workspace = true }
 serde_json = { workspace = true }

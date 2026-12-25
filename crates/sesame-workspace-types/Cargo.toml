@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+sesame-types = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

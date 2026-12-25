@@ -6,36 +6,20 @@ use sesame_types::v1::{Error, ProfileAvailability, TransitionIntent, TransitionO
 use crate::v1::vault::VaultState;
 
 /// Why an admitted transition came to no outcome.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum Interruption {
     /// No authorization policy is applied: the configuration this daemon
     /// was given is rejected, which its operator corrects. Nothing of the
     /// transition is granted.
-    NoPolicy(anyhow::Error),
+    #[error("no authorization policy is applied, so no profile is activated")]
+    NoPolicy(#[source] Error),
     /// Preparing or closing the vault failed.
-    Vault(Error),
-}
-
-impl std::fmt::Display for Interruption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoPolicy(error) => write!(
-                f,
-                "no authorization policy is applied, so no profile is activated: {error}"
-            ),
-            Self::Vault(error) => error.fmt(f),
-        }
-    }
-}
-
-impl From<Error> for Interruption {
-    fn from(error: Error) -> Self {
-        Self::Vault(error)
-    }
+    #[error("vault transition failed")]
+    Vault(#[from] Error),
 }
 
 /// The applied authorization policy, from `policy`.
-fn applied(policy: &impl Fn() -> anyhow::Result<Config>) -> Result<Config, Interruption> {
+fn applied(policy: &impl Fn() -> sesame_types::v1::Result<Config>) -> Result<Config, Interruption> {
     policy().map_err(Interruption::NoPolicy)
 }
 
@@ -58,7 +42,7 @@ fn applied(policy: &impl Fn() -> anyhow::Result<Config>) -> Result<Config, Inter
 /// interrupted, not rejected.
 pub(super) async fn mutate(
     state: &mut VaultState,
-    policy: &impl Fn() -> anyhow::Result<Config>,
+    policy: &impl Fn() -> sesame_types::v1::Result<Config>,
     intent: &TransitionIntent,
 ) -> Result<TransitionOutcome, Interruption> {
     if intent.desired == ProfileAvailability::Inactive {
@@ -92,13 +76,13 @@ mod tests {
     use crate::v1::lifecycle::test_support;
 
     /// A policy source a test changes: `None` is no applied policy.
-    fn source(policy: &Mutex<Option<Config>>) -> impl Fn() -> anyhow::Result<Config> + '_ {
+    fn source(
+        policy: &Mutex<Option<Config>>,
+    ) -> impl Fn() -> sesame_types::v1::Result<Config> + '_ {
         || {
-            policy
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("the configuration is rejected"))
+            policy.lock().unwrap().clone().ok_or_else(|| {
+                sesame_types::v1::Error::Config("the configuration is rejected".into())
+            })
         }
     }
 

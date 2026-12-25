@@ -16,14 +16,14 @@ pub fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use sesame_daemon::v1::sandbox::Capability;
     use sesame_daemon::v1::sandbox::probe::{self, Probe, Proves};
+    use sesame_types::v1::DaemonCapability;
 
     pub(super) fn main() -> std::process::ExitCode {
         probe::main(&[Probe {
             name: "mru_stack",
-            capabilities: &[Capability::Cache, Capability::MruStack],
-            proves: Proves::Capability(Capability::MruStack),
+            capabilities: &[DaemonCapability::Cache, DaemonCapability::MruStack],
+            proves: Proves::Capability(DaemonCapability::MruStack),
             prepare: |dir| {
                 std::fs::create_dir_all(probe::layout(dir).cache_dir().expect("cache dir"))
                     .expect("cache directory");

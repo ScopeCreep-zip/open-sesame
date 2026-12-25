@@ -13,14 +13,16 @@
 
 use std::ffi::CStr;
 
-use super::raw::{BorrowedObject, RawObject, XpcKind};
+use sesame_types::v1::GuardedRecord;
+
+use super::raw::{BorrowedObject, Dictionary, RawObject, XpcKind};
 
 const RECORD_KEY: &CStr = c"record";
 
 /// Why a dictionary is not a valid record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RecordShapeError {
-    #[error("message is {0:?}, not a dictionary")]
+    #[error("expected an XPC dictionary, received {}", .0.class())]
     NotDictionary(XpcKindName),
     #[error("dictionary has {0} entries; exactly one is required")]
     EntryCount(usize),
@@ -28,7 +30,7 @@ pub enum RecordShapeError {
     MissingRecord,
     #[error("record is {len} bytes; 1..={largest} are allowed")]
     Size { len: usize, largest: usize },
-    #[error("XPC could not allocate a dictionary")]
+    #[error("XPC could not allocate record storage")]
     Allocation,
 }
 
@@ -41,6 +43,19 @@ pub enum XpcKindName {
     String,
     RichError,
     Other,
+}
+
+impl XpcKindName {
+    const fn class(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Connection => "connection",
+            Self::Data => "data",
+            Self::String => "string",
+            Self::RichError => "rich error",
+            Self::Other => "another object",
+        }
+    }
 }
 
 const fn kind_name(kind: XpcKind) -> XpcKindName {
@@ -56,7 +71,7 @@ const fn kind_name(kind: XpcKind) -> XpcKindName {
 }
 
 /// Whether a record of `len` bytes is one byte up to `largest`.
-fn check_len(len: usize, largest: usize) -> Result<(), RecordShapeError> {
+pub(super) fn check_len(len: usize, largest: usize) -> Result<(), RecordShapeError> {
     if (1..=largest).contains(&len) {
         Ok(())
     } else {
@@ -65,20 +80,32 @@ fn check_len(len: usize, largest: usize) -> Result<(), RecordShapeError> {
 }
 
 /// A new request dictionary carrying `record`, of at most `largest` bytes.
-pub(crate) fn encode_request(record: &[u8], largest: usize) -> Result<RawObject, RecordShapeError> {
-    check_len(record.len(), largest)?;
-    RawObject::dictionary_with_data(RECORD_KEY, record).ok_or(RecordShapeError::Allocation)
-}
-
-/// A reply dictionary for `request` carrying `record`, of at most
-/// `largest` bytes.
-pub(crate) fn encode_reply(
-    request: BorrowedObject<'_>,
-    record: &[u8],
+pub(crate) fn encode_request(
+    record: GuardedRecord,
     largest: usize,
 ) -> Result<RawObject, RecordShapeError> {
-    check_len(record.len(), largest)?;
-    RawObject::reply_with_data(request, RECORD_KEY, record).ok_or(RecordShapeError::Allocation)
+    check_len(record.as_ref().len(), largest)?;
+    let dictionary = Dictionary::request().ok_or(RecordShapeError::Allocation)?;
+    dictionary
+        .with_data(RECORD_KEY, record)
+        .ok_or(RecordShapeError::Allocation)
+}
+
+/// A one-way message has no reply context and cannot authorize an effect.
+/// Native dispatch retains the guarded record through its final read.
+pub(super) fn respond(
+    request: BorrowedObject<'_>,
+    largest: usize,
+    handle: impl FnOnce(&[u8]) -> Option<GuardedRecord>,
+    send: impl FnOnce(&RawObject),
+) -> Option<()> {
+    let bytes = record(request, largest).ok()?;
+    let reply = Dictionary::reply(request)?;
+    let response = handle(bytes)?;
+    check_len(response.as_ref().len(), largest).ok()?;
+    let message = reply.with_data(RECORD_KEY, response)?;
+    send(&message);
+    Some(())
 }
 
 /// Validate the record shape of `message` and return its bytes, of at most
@@ -106,6 +133,41 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_message_kinds_have_stable_labels() {
+        for (kind, label) in [
+            (XpcKind::Error, "error"),
+            (XpcKind::Connection, "connection"),
+            (XpcKind::Data, "data"),
+            (XpcKind::String, "string"),
+            (XpcKind::RichError, "rich error"),
+            (XpcKind::Other, "another object"),
+        ] {
+            assert_eq!(
+                RecordShapeError::NotDictionary(kind_name(kind)).to_string(),
+                format!("expected an XPC dictionary, received {label}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_dictionary_without_a_reply_context_never_dispatches() {
+        let request = GuardedRecord::try_from(&b"request"[..]).unwrap();
+        let message = encode_request(request, 7).unwrap();
+        assert_eq!(record(message.borrow(), 7).unwrap(), b"request");
+        for largest in [6, 7] {
+            assert_eq!(
+                respond(
+                    message.borrow(),
+                    largest,
+                    |_| panic!("dispatched without an admissible reply"),
+                    |_| panic!("sent without a reply context"),
+                ),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_record_is_one_byte_up_to_the_transports_largest() {

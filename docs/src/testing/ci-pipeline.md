@@ -1,14 +1,15 @@
 # CI Pipeline
 
-Open Sesame uses four GitHub Actions workflows for testing, documentation, release, and Nix builds.
+Open Sesame uses five GitHub Actions workflows for testing, documentation, release, and Nix builds.
 
 ## Workflow Overview
 
 | Workflow | File | Triggers | Purpose |
 | --- | --- | --- | --- |
 | Test | `test.yml` | Push to main/master, PRs | The portable gate and a debug build on dual architectures; QA checks; package install in systemd containers; lifecycle under the shipped units; PKGBUILD lint |
+| macOS (advisory) | `macos.yml` | Push to main/master, PRs | Native process, XPC and storage tests |
 | Docs | `docs.yml` | Push to main/master, PRs | Build rustdoc and mdBook |
-| Release | `release.yml` | Push to main, manual dispatch | Semantic-release, build, attest, publish |
+| Release | `release.yml` | Test completion on main, manual dispatch | Semantic-release, build, attest, publish |
 | Nix | `nix.yml` | Called by release.yml, PRs | Build Nix packages and push to Cachix |
 
 ## test.yml
@@ -166,6 +167,16 @@ and runs the desktop lifecycle with clipboard capture against them. The job inst
 and font packages the two `.deb` packages depend on. The executables load those, and the lifecycle
 runs without the build environment's library path.
 
+## macos.yml
+
+The advisory workflow runs the native child process, XPC, storage, journal and helper
+startup tests on `macos-26`. It runs Cargo directly with the repository toolchain pin.
+Test failures fail this workflow. A runner acquisition timeout leaves native execution
+unverified. Neither outcome delays or blocks automatic releases.
+
+Make native macOS checks part of `Test` when Open Sesame supports full macOS deployments,
+including installation and service startup.
+
 ## docs.yml
 
 The docs workflow runs on pushes and PRs to `main`/`master`. It runs on `ubuntu-24.04` (single
@@ -181,8 +192,8 @@ the release workflow's `build-docs` and `publish` jobs.
 
 ## release.yml
 
-The release workflow is the primary CI/CD pipeline. It triggers on pushes to `main` and supports
-manual dispatch with a `dry-run` option.
+Automatic release requires a successful `Test` run for a push to `main`.
+Manual dispatch supports a `dry-run` option.
 
 ### Permissions
 
@@ -288,7 +299,7 @@ matrix:
 
 ## Toolchain and Task Runner
 
-Every workflow step that builds, tests, lints or packages is `mise run <task>`, the command a
+Linux build, test, lint and packaging tasks use `mise run <task>`, the command a
 developer runs. mise runs tasks and installs nothing: `.mise.toml` has no `[tools]` table, and no
 workflow uses a tool installer. Every tool a task calls comes from the Nix flake, pinned by
 `flake.lock` and served from the `scopecreep-zip` Cachix cache.

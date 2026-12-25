@@ -89,7 +89,9 @@ pre-commit:
 
 # Pre-push hook - Heavier validation before pushing
 pre-push:
-  parallel: true
+  # Cargo releases the build lock before the lifecycle runs. A concurrent
+  # cargo test can replace target/debug/sesame with a build lacking test-seams.
+  parallel: false
   commands:
     test-suite:
       run: cargo test
@@ -106,6 +108,13 @@ pre-push:
       fail_text: |
         Cargo check failed.
         Run: cargo check --all-targets --all-features
+
+    cargo-check-macos:
+      run: mise run cargo:check-macos
+      tags: [rust, check]
+      fail_text: |
+        macOS cross-check failed.
+        Run: mise run cargo:check-macos
 
     rustdoc:
       run: mise run cargo:doc

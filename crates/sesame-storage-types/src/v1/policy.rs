@@ -19,6 +19,7 @@
 use std::path::PathBuf;
 
 use super::scope::AccountName;
+use super::specification::{PermissionMode, VolumeName};
 use serde::{Deserialize, Serialize};
 
 /// Desired workspace storage specification.
@@ -26,8 +27,11 @@ use serde::{Deserialize, Serialize};
 /// Constructed by the application from validated configuration.
 /// Passed to `WorkspaceStorage::inspect` and `WorkspaceStorage::plan`
 /// to drive reconciliation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "StorageSpecRepresentation")]
+/// Wire keys: 0 `mount_point`, 1 `owner`, 2 `encryption`, 3 `availability`,
+/// 4 `volume_name`, 5 `case_sensitive`, 6 `root_mode`, 7 `conflict_resolution`,
+/// 8 `destruction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct WorkspaceStorageSpec {
     /// The canonical mount point for the workspace volume.
     pub mount_point: WorkspaceMountPoint,
@@ -46,7 +50,7 @@ pub struct WorkspaceStorageSpec {
     /// Used as the APFS volume label, LUKS label, or VHDX
     /// filename. Not used as stable identity — UUID is the
     /// stable identity after creation.
-    pub volume_name: String,
+    pub volume_name: VolumeName,
 
     /// Whether the filesystem should be case-sensitive.
     ///
@@ -60,7 +64,7 @@ pub struct WorkspaceStorageSpec {
     ///
     /// Expressed as a POSIX-style octal mode. On Windows this is
     /// translated to an equivalent ACL.
-    pub root_mode: u32,
+    pub root_mode: PermissionMode,
 
     /// How to handle an existing volume that matches by name but
     /// has no recorded receipt or has a different UUID than
@@ -71,32 +75,31 @@ pub struct WorkspaceStorageSpec {
     pub destruction: DestructionPolicy,
 }
 
-impl WorkspaceStorageSpec {
-    /// Representation validation only; supported native combinations and
-    /// account authorization are evaluated by the helper.
-    ///
-    /// # Errors
-    /// Rejects empty, overlong, or control-containing volume names and root
-    /// modes containing bits outside `0o7777`.
-    pub fn validate(&self) -> Result<(), SpecificationError> {
-        if self.volume_name.is_empty()
-            || self.volume_name.len() > 255
-            || self.volume_name.chars().any(char::is_control)
-        {
-            return Err(SpecificationError::VolumeName);
-        }
-        if self.root_mode & !0o7777 != 0 {
-            return Err(SpecificationError::RootMode);
-        }
-        Ok(())
-    }
+#[cfg(unix)]
+impl sesame_types::v1::exact::Payload for WorkspaceStorageSpec {
+    type Storage = Vec<u8>;
+}
 
+impl TryFrom<&Self> for WorkspaceStorageSpec {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(spec: &Self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mount_point: WorkspaceMountPoint::try_from(&spec.mount_point)?,
+            owner: AccountName::try_from(&spec.owner)?,
+            volume_name: VolumeName::try_from(&spec.volume_name)?,
+            ..*spec
+        })
+    }
+}
+
+impl WorkspaceStorageSpec {
     /// Default specification matching the bash prototype behavior:
     /// `/workspace`, preferred platform encryption, boot availability,
     /// case-insensitive, mode 755.
     ///
     /// # Panics
-    /// Panics if the mount-point validator rejects the constant `/workspace`.
+    /// Panics if the default mount point or volume label violates its domain.
     #[must_use]
     // The literal "/workspace" is absolute, NUL-free, and has no `..`
     // component, so `WorkspaceMountPoint::new` cannot reject it.
@@ -110,75 +113,56 @@ impl WorkspaceStorageSpec {
                 scope: EncryptionScope::PlatformManaged,
             },
             availability: AvailabilityPolicy::AtBoot,
-            volume_name: "Workspace".into(),
+            volume_name: VolumeName::new("Workspace").expect("valid default volume label"),
             case_sensitive: false,
-            root_mode: 0o755,
+            root_mode: PermissionMode::SHARED_ROOT,
             conflict_resolution: ConflictResolution::Reject,
             destruction: DestructionPolicy::PreserveData,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SpecificationError {
-    #[error("volume name must be 1..=255 UTF-8 bytes without control characters")]
-    VolumeName,
-    #[error("root mode contains bits outside the POSIX permission and special-mode bits")]
-    RootMode,
+/// Validated mount point for the workspace volume.
+/// Wire key: 0 `path` (native OS string).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    unix,
+    derive(Serialize, Deserialize),
+    serde(try_from = "MountPointRepresentation")
+)]
+pub struct WorkspaceMountPoint {
+    #[cfg_attr(
+        unix,
+        serde(serialize_with = "sesame_types::v1::exact::native_path::serialize")
+    )]
+    path: PathBuf,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StorageSpecRepresentation {
-    mount_point: WorkspaceMountPoint,
-    owner: AccountName,
-    encryption: EncryptionPolicy,
-    availability: AvailabilityPolicy,
-    volume_name: String,
-    case_sensitive: bool,
-    root_mode: u32,
-    conflict_resolution: ConflictResolution,
-    destruction: DestructionPolicy,
-}
+impl TryFrom<&Self> for WorkspaceMountPoint {
+    type Error = std::collections::TryReserveError;
 
-impl TryFrom<StorageSpecRepresentation> for WorkspaceStorageSpec {
-    type Error = SpecificationError;
-
-    fn try_from(value: StorageSpecRepresentation) -> Result<Self, Self::Error> {
-        let spec = Self {
-            mount_point: value.mount_point,
-            owner: value.owner,
-            encryption: value.encryption,
-            availability: value.availability,
-            volume_name: value.volume_name,
-            case_sensitive: value.case_sensitive,
-            root_mode: value.root_mode,
-            conflict_resolution: value.conflict_resolution,
-            destruction: value.destruction,
-        };
-        spec.validate()?;
-        Ok(spec)
+    fn try_from(point: &Self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            path: sesame_types::v1::own_path(&point.path)?,
+        })
     }
 }
 
-/// Validated mount point for the workspace volume.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "MountPointRepresentation")]
-pub struct WorkspaceMountPoint {
-    path: PathBuf,
-}
-
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MountPointRepresentation {
+    #[serde(deserialize_with = "sesame_types::v1::exact::native_path::deserialize")]
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl TryFrom<MountPointRepresentation> for WorkspaceMountPoint {
     type Error = MountPointError;
 
     fn try_from(value: MountPointRepresentation) -> Result<Self, Self::Error> {
-        Self::new(value.path)
+        let MountPointRepresentation { path } = value;
+        Self::new(path)
     }
 }
 
@@ -194,9 +178,7 @@ impl WorkspaceMountPoint {
         if !path.is_absolute() {
             return Err(MountPointError::NotAbsolute(path));
         }
-        if let Some(s) = path.to_str()
-            && s.contains('\0')
-        {
+        if path.as_os_str().as_encoded_bytes().contains(&0) {
             return Err(MountPointError::NullByte(path));
         }
         for component in path.components() {
@@ -232,6 +214,7 @@ pub enum MountPointError {
 }
 
 /// Encryption requirements for workspace storage.
+/// Wire keys: 0 `enforcement`, 1 `scope`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptionPolicy {
@@ -243,95 +226,113 @@ pub struct EncryptionPolicy {
 
 /// Selection of unlock custody is independent of protection enforcement.
 /// A requested method is not evidence that a native credential is available.
+/// Wire variants: 0 `PlatformManaged`, 1 `ManagedCredential`, 2 `InteractiveCredential`,
+/// 3 `AdministratorProvisionedToken`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum UnlockPolicy {
-    PlatformManaged,
-    ManagedCredential,
-    InteractiveCredential,
-    AdministratorProvisionedToken,
+    PlatformManaged = 0,
+    ManagedCredential = 1,
+    InteractiveCredential = 2,
+    AdministratorProvisionedToken = 3,
 }
 
 /// Conditions under which existing storage may become managed. This policy
 /// contains no destructive alternative; replacement is explicit lifecycle intent.
+/// Wire variants: 0 `RejectUnmanaged`, 1 `AdoptAfterValidation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum AdoptionPolicy {
-    RejectUnmanaged,
-    AdoptAfterValidation,
+    RejectUnmanaged = 0,
+    AdoptAfterValidation = 1,
 }
 
 /// How strongly encryption is required.
+/// Wire variants: 0 `Required`, 1 `Preferred`, 2 `Permitted`, 3 `Disabled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum EncryptionEnforcement {
     /// Planning fails unless the adapter can establish the
     /// requested protection.
-    Required,
+    Required = 0,
     /// Enable encryption where safely possible. If unavailable,
     /// proceed with a warning diagnostic.
-    Preferred,
+    Preferred = 1,
     /// Report encryption state but do not attempt to change it.
-    Permitted,
+    Permitted = 2,
     /// Explicitly require unencrypted storage.
-    Disabled,
+    Disabled = 3,
 }
 
 /// What kind of encryption is expected.
+/// Wire variants: 0 `PlatformManaged`, 1 `DedicatedWorkspaceStorage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum EncryptionScope {
     /// Protection inherited from the platform's storage manager.
     /// APFS volume inherits `FileVault`. `BitLocker` protects the
     /// volume through the OS. Mobile containers inherit device
     /// encryption.
-    PlatformManaged,
+    PlatformManaged = 0,
     /// Explicitly managed encryption on the workspace storage
     /// itself. LUKS2 on a dedicated partition. A separately
     /// encrypted APFS volume. A BitLocker-protected VHDX.
-    DedicatedWorkspaceStorage,
+    DedicatedWorkspaceStorage = 1,
 }
 
 /// When the workspace volume should be available.
+/// Wire variants: 0 `AtBoot`, 1 `OnDemand`, 2 `ApplicationLifecycle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum AvailabilityPolicy {
     /// Mounted automatically at system boot before user login.
-    AtBoot,
+    AtBoot = 0,
     /// Mounted on demand when a workspace command needs it.
-    OnDemand,
+    OnDemand = 1,
     /// Tied to application lifecycle (mobile platforms).
-    ApplicationLifecycle,
+    ApplicationLifecycle = 2,
 }
 
 /// How to handle an existing volume that matches by name but
 /// cannot be positively identified as the expected workspace.
+/// Wire variants: 0 `Reject`, 1 `AdoptIfValid`, 2 `PurgeAndRecreate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum ConflictResolution {
     /// Refuse to proceed. Report the conflict as a diagnostic
     /// and require explicit user intervention.
-    Reject,
+    Reject = 0,
     /// Adopt the existing volume if it passes validation checks
     /// (correct filesystem type, acceptable state). Record a
     /// receipt binding the adopted UUID.
-    AdoptIfValid,
+    AdoptIfValid = 1,
     /// Purge the conflicting volume and create a fresh one.
     /// Requires fresh destructive authorization and names the
     /// exact UUID being destroyed.
-    PurgeAndRecreate,
+    PurgeAndRecreate = 2,
 }
 
 /// What happens to data when the workspace is uninstalled.
+/// Wire variants: 0 `PreserveData`, 1 `PurgeAll`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum DestructionPolicy {
     /// Remove managed integration (boot service, synthetic entry,
     /// fstab) but preserve the volume and its data. The volume
     /// remains accessible through platform-native tools.
-    PreserveData,
+    PreserveData = 0,
     /// Delete the volume and all contained data permanently.
     /// Requires fresh destructive authorization and names the
     /// exact UUID.
-    PurgeAll,
+    PurgeAll = 1,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    const _: fn(WorkspaceMountPoint) -> PathBuf = |WorkspaceMountPoint { path }| path;
+    const _: fn(MountPointRepresentation) -> PathBuf = |MountPointRepresentation { path }| path;
 
     #[test]
     fn valid_mount_point() {
@@ -356,11 +357,75 @@ mod tests {
     }
 
     #[test]
+    fn volume_label_checks_both_wire_directions_without_normalization() {
+        use sesame_types::v1::archive;
+        let mut spec = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
+        let document = |label: &str| {
+            format!(
+                r#"{{"mount_point":{{"path":[47,119,111,114,107,115,112,97,99,101]}},"owner":"alice","encryption":{{"enforcement":"Preferred","scope":"PlatformManaged"}},"availability":"AtBoot","volume_name":"{label}","case_sensitive":false,"root_mode":493,"conflict_resolution":"Reject","destruction":"PreserveData"}}"#
+            )
+        };
+        let over = "é".repeat(128);
+        let full = format!("{}e", "é".repeat(127));
+        for label in ["", "a\\u0000", "\\u007f", &"x".repeat(256), &over] {
+            assert!(archive::decode::<WorkspaceStorageSpec>(document(label).as_bytes()).is_err());
+            assert!(archive::decode::<VolumeName>(format!("\"{label}\"").as_bytes()).is_err());
+        }
+        for invalid in [String::new(), "a\n".into(), "x".repeat(256)] {
+            assert!(VolumeName::new(invalid).is_err());
+        }
+        for label in ["e\u{301}", "é", &"x".repeat(255), &full] {
+            spec.volume_name = VolumeName::new(label).unwrap();
+            let bytes = serde_json::to_vec(&spec.volume_name).unwrap();
+            assert_eq!(
+                archive::decode::<VolumeName>(&bytes).unwrap(),
+                spec.volume_name
+            );
+            assert_eq!(spec.volume_name.as_str(), label);
+            let input = document(label);
+            assert_eq!(
+                archive::decode::<WorkspaceStorageSpec>(input.as_bytes()).unwrap(),
+                spec
+            );
+            assert_eq!(serde_json::to_string(&spec).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn binary_policy_checks_each_field_before_publication() {
+        use sesame_types::v1::exact;
+        struct PolicyVector;
+        impl exact::driver::Contract for PolicyVector {
+            const BYTES: usize = 29;
+        }
+        impl exact::driver::Carries<WorkspaceStorageSpec> for PolicyVector {}
+        let owner = exact::driver::Governance::start();
+        let scope = owner.scope::<PolicyVector>();
+        let input = b"\x0a/workspace\x05alice\x01\x00\x00\x03e\xcc\x81\x00\xed\x03\x00\x00";
+        let mut spec = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
+        spec.volume_name = VolumeName::new("e\u{301}").unwrap();
+        assert_eq!(exact::encode_bounded(&scope, &spec).unwrap(), input);
+        assert_eq!(exact::decode::<WorkspaceStorageSpec>(input).unwrap(), spec);
+        for (index, byte) in [(12, 0), (21, 0x7f), (22, 0xff), (26, 32)] {
+            let mut invalid = *input;
+            invalid[index] = byte;
+            assert_eq!(
+                exact::decode::<WorkspaceStorageSpec>(&invalid),
+                Err(exact::DecodeError::Malformed)
+            );
+        }
+        assert!(PermissionMode::new(0o10000).is_err());
+        assert!(sesame_types::v1::archive::decode::<PermissionMode>(b"4096").is_err());
+        spec.root_mode = PermissionMode::new(0o7777).unwrap();
+        assert!(exact::encode_bounded(&scope, &spec).is_ok());
+    }
+
+    #[test]
     fn default_spec_matches_bash_prototype() {
         let owner = AccountName::new("alice").unwrap();
         let spec = WorkspaceStorageSpec::default_for_user(owner);
         assert_eq!(spec.mount_point.as_path().to_str(), Some("/workspace"));
-        assert_eq!(spec.volume_name, "Workspace");
+        assert_eq!(spec.volume_name.as_str(), "Workspace");
         assert_eq!(
             spec.encryption.enforcement,
             EncryptionEnforcement::Preferred
@@ -368,7 +433,7 @@ mod tests {
         assert_eq!(spec.encryption.scope, EncryptionScope::PlatformManaged);
         assert_eq!(spec.availability, AvailabilityPolicy::AtBoot);
         assert!(!spec.case_sensitive);
-        assert_eq!(spec.root_mode, 0o755);
+        assert_eq!(spec.root_mode.bits(), 0o755);
         assert_eq!(spec.conflict_resolution, ConflictResolution::Reject);
         assert_eq!(spec.destruction, DestructionPolicy::PreserveData);
     }
@@ -379,20 +444,73 @@ mod tests {
     }
 
     #[test]
+    fn native_mount_retention_preserves_bytes_and_rejects_embedded_nul() {
+        use std::os::unix::ffi::OsStrExt;
+        let native = std::ffi::OsStr::from_bytes;
+        assert!(matches!(
+            WorkspaceMountPoint::new(native(b"/\xff\0name")),
+            Err(MountPointError::NullByte(_))
+        ));
+        let mut source = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
+        source.mount_point = WorkspaceMountPoint::new(native(b"/\xff//e\xcc\x81/")).unwrap();
+        let json = br#"{"path":[47,255,47,47,101,204,129,47]}"#;
+        assert_eq!(serde_json::to_vec(&source.mount_point).unwrap(), json);
+        for point in [
+            sesame_types::v1::archive::decode::<WorkspaceMountPoint>(json).unwrap(),
+            sesame_types::v1::exact::decode::<WorkspaceMountPoint>(b"\x08/\xff//e\xcc\x81/")
+                .unwrap(),
+        ] {
+            assert_eq!(point.as_path().as_os_str().as_bytes(), b"/\xff//e\xcc\x81/");
+        }
+        for invalid in [
+            br#"{"path":"/a"}"#.as_slice(),
+            br#"{"path":[47,255,0]}"#,
+            br#"{"path":[47,255,47,46,46]}"#,
+            br#"{"path":[255]}"#,
+            br#"{"path":[47,256]}"#,
+        ] {
+            assert!(sesame_types::v1::archive::decode::<WorkspaceMountPoint>(invalid).is_err());
+        }
+        let retained = WorkspaceStorageSpec::try_from(&source).unwrap();
+        assert_ne!(
+            retained.owner.as_str().as_ptr(),
+            source.owner.as_str().as_ptr()
+        );
+        assert_ne!(
+            retained.volume_name.as_str().as_ptr(),
+            source.volume_name.as_str().as_ptr()
+        );
+        let bytes =
+            |spec: &WorkspaceStorageSpec| spec.mount_point.path.as_os_str().as_bytes().as_ptr();
+        assert_ne!(bytes(&retained), bytes(&source));
+        drop(source);
+        assert_eq!(
+            retained.mount_point.path.as_os_str().as_bytes(),
+            b"/\xff//e\xcc\x81/"
+        );
+    }
+
+    #[test]
     fn deserialization_cannot_bypass_mount_point_validation() {
         for input in [
-            r#"{"path":"relative"}"#,
-            r#"{"path":"/workspace/../etc"}"#,
-            r#"{"path":"/work\u0000space"}"#,
-            r#"{"path":"/workspace","unchecked":true}"#,
+            r#"{"path":[97]}"#,
+            r#"{"path":[47,46,46]}"#,
+            r#"{"path":[47,0]}"#,
+            r#"{"path":[47,97],"unchecked":true}"#,
+            r#"{"path":"/workspace"}"#,
         ] {
-            assert!(serde_json::from_str::<WorkspaceMountPoint>(input).is_err());
+            assert!(
+                sesame_types::v1::archive::decode::<WorkspaceMountPoint>(input.as_bytes()).is_err()
+            );
         }
         let point = WorkspaceMountPoint::new("/workspace").unwrap();
         let encoded = serde_json::to_string(&point).unwrap();
-        assert_eq!(encoded, r#"{"path":"/workspace"}"#);
         assert_eq!(
-            serde_json::from_str::<WorkspaceMountPoint>(&encoded).unwrap(),
+            encoded,
+            r#"{"path":[47,119,111,114,107,115,112,97,99,101]}"#
+        );
+        assert_eq!(
+            sesame_types::v1::archive::decode::<WorkspaceMountPoint>(encoded.as_bytes()).unwrap(),
             point,
         );
     }
@@ -401,19 +519,5 @@ mod tests {
     fn deep_mount_point_valid() {
         let mp = WorkspaceMountPoint::new("/mnt/data/workspace").unwrap();
         assert_eq!(mp.as_path(), std::path::Path::new("/mnt/data/workspace"));
-    }
-
-    #[test]
-    fn conflict_resolution_variants_distinct() {
-        assert_ne!(ConflictResolution::Reject, ConflictResolution::AdoptIfValid);
-        assert_ne!(
-            ConflictResolution::AdoptIfValid,
-            ConflictResolution::PurgeAndRecreate,
-        );
-    }
-
-    #[test]
-    fn destruction_policy_variants_distinct() {
-        assert_ne!(DestructionPolicy::PreserveData, DestructionPolicy::PurgeAll,);
     }
 }

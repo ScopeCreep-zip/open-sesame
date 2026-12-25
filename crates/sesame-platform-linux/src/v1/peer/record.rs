@@ -33,9 +33,15 @@ use super::sys::{self, ReceivedRecord};
 /// One complete record proven to have been written by the admitted
 /// connector. Borrowed from the receive buffer; only [`receive`] can
 /// construct one, so holding it proves the bytes passed every check.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct AuthenticatedRecord<'buffer> {
     bytes: &'buffer [u8],
+}
+
+impl std::fmt::Debug for AuthenticatedRecord<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[REDACTED; {} bytes]", self.bytes.len())
+    }
 }
 
 impl<'buffer> AuthenticatedRecord<'buffer> {
@@ -80,7 +86,7 @@ pub enum RecordError {
     Peer(#[from] PeerError),
     #[error("send wrote {actual} of {expected} bytes")]
     ShortSend { actual: usize, expected: usize },
-    #[error("send failed: {0}")]
+    #[error("record send failed")]
     Send(#[source] io::Error),
 }
 
@@ -308,6 +314,7 @@ mod tests {
             panic!("expected a record");
         };
         assert_eq!(record.as_bytes(), b"{\"request\":1}");
+        assert_eq!(format!("{record:?}"), "[REDACTED; 13 bytes]");
     }
 
     fn record_bytes(received: Received<'_>) -> Vec<u8> {

@@ -471,10 +471,14 @@ mod tests {
     fn render_writes_every_artifact_readable_by_all() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let written = render(&temp.path().join("helper")).unwrap();
-        assert_eq!(written.len(), artifacts().len());
-        for path in written {
-            assert!(!std::fs::read(&path).unwrap().is_empty());
+        let directory = temp.path().join("helper");
+        let written = render(&directory).unwrap();
+        let expected = artifacts();
+        assert_eq!(written.len(), expected.len());
+        for (path, artifact) in written.into_iter().zip(expected) {
+            assert_eq!(path, directory.join(artifact.name));
+            assert_ne!(artifact.contents, "");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), artifact.contents);
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o644, "{}", path.display());
         }

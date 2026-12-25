@@ -23,7 +23,7 @@ use sesame_storage_backend::v1::{BackendError, DerivedPlan, NativeAction};
 use sesame_storage_types::v1::identity::StorageIdentity;
 use sesame_storage_types::v1::operation::ActionId;
 use sesame_storage_types::v1::plan::{
-    InterruptionRequirement, OperationId, PlanRisk, PlanRiskSeverity, StorageEffect,
+    InterruptionRequirement, OperationId, PlanRisk, StorageEffect,
 };
 use sesame_storage_types::v1::policy::{
     AvailabilityPolicy, DestructionPolicy, WorkspaceStorageSpec,
@@ -270,18 +270,14 @@ fn subject(
         return Err(refused(format!(
             "no APFS container holds a volume with the System role, so there is no startup \
              container to create the workspace volume {:?} in",
-            spec.volume_name
+            spec.volume_name.as_str()
         )));
     };
     steps.push(Step::Create {
         container,
         container_reference: reference,
     });
-    risks.push(PlanRisk {
-        description: "a new APFS volume will be created in the startup container".into(),
-        severity: PlanRiskSeverity::Low,
-        mitigation: Some("the volume shares free space with the startup volume".into()),
-    });
+    risks.push(PlanRisk::CreateStartupVolume);
     steps.push(Step::Rename {
         volume: VolumeRef::Established,
         from: Named::Reserved,
@@ -358,7 +354,7 @@ fn mount_point_steps(
 }
 
 fn conflict_refusal(spec: &WorkspaceStorageSpec, conflict: &TargetConflict) -> BackendError {
-    let label = &spec.volume_name;
+    let label = spec.volume_name.as_str();
     refused(match conflict {
         TargetConflict::EnrolledVolumeMissing { container, volume } => format!(
             "this host is enrolled to APFS volume {volume} of container {container}, and no \
@@ -409,7 +405,7 @@ fn purge(
     evidence: &MacOsEvidence,
     backend_version: &str,
 ) -> Result<DerivedPlan<MacOsNativePlan>, BackendError> {
-    let mount_point = spec.mount_point.as_path().to_path_buf();
+    let identity = evidence.identity()?;
     // The enrolled identity, and the volume when it is listed.
     let (enrolled, volume): (Option<(Uuid, Uuid)>, Option<&VolumeEvidence>) = match &evidence.target
     {
@@ -425,7 +421,8 @@ fn purge(
                 "APFS volume {} is named {:?} and this host is not enrolled to it; destruction \
                  = PurgeAll deletes the enrolled volume alone, so nothing is deleted; delete \
                  it with diskutil, or adopt it first",
-                volume.volume, spec.volume_name
+                volume.volume,
+                spec.volume_name.as_str()
             )));
         }
         TargetResolution::Conflict(conflict) => return Err(conflict_refusal(spec, conflict)),
@@ -448,12 +445,15 @@ fn purge(
         });
     }
     if let Some(volume) = volume {
+        let Some(StorageIdentity::Apfs { volume_uuid, .. }) = &identity else {
+            return Err(refused("enrolled target lacks an APFS identity".into()));
+        };
         let mounted_here = matches!(
             &evidence.mount,
             MountEvidence::Volume { volume: mounted, .. } if *mounted == volume.volume
         );
         let mounted_at = if mounted_here {
-            Some(mount_point.clone())
+            Some(spec.mount_point.as_path().to_path_buf())
         } else {
             evidence.automounted_at.clone()
         };
@@ -467,13 +467,8 @@ fn purge(
         steps.push(Step::Delete {
             volume: volume.volume,
         });
-        risks.push(PlanRisk {
-            description: format!(
-                "APFS volume {} ({:?}) and all of its data will be permanently deleted",
-                volume.volume, spec.volume_name
-            ),
-            severity: PlanRiskSeverity::High,
-            mitigation: None,
+        risks.push(PlanRisk::DeleteVolume {
+            volume: *volume_uuid,
         });
     }
     if let Some((container, volume)) = enrolled {
@@ -483,7 +478,6 @@ fn purge(
         steps.push(Step::RemoveSynthetic);
     }
 
-    let identity = evidence.identity()?;
     Ok(finish(
         spec,
         evidence,
@@ -513,7 +507,7 @@ fn finish(
             steps,
             mount_point: spec.mount_point.as_path().to_path_buf(),
             mount_name: evidence.mount_name.clone(),
-            label: spec.volume_name.clone(),
+            label: spec.volume_name.as_str().to_owned(),
             case_sensitive: spec.case_sensitive,
         },
         storage_identity: identity,
@@ -571,14 +565,17 @@ pub(super) fn actions(
                     container_reference: container_reference.clone(),
                     reserved_name: reserved.clone(),
                     case_sensitive: plan.case_sensitive,
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::NoVolumeNamed {
                     name: reserved.clone(),
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::UniqueVolumeNamed {
                     container: *container,
                     name: reserved.clone(),
-                },
+                }
+                .into(),
                 recovery: RecoveryPolicy::ManualInterventionOnIndeterminate,
                 convergence: bounded(VOLUME_CONVERGENCE_DEADLINE)?,
             },
@@ -588,7 +585,8 @@ pub(super) fn actions(
                 action: MacOsAction::RenameVolume {
                     volume: *volume,
                     name: plan.label.clone(),
-                },
+                }
+                .into(),
                 precondition: match from {
                     Named::Reserved => MacOsCondition::VolumeNamed {
                         volume: *volume,
@@ -599,11 +597,13 @@ pub(super) fn actions(
                         name: name.clone(),
                     },
                     Named::Nothing => MacOsCondition::VolumeIdentity { volume: *volume },
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::VolumeNamed {
                     volume: *volume,
                     name: plan.label.clone(),
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: bounded(VOLUME_CONVERGENCE_DEADLINE)?,
             },
@@ -614,12 +614,14 @@ pub(super) fn actions(
                     volume: *volume,
                     label: plan.label.clone(),
                     mount_point: mount_point.clone(),
-                },
-                precondition: MacOsCondition::VolumeIdentity { volume: *volume },
+                }
+                .into(),
+                precondition: MacOsCondition::VolumeIdentity { volume: *volume }.into(),
                 postcondition: MacOsCondition::Enrolled {
                     volume: *volume,
                     mount_point: mount_point.clone(),
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: ConvergencePolicy::IMMEDIATE,
             },
@@ -628,15 +630,18 @@ pub(super) fn actions(
                 effect,
                 action: MacOsAction::WriteSyntheticEntry {
                     name: plan.mount_name.clone(),
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::SyntheticEntry {
                     name: plan.mount_name.clone(),
                     present: false,
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::SyntheticEntry {
                     name: plan.mount_name.clone(),
                     present: true,
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: bounded(SYNTHETIC_CONVERGENCE_DEADLINE)?,
             },
@@ -646,17 +651,20 @@ pub(super) fn actions(
                 action: MacOsAction::WriteFstabEntry {
                     volume: *volume,
                     mount_point: mount_point.clone(),
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::FstabEntry {
                     mount_point: mount_point.clone(),
                     volume: *volume,
                     present: false,
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::FstabEntry {
                     mount_point: mount_point.clone(),
                     volume: *volume,
                     present: true,
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: ConvergencePolicy::IMMEDIATE,
             },
@@ -671,15 +679,17 @@ pub(super) fn actions(
                     volume: *volume,
                     path: path.clone(),
                     force: false,
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::MountedAt {
                     mount_point: path.clone(),
                     volume: VolumeRef::Known {
                         container: *container,
                         volume: *volume,
                     },
-                },
-                postcondition: MacOsCondition::NothingMountedAt { path: path.clone() },
+                }
+                .into(),
+                postcondition: MacOsCondition::NothingMountedAt { path: path.clone() }.into(),
                 recovery: retry,
                 convergence: bounded(MOUNT_CONVERGENCE_DEADLINE)?,
             },
@@ -689,26 +699,30 @@ pub(super) fn actions(
                 action: MacOsAction::Mount {
                     volume: *volume,
                     mount_point: mount_point.clone(),
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::MountPointExists {
                     name: plan.mount_name.clone(),
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::MountedAt {
                     mount_point: mount_point.clone(),
                     volume: *volume,
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: bounded(MOUNT_CONVERGENCE_DEADLINE)?,
             },
             Step::EnableOwnership { volume } => NativeAction {
                 action_id: action_id("enable-ownership")?,
                 effect,
-                action: MacOsAction::EnableOwnership { volume: *volume },
+                action: MacOsAction::EnableOwnership { volume: *volume }.into(),
                 precondition: MacOsCondition::MountedAt {
                     mount_point: mount_point.clone(),
                     volume: *volume,
-                },
-                postcondition: MacOsCondition::OwnershipEnabled { volume: *volume },
+                }
+                .into(),
+                postcondition: MacOsCondition::OwnershipEnabled { volume: *volume }.into(),
                 recovery: retry,
                 convergence: bounded(VOLUME_CONVERGENCE_DEADLINE)?,
             },
@@ -726,38 +740,42 @@ pub(super) fn actions(
                     uid: *uid,
                     gid: *gid,
                     mode: *mode,
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::MountedAt {
                     mount_point: mount_point.clone(),
                     volume: *volume,
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::RootOwnership {
                     mount_point: mount_point.clone(),
                     volume: *volume,
                     uid: *uid,
                     gid: *gid,
                     mode: *mode,
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: ConvergencePolicy::IMMEDIATE,
             },
             Step::BootService => NativeAction {
                 action_id: action_id("boot-service")?,
                 effect,
-                action: MacOsAction::EnsureBootService,
+                action: MacOsAction::EnsureBootService.into(),
                 precondition: MacOsCondition::EnrollmentRecorded {
                     mount_point: mount_point.clone(),
-                },
-                postcondition: MacOsCondition::BootServiceCurrent { label: label() },
+                }
+                .into(),
+                postcondition: MacOsCondition::BootServiceCurrent { label: label() }.into(),
                 recovery: RecoveryPolicy::RequiresFreshAuthorization,
                 convergence: bounded(MOUNT_CONVERGENCE_DEADLINE)?,
             },
             Step::RemoveBootService => NativeAction {
                 action_id: action_id("remove-boot-service")?,
                 effect,
-                action: MacOsAction::RemoveBootService,
-                precondition: MacOsCondition::BootServiceInstalled { label: label() },
-                postcondition: MacOsCondition::BootServiceAbsent { label: label() },
+                action: MacOsAction::RemoveBootService.into(),
+                precondition: MacOsCondition::BootServiceInstalled { label: label() }.into(),
+                postcondition: MacOsCondition::BootServiceAbsent { label: label() }.into(),
                 recovery: RecoveryPolicy::RequiresFreshAuthorization,
                 convergence: bounded(MOUNT_CONVERGENCE_DEADLINE)?,
             },
@@ -766,14 +784,17 @@ pub(super) fn actions(
                 effect,
                 action: MacOsAction::RemoveFstabEntry {
                     mount_point: mount_point.clone(),
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::FstabNames {
                     mount_point: mount_point.clone(),
                     volume: *volume,
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::NoFstabEntry {
                     mount_point: mount_point.clone(),
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: ConvergencePolicy::IMMEDIATE,
             },
@@ -788,41 +809,44 @@ pub(super) fn actions(
                     volume: *volume,
                     path: path.clone(),
                     force: true,
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::MountedAt {
                     mount_point: path.clone(),
                     volume: VolumeRef::Known {
                         container: *container,
                         volume: *volume,
                     },
-                },
+                }
+                .into(),
                 // The deletion that follows runs on what `diskutil`
                 // reports of the volume, not on the unmount's exit.
-                postcondition: MacOsCondition::VolumeNotMounted { volume: *volume },
+                postcondition: MacOsCondition::VolumeNotMounted { volume: *volume }.into(),
                 recovery: RecoveryPolicy::RequiresFreshAuthorization,
                 convergence: bounded(MOUNT_CONVERGENCE_DEADLINE)?,
             },
             Step::Delete { volume } => NativeAction {
                 action_id: action_id("delete-volume")?,
                 effect,
-                action: MacOsAction::DeleteVolume { volume: *volume },
-                precondition: MacOsCondition::VolumeNotMounted { volume: *volume },
-                postcondition: MacOsCondition::VolumeAbsent { volume: *volume },
+                action: MacOsAction::DeleteVolume { volume: *volume }.into(),
+                precondition: MacOsCondition::VolumeNotMounted { volume: *volume }.into(),
+                postcondition: MacOsCondition::VolumeAbsent { volume: *volume }.into(),
                 recovery: RecoveryPolicy::RequiresFreshAuthorization,
                 convergence: bounded(VOLUME_CONVERGENCE_DEADLINE)?,
             },
             Step::Forget { container, volume } => NativeAction {
                 action_id: action_id("forget-enrollment")?,
                 effect,
-                action: MacOsAction::ForgetEnrollment,
+                action: MacOsAction::ForgetEnrollment.into(),
                 precondition: MacOsCondition::Enrolled {
                     volume: VolumeRef::Known {
                         container: *container,
                         volume: *volume,
                     },
                     mount_point: mount_point.clone(),
-                },
-                postcondition: MacOsCondition::NotEnrolled,
+                }
+                .into(),
+                postcondition: MacOsCondition::NotEnrolled.into(),
                 recovery: retry,
                 convergence: ConvergencePolicy::IMMEDIATE,
             },
@@ -831,15 +855,18 @@ pub(super) fn actions(
                 effect,
                 action: MacOsAction::RemoveSyntheticEntry {
                     name: plan.mount_name.clone(),
-                },
+                }
+                .into(),
                 precondition: MacOsCondition::SyntheticEntry {
                     name: plan.mount_name.clone(),
                     present: true,
-                },
+                }
+                .into(),
                 postcondition: MacOsCondition::SyntheticEntry {
                     name: plan.mount_name.clone(),
                     present: false,
-                },
+                }
+                .into(),
                 recovery: retry,
                 convergence: ConvergencePolicy::IMMEDIATE,
             },
@@ -852,6 +879,7 @@ pub(super) fn actions(
 #[cfg(test)]
 mod tests {
     use sesame_storage_backend::v1::specification::OwnerAccount;
+    use sesame_storage_types::v1::identity::ResourceUuid;
 
     use super::super::evidence::{BootServiceEvidence, PlistEvidence, VolumeEncryptionEvidence};
     use super::*;
@@ -967,17 +995,18 @@ mod tests {
             "identity is observed at creation"
         );
         assert!(derived.native_plan.creates_volume());
+        assert_eq!(derived.risks, [PlanRisk::CreateStartupVolume]);
 
         let operation = OperationId::generate();
         let actions = actions(&derived.native_plan, &operation).unwrap();
         let reserved = reserved_name("Workspace", &operation);
         assert!(matches!(
-            &actions[0].action,
+            actions[0].action.as_ref(),
             MacOsAction::CreateVolume { reserved_name, .. } if *reserved_name == reserved
         ));
         assert_eq!(
-            actions[1].precondition,
-            MacOsCondition::VolumeNamed {
+            actions[1].precondition.as_ref(),
+            &MacOsCondition::VolumeNamed {
                 volume: VolumeRef::Established,
                 name: reserved,
             }
@@ -1028,7 +1057,8 @@ mod tests {
     #[test]
     fn an_established_host_plans_nothing() {
         let derived = derive(&spec(), &established(), "test").unwrap();
-        assert!(derived.effects.is_empty(), "{:?}", derived.effects);
+        assert_eq!(derived.effects, []);
+        assert_eq!(ids(&derived.native_plan), Vec::<String>::new());
         assert_eq!(
             derived.storage_identity,
             Some(StorageIdentity::apfs(uuid(CONTAINER), uuid(VOLUME)).unwrap())
@@ -1116,8 +1146,8 @@ mod tests {
         let derived = derive(&spec(), &evidence, "test").unwrap();
         let rename = &actions(&derived.native_plan, &OperationId::generate()).unwrap()[0];
         assert_eq!(
-            rename.precondition,
-            MacOsCondition::VolumeNamed {
+            rename.precondition.as_ref(),
+            &MacOsCondition::VolumeNamed {
                 volume: known,
                 name: "Other".into()
             }
@@ -1167,6 +1197,31 @@ mod tests {
     }
 
     #[test]
+    fn nil_target_components_are_malformed_evidence_before_planning() {
+        for target in [
+            VolumeEvidence {
+                volume: Uuid::nil(),
+                ..volume()
+            },
+            VolumeEvidence {
+                container: Uuid::nil(),
+                ..volume()
+            },
+        ] {
+            let observed = evidence(TargetResolution::Enrolled(target));
+            for request in [spec(), purging()] {
+                assert!(matches!(
+                    derive(&request, &observed, "test"),
+                    Err(BackendError::MalformedEvidence {
+                        tool: "diskutil",
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_purge_removes_everything_establishing_wrote_in_reverse() {
         let derived = derive(&purging(), &established(), "test").unwrap();
         assert_eq!(
@@ -1181,11 +1236,16 @@ mod tests {
             ]
         );
         assert_eq!(derived.risks.len(), 1);
-        assert_eq!(derived.risks[0].severity, PlanRiskSeverity::High);
+        assert_eq!(
+            derived.risks[0],
+            PlanRisk::DeleteVolume {
+                volume: ResourceUuid::new(uuid(VOLUME)).unwrap(),
+            }
+        );
         let actions = actions(&derived.native_plan, &OperationId::generate()).unwrap();
         assert_eq!(
-            actions[2].postcondition,
-            MacOsCondition::VolumeNotMounted {
+            actions[2].postcondition.as_ref(),
+            &MacOsCondition::VolumeNotMounted {
                 volume: uuid(VOLUME)
             }
         );
@@ -1242,7 +1302,8 @@ mod tests {
     #[test]
     fn a_purged_host_plans_nothing() {
         let derived = derive(&purging(), &evidence(TargetResolution::Absent), "test").unwrap();
-        assert!(derived.effects.is_empty());
+        assert_eq!(derived.effects, []);
+        assert_eq!(ids(&derived.native_plan), Vec::<String>::new());
     }
 
     #[test]

@@ -42,6 +42,6 @@ pub use daemon::main;
 ///
 /// Always: the window manager daemon runs on Linux only.
 #[cfg(not(target_os = "linux"))]
-pub fn main() -> anyhow::Result<()> {
+pub fn main(_: sesame_types::v1::exact::driver::Governance) -> anyhow::Result<()> {
     anyhow::bail!("the window manager daemon runs on Linux only")
 }

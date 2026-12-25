@@ -10,12 +10,21 @@ use super::error::{Error, Result};
 /// Examples:
 /// - `registry.example.com/org/extension:1.0.0`
 /// - `registry.example.com/org/extension:1.0.0@sha256:abc123`
+///
+/// Wire keys: 0 `registry`, 1 `principal`, 2 `scope`, 3 `revision`,
+/// 4 `provenance`. Each component is a spelling-sensitive identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OciReference {
+    #[serde(with = "super::exact::identifier")]
     pub registry: String,
+    #[serde(with = "super::exact::identifier")]
     pub principal: String,
+    #[serde(with = "super::exact::identifier")]
     pub scope: String,
+    #[serde(with = "super::exact::identifier")]
     pub revision: String,
+    #[serde(with = "super::exact::identifier::optional")]
     pub provenance: Option<String>,
 }
 
@@ -39,6 +48,8 @@ impl std::str::FromStr for OciReference {
         if s.is_empty() {
             return Err(Error::Validation("OCI reference must not be empty".into()));
         }
+        super::exact::identifier::admit(s)
+            .map_err(|_| Error::Validation("invalid OCI reference".into()))?;
 
         // Split off provenance (@...)
         let (main, provenance) = match s.rsplit_once('@') {

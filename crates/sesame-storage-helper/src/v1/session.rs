@@ -10,10 +10,11 @@
 //! 3. permits only `Negotiate` until negotiation succeeds, and only
 //!    once;
 //! 4. checks the advertised capability;
-//! 5. dispatches the whole typed request with the session's principal;
+//! 5. borrows the operation with the session's principal for the duration
+//!    of dispatch; only the correlation identifier enters the response;
 //! 6. encodes a bounded response.
 //!
-//! It returns exactly one response frame per request frame. Closing a
+//! A connection unable to carry a correlated refusal closes before dispatch. Closing a
 //! session never touches prepared plans; they remain principal-bound
 //! and expire.
 //!
@@ -29,7 +30,7 @@ use super::audit_custody::{AuditCustodian, CustodyServiceError};
 #[cfg(target_os = "linux")]
 use super::leases::keeper::Keeper;
 #[cfg(target_os = "linux")]
-use super::leases::{LeaseCustodyError, Watch, Watched};
+use super::leases::{LeaseCustodyError, Watch};
 #[cfg(target_os = "linux")]
 use super::services::ServiceError;
 use sesame_storage_protocol::v1::service::{
@@ -42,10 +43,11 @@ use sesame_storage_protocol::v1::{
     ApplyRequest, ApplyResponse, AuthorizeRecoveryRequest, CancelRequest, CancelResponse,
     ClientHello, HelperCapability, HelperError, HelperErrorCode, HelperHello, HelperOperation,
     HelperRequest, HelperResponse, HelperResult, InspectRequest, InspectResponse, MAX_MESSAGE_SIZE,
-    PROTOCOL_VERSION, PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse, StatusRequest,
-    StatusResponse, VerifyRequest, VerifyResponse,
+    Message, PROTOCOL_VERSION, PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse,
+    StatusRequest, StatusResponse, VerifyRequest, VerifyResponse,
 };
-use sesame_types::v1::{HelperMeasured, HelperProtection};
+use sesame_types::v1::exact::driver::{Governance, Scope};
+use sesame_types::v1::{GuardedRecord, HelperMeasured, HelperProtection};
 use std::os::fd::OwnedFd;
 
 use super::authentication::context::AuthenticatedClient;
@@ -79,7 +81,7 @@ pub trait AttachmentService: Send + Sync {
     fn attach(
         &self,
         client: &AuthenticatedClient,
-        request: AttachRequest,
+        request: &AttachRequest,
     ) -> Result<AttachResponse, HelperError>;
 }
 
@@ -94,7 +96,7 @@ pub trait ServiceRunner: Send + Sync {
     fn run(
         &self,
         client: &AuthenticatedClient,
-        request: RunServiceRequest,
+        request: &RunServiceRequest,
     ) -> Result<(RunServiceResponse, OwnedFd), HelperError>;
 
     /// # Errors
@@ -103,7 +105,7 @@ pub trait ServiceRunner: Send + Sync {
     fn reload(
         &self,
         client: &AuthenticatedClient,
-        request: ReloadServiceRequest,
+        request: &ReloadServiceRequest,
     ) -> Result<ReloadServiceResponse, HelperError>;
 }
 
@@ -116,7 +118,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn inspect(
         &self,
         client: &AuthenticatedClient,
-        request: InspectRequest,
+        request: &InspectRequest,
     ) -> Result<InspectResponse, CoordinatorError>;
     /// # Errors
     ///
@@ -124,7 +126,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn prepare(
         &self,
         client: &AuthenticatedClient,
-        request: PrepareRequest,
+        request: &PrepareRequest,
     ) -> Result<PrepareResponse, CoordinatorError>;
     /// # Errors
     ///
@@ -132,7 +134,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn apply(
         &self,
         client: &AuthenticatedClient,
-        request: ApplyRequest,
+        request: &ApplyRequest,
     ) -> Result<ApplyResponse, CoordinatorError>;
     /// # Errors
     ///
@@ -140,7 +142,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn status(
         &self,
         client: &AuthenticatedClient,
-        request: StatusRequest,
+        request: &StatusRequest,
     ) -> Result<StatusResponse, CoordinatorError>;
     /// # Errors
     ///
@@ -148,7 +150,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn verify(
         &self,
         client: &AuthenticatedClient,
-        request: VerifyRequest,
+        request: &VerifyRequest,
     ) -> Result<VerifyResponse, CoordinatorError>;
     /// # Errors
     ///
@@ -156,7 +158,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn cancel(
         &self,
         client: &AuthenticatedClient,
-        request: CancelRequest,
+        request: &CancelRequest,
     ) -> Result<CancelResponse, CoordinatorError>;
     /// # Errors
     ///
@@ -164,7 +166,7 @@ pub trait WorkspaceHelperService: Send + Sync {
     fn authorize_recovery(
         &self,
         client: &AuthenticatedClient,
-        request: AuthorizeRecoveryRequest,
+        request: &AuthorizeRecoveryRequest,
     ) -> Result<RecoveryAuthorizedResponse, CoordinatorError>;
 }
 
@@ -174,7 +176,7 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
     fn inspect(
         &self,
         _client: &AuthenticatedClient,
-        request: InspectRequest,
+        request: &InspectRequest,
     ) -> Result<InspectResponse, CoordinatorError> {
         Coordinator::inspect(self, &request.spec).map(|state| InspectResponse { state })
     }
@@ -182,7 +184,7 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
     fn prepare(
         &self,
         client: &AuthenticatedClient,
-        request: PrepareRequest,
+        request: &PrepareRequest,
     ) -> Result<PrepareResponse, CoordinatorError> {
         Coordinator::prepare(self, client, &request.spec).map(|plan| PrepareResponse { plan })
     }
@@ -190,21 +192,21 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
     fn apply(
         &self,
         client: &AuthenticatedClient,
-        request: ApplyRequest,
+        request: &ApplyRequest,
     ) -> Result<ApplyResponse, CoordinatorError> {
         let ApplyRequest {
             plan_id,
             token,
             authorization,
         } = request;
-        Coordinator::apply(self, client, &plan_id, &token, &authorization)
+        Coordinator::apply(self, client, plan_id, token, authorization)
             .map(|outcome| ApplyResponse { outcome })
     }
 
     fn status(
         &self,
         client: &AuthenticatedClient,
-        request: StatusRequest,
+        request: &StatusRequest,
     ) -> Result<StatusResponse, CoordinatorError> {
         Coordinator::status(self, client, request.operation_id)
             .map(|status| StatusResponse { status })
@@ -213,7 +215,7 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
     fn verify(
         &self,
         client: &AuthenticatedClient,
-        request: VerifyRequest,
+        request: &VerifyRequest,
     ) -> Result<VerifyResponse, CoordinatorError> {
         let (state, postconditions_met) = Coordinator::verify(self, client, request.operation_id)?;
         let interruption =
@@ -228,24 +230,25 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
     fn cancel(
         &self,
         client: &AuthenticatedClient,
-        request: CancelRequest,
+        request: &CancelRequest,
     ) -> Result<CancelResponse, CoordinatorError> {
         let CancelRequest { plan_id, token } = request;
-        Coordinator::cancel(self, client, &plan_id, &token).map(|()| CancelResponse { plan_id })
+        Coordinator::cancel(self, client, plan_id, token)
+            .map(|()| CancelResponse { plan_id: *plan_id })
     }
 
     fn authorize_recovery(
         &self,
         client: &AuthenticatedClient,
-        request: AuthorizeRecoveryRequest,
+        request: &AuthorizeRecoveryRequest,
     ) -> Result<RecoveryAuthorizedResponse, CoordinatorError> {
         let AuthorizeRecoveryRequest {
             operation_id,
             authorization,
         } = request;
-        Coordinator::authorize_recovery(self, client, operation_id, &authorization).map(|outcome| {
+        Coordinator::authorize_recovery(self, client, *operation_id, authorization).map(|outcome| {
             RecoveryAuthorizedResponse {
-                operation_id,
+                operation_id: *operation_id,
                 outcome,
             }
         })
@@ -256,14 +259,14 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
 // Session
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Negotiation {
     Pending,
-    Negotiated,
+    Negotiated(Vec<HelperCapability>),
 }
 
 /// One admitted connection.
 pub struct Session {
+    owner: Arc<Governance>,
     service: Arc<dyn WorkspaceHelperService>,
     client: AuthenticatedClient,
     negotiation: Negotiation,
@@ -290,15 +293,58 @@ pub type Measures = Arc<dyn Fn() -> HelperMeasured + Send + Sync>;
 
 /// One reply record, and the hold it carries when it issues a lease.
 pub struct Reply {
-    pub record: Vec<u8>,
+    pub record: GuardedRecord,
     pub hold: Option<OwnedFd>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("connection cannot carry a correlated refusal")]
+pub struct ReplyUnavailable;
+
+/// A refusal is ready before the operation can run. The exclusive borrow
+/// keeps the principal, negotiation state and reply capacity fixed.
+struct Reserved<'a> {
+    session: &'a mut Session,
+    operation: &'a HelperOperation,
+    response: HelperResponse,
+    refusal: GuardedRecord,
+}
+
+impl Reserved<'_> {
+    fn dispatch(self) -> Reply {
+        let Self {
+            session,
+            operation,
+            mut response,
+            refusal,
+        } = self;
+        let (result, hold) = session.respond(operation);
+        response.result = result;
+        if response.result.descriptors() == usize::from(hold.is_some())
+            && let Ok(record) = response.encode(&session.reply_scope())
+        {
+            if let HelperResult::Negotiated(hello) = response.result {
+                session.negotiation = Negotiation::Negotiated(hello.capabilities);
+            }
+            return Reply { record, hold };
+        }
+        Reply {
+            record: refusal,
+            hold: None,
+        }
+    }
 }
 
 impl Session {
     /// Create a session for an already-admitted peer.
     #[must_use]
-    pub fn new(service: Arc<dyn WorkspaceHelperService>, client: AuthenticatedClient) -> Self {
+    pub fn new(
+        owner: Arc<Governance>,
+        service: Arc<dyn WorkspaceHelperService>,
+        client: AuthenticatedClient,
+    ) -> Self {
         Self {
+            owner,
             service,
             client,
             negotiation: Negotiation::Pending,
@@ -336,8 +382,12 @@ impl Session {
     /// record. A reply over the bound is answered as a bounded error.
     #[must_use]
     pub fn with_reply_capacity(mut self, bytes: usize) -> Self {
-        self.reply_capacity = bytes.min(MAX_MESSAGE_SIZE);
+        self.reply_capacity = bytes.min(self.reply_capacity);
         self
+    }
+
+    fn reply_scope(&self) -> Scope<'_, Message<HelperResponse>> {
+        self.owner.scope().within_transport(self.reply_capacity)
     }
 
     /// Install the lease keeper: the session then offers `Lease`.
@@ -399,81 +449,66 @@ impl Session {
 
     #[must_use]
     pub fn is_negotiated(&self) -> bool {
-        self.negotiation == Negotiation::Negotiated
+        matches!(self.negotiation, Negotiation::Negotiated(_))
     }
 
     /// Handle one authenticated request frame and return exactly one
     /// response frame, with the hold it carries when it issues a lease. A
     /// reply that cannot be encoded within its bound carries no hold: the
     /// hold is closed with it, and its lease ends when the keeper reads so.
-    #[must_use]
-    pub fn handle(&mut self, frame: &AuthenticatedFrame) -> Reply {
-        let (response, hold) = self.respond(frame.as_bytes());
-        match encode_bounded(&response, self.reply_capacity) {
-            Encoded::Whole(record) => Reply { record, hold },
-            Encoded::Replaced(record) => Reply { record, hold: None },
-        }
-    }
-
-    fn respond(&mut self, frame: &[u8]) -> (HelperResponse, Option<OwnedFd>) {
-        if frame.len() > MAX_MESSAGE_SIZE {
-            return (
-                error_response(
-                    String::new(),
-                    HelperErrorCode::InvalidRequest,
-                    "request exceeds size limit",
-                ),
-                None,
-            );
-        }
-        let request = match decode_exactly_one(frame) {
+    ///
+    /// # Errors
+    /// Close without dispatch if the connection cannot carry a refusal.
+    pub fn handle(&mut self, frame: &AuthenticatedFrame<'_>) -> Result<Reply, ReplyUnavailable> {
+        let request = match HelperRequest::decode(&self.owner.scope(), frame.as_bytes()) {
             Ok(request) => request,
-            Err(detail) => {
-                return (
-                    error_response(String::new(), HelperErrorCode::InvalidRequest, &detail),
-                    None,
-                );
+            Err(error) => {
+                tracing::warn!(class = error.class(), "helper request decoding failed");
+                let code = error.request_refusal().ok_or(ReplyUnavailable)?;
+                let refusal = HelperResponse::refusal(String::new(), code);
+                return Ok(Reply {
+                    record: refusal
+                        .encode(&self.reply_scope())
+                        .map_err(|_| ReplyUnavailable)?,
+                    hold: None,
+                });
             }
         };
-        let HelperRequest {
-            request_id,
-            operation,
-        } = request;
-
-        let (result, hold) = match (self.negotiation, operation) {
-            (Negotiation::Pending, HelperOperation::Negotiate(hello)) => {
-                (self.negotiate(&hello), None)
-            }
-            (Negotiation::Negotiated, HelperOperation::Negotiate(_)) => (
-                HelperResult::Error(HelperError::new(
-                    HelperErrorCode::InvalidRequest,
-                    "session already negotiated",
-                )),
-                None,
-            ),
-            (Negotiation::Pending, _) => (
-                HelperResult::Error(HelperError::new(
-                    HelperErrorCode::NotNegotiated,
-                    "protocol negotiation required before operations",
-                )),
-                None,
-            ),
-            (Negotiation::Negotiated, operation) => self.dispatch(operation),
-        };
-        (HelperResponse { request_id, result }, hold)
+        Ok(self.reserve(&request)?.dispatch())
     }
 
-    fn negotiate(&mut self, hello: &ClientHello) -> HelperResult {
-        if hello.protocol_version != PROTOCOL_VERSION {
-            return HelperResult::Error(HelperError::new(
-                HelperErrorCode::ProtocolIncompatible,
-                &format!(
-                    "client protocol {} incompatible with helper protocol {PROTOCOL_VERSION}",
-                    hello.protocol_version
-                ),
-            ));
+    fn reserve<'a>(
+        &'a mut self,
+        request: &'a HelperRequest,
+    ) -> Result<Reserved<'a>, ReplyUnavailable> {
+        // Keep the actual refusal through dispatch. Escapes contribute to its
+        // size, and a failed success encoding must not require another allocation.
+        let response = HelperResponse::try_from(request).map_err(|_| ReplyUnavailable)?;
+        let refusal = response
+            .encode(&self.reply_scope())
+            .map_err(|_| ReplyUnavailable)?;
+        Ok(Reserved {
+            session: self,
+            operation: &request.operation,
+            response,
+            refusal,
+        })
+    }
+
+    fn respond(&self, operation: &HelperOperation) -> (HelperResult, Option<OwnedFd>) {
+        match (&self.negotiation, operation) {
+            (Negotiation::Pending, HelperOperation::Negotiate(hello)) => {
+                (self.negotiate(hello), None)
+            }
+            (Negotiation::Pending, _) => (refused(HelperErrorCode::NotNegotiated), None),
+            (Negotiation::Negotiated(offered), operation) => self.dispatch(operation, offered),
         }
-        self.negotiation = Negotiation::Negotiated;
+    }
+
+    fn negotiate(&self, hello: &ClientHello) -> HelperResult {
+        if hello.protocol_version != PROTOCOL_VERSION {
+            return refused(HelperErrorCode::ProtocolIncompatible);
+        }
         HelperResult::Negotiated(HelperHello {
             unenforced: self.unenforced.clone(),
             measured: self.measures.as_ref().map(|measures| measures()),
@@ -481,45 +516,34 @@ impl Session {
         })
     }
 
-    fn dispatch(&self, operation: HelperOperation) -> (HelperResult, Option<OwnedFd>) {
+    fn dispatch(
+        &self,
+        operation: &HelperOperation,
+        offered: &[HelperCapability],
+    ) -> (HelperResult, Option<OwnedFd>) {
         if let Some(capability) = operation.required_capability()
-            && !self.capabilities().contains(&capability)
+            && !offered.contains(&capability)
         {
-            return (
-                HelperResult::Error(HelperError::new(
-                    HelperErrorCode::CapabilityUnavailable,
-                    "capability not offered",
-                )),
-                None,
-            );
+            return (unavailable(), None);
         }
         let client = &self.client;
         let service = self.service.as_ref();
         let coordinated = match operation {
             HelperOperation::Negotiate(_) => {
-                return (
-                    HelperResult::Error(HelperError::new(
-                        HelperErrorCode::InvalidRequest,
-                        "session already negotiated",
-                    )),
-                    None,
-                );
+                return (refused(HelperErrorCode::InvalidRequest), None);
             }
-            HelperOperation::IssueLease(request) => return self.issue_lease(&request),
+            HelperOperation::IssueLease(request) => return self.issue_lease(request),
             HelperOperation::ListLeases(_) => return (self.list_leases(), None),
             HelperOperation::Attach(request) => {
                 let result = match &self.attachment {
                     Some(authority) => authority
                         .attach(client, request)
                         .map_or_else(HelperResult::Error, HelperResult::Attached),
-                    None => HelperResult::Error(HelperError::new(
-                        HelperErrorCode::CapabilityUnavailable,
-                        "attachment capability is unavailable",
-                    )),
+                    None => unavailable(),
                 };
                 return (result, None);
             }
-            HelperOperation::AuditCustody(request) => return (self.audit_custody(*request), None),
+            HelperOperation::AuditCustody(request) => return (self.audit_custody(request), None),
             HelperOperation::RunService(request) => {
                 let run = self
                     .services
@@ -530,18 +554,15 @@ impl Session {
                         (HelperResult::ServiceRunning(running), Some(hold))
                     }
                     Some(Err(error)) => (HelperResult::Error(error), None),
-                    None => (services_unavailable(), None),
+                    None => (unavailable(), None),
                 };
             }
             HelperOperation::ReloadService(request) => {
-                let result = self
-                    .services
-                    .as_deref()
-                    .map_or_else(services_unavailable, |runner| {
-                        runner
-                            .reload(client, request)
-                            .map_or_else(HelperResult::Error, HelperResult::ServiceReloaded)
-                    });
+                let result = self.services.as_deref().map_or_else(unavailable, |runner| {
+                    runner
+                        .reload(client, request)
+                        .map_or_else(HelperResult::Error, HelperResult::ServiceReloaded)
+                });
                 return (result, None);
             }
             HelperOperation::Inspect(request) => service
@@ -567,8 +588,16 @@ impl Session {
                 .map(HelperResult::RecoveryAuthorized),
         };
         let result = coordinated.unwrap_or_else(|error| {
-            tracing::warn!(identity = %client.audit(), %error, "request failed");
-            HelperResult::Error(helper_error(&error))
+            let answer = helper_error(&error);
+            if !matches!(error, CoordinatorError::RecoveryRequired { .. }) {
+                tracing::warn!(
+                    identity = %client.audit(),
+                    code = %answer.code,
+                    errno = sesame_types::v1::PrivateCause::errno(&error),
+                    "request failed"
+                );
+            }
+            HelperResult::Error(answer)
         });
         (result, None)
     }
@@ -581,7 +610,7 @@ impl Session {
         request: &sesame_storage_protocol::v1::session::IssueLeaseRequest,
     ) -> (HelperResult, Option<OwnedFd>) {
         let Some(keeper) = &self.leases else {
-            return (lease_unavailable(), None);
+            return (unavailable(), None);
         };
         let issued = match keeper
             .custody()
@@ -594,20 +623,16 @@ impl Session {
             }
         };
         let lease = issued.lease;
-        if let Err(error) = keeper.keep(Watch {
-            lease,
-            watched: Watched::Hold(issued.watch),
-        }) {
-            // No keeper watches the hold: the lease is not handed out, and
-            // its hold closes here, so a restarted keeper releases it.
+        if let Err(error) = keeper.keep(Watch::hold(lease, issued.watch)) {
+            // No writer was handed out. Close the only writer before
+            // recording the last close, even when registration failed.
             tracing::error!(lease = %lease.lease_id, %error, "lease issued with no keeper; not handed out");
-            return (
-                HelperResult::Error(HelperError::new(
-                    HelperErrorCode::Internal,
-                    "the helper's lease keeper has stopped",
-                )),
-                None,
-            );
+            drop(issued.hold);
+            if let Err(failure) = keeper.custody().hold_ended(lease) {
+                tracing::error!(lease = %lease.lease_id, %failure, "unissued hold cleanup failed");
+                return (HelperResult::Error(lease_error(&failure)), None);
+            }
+            return (HelperResult::Error(lease_error(&error)), None);
         }
         (
             HelperResult::LeaseIssued(IssueLeaseResponse {
@@ -624,13 +649,13 @@ impl Session {
         &self,
         _: &sesame_storage_protocol::v1::session::IssueLeaseRequest,
     ) -> (HelperResult, Option<OwnedFd>) {
-        (lease_unavailable(), None)
+        (unavailable(), None)
     }
 
     #[cfg(target_os = "linux")]
     fn list_leases(&self) -> HelperResult {
         let Some(keeper) = &self.leases else {
-            return lease_unavailable();
+            return unavailable();
         };
         match keeper.custody().list(&self.client) {
             Ok(leases) => HelperResult::Leases(ListLeasesResponse { leases }),
@@ -643,7 +668,7 @@ impl Session {
 
     #[cfg(not(target_os = "linux"))]
     fn list_leases(&self) -> HelperResult {
-        lease_unavailable()
+        unavailable()
     }
 
     /// Custody of the asker's audit history, by the uid its admission
@@ -651,114 +676,71 @@ impl Session {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn audit_custody(
         &self,
-        request: sesame_storage_protocol::v1::AuditCustodyRequest,
+        request: &sesame_storage_protocol::v1::AuditCustodyRequest,
     ) -> HelperResult {
         let Some(custody) = &self.audit_custody else {
-            return HelperResult::Error(HelperError::new(
-                HelperErrorCode::CapabilityUnavailable,
-                "audit custody is unavailable",
-            ));
+            return unavailable();
         };
         match custody.execute(&self.client, request) {
             Ok(result) => HelperResult::AuditCustody(result),
-            Err(error) => {
-                let answered = custody_error(&error);
-                // `PRECONDITION_UNMET` is custody's answer that it holds no
-                // such history (`custody_error`), which an enrollment asks
-                // for before it enrolls one. Every other code is a request
-                // refused or failed, which an operator reads.
-                if answered.code == HelperErrorCode::PreconditionUnmet {
-                    tracing::info!(identity = %self.client.audit(), %error, "audit custody holds no such history");
-                } else {
-                    tracing::warn!(identity = %self.client.audit(), %error, "audit custody request refused");
-                }
-                HelperResult::Error(answered)
-            }
+            Err(error) => HelperResult::Error(handle_custody_failure(&self.client, &error)),
         }
     }
 }
 
-fn decode_exactly_one(frame: &[u8]) -> Result<HelperRequest, String> {
-    let mut deserializer = serde_json::Deserializer::from_slice(frame);
-    let request = serde::Deserialize::deserialize(&mut deserializer)
-        .map_err(|error| format!("malformed request: {error}"))?;
-    deserializer
-        .end()
-        .map_err(|_| "trailing data after request".to_owned())?;
-    Ok(request)
-}
-
-fn lease_unavailable() -> HelperResult {
-    HelperResult::Error(HelperError::new(
-        HelperErrorCode::CapabilityUnavailable,
-        "leases are unavailable",
-    ))
-}
-
-fn services_unavailable() -> HelperResult {
-    HelperResult::Error(HelperError::new(
-        HelperErrorCode::CapabilityUnavailable,
-        "services are unavailable",
-    ))
-}
-
-fn error_response(request_id: String, code: HelperErrorCode, message: &str) -> HelperResponse {
-    HelperResponse {
-        request_id,
-        result: HelperResult::Error(HelperError::new(code, message)),
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn handle_custody_failure(
+    client: &AuthenticatedClient,
+    error: &CustodyServiceError,
+) -> HelperError {
+    let answer = custody_error(error);
+    if let Some((class, line, column)) = sesame_types::v1::PrivateCause::decoder_position(error) {
+        tracing::error!(identity = %client.audit(), ?class, line, column, "audit custody record decoding failed");
+    } else if answer.code == HelperErrorCode::PreconditionUnmet {
+        tracing::info!(identity = %client.audit(), "audit custody holds no such history");
+    } else {
+        tracing::warn!(identity = %client.audit(), code = ?answer.code, "audit custody request refused");
     }
+    answer
 }
 
-/// A response encoded whole, or replaced by a bounded error.
-enum Encoded {
-    Whole(Vec<u8>),
-    Replaced(Vec<u8>),
+fn refused(code: HelperErrorCode) -> HelperResult {
+    HelperResult::Error(HelperError { code })
 }
 
-/// Encode within `bound` bytes, the connection's reply capacity; an
-/// oversized or unencodable response is replaced by a bounded error with
-/// the same request id.
-fn encode_bounded(response: &HelperResponse, bound: usize) -> Encoded {
-    match serde_json::to_vec(response) {
-        Ok(bytes) if bytes.len() <= bound => Encoded::Whole(bytes),
-        Ok(_) | Err(_) => {
-            let fallback = error_response(
-                response.request_id.chars().take(128).collect(),
-                HelperErrorCode::Internal,
-                "response exceeds the connection's reply capacity",
-            );
-            // The fallback is a fixed-shape error; if even it cannot be
-            // encoded, an empty frame fails the client's decode (closed).
-            Encoded::Replaced(serde_json::to_vec(&fallback).unwrap_or_default())
-        }
-    }
+fn unavailable() -> HelperResult {
+    refused(HelperErrorCode::CapabilityUnavailable)
 }
 
 #[cfg(test)]
 mod reply_capacity_tests {
     use super::*;
 
-    /// A response within the connection's capacity is sent whole; one over
-    /// it is replaced by an error that fits and keeps the request's id.
     #[test]
-    fn a_response_over_the_reply_capacity_is_replaced_by_an_error_that_fits() {
-        let response = error_response(
-            "r".repeat(100),
-            HelperErrorCode::InvalidRequest,
-            &"m".repeat(600),
-        );
+    fn published_bytes_retain_the_wipe_guard() {
+        let response = HelperResponse::refusal("r".into(), HelperErrorCode::Internal);
+        let record = response.encode(&Governance::start().scope()).unwrap();
+        let _: GuardedRecord = record;
+    }
+
+    #[test]
+    fn exact_fit_is_whole_and_one_byte_short_publishes_nothing() {
+        let response = HelperResponse::refusal("r".repeat(100), HelperErrorCode::InvalidRequest);
         let whole = serde_json::to_vec(&response).unwrap();
-        assert!(
-            matches!(encode_bounded(&response, whole.len()), Encoded::Whole(record) if record == whole)
+        let owner = Governance::start();
+        let scope = owner.scope::<Message<HelperResponse>>();
+        assert_eq!(
+            response
+                .encode(&scope.within_transport(whole.len()))
+                .unwrap()
+                .as_ref(),
+            whole
         );
-        let bound = whole.len() - 1;
-        let Encoded::Replaced(record) = encode_bounded(&response, bound) else {
-            panic!("a response over the capacity was sent whole");
-        };
-        assert!(record.len() <= bound, "{} > {bound}", record.len());
-        let said = String::from_utf8(record).unwrap();
-        assert!(said.contains("reply capacity"), "{said}");
-        assert!(said.contains(&"r".repeat(100)), "{said}");
+        assert!(
+            response
+                .encode(&scope.within_transport(whole.len() - 1))
+                .is_err()
+        );
     }
 }
 
@@ -780,72 +762,56 @@ pub const fn refusal_code(refusal: AuthorizationRefusal) -> HelperErrorCode {
     }
 }
 
-/// Map a coordinator error to a stable wire code and bounded message.
+/// Map a coordinator error to a stable wire code without formatting native detail.
 #[must_use]
 pub fn helper_error(error: &CoordinatorError) -> HelperError {
     use HelperErrorCode as Code;
-    let (code, message): (Code, String) = match error {
-        CoordinatorError::Backend { phase, .. } => {
-            (Code::IoError, format!("storage {phase:?} failed"))
-        }
-        CoordinatorError::Conflict { detail } => (Code::Conflict, detail.clone()),
+    let code = match error {
+        CoordinatorError::Backend { .. } => Code::IoError,
+        CoordinatorError::Conflict { .. } => Code::Conflict,
         CoordinatorError::PlanStore(plan) => match plan {
-            PlanStoreError::Entropy(_)
+            PlanStoreError::Storage(_)
+            | PlanStoreError::Entropy(_)
             | PlanStoreError::TokenCollision
             | PlanStoreError::PlanIdCollision
-            | PlanStoreError::Poisoned => (Code::Internal, plan.to_string()),
+            | PlanStoreError::Poisoned => Code::Internal,
             PlanStoreError::UnknownPlan
             | PlanStoreError::InvalidToken
             | PlanStoreError::PrincipalMismatch(_)
             | PlanStoreError::AlreadyConsumed
             | PlanStoreError::Cancelled
             | PlanStoreError::Expired
-            | PlanStoreError::InvalidTransition { .. } => (Code::StalePlan, plan.to_string()),
-            PlanStoreError::AlreadyReserved => (Code::MutationBusy, plan.to_string()),
+            | PlanStoreError::InvalidTransition { .. } => Code::StalePlan,
+            PlanStoreError::AlreadyReserved => Code::MutationBusy,
         },
-        CoordinatorError::Authorization(authorization) => (
-            refusal_code(authorization.refusal),
-            "authorization did not establish the required authority".to_owned(),
-        ),
+        CoordinatorError::Authorization(authorization) => refusal_code(authorization.refusal),
         CoordinatorError::AuthorizationClassificationDrift { .. }
         | CoordinatorError::ExpiredAfterAuthorization
         | CoordinatorError::EvidenceDrift
         | CoordinatorError::EffectDrift
         | CoordinatorError::EffectSemanticDrift
-        | CoordinatorError::StorageIdentityChanged => (Code::StalePlan, error.to_string()),
-        CoordinatorError::MutationBusy => (Code::MutationBusy, error.to_string()),
-        CoordinatorError::MutationLockPoisoned => (Code::RecoveryRequired, error.to_string()),
-        CoordinatorError::Digest { .. } => (Code::Internal, "canonical digest failed".to_owned()),
+        | CoordinatorError::StorageIdentityChanged => Code::StalePlan,
+        CoordinatorError::MutationBusy => Code::MutationBusy,
+        CoordinatorError::MutationLockPoisoned
+        | CoordinatorError::OutcomeStorage(_)
+        | CoordinatorError::RecoveryRequired { .. } => Code::RecoveryRequired,
+        CoordinatorError::Digest => Code::Internal,
         CoordinatorError::Journal(journal) => match journal {
-            JournalAppendError::Rejected { .. } => {
-                (Code::Internal, "journal rejected event".to_owned())
+            JournalAppendError::Rejected { .. } => Code::Internal,
+            JournalAppendError::NotWritten { .. } => Code::IoError,
+            JournalAppendError::DurabilityIndeterminate { .. } | JournalAppendError::Poisoned => {
+                Code::RecoveryRequired
             }
-            JournalAppendError::NotWritten { .. } => {
-                (Code::IoError, "journal write failed".to_owned())
-            }
-            JournalAppendError::DurabilityIndeterminate { .. } | JournalAppendError::Poisoned => (
-                Code::RecoveryRequired,
-                "journal durability indeterminate".to_owned(),
-            ),
         },
-        CoordinatorError::RecoveryRequired { operation_id, .. } => (
-            Code::RecoveryRequired,
-            format!("operation {operation_id} requires recovery"),
-        ),
-        CoordinatorError::PendingAuthorization { .. } => {
-            (Code::PendingAuthorization, error.to_string())
-        }
-        CoordinatorError::NotPendingAuthorization { .. } => {
-            (Code::InvalidRequest, error.to_string())
-        }
-        CoordinatorError::UnknownOperation => (Code::UnknownOperation, error.to_string()),
-        CoordinatorError::PrincipalMismatch(_) => (Code::AuthenticationFailed, error.to_string()),
+        CoordinatorError::PendingAuthorization { .. } => Code::PendingAuthorization,
+        CoordinatorError::NotPendingAuthorization { .. } => Code::InvalidRequest,
+        CoordinatorError::UnknownOperation => Code::UnknownOperation,
+        CoordinatorError::PrincipalMismatch(_) => Code::AuthenticationFailed,
     };
-    HelperError::new(code, &message)
+    HelperError { code }
 }
 
-/// Map a custody refusal or failure to its wire code. The message names
-/// the class; native detail stays in the privileged log.
+/// Only an unenrolled installation permits the client to begin enrollment.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[must_use]
 pub fn custody_error(error: &CustodyServiceError) -> HelperError {
@@ -856,6 +822,8 @@ pub fn custody_error(error: &CustodyServiceError) -> HelperError {
         | CustodyServiceError::Enrollment(_)
         | CustodyServiceError::OwnerCapacity => Code::Conflict,
         CustodyServiceError::Encoding(_)
+        | CustodyServiceError::RuntimeContext
+        | CustodyServiceError::Storage(_)
         | CustodyServiceError::Authority(_)
         | CustodyServiceError::Entropy => Code::Internal,
         CustodyServiceError::WrongInstallation => Code::InvalidRequest,
@@ -865,23 +833,11 @@ pub fn custody_error(error: &CustodyServiceError) -> HelperError {
         CustodyServiceError::Capacity => Code::MutationBusy,
         CustodyServiceError::Poisoned => Code::RecoveryRequired,
     };
-    let message = match error {
-        CustodyServiceError::Files(_) => "audit custody's files failed".to_owned(),
-        CustodyServiceError::Evidence(_) => {
-            "the checkpoint is not the retained one's successor, or its attestation does not verify"
-                .to_owned()
-        }
-        CustodyServiceError::Authorization(_) => {
-            "authorization did not establish the audit enrollment right".to_owned()
-        }
-        other => other.to_string(),
-    };
-    HelperError::new(code, &message)
+    HelperError { code }
 }
 
 /// Map a lease custody refusal or failure to its wire code: each class
-/// names what the client does next. The message names the class; native
-/// detail stays in the privileged log.
+/// names what the client does next.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn lease_error(error: &LeaseCustodyError) -> HelperError {
@@ -891,14 +847,17 @@ pub fn lease_error(error: &LeaseCustodyError) -> HelperError {
         | LeaseCustodyError::Hold(_)
         | LeaseCustodyError::Membership(_) => Code::IoError,
         LeaseCustodyError::Encoding(_)
-        | LeaseCustodyError::Bound { .. }
+        | LeaseCustodyError::Storage(_)
+        | LeaseCustodyError::Output(_)
         | LeaseCustodyError::Entropy(_)
         | LeaseCustodyError::Clock
         | LeaseCustodyError::LockPoisoned
         | LeaseCustodyError::UnattestedHolder => Code::Internal,
-        LeaseCustodyError::Indeterminate | LeaseCustodyError::MembershipRetention { .. } => {
-            Code::RecoveryRequired
-        }
+        LeaseCustodyError::Invalid(_)
+        | LeaseCustodyError::Indeterminate
+        | LeaseCustodyError::UnexpectedScope
+        | LeaseCustodyError::KeeperStopped
+        | LeaseCustodyError::MembershipRetention { .. } => Code::RecoveryRequired,
         LeaseCustodyError::UnknownLease | LeaseCustodyError::ReferenceMismatch => {
             Code::InvalidRequest
         }
@@ -912,25 +871,14 @@ pub fn lease_error(error: &LeaseCustodyError) -> HelperError {
         LeaseCustodyError::Expired => Code::AuthorizationExpired,
         LeaseCustodyError::Authorization(authorization) => refusal_code(authorization.refusal),
     };
-    let message = match error {
-        LeaseCustodyError::Files(_) => "lease custody's files failed".to_owned(),
-        LeaseCustodyError::Membership(_) | LeaseCustodyError::MembershipRetention { .. } => {
-            "native membership was not established".to_owned()
-        }
-        LeaseCustodyError::Authorization(_) => {
-            "authorization did not establish the required authority".to_owned()
-        }
-        other => other.to_string(),
-    };
-    HelperError::new(code, &message)
+    HelperError { code }
 }
 
 /// Map a service refusal or failure to its wire code: each class names
 /// what the asker does next. `CAPABILITY_UNAVAILABLE` and
 /// `PRECONDITION_UNMET` are the helper not serving this account or this
 /// daemon, which runs under the user's service manager then; every other
-/// code is a service the helper serves and did not run. The message names
-/// the class; native detail stays in the privileged log.
+/// code is a service the helper serves and did not run.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn service_error(error: &ServiceError) -> HelperError {
@@ -947,21 +895,7 @@ pub fn service_error(error: &ServiceError) -> HelperError {
         }
         ServiceError::Unit { .. } | ServiceError::Hold(_) => Code::IoError,
     };
-    let message = match error {
-        ServiceError::Authorization(_) => {
-            "authorization did not establish the service right".to_owned()
-        }
-        // The unit and the command that shows the cause: the manager's own
-        // account of it is in the unit's journal and in the helper's.
-        ServiceError::Unit { unit, .. } => format!(
-            "The system service manager did not complete the job of {unit}. Run `journalctl \
-             -u {unit} -u {}` for the cause.",
-            sesame_types::v1::LINUX_HELPER_SERVICE_UNIT
-        ),
-        ServiceError::Account(_) => "the account database was not read".to_owned(),
-        other => other.to_string(),
-    };
-    HelperError::new(code, &message)
+    HelperError { code }
 }
 
 #[cfg(test)]

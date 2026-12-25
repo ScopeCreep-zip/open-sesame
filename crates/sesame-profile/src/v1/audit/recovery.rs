@@ -5,16 +5,17 @@ use std::io::{self, BufReader, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
-use super::history::AuthenticatedAuditHead;
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, Error, Result};
-use uuid::Uuid;
+use super::history::{AuthenticatedAuditHead, HistoryIdentity, inspect};
+use super::provisioned::{AuditIo, Steps};
+use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::{AuditCheckpoint, Error, Result};
 
 /// What recovery may do to a log that runs past its retained checkpoint:
 /// the custody-provisioned destination and directory the whole original is
 /// durably preserved in, and whether the bytes are then removed.
-pub struct RecoveryArchive<'a> {
+pub struct RecoveryArchive {
     pub file: File,
-    pub directory: &'a File,
+    pub directory: File,
     pub tail: UncommittedTail,
 }
 
@@ -44,54 +45,72 @@ pub enum UncommittedTail {
 /// Rejects conflicting locks, invalid file custody, unauthenticated or missing
 /// committed history, a tail under [`UncommittedTail::Refuse`], and any
 /// failure to durably preserve or truncate the log.
-pub fn recover_file(
+pub async fn recover_file(
+    owner: &Governance,
+    io: &impl Steps,
     mut records: File,
-    archive: RecoveryArchive<'_>,
-    genesis: &AuditGenesis,
-    expected_log: Uuid,
-    expected_installation: Uuid,
-    authority: &[u8; 32],
+    archive: RecoveryArchive,
+    identity: HistoryIdentity<'_>,
     retained: &AuditCheckpoint,
 ) -> Result<(File, AuthenticatedAuditHead)> {
     let RecoveryArchive {
-        file: mut archive,
+        file: archive,
         directory: archive_directory,
         tail,
     } = archive;
-    records
-        .try_lock()
-        .map_err(|e| Error::Other(format!("audit recovery lock: {e}")))?;
-    archive
-        .try_lock()
-        .map_err(|e| Error::Other(format!("audit archive lock: {e}")))?;
-    validate_files(&records, &archive)?;
-    records.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-    let recovery = AuthenticatedAuditHead::recover(
-        genesis,
-        expected_log,
-        expected_installation,
-        authority,
-        retained,
-        &mut BufReader::new(&mut records),
-    )?;
-    if recovery.has_uncommitted_tail {
-        if tail == UncommittedTail::Refuse {
-            let length = records.metadata().map_err(Error::Io)?.len();
-            return Err(Error::Other(format!(
-                "the audit log holds {} bytes past the checkpoint custody retains at sequence \
-                 {}; nothing is removed",
-                length.saturating_sub(recovery.committed_bytes),
-                retained.sequence
-            )));
-        }
-        preserve(&mut records, &mut archive, archive_directory)?;
-        records
-            .set_len(recovery.committed_bytes)
-            .map_err(Error::Io)?;
-        records.sync_all().map_err(Error::Io)?;
+    let (mut records, mut archive, reader) = io
+        .step()
+        .blocking(move || {
+            records
+                .try_lock()
+                .map_err(Error::audit_custody("audit recovery lock failed"))?;
+            archive
+                .try_lock()
+                .map_err(Error::audit_custody("audit archive lock failed"))?;
+            validate_files(&records, &archive)?;
+            records.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+            let reader = BufReader::new(records.try_clone().map_err(Error::Io)?);
+            Ok((records, archive, reader))
+        })
+        .await?;
+    let recovery = AuthenticatedAuditHead::recover(owner, io, identity, retained, reader).await?;
+    // A torn final write has no frame. Every complete frame must belong to
+    // this schema before the first archive write, even beyond the checkpoint.
+    if recovery.has_uncommitted_tail && tail == UncommittedTail::Remove {
+        let offset = recovery.committed_bytes;
+        let (locked, suffix) = io
+            .step()
+            .blocking(move || {
+                records.seek(SeekFrom::Start(offset))?;
+                let suffix = BufReader::new(records.try_clone()?);
+                Ok((records, suffix))
+            })
+            .await?;
+        records = locked;
+        inspect(owner, io, suffix, |_| Ok(())).await?;
     }
-    records.seek(SeekFrom::End(0)).map_err(Error::Io)?;
-    Ok((records, recovery.head))
+    let sequence = retained.sequence;
+    io.step().blocking(move || {
+        if recovery.has_uncommitted_tail {
+            if tail == UncommittedTail::Refuse {
+                let length = records.metadata().map_err(Error::Io)?.len();
+                return Err(Error::Other(format!(
+                    "the audit log holds {} bytes past the checkpoint custody retains at sequence \
+                 {}; nothing is removed",
+                    length.saturating_sub(recovery.committed_bytes),
+                    sequence
+                )));
+            }
+            preserve(&mut records, &mut archive, &archive_directory)?;
+            records
+                .set_len(recovery.committed_bytes)
+                .map_err(Error::Io)?;
+            records.sync_all().map_err(Error::Io)?;
+        }
+        records.seek(SeekFrom::End(0)).map_err(Error::Io)?;
+        Ok((records, recovery.head))
+    })
+    .await
 }
 
 fn preserve(records: &mut File, archive: &mut File, directory: &File) -> Result<()> {
@@ -100,7 +119,7 @@ fn preserve(records: &mut File, archive: &mut File, directory: &File) -> Result<
     let original_length = records.metadata().map_err(Error::Io)?.len();
     let copied = io::copy(records, archive).map_err(Error::Io)?;
     if copied != original_length {
-        return Err(Error::Other(
+        return Err(Error::InvalidHistory(
             "audit length changed during exclusive recovery".into(),
         ));
     }

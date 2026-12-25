@@ -729,7 +729,7 @@ fn launching_view(launch: &LaunchRequest) -> PickerView {
 }
 
 /// The app ids of the windows of an application a search found.
-fn found_ids(found: &sesame_types::v1::LaunchResult) -> Vec<&str> {
+fn found_ids(found: &search::Launch) -> Vec<&str> {
     found.window_app_ids.iter().map(String::as_str).collect()
 }
 
@@ -737,7 +737,7 @@ fn found_ids(found: &sesame_types::v1::LaunchResult) -> Vec<&str> {
 /// entry, configured by the binding that configures its key's launch
 /// (`hints::launch_binding`), and the query it was chosen for.
 fn search_launch(
-    found: &sesame_types::v1::LaunchResult,
+    found: &search::Launch,
     query: &str,
     key_bindings: &BTreeMap<String, sesame_config::v1::WmKeyBinding>,
 ) -> LaunchRequest {
@@ -771,9 +771,9 @@ fn search_view(snap: &Snapshot, search: &Search) -> PickerView {
                 Some(PickerRow {
                     hint: hints::badge(&found_ids(found), &snap.key_bindings),
                     app: hints::display_name(&found.entry_id),
-                    title: found.name.clone(),
+                    title: found.name().to_owned(),
                     app_matches: Vec::new(),
-                    title_matches: found.name_matches.clone(),
+                    title_matches: found.name_matches().to_vec(),
                     launch: true,
                 })
             }
@@ -1983,7 +1983,7 @@ impl OverlayController {
         let Phase::Searching { snap, search, .. } = &mut self.phase else {
             return Vec::new();
         };
-        let standings = matches.as_ref().map(|matches| matches.standings.len());
+        let standings = matches.as_ref().map(LaunchMatches::standing_count);
         if !search.answer(serial, matches) {
             tracing::debug!(serial, "stale launch matches dropped");
             return Vec::new();
@@ -2750,27 +2750,28 @@ mod tests {
             icon: None,
             actions: Vec::new(),
             window_app_ids: vec![id.into()],
-            name_matches: vec![0..2],
+            name_matches: vec![sesame_types::v1::NameMatch::try_from(0..2).unwrap()],
             rank: sesame_types::v1::MatchRank {
                 tier: sesame_fuzzy::v1::Tier::Prefix.number(),
-                chosen: 0.0,
+                chosen: 0.0_f64.try_into().unwrap(),
                 field_rank: 0,
                 position: 0,
-                score: 1.0,
+                score: 1.0_f64.try_into().unwrap(),
             },
         }
     }
 
     fn answer(serial: u64, results: Vec<sesame_types::v1::LaunchResult>) -> Event {
-        let matched = results.len();
+        let matched = u32::try_from(results.len()).unwrap();
+        let reply = sesame_types::v1::Reply::LaunchQuery {
+            results,
+            matched,
+            total: 40,
+            standings: Vec::new(),
+        };
         Event::LaunchMatches {
             serial,
-            matches: Some(LaunchMatches {
-                results,
-                matched,
-                total: 40,
-                standings: Vec::new(),
-            }),
+            matches: Some(LaunchMatches::try_from(reply).unwrap()),
         }
     }
 
@@ -2799,7 +2800,7 @@ mod tests {
         assert_eq!((query.as_str(), max_results), ("", search::MAX_LAUNCHES));
         let used = sesame_types::v1::LaunchResult {
             rank: sesame_types::v1::MatchRank {
-                score: 2.0,
+                score: 2.0_f64.try_into().unwrap(),
                 ..found("disks", "Disks").rank
             },
             ..found("disks", "Disks")
@@ -4990,7 +4991,9 @@ mod tests {
             Event::LaunchResult {
                 request: ghostty_request(),
                 outcome: LaunchOutcome::NotLaunched(LaunchFailure::Failed(
-                    "failed to spawn ghostty: No such file".into(),
+                    sesame_types::v1::LaunchFault::Execution {
+                        path: "/bin/ghostty".into(),
+                    },
                 )),
             },
             &windows,
@@ -4999,7 +5002,7 @@ mod tests {
         assert!(
             cmds.iter().any(|c| matches!(
                 c,
-                Command::ShowLaunchError { message } if message.contains("No such file")
+                Command::ShowLaunchError { message } if message == "/bin/ghostty did not execute"
             )),
             "got: {cmds:?}"
         );
@@ -5032,9 +5035,12 @@ mod tests {
             ),
             (
                 LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
-                    "no application report; its unit is stopped".into(),
+                    sesame_types::v1::LaunchUnconfirmed::Stopped {
+                        unit: "app.service".into(),
+                        reason: sesame_types::v1::ReportFailure::Deadline,
+                    },
                 )),
-                "launch not confirmed: no application report; its unit is stopped",
+                "launch not confirmed: no application report by the deadline; unit app.service is stopped",
             ),
         ] {
             let (_mru, mut ctrl) = test_controller();
@@ -5524,7 +5530,9 @@ mod tests {
         ctrl.handle(
             Event::LaunchResult {
                 request: ghostty_request(),
-                outcome: LaunchOutcome::NotLaunched(LaunchFailure::Failed("spawn failed".into())),
+                outcome: LaunchOutcome::NotLaunched(LaunchFailure::Failed(
+                    sesame_types::v1::LaunchFault::AtCapacity,
+                )),
             },
             &windows,
             &config,

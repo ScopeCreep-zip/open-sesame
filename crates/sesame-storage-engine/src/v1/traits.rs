@@ -5,8 +5,9 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use super::journal::{FoldedJournal, JournalEvent, JournalRecord};
+use super::journal::{FoldedOperation, JournalEvent, JournalRecord};
 use sesame_storage_backend::v1::NativeIntent;
+use sesame_storage_types::v1::plan::OperationId;
 
 // ============================================================================
 // Clock
@@ -86,13 +87,13 @@ pub enum JournalAppendError {
     Rejected { detail: String },
     /// Nothing was written: the write failed and the file was proven
     /// restored to its prior length.
-    #[error("journal append not written: {source}")]
+    #[error("journal append not written")]
     NotWritten {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The record may or may not be durable. The store is now poisoned.
-    #[error("journal durability indeterminate: {source}")]
+    #[error("journal durability indeterminate")]
     DurabilityIndeterminate {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -101,6 +102,14 @@ pub enum JournalAppendError {
     /// appends until restart and recovery.
     #[error("journal poisoned by an earlier indeterminate append")]
     Poisoned,
+}
+
+impl From<std::collections::TryReserveError> for JournalAppendError {
+    fn from(_: std::collections::TryReserveError) -> Self {
+        Self::NotWritten {
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+        }
+    }
 }
 
 /// Durable, append-only, hash-chained operation journal.
@@ -115,11 +124,22 @@ pub trait JournalStore<A: NativeIntent, C: NativeIntent>: Send + Sync {
     /// See [`JournalAppendError`].
     fn append(&self, event: JournalEvent<A, C>) -> Result<JournalRecord<A, C>, JournalAppendError>;
 
-    /// Current folded state (a snapshot).
+    /// Snapshot one operation, sharing its immutable intent. The journal
+    /// lock is released before any backend or authorization call.
     ///
     /// # Errors
     ///
     /// [`JournalAppendError::Poisoned`] if the store's lock was
     /// poisoned; its in-memory state is then not trusted.
-    fn folded(&self) -> Result<FoldedJournal<A, C>, JournalAppendError>;
+    fn operation(
+        &self,
+        id: OperationId,
+    ) -> Result<Option<FoldedOperation<A, C>>, JournalAppendError>;
+
+    /// Outstanding operation identifiers in ascending identifier order.
+    ///
+    /// # Errors
+    ///
+    /// A poisoned store cannot establish the recovery set.
+    fn incomplete(&self) -> Result<Vec<OperationId>, JournalAppendError>;
 }

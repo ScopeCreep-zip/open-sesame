@@ -22,9 +22,9 @@ mod linux {
     use std::time::Duration;
 
     use sesame_bus::v1::hub::{Hub, Inboxes};
-    use sesame_daemon::v1::sandbox::Capability;
     use sesame_daemon::v1::sandbox::probe::{self, Probe, Proves};
     use sesame_layout::v1::Layout;
+    use sesame_types::v1::DaemonCapability;
 
     /// The runtime probe's mapped chunk: above glibc's ceiling on the
     /// dynamic mmap threshold (32 MiB), a thread arena's heap (64 MiB), and
@@ -37,7 +37,7 @@ mod linux {
     const PROBE_IDENTITY: sesame_daemon::v1::DaemonIdentity = sesame_daemon::v1::DaemonIdentity {
         daemon: probe::DAEMON,
         version: env!("CARGO_PKG_VERSION"),
-        capabilities: &["sandbox-probe"],
+        capabilities: &[sesame_types::v1::BusCapability::SandboxProbe],
     };
 
     pub(super) fn main() -> std::process::ExitCode {
@@ -45,46 +45,57 @@ mod linux {
             Probe {
                 name: "runtime",
                 capabilities: &[
-                    Capability::BusClient,
-                    Capability::ConfigRead,
-                    Capability::Notify,
+                    DaemonCapability::BusClient,
+                    DaemonCapability::ConfigRead,
+                    DaemonCapability::Notify,
                 ],
                 proves: Proves::Runtime,
                 prepare: bus_host,
                 work: runtime,
             },
             Probe {
+                name: "audit_log",
+                capabilities: sesame_daemon::v1::sandbox::declared(
+                    sesame_types::v1::Daemon::Profile,
+                )
+                .expect("profile sandbox")
+                .always,
+                proves: Proves::Capability(DaemonCapability::AuditLog),
+                prepare: audit_dir,
+                work: audit_log,
+            },
+            Probe {
                 name: "sqlite",
-                capabilities: &[Capability::Cache, Capability::Sqlite],
-                proves: Proves::Capability(Capability::Sqlite),
+                capabilities: &[DaemonCapability::Cache, DaemonCapability::Sqlite],
+                proves: Proves::Capability(DaemonCapability::Sqlite),
                 prepare: cache_dir,
                 work: sqlite,
             },
             Probe {
                 name: "private_dirs",
-                capabilities: &[Capability::ConfigWrite, Capability::PrivateDirs],
-                proves: Proves::Capability(Capability::PrivateDirs),
+                capabilities: &[DaemonCapability::ConfigWrite, DaemonCapability::PrivateDirs],
+                proves: Proves::Capability(DaemonCapability::PrivateDirs),
                 prepare: loose_dir,
                 work: private_dirs,
             },
             Probe {
                 name: "atomic_files",
-                capabilities: &[Capability::ConfigWrite, Capability::AtomicFiles],
-                proves: Proves::Capability(Capability::AtomicFiles),
+                capabilities: &[DaemonCapability::ConfigWrite, DaemonCapability::AtomicFiles],
+                proves: Proves::Capability(DaemonCapability::AtomicFiles),
                 prepare: config_dir,
                 work: atomic_files,
             },
             Probe {
                 name: "bus_server",
-                capabilities: &[Capability::BusServer],
-                proves: Proves::Capability(Capability::BusServer),
+                capabilities: &[DaemonCapability::BusServer],
+                proves: Proves::Capability(DaemonCapability::BusServer),
                 prepare: bus_connector,
                 work: bus_server,
             },
             Probe {
                 name: "wayland",
-                capabilities: &[Capability::Wayland],
-                proves: Proves::Capability(Capability::Wayland),
+                capabilities: &[DaemonCapability::Wayland],
+                proves: Proves::Capability(DaemonCapability::Wayland),
                 prepare: compositor_stand_in,
                 work: wayland,
             },
@@ -94,8 +105,8 @@ mod linux {
         match Layout::from_process().system_bus_socket() {
             Ok(socket) if socket.exists() => probes.push(Probe {
                 name: "system_bus",
-                capabilities: &[Capability::SystemBus],
-                proves: Proves::Capability(Capability::SystemBus),
+                capabilities: &[DaemonCapability::SystemBus],
+                proves: Proves::Capability(DaemonCapability::SystemBus),
                 prepare: nothing,
                 work: system_bus,
             }),
@@ -148,6 +159,7 @@ mod linux {
                 .crypto()
                 .expect("crypto");
             let hub = Hub::open(
+                &std::sync::Arc::new(sesame_types::v1::exact::driver::Governance::start()),
                 &layout,
                 &[PROBE_IDENTITY.daemon.into()],
                 crypto.noise_cipher,
@@ -212,9 +224,13 @@ mod linux {
                     .expect("a probe child is confined")
                     .clone(),
             );
-            let client = sesame_daemon::v1::connect_bus(layout, &PROBE_IDENTITY)
-                .await
-                .expect("bus session");
+            let client = sesame_daemon::v1::connect_bus(
+                &std::sync::Arc::new(sesame_types::v1::exact::driver::Governance::start()),
+                layout,
+                &PROBE_IDENTITY,
+            )
+            .await
+            .expect("bus session");
             sesame_daemon::v1::announce_started(&client, &PROBE_IDENTITY, confinement).await;
             reload.applied(&client).await;
             // A reconciliation renews every watch with `inotify_rm_watch`
@@ -225,7 +241,7 @@ mod linux {
                 .reconcile()
                 .await
                 .expect("the watches renewed and the layers reconciled");
-            sesame_platform_linux::v1::systemd::notify_ready();
+            sesame_platform_linux::v1::notify::notify_ready();
             let lock = std::sync::Arc::new(parking_lot::Mutex::new(0u32));
             let held = lock.lock();
             let contender = {
@@ -255,6 +271,30 @@ mod linux {
             sesame_daemon::v1::announce_stopped(&client).await;
             client.leave().await;
         });
+    }
+
+    fn audit_dir(dir: &Path) -> Box<dyn Any> {
+        probe::layout(dir).bootstrap().expect("probe directories");
+        Box::new(())
+    }
+
+    /// `HistoricalReader` reads through a clone sharing the writer's offset.
+    fn audit_log(layout: &Layout) {
+        use std::io::{Seek, Write};
+        use std::os::unix::fs::FileExt;
+
+        let path = layout.config_dir().expect("config dir").join("audit.log");
+        let mut writer = std::fs::File::create_new(path).expect("audit file");
+        writer.write_all(b"one:two").expect("audit bytes");
+        let reader = writer.try_clone().expect("history descriptor");
+        let mut bytes = [0; 3];
+        assert_eq!(reader.read_at(&mut bytes, 0).expect("history read"), 3);
+        assert_eq!(&bytes, b"one");
+        assert_eq!(
+            writer.stream_position().expect("append offset"),
+            7,
+            "HistoricalReader must read without moving the append offset"
+        );
     }
 
     fn cache_dir(dir: &Path) -> Box<dyn Any> {
@@ -362,20 +402,21 @@ mod linux {
         }))
     }
 
-    /// A Wayland connection through sesame-platform-linux (libwayland-client
+    /// A Wayland connection through sesame-platform-linux-bus (libwayland-client
     /// loaded with dlopen), a request sent, and the compositor's close
     /// read.
     fn wayland(layout: &Layout) {
-        let conn =
-            sesame_platform_linux::v1::wayland::connect(&layout.wayland_socket().expect("socket"))
-                .expect("connection");
+        let conn = sesame_platform_linux_bus::v1::wayland::connect(
+            &layout.wayland_socket().expect("socket"),
+        )
+        .expect("connection");
         // The stand-in hangs up after the request: the roundtrip ends in an
         // error, after the write and the read.
         let _ = conn.roundtrip();
     }
 
     /// A system bus connection as a daemon makes it
-    /// (`sesame_platform_linux::v1::dbus::connect_system_bus`): the D-Bus
+    /// (`sesame_platform_linux_bus::v1::dbus::connect_system_bus`): the D-Bus
     /// EXTERNAL authentication and `Hello`.
     fn system_bus(layout: &Layout) {
         let socket = layout.system_bus_socket().expect("system bus address");
@@ -384,7 +425,7 @@ mod linux {
             .build()
             .expect("runtime")
             .block_on(async {
-                let connection = sesame_platform_linux::v1::dbus::connect_system_bus(&socket)
+                let connection = sesame_platform_linux_bus::v1::dbus::connect_system_bus(&socket)
                     .await
                     .expect("system bus connection");
                 drop(connection);

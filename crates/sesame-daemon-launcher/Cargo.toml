@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.sesame]
+runtime = "tokio"
+
 [lints]
 workspace = true
 
@@ -33,21 +36,19 @@ zeroize = { workspace = true }
 freedesktop-desktop-entry = { workspace = true }
 # The launch spec the `exec` helper receives on its report socket.
 serde = { workspace = true }
-postcard = { workspace = true }
 # The random instance of each application unit and report socket name.
 uuid = { workspace = true }
 
 # The crate's code is Linux only (`#![cfg(target_os = "linux")]`).
 [target.'cfg(target_os = "linux")'.dependencies]
 sesame-platform-linux = { workspace = true }
-# The session bus: the GlobalShortcuts portal session, D-Bus activation,
-# and the user's service manager.
-zbus = { workspace = true }
-# The portal's activation stream.
-futures-util = { workspace = true }
+sesame-platform-linux-bus = { workspace = true }
+sesame-platform-unix = { workspace = true }
 # fs: whether this process may execute a program (faccessat, AT_EACCESS).
 # process: this process's user, to refuse another user's report connection.
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
+sesame-logging = { workspace = true, features = ["test-seams"] }
+sesame-types = { workspace = true, features = ["test-seams"] }
 tempfile = { workspace = true }

@@ -38,10 +38,11 @@ pub(crate) enum Asked {
 /// requester is answered `Unauthorized`, which is a reply and not a
 /// silence, so it does not wait out a timeout.
 pub(crate) async fn handle(
-    requester: &Requester,
+    requester: &Requester<'_>,
     ctx: &mut Context<'_>,
     intent: &TransitionIntent,
     asked: Asked,
+    deadline: tokio::time::Instant,
 ) -> Reply {
     let result = if requester.name != Daemon::Profile.name() {
         Err(TransitionFailure::Unauthorized)
@@ -51,27 +52,27 @@ pub(crate) async fn handle(
         match asked {
             Asked::Lookup => ctx
                 .operations
-                .lookup(intent)
+                .lookup(intent, deadline)
+                .await
                 .map_err(|error| error.failure()),
-            Asked::Execution => execute(ctx, intent).await,
+            Asked::Execution => execute(ctx, intent, deadline).await,
         }
     };
-    Reply::ProfileTransition {
-        operation_id: intent.operation_id,
-        result,
-    }
+    intent.answer(result)
 }
 
 async fn execute(
     ctx: &mut Context<'_>,
     intent: &TransitionIntent,
+    deadline: tokio::time::Instant,
 ) -> Result<TransitionStatus, TransitionFailure> {
     // What is retained is historical evidence: a change of installation
     // or configuration since neither reinterprets it nor runs the
     // transition again.
     let retained = ctx
         .operations
-        .lookup(intent)
+        .lookup(intent, deadline)
+        .await
         .map_err(|error| error.failure())?;
     if retained != TransitionStatus::Unknown {
         return Ok(retained);
@@ -106,21 +107,26 @@ async fn execute(
     }
     let unfinished = ctx
         .operations
-        .pending(&intent.profile)
+        .pending(&intent.profile, deadline)
+        .await
         .map_err(|error| error.failure())?;
     let operations = &mut *ctx.operations;
     close_unfinished(
         unfinished,
         availability(ctx.vault_state, &intent.profile),
-        |execution| operations.complete(execution),
-    )?;
+        async |execution| operations.complete(execution, deadline).await,
+    )
+    .await?;
     // One reading of this daemon's id for the request: the record accepts
     // a completion only from the executor it admitted, and the id changes
     // with a key rotation.
     let executor = ctx.client.daemon_id();
+    let retained_intent = TransitionIntent::try_from(intent)
+        .map_err(|_| TransitionFailure::PersistenceUnavailable)?;
     match ctx
         .operations
-        .admit(intent, executor)
+        .admit(intent, executor, deadline)
+        .await
         .map_err(|error| error.failure())?
     {
         Admission::Retained(status) => return Ok(status),
@@ -144,22 +150,26 @@ async fn execute(
                 }
             }
             return Ok(TransitionStatus::Interrupted {
-                intent: intent.clone(),
+                intent: retained_intent,
                 executor,
             });
         }
     };
     let actual = availability(ctx.vault_state, &intent.profile);
     let execution = TransitionExecution {
-        intent: intent.clone(),
+        intent: retained_intent,
         executor,
         actual,
         outcome,
     };
     let operations = &mut *ctx.operations;
-    complete(ctx.vault_state, execution, previously_active, |execution| {
-        operations.complete(execution)
-    })
+    complete(
+        ctx.vault_state,
+        execution,
+        previously_active,
+        async |execution| operations.complete(execution, deadline).await,
+    )
+    .await
 }
 
 /// Whether `state` serves `profile`'s secrets now.
@@ -181,10 +191,10 @@ fn availability(state: &VaultState, profile: &TrustProfileName) -> ProfileAvaila
 /// `Applied` when that is the state it desired, `Rejected` when it is
 /// not, since nothing of it stands. The completion names the executor
 /// the operation was admitted to.
-fn close_unfinished(
+async fn close_unfinished(
     unfinished: Option<(TransitionIntent, DaemonId)>,
     actual: ProfileAvailability,
-    commit: impl FnOnce(&TransitionExecution) -> Result<(), LifecycleError>,
+    commit: impl AsyncFnOnce(&TransitionExecution) -> Result<(), LifecycleError>,
 ) -> Result<(), TransitionFailure> {
     let Some((intent, executor)) = unfinished else {
         return Ok(());
@@ -200,7 +210,7 @@ fn close_unfinished(
         actual,
         outcome,
     };
-    if let Err(error) = commit(&execution) {
+    if let Err(error) = commit(&execution).await {
         tracing::error!(
             %error,
             operation = %execution.intent.operation_id,
@@ -222,19 +232,31 @@ fn close_unfinished(
 /// supports no new grant: an activation this execution applied is
 /// revoked. An authorization the profile had before is left, and no
 /// inverse execution is invented.
-fn complete(
+async fn complete(
     state: &mut VaultState,
     execution: TransitionExecution,
     previously_active: bool,
-    commit: impl FnOnce(&TransitionExecution) -> Result<(), LifecycleError>,
+    commit: impl AsyncFnOnce(&TransitionExecution) -> Result<(), LifecycleError>,
 ) -> Result<TransitionStatus, TransitionFailure> {
-    if let Err(error) = commit(&execution) {
-        if !previously_active
-            && execution.outcome == TransitionOutcome::Applied
-            && execution.intent.desired == ProfileAvailability::Active
-        {
-            state.active_profiles.remove(&execution.intent.profile);
+    struct Grant<'a> {
+        state: &'a mut VaultState,
+        revoke: Option<&'a TrustProfileName>,
+    }
+    impl Drop for Grant<'_> {
+        fn drop(&mut self) {
+            if let Some(profile) = self.revoke {
+                self.state.active_profiles.remove(profile);
+            }
         }
+    }
+    let mut grant = Grant {
+        state,
+        revoke: (!previously_active
+            && execution.outcome == TransitionOutcome::Applied
+            && execution.intent.desired == ProfileAvailability::Active)
+            .then_some(&execution.intent.profile),
+    };
+    if let Err(error) = commit(&execution).await {
         tracing::error!(
             %error,
             operation = %execution.intent.operation_id,
@@ -243,6 +265,8 @@ fn complete(
         );
         return Err(error.failure());
     }
+    grant.revoke = None;
+    drop(grant);
     Ok(TransitionStatus::Executed(execution))
 }
 

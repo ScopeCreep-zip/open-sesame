@@ -11,18 +11,57 @@
 //! directory's lock and refuses when the directory or the metadata is not
 //! the one admitted.
 
-use sesame_auth::v1::VaultMetadata;
+use sesame_auth::v1::{AuthError, VaultMetadata};
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{Error, Result, TrustProfileName};
+use sesame_types::v1::exact::driver::Scope;
+use sesame_types::v1::{EnrollmentFailure, PrivateCause, TrustProfileName};
 
 use crate::v1::vault::VaultState;
 
 #[cfg(unix)]
 use sesame_platform_unix::v1::custody::TrustedDirectory;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Failure {
+    #[error("vault enrollment is not read")]
+    Read(#[from] AuthError),
+    #[error("vault enrollment changed")]
+    Changed,
+    #[cfg(unix)]
+    #[error("vault directory was replaced")]
+    Replaced,
+    #[cfg(unix)]
+    #[error("vault directory identity unavailable")]
+    Identity(#[from] std::io::Error),
+    #[cfg(unix)]
+    #[error("vault directory lock unavailable")]
+    Lock(#[source] sesame_platform_unix::v1::custody::CustodyError),
+}
+
+impl Failure {
+    pub(super) fn report(self) -> EnrollmentFailure {
+        let reason = self.reason();
+        if let Some((class, line, column)) = PrivateCause::decoder_position(&self) {
+            tracing::error!(?class, line, column, "vault metadata decoding failed");
+        } else {
+            tracing::warn!(class = ?reason, errno = PrivateCause::errno(&self), "vault enrollment unavailable");
+        }
+        reason
+    }
+
+    fn reason(&self) -> EnrollmentFailure {
+        match self {
+            Self::Read(error) => error.enrollment_failure(),
+            Self::Changed => EnrollmentFailure::Changed,
+            #[cfg(unix)]
+            Self::Replaced | Self::Identity(_) | Self::Lock(_) => EnrollmentFailure::Unconfirmed,
+        }
+    }
+}
+
 /// A vault's enrollment as one request read it.
 pub(crate) struct Admission {
-    pub(crate) metadata: VaultMetadata,
+    pub(super) metadata: VaultMetadata,
     /// The vault directory the metadata was read from, held open.
     #[cfg(unix)]
     directory: TrustedDirectory,
@@ -30,7 +69,7 @@ pub(crate) struct Admission {
 
 /// The device and inode of the directory `directory` holds.
 #[cfg(unix)]
-fn identity(directory: &TrustedDirectory) -> Result<(u64, u64)> {
+fn identity(directory: &TrustedDirectory) -> std::io::Result<(u64, u64)> {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
     let descriptor = directory.as_fd().try_clone_to_owned()?;
@@ -45,11 +84,15 @@ impl Admission {
     ///
     /// The metadata's own errors (`sesame_auth::v1::VaultMetadata::load`):
     /// absent, unreadable, corrupt, another version, refused by custody.
-    pub(crate) fn open(layout: &Layout, profile: &TrustProfileName) -> Result<Self> {
+    pub(super) fn open(
+        scope: &Scope<'_, VaultMetadata>,
+        layout: &Layout,
+        profile: &TrustProfileName,
+    ) -> Result<Self, Failure> {
         #[cfg(unix)]
         {
             let directory = VaultMetadata::directory(layout)?;
-            let metadata = VaultMetadata::load_at(&directory, profile)?;
+            let metadata = VaultMetadata::load_at(scope, &directory, profile)?;
             Ok(Self {
                 metadata,
                 directory,
@@ -58,7 +101,7 @@ impl Admission {
         #[cfg(not(unix))]
         {
             Ok(Self {
-                metadata: VaultMetadata::load(layout, profile)?,
+                metadata: VaultMetadata::load(scope, layout, profile)?,
             })
         }
     }
@@ -73,86 +116,105 @@ impl Admission {
     ///
     /// The directory replaced, the metadata changed, and the errors of
     /// reading either. `publish` has not run.
-    pub(crate) fn publish<T>(
+    pub(super) async fn publish<T>(
         &self,
+        scope: &Scope<'_, VaultMetadata>,
         layout: &Layout,
         profile: &TrustProfileName,
+        deadline: impl Future<Output = ()>,
         publish: impl FnOnce() -> T,
-    ) -> Result<T> {
+    ) -> Result<T, Failure> {
         #[cfg(unix)]
-        {
-            // Held to the end of this block: `publish` runs under it.
-            let _lock = self
-                .directory
-                .lock_exclusive()
-                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-            let live = VaultMetadata::directory(layout)?;
-            if identity(&live)? != identity(&self.directory)? {
-                return Err(Error::Secrets(format!(
-                    "the vault directory {} is not the directory profile '{profile}' was \
-                     admitted from: it was replaced while the unlock was in progress; \
-                     submit the factors again",
-                    self.directory.path().display()
-                )));
-            }
-            let current = VaultMetadata::load_at(&self.directory, profile)?;
-            if current != self.metadata {
-                return Err(changed(profile));
-            }
-            Ok(publish())
+        let _lock = self.directory.lock_exclusive().map_err(Failure::Lock)?;
+        let current = scope
+            .run(deadline, |turn| {
+                #[cfg(unix)]
+                {
+                    VaultMetadata::load_at(turn, &self.directory, profile)
+                }
+                #[cfg(not(unix))]
+                {
+                    VaultMetadata::load(turn, layout, profile)
+                }
+            })
+            .await
+            .map_err(AuthError::from)??;
+        // Recheck the directory after the last possible suspension. No
+        // codec deadline can discard the result of an installed key.
+        #[cfg(unix)]
+        if identity(&VaultMetadata::directory(layout)?)? != identity(&self.directory)? {
+            return Err(Failure::Replaced);
         }
-        #[cfg(not(unix))]
-        {
-            if VaultMetadata::load(layout, profile)? != self.metadata {
-                return Err(changed(profile));
-            }
-            Ok(publish())
+        self.confirm(&current, publish)
+    }
+
+    fn confirm<T>(
+        &self,
+        current: &VaultMetadata,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, Failure> {
+        if *current != self.metadata {
+            return Err(Failure::Changed);
         }
+        Ok(publish())
     }
 }
 
-/// The enrollment is not the one admitted.
-fn changed(profile: &TrustProfileName) -> Error {
-    Error::Secrets(format!(
-        "the enrollment of profile '{profile}' changed while the unlock was in progress; \
-         submit the factors again"
-    ))
-}
-
-/// Discard `profile`'s partial unlock when it was admitted under another
-/// enrollment than `current`, or under a vault directory since replaced.
+/// Read the enrollment and discard any partial unlock admitted under
+/// different metadata or a directory since replaced.
 /// Factors retained under one enrollment satisfy no other, whatever ids
 /// the two share.
 ///
 /// # Errors
 ///
-/// The [`Admission::publish`] errors of a partial unlock whose metadata
-/// equals `current`: it is discarded, and the error says why.
-pub(super) fn discard_stale(
+/// A failed read or [`Admission::publish`] recheck discards the partial unlock.
+pub(super) async fn admit(
     state: &mut VaultState,
     profile: &TrustProfileName,
-    current: &VaultMetadata,
-) -> Result<()> {
+) -> Result<Admission, Failure> {
+    let deadline = tokio::time::Instant::now() + sesame_types::v1::FACTOR_REPLY_TIMEOUT;
+    let scope = state.owner.scope::<VaultMetadata>();
+    let current = scope
+        .run(tokio::time::sleep_until(deadline), |turn| {
+            Admission::open(turn, &state.layout, profile)
+        })
+        .await
+        .map_err(|stop| Failure::Read(stop.into()))
+        .and_then(std::convert::identity)
+        .inspect_err(|_| {
+            state.partial_unlocks.remove(profile);
+        })?;
     let Some(partial) = state.partial_unlocks.get(profile) else {
-        return Ok(());
+        return Ok(current);
     };
-    if partial.custody.metadata != *current {
+    if partial.custody.metadata != current.metadata {
         state.partial_unlocks.remove(profile);
         tracing::info!(%profile, "factors received under a changed enrollment discarded");
-        return Ok(());
+        return Ok(current);
     }
-    let held = partial.custody.publish(&state.layout, profile, || ());
+    let held = partial
+        .custody
+        .publish(
+            &scope,
+            &state.layout,
+            profile,
+            tokio::time::sleep_until(deadline),
+            || (),
+        )
+        .await;
     if held.is_err() {
         state.partial_unlocks.remove(profile);
     }
-    held
+    held.map(|()| current)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::v1::unlock::test_support::{admitted, two_factor};
+    use crate::v1::unlock::test_support::{admitted, publish, two_factor};
+    use sesame_types::v1::exact::driver::{Governance, Stopped};
     use sesame_types::v1::{AuthCombineMode, AuthFactorId};
+    use std::future::{pending, ready};
 
     fn layout() -> (sesame_platform_unix::v1::test_seams::CustodyRoot, Layout) {
         let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
@@ -160,15 +222,34 @@ mod tests {
         (root, layout)
     }
 
-    #[test]
-    fn an_unchanged_enrollment_publishes() {
+    #[tokio::test]
+    async fn an_unchanged_enrollment_publishes_only_before_expiry() {
         let (_root, layout) = layout();
         let (profile, admission) = admitted(&layout, "work", &two_factor(AuthCombineMode::Any));
-        assert_eq!(admission.publish(&layout, &profile, || 7).unwrap(), 7);
+        let owner = Governance::start();
+        let scope = owner.scope();
+        let result = admission
+            .publish(&scope, &layout, &profile, ready(()), || {
+                panic!("expired enrollment installed a key")
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(Failure::Read(AuthError::MetadataStopped(Stopped::Deadline)))
+        ));
+        assert_eq!(owner.active(), 0);
+        assert_eq!(
+            admission
+                .publish(&scope, &layout, &profile, pending(), || 7)
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(owner.active(), 0);
     }
 
-    #[test]
-    fn a_revoked_factor_a_changed_policy_and_a_changed_label_each_refuse_publication() {
+    #[tokio::test]
+    async fn a_revoked_factor_a_changed_policy_and_a_changed_label_each_refuse_publication() {
         let changes: [fn(&mut VaultMetadata); 3] = [
             |metadata| metadata.remove_factor(AuthFactorId::Password),
             |metadata| metadata.auth_policy = AuthCombineMode::All,
@@ -180,11 +261,16 @@ mod tests {
             let (profile, admission) = admitted(&layout, "work", &enrolled);
             let mut replacement = enrolled;
             change(&mut replacement);
-            replacement.save(&layout, &profile).unwrap();
+            publish(&layout, &profile, &replacement);
             let error = admission
-                .publish(&layout, &profile, || {
-                    panic!("a changed enrollment published")
-                })
+                .publish(
+                    &Governance::start().scope(),
+                    &layout,
+                    &profile,
+                    pending(),
+                    || panic!("a changed enrollment published"),
+                )
+                .await
                 .unwrap_err();
             assert!(error.to_string().contains("changed"), "{error}");
         }
@@ -192,35 +278,61 @@ mod tests {
 
     #[test]
     fn metadata_that_is_absent_or_corrupt_refuses_publication() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let owner = Governance::start();
+        let scope = owner.scope();
         let (_root, layout) = layout();
         let (profile, admission) = admitted(&layout, "work", &two_factor(AuthCombineMode::Any));
         let path = VaultMetadata::path(&layout, &profile).unwrap();
         std::fs::write(&path, b"damaged metadata").unwrap();
-        let error = admission.publish(&layout, &profile, || ()).unwrap_err();
-        assert!(
-            error.to_string().contains("corrupt vault metadata"),
-            "{error}"
-        );
+        let (error, silent) = sesame_logging::v1::capture_log(tracing::Level::TRACE, || {
+            let error = runtime
+                .block_on(admission.publish(&scope, &layout, &profile, pending(), || ()))
+                .unwrap_err();
+            assert_eq!(error.reason(), EnrollmentFailure::Invalid);
+            error
+        });
+        assert_eq!(silent, "");
+        assert!(matches!(error, Failure::Read(AuthError::Metadata(_))));
+        assert!(!error.to_string().contains("metadata"));
+        let (reason, log) =
+            sesame_logging::v1::capture_log(tracing::Level::WARN, || error.report());
+        assert_eq!(reason, EnrollmentFailure::Invalid);
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("class=Syntax"));
+        assert!(log.contains("line=1 column=1"));
+        assert!(!log.contains("damaged metadata"));
         std::fs::remove_file(&path).unwrap();
-        let error = admission.publish(&layout, &profile, || ()).unwrap_err();
+        let error = runtime
+            .block_on(admission.publish(&scope, &layout, &profile, pending(), || ()))
+            .unwrap_err();
         assert!(
-            matches!(&error, Error::Io(source) if source.kind() == std::io::ErrorKind::NotFound),
+            matches!(&error, Failure::Read(AuthError::Io(source)) if source.kind() == std::io::ErrorKind::NotFound),
             "{error}"
         );
     }
 
-    #[test]
-    fn the_same_metadata_in_a_replaced_directory_refuses_publication() {
+    #[tokio::test]
+    async fn the_same_metadata_in_a_replaced_directory_refuses_publication() {
         let (_root, layout) = layout();
         let enrolled = two_factor(AuthCombineMode::Any);
         let (profile, admission) = admitted(&layout, "work", &enrolled);
         let vaults = layout.vaults_dir().unwrap();
         std::fs::rename(&vaults, vaults.with_file_name("retained")).unwrap();
-        enrolled.save(&layout, &profile).unwrap();
-        assert_eq!(VaultMetadata::load(&layout, &profile).unwrap(), enrolled);
+        publish(&layout, &profile, &enrolled);
+        let owner = Governance::start();
+        let scope = owner.scope();
+        assert_eq!(
+            VaultMetadata::load(&scope, &layout, &profile).unwrap(),
+            enrolled
+        );
         let mut published = false;
         let error = admission
-            .publish(&layout, &profile, || published = true)
+            .publish(&scope, &layout, &profile, pending(), || published = true)
+            .await
             .unwrap_err();
         assert!(error.to_string().contains("was replaced"), "{error}");
         assert!(!published);

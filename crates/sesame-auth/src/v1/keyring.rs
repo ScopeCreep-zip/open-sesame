@@ -167,8 +167,8 @@ mod tests {
     use super::*;
     use crate::v1::test_support::{layout, test_profile};
     use sesame_types::v1::{
-        BoxFuture, CredentialError, CredentialPersistence, HkdfAlgorithm, KdfAlgorithm,
-        SensitiveBytes,
+        BoxFuture, CredentialError, CredentialPersistence, GuardedRecord, HkdfAlgorithm,
+        KdfAlgorithm, SensitiveBytes,
     };
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -177,7 +177,7 @@ mod tests {
     /// store refuses reads as a locked keyring does.
     #[derive(Default)]
     struct MemoryStore {
-        items: Mutex<HashMap<CredentialId, Vec<u8>>>,
+        items: Mutex<HashMap<CredentialId, GuardedRecord>>,
         locked: bool,
     }
 
@@ -196,14 +196,17 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<SensitiveBytes>, CredentialError>> {
             Box::pin(async move {
                 if self.locked {
-                    return Err(CredentialError::Locked("test".into()));
+                    return Err(CredentialError::Locked(
+                        sesame_types::v1::PrivateCause::new("test"),
+                    ));
                 }
-                Ok(self
-                    .items
+                self.items
                     .lock()
                     .unwrap()
                     .get(id)
-                    .map(|v| SensitiveBytes::try_from_slice(v).unwrap()))
+                    .map(|v| SensitiveBytes::try_from_slice(v.as_ref()))
+                    .transpose()
+                    .map_err(CredentialError::from)
             })
         }
 
@@ -217,7 +220,7 @@ mod tests {
                 self.items
                     .lock()
                     .unwrap()
-                    .insert(id.clone(), secret.to_vec());
+                    .insert(id.clone(), GuardedRecord::try_from(secret).unwrap());
                 Ok(())
             })
         }
@@ -251,16 +254,23 @@ mod tests {
             .await
             .unwrap();
         assert!(backend.can_unlock(&profile, &layout).await.unwrap());
-        let kek = store.items.lock().unwrap()[&keyring_credential(&profile)].clone();
+        let kek = store
+            .get(&keyring_credential(&profile))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(kek.len(), 32);
         assert_ne!(
             kek,
-            master_key().as_bytes(),
+            SensitiveBytes::try_from_slice(master_key().as_bytes()).unwrap(),
             "the store holds a KEK, not the key"
         );
 
         let outcome = backend.unlock(&profile, &layout, &keying()).await.unwrap();
-        assert_eq!(outcome.master_key.as_bytes(), master_key().as_bytes());
+        assert_eq!(
+            GuardedRecord::try_from(outcome.master_key.as_bytes()).unwrap(),
+            GuardedRecord::try_from(master_key().as_bytes()).unwrap()
+        );
         assert_eq!(outcome.factor_id, AuthFactorId::PlatformKeyring);
         assert_eq!(outcome.audit_metadata["store"], "memory");
     }
@@ -277,7 +287,13 @@ mod tests {
                 .enroll(&profile, &master_key(), &layout, &keying(), None)
                 .await
                 .unwrap();
-            keks.push(store.items.lock().unwrap()[&keyring_credential(&profile)].clone());
+            keks.push(
+                store
+                    .get(&keyring_credential(&profile))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
         }
         assert_ne!(keks[0], keks[1]);
     }
@@ -331,11 +347,10 @@ mod tests {
             .enroll(&profile, &master_key(), &layout, &keying(), None)
             .await
             .unwrap();
-        store
-            .items
-            .lock()
-            .unwrap()
-            .insert(keyring_credential(&profile), vec![0; 32]);
+        store.items.lock().unwrap().insert(
+            keyring_credential(&profile),
+            GuardedRecord::try_from(&[0; 32][..]).unwrap(),
+        );
         assert!(matches!(
             backend.unlock(&profile, &layout, &keying()).await,
             Err(AuthError::UnwrapFailed)
@@ -352,11 +367,10 @@ mod tests {
             .enroll(&profile, &master_key(), &layout, &keying(), None)
             .await
             .unwrap();
-        store
-            .items
-            .lock()
-            .unwrap()
-            .insert(keyring_credential(&profile), vec![0; 31]);
+        store.items.lock().unwrap().insert(
+            keyring_credential(&profile),
+            GuardedRecord::try_from(&[0; 31][..]).unwrap(),
+        );
         let result = backend.unlock(&profile, &layout, &keying()).await;
         assert!(
             matches!(&result, Err(AuthError::MalformedKek(m)) if m.contains("31 bytes")),

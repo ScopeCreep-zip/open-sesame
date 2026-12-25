@@ -11,156 +11,119 @@
 //! An event reaches its subscribers through the hub too, which carries on
 //! only what its publisher is the one to say.
 
+use super::carried::Refusal;
+use super::wire::{DecodeFailure, WireError};
 use sesame_types::v1::{
-    ClipboardRequest, Daemon, DaemonId, DaemonRequest, Event, HubRequest, InputRequest,
-    LauncherRequest, Request, SecretsRequest, SecurityLevel, SnippetsRequest, WindowManagerRequest,
+    BorrowedRequest, ClipboardRequest, Daemon, DaemonId, DaemonRequest, HubRequest, InputRequest,
+    LauncherRequest, ProtectedAllocError, Request, RequestBody, SecretsRequest, SensitiveBytes,
+    Serves, SnippetsRequest, WindowManagerRequest,
 };
 
-/// An end the hub admits: each under a key the hub issued to it, and
-/// under no other. A key no end was issued is admitted nowhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Principal {
-    /// A daemon, under `Daemon::name`.
-    Daemon(Daemon),
-    /// The user's own tools: the CLI. Its key is in the user's key
-    /// directory (`Layout::principal_keys_dir`). A confined daemon is
-    /// granted only its own key directory, so it cannot read this key or
-    /// dial as the user.
-    User,
-}
-
-impl Principal {
-    /// Every end the hub issues a key to: every daemon but the hub itself
-    /// (the profile daemon), and the user.
-    pub const ADMITTED: [Self; 7] = [
-        Self::Daemon(Daemon::Secrets),
-        Self::Daemon(Daemon::Wm),
-        Self::Daemon(Daemon::Launcher),
-        Self::Daemon(Daemon::Clipboard),
-        Self::Daemon(Daemon::Input),
-        Self::Daemon(Daemon::Snippets),
-        Self::User,
-    ];
-
-    /// The name the principal's key is registered and its session admitted
-    /// under: `ConnectionInfo::principal` of its session.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Daemon(daemon) => daemon.name(),
-            Self::User => "user",
-        }
-    }
-
-    /// The principal admitted under `name`, if it is one.
-    #[must_use]
-    pub fn named(name: &str) -> Option<Self> {
-        if name == Self::User.name() {
-            Some(Self::User)
-        } else {
-            Daemon::from_name(name).map(Self::Daemon)
-        }
-    }
-
-    /// The level the principal's key is registered at: a daemon's own
-    /// (`Daemon::clearance`), and the highest for the user, whose CLI
-    /// reads secrets.
-    #[must_use]
-    pub const fn clearance(self) -> SecurityLevel {
-        match self {
-            Self::Daemon(daemon) => daemon.clearance(),
-            Self::User => SecurityLevel::SecretsOnly,
-        }
-    }
-}
-
-impl From<Daemon> for Principal {
-    fn from(daemon: Daemon) -> Self {
-        Self::Daemon(daemon)
-    }
-}
-
-/// The requests one daemon serves that no other does: a [`Request`] as
-/// that daemon has it.
-pub trait Serves: Sized {
-    /// The daemon.
-    const SERVER: Daemon;
-
-    /// `request` as this daemon's, or `request` back when it is another's
-    /// or one every daemon serves of itself.
-    ///
-    /// # Errors
-    ///
-    /// The request, when it is not this type's.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Err returns the request by move, and is the hub's path for every request it carries to a daemon; boxing would allocate once per carried request"
-    )]
-    fn of(request: Request) -> Result<Self, Request>;
-
-    /// The request's name (`Request::name`).
-    fn name(&self) -> &'static str;
-}
-
-macro_rules! serves {
-    ($($variant:ident($request:ty) => $daemon:ident),* $(,)?) => {$(
-        impl Serves for $request {
-            const SERVER: Daemon = Daemon::$daemon;
-
-            fn of(request: Request) -> Result<Self, Request> {
-                match request {
-                    Request::$variant(own) => Ok(own),
-                    another => Err(another),
-                }
-            }
-
-            fn name(&self) -> &'static str {
-                <$request>::name(self)
-            }
-        }
-    )*};
-}
-
-serves! {
-    Secrets(SecretsRequest) => Secrets,
-    Hub(HubRequest) => Profile,
-    WindowManager(WindowManagerRequest) => Wm,
-    Launcher(LauncherRequest) => Launcher,
-    Clipboard(ClipboardRequest) => Clipboard,
-    Input(InputRequest) => Input,
-    Snippets(SnippetsRequest) => Snippets,
-}
+use sesame_types::v1::Principal;
 
 /// A request as the daemon that serves it is handed it (`Dialler::asked`,
 /// `Hub::asked`): one of its own, or one every daemon serves of itself.
 /// No other daemon's reaches it.
 #[derive(Debug)]
-pub enum Served<R> {
+pub enum Served<R, D = DaemonRequest> {
     /// One of the daemon's own requests.
     Own(R),
     /// A request every daemon serves of itself (`Request::Daemon`), asked
     /// of this daemon.
-    OfItself(DaemonRequest),
+    OfItself(D),
+}
+
+/// A request rejected before delivery to a handler. The transport maps
+/// local acquisition failures separately from invalid peer input.
+#[derive(Debug, thiserror::Error)]
+pub enum ReceiveError {
+    InvalidClearance,
+    InvalidEnvelope,
+    DecoderUnavailable(#[source] WireError),
+    NotServed { name: &'static str },
+    StorageUnavailable(#[from] ProtectedAllocError),
+    TextUnavailable(#[from] std::collections::TryReserveError),
+}
+
+impl From<WireError> for ReceiveError {
+    fn from(error: WireError) -> Self {
+        match error.attribute_decode() {
+            DecodeFailure::Invalid => Self::InvalidEnvelope,
+            DecodeFailure::Unavailable(cause) => Self::DecoderUnavailable(cause),
+        }
+    }
+}
+
+impl std::fmt::Display for ReceiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+impl ReceiveError {
+    pub(super) const fn refusal(&self) -> Refusal {
+        match self {
+            Self::InvalidClearance | Self::InvalidEnvelope => Refusal::Malformed,
+            Self::NotServed { .. } => Refusal::NotServed,
+            Self::DecoderUnavailable(_)
+            | Self::StorageUnavailable(_)
+            | Self::TextUnavailable(_) => Refusal::Failed,
+        }
+    }
+
+    pub(super) const fn detail(&self) -> &'static str {
+        match self {
+            Self::InvalidClearance => "invalid clearance",
+            Self::InvalidEnvelope => "invalid carried request",
+            Self::DecoderUnavailable(_) => "request decoder unavailable",
+            Self::NotServed { name } => name,
+            Self::StorageUnavailable(_) => "protected storage unavailable",
+            Self::TextUnavailable(_) => "guarded text storage unavailable",
+        }
+    }
+
+    pub(super) fn report(&self, destination: Daemon) {
+        let served = destination.name();
+        match self {
+            Self::DecoderUnavailable(_)
+            | Self::StorageUnavailable(_)
+            | Self::TextUnavailable(_) => {
+                tracing::error!(error = %self, served, "request storage unavailable");
+            }
+            Self::InvalidClearance | Self::InvalidEnvelope | Self::NotServed { .. } => {
+                tracing::warn!(refusal = %self.refusal(), detail = self.detail(), served, "a request refused unserved");
+            }
+        }
+    }
+}
+
+/// The selection borrows the exact body to which admission applies.
+struct Selected<'a, R: Serves>(&'a R::Body<&'a [u8], &'a str>);
+
+impl<'a, R: Serves> TryFrom<&'a BorrowedRequest<'a>> for Served<Selected<'a, R>> {
+    type Error = ReceiveError;
+
+    fn try_from(request: &'a BorrowedRequest<'a>) -> Result<Self, Self::Error> {
+        match served_by::<R, _, _>(request) {
+            Ok(Served::Own(body)) => Ok(Self::Own(Selected(body))),
+            Ok(Served::OfItself(request)) => Ok(Self::OfItself(DaemonRequest::try_from(request)?)),
+            Err(other) => Err(ReceiveError::NotServed { name: other.name() }),
+        }
+    }
 }
 
 impl<R: Serves> Served<R> {
-    /// `request` as the daemon that serves `R` has it, or `request` back
-    /// when another daemon serves it.
-    ///
-    /// # Errors
-    ///
-    /// The request, when another daemon serves it.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Err returns the request by move, as Serves::of does"
-    )]
-    pub fn of(request: Request) -> Result<Self, Request> {
-        match R::of(request) {
-            Ok(own) => Ok(Self::Own(own)),
-            Err(Request::Daemon { daemon, request }) if daemon == R::SERVER => {
-                Ok(Self::OfItself(request))
+    /// Only the destination acquires private fields. Local storage failures
+    /// never enter the peer refusal counter.
+    pub(super) fn receive(
+        request: &BorrowedRequest<'_>,
+        protect: impl FnOnce(&[u8]) -> Result<SensitiveBytes, ProtectedAllocError>,
+    ) -> Result<Self, ReceiveError> {
+        match Served::<Selected<'_, R>>::try_from(request)? {
+            Served::OfItself(explicit) => Ok(Self::OfItself(explicit)),
+            Served::Own(Selected(body)) => {
+                R::acquire(body, |bytes| protect(bytes).map_err(ReceiveError::from)).map(Self::Own)
             }
-            Err(anothers) => Err(anothers),
         }
     }
 
@@ -171,6 +134,27 @@ impl<R: Serves> Served<R> {
             Self::Own(own) => own.name(),
             Self::OfItself(request) => request.name(),
         }
+    }
+}
+
+/// The body lent to one receiver, including explicit daemon requests.
+pub type Selection<'a, R, B, T> = Served<&'a <R as Serves>::Body<B, T>, &'a DaemonRequest>;
+
+/// Select the receiving family without changing either storage type.
+///
+/// # Errors
+/// Lends the original request when another daemon serves it.
+pub fn served_by<R: Serves, B, T>(
+    request: &RequestBody<B, T>,
+) -> Result<Selection<'_, R, B, T>, &RequestBody<B, T>> {
+    match R::of(request) {
+        Some(own) => Ok(Served::Own(own)),
+        None => match request {
+            RequestBody::Daemon { daemon, request } if *daemon == R::SERVER => {
+                Ok(Served::OfItself(request))
+            }
+            other => Err(other),
+        },
     }
 }
 
@@ -255,7 +239,11 @@ impl Askers {
 ///   selects;
 /// - the clipboard daemon reads the hub's status for the active profiles.
 #[must_use]
-pub const fn askers(request: &Request) -> Askers {
+pub const fn askers<B, T>(request: &sesame_types::v1::RequestBody<B, T>) -> Askers {
+    use sesame_types::v1::{
+        RequestBody as Request, SecretsBody as SecretsRequest, SnippetsBody as SnippetsRequest,
+    };
+
     match request {
         Request::Secrets(request) => match request {
             SecretsRequest::SecretGet { .. } => Askers::user_and(&[Daemon::Launcher]),
@@ -340,7 +328,8 @@ impl Publisher {
 /// to this: an event from any other end is refused, so a subscriber that
 /// reads one knows whose statement it is.
 #[must_use]
-pub const fn publisher(event: &Event) -> Publisher {
+pub const fn publisher<T>(event: &sesame_types::v1::EventBody<T>) -> Publisher {
+    use sesame_types::v1::EventBody as Event;
     match event {
         Event::WindowFocused { .. }
         | Event::WindowMoved { .. }
@@ -396,7 +385,7 @@ pub const fn publisher(event: &Event) -> Publisher {
 
 #[cfg(test)]
 mod tests {
-    use sesame_types::v1::TrustProfileName;
+    use sesame_types::v1::{Event, TrustProfileName};
 
     use super::*;
 
@@ -411,7 +400,7 @@ mod tests {
         }
         assert_eq!(Principal::named("somebody"), None);
         assert_eq!(
-            Daemon::from_name(Principal::User.name()),
+            Daemon::named(Principal::User.name()),
             None,
             "the user's name is no daemon's"
         );
@@ -439,56 +428,250 @@ mod tests {
         for daemon in Daemon::ALL {
             assert_eq!(Principal::Daemon(daemon).clearance(), daemon.clearance());
         }
-        assert_eq!(Principal::User.clearance(), SecurityLevel::SecretsOnly);
+        assert_eq!(
+            Principal::User.clearance(),
+            sesame_types::v1::SecurityLevel::SecretsOnly
+        );
     }
 
     #[test]
     fn a_daemon_has_a_request_as_its_own_and_another_daemons_not_at_all() {
         assert_eq!(<InputRequest as Serves>::SERVER, Daemon::Input);
         assert!(matches!(
-            InputRequest::of(InputRequest::InputStatus.into()),
-            Ok(InputRequest::InputStatus)
+            InputRequest::of(&Request::from(InputRequest::InputStatus)),
+            Some(InputRequest::InputStatus)
         ));
-        let anothers = InputRequest::of(HubRequest::Status.into())
-            .expect_err("the hub's request is not the input daemon's");
-        assert_eq!(
-            anothers.server(),
-            Daemon::Profile,
-            "and is handed back as it was"
-        );
-        // Each daemon's own request names that daemon as its server.
-        assert_eq!(
-            Request::from(SecretsRequest::SecretsState).server(),
-            <SecretsRequest as Serves>::SERVER
-        );
-        assert_eq!(
-            Request::from(HubRequest::Status).server(),
-            <HubRequest as Serves>::SERVER
-        );
-        assert_eq!(
-            Request::from(WindowManagerRequest::WmListWindows).server(),
-            <WindowManagerRequest as Serves>::SERVER
-        );
-        assert_eq!(
-            Request::from(LauncherRequest::LaunchUsage {
-                profile: None,
-                query: None
-            })
-            .server(),
-            <LauncherRequest as Serves>::SERVER
-        );
-        assert_eq!(
-            Request::from(ClipboardRequest::ClipboardClear { profile: work() }).server(),
-            <ClipboardRequest as Serves>::SERVER
-        );
-        assert_eq!(
-            Request::from(InputRequest::InputStatus).server(),
-            <InputRequest as Serves>::SERVER
-        );
-        assert_eq!(
-            Request::from(SnippetsRequest::SnippetList { profile: work() }).server(),
-            <SnippetsRequest as Serves>::SERVER
-        );
+        let request = Request::from(HubRequest::Status);
+        assert!(InputRequest::of(&request).is_none());
+        let Request::Hub(body) = &request else {
+            unreachable!()
+        };
+        assert!(std::ptr::eq(HubRequest::of(&request).unwrap(), body));
+    }
+
+    #[test]
+    fn only_the_selected_receiver_acquires_private_fields() {
+        use sesame_types::v1::SecretsBody;
+
+        let bytes = b"private";
+        let key = String::from("api");
+        let address = key.as_ptr();
+        let request = BorrowedRequest::Secrets(SecretsBody::SecretSet {
+            profile: work(),
+            key,
+            value: bytes.as_slice(),
+        });
+        let wrong =
+            Served::<HubRequest>::receive(&request, |_| panic!("wrong destination")).unwrap_err();
+        assert_eq!(wrong.refusal(), Refusal::NotServed);
+        assert_eq!(wrong.detail(), "SecretSet");
+        let failure = Served::<SecretsRequest>::receive(&request, |value| {
+            assert_eq!(value.as_ptr(), bytes.as_ptr());
+            Err(ProtectedAllocError::Unsupported)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            ReceiveError::StorageUnavailable(ProtectedAllocError::Unsupported)
+        ));
+        assert_eq!(failure.refusal(), Refusal::Failed);
+        assert_eq!(failure.detail(), "protected storage unavailable");
+        let ((), log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+            failure.report(Daemon::Secrets);
+        });
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("request storage unavailable"));
+        assert!(log.contains(Daemon::Secrets.name()));
+        assert!(log.contains("protected storage unavailable"));
+        assert!(!log.contains("private"));
+        let served =
+            Served::<SecretsRequest>::receive(&request, SensitiveBytes::try_from_slice).unwrap();
+        let Served::Own(SecretsRequest::SecretSet { value, key, .. }) = served else {
+            panic!("different operation");
+        };
+        assert_ne!(key.as_ptr(), address);
+        drop(request);
+        assert_eq!(key, "api");
+        assert_eq!(value, SensitiveBytes::try_from_slice(bytes).unwrap());
+    }
+
+    #[test]
+    fn local_delivery_outlives_the_inspected_profile_allocation() {
+        let frame = sesame_types::v1::RequestFrame::inspect(b"\x01\x04\x04work").unwrap();
+        let BorrowedRequest::Hub(HubRequest::SetDefaultProfile { profile_name }) = frame.request()
+        else {
+            panic!("expected a profile selection")
+        };
+        let address = profile_name.as_ptr();
+        let served = Served::<HubRequest>::receive(frame.request(), |_| panic!("public")).unwrap();
+        let Served::Own(HubRequest::SetDefaultProfile { profile_name }) = served else {
+            panic!("different operation")
+        };
+        assert_ne!(profile_name.as_ptr(), address);
+        drop(frame);
+        assert_eq!(profile_name, work());
+    }
+
+    #[test]
+    fn explicit_targets_and_templates_never_request_binary_storage() {
+        use sesame_types::v1::{GuardedText, SnippetsBody};
+
+        let explicit = |daemon| BorrowedRequest::Daemon {
+            daemon,
+            request: DaemonRequest::ConfigStatus,
+        };
+        let no_bytes = |_: &[u8]| panic!("no binary field");
+        let wrong =
+            Served::<SnippetsRequest>::receive(&explicit(Daemon::Profile), no_bytes).unwrap_err();
+        assert_eq!(wrong.refusal(), Refusal::NotServed);
+        assert_eq!(wrong.detail(), "ConfigStatus");
+        assert!(matches!(
+            Served::<HubRequest>::receive(&explicit(Daemon::Profile), no_bytes),
+            Ok(Served::OfItself(DaemonRequest::ConfigStatus))
+        ));
+        let request = BorrowedRequest::Snippets(SnippetsBody::SnippetAdd {
+            profile: work(),
+            trigger: "sig".into(),
+            template: "private template",
+        });
+        let served = Served::<SnippetsRequest>::receive(&request, no_bytes).unwrap();
+        assert!(!format!("{served:?}").contains("private template"));
+        let Served::Own(SnippetsRequest::SnippetAdd { template, .. }) = served else {
+            panic!("different operation");
+        };
+        assert_eq!(template, GuardedText::try_from("private template").unwrap());
+    }
+
+    #[test]
+    fn carried_decode_refusals_distinguish_local_exhaustion_from_invalid_input() {
+        use sesame_types::v1::exact::DecodeError;
+        use std::error::Error;
+
+        for (cause, expected) in [
+            (DecodeError::LocalResource, Refusal::Failed),
+            (DecodeError::Malformed, Refusal::Malformed),
+            (DecodeError::Trailing, Refusal::Malformed),
+            (DecodeError::Unsupported, Refusal::Malformed),
+            (DecodeError::DepthLimit, Refusal::Malformed),
+        ] {
+            let failure = ReceiveError::from(WireError::Decode {
+                what: "carried request",
+                len: 31,
+                cause,
+            });
+            assert_eq!(failure.refusal(), expected);
+            let ((), log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+                failure.report(Daemon::Secrets);
+            });
+            assert_eq!(log.lines().count(), 1);
+            if cause == DecodeError::LocalResource {
+                assert_eq!(failure.detail(), "request decoder unavailable");
+                assert!(failure.source().unwrap().is::<WireError>());
+                assert!(log.contains("request storage unavailable"));
+                assert!(!log.contains("malformed"));
+            } else {
+                assert_eq!(failure.detail(), "invalid carried request");
+                assert!(log.contains("a request refused unserved"));
+            }
+        }
+    }
+
+    #[test]
+    fn reception_failures_own_their_code_and_detail() {
+        for (error, code, detail) in [
+            (
+                ReceiveError::InvalidClearance,
+                Refusal::Malformed,
+                "invalid clearance",
+            ),
+            (
+                ReceiveError::InvalidEnvelope,
+                Refusal::Malformed,
+                "invalid carried request",
+            ),
+            (
+                ReceiveError::NotServed {
+                    name: "ConfigStatus",
+                },
+                Refusal::NotServed,
+                "ConfigStatus",
+            ),
+            (
+                ReceiveError::from(String::new().try_reserve_exact(usize::MAX).unwrap_err()),
+                Refusal::Failed,
+                "guarded text storage unavailable",
+            ),
+        ] {
+            assert_eq!(error.refusal(), code);
+            assert_eq!(error.detail(), detail);
+            let ((), log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
+                error.report(Daemon::Snippets);
+            });
+            assert_eq!(log.lines().count(), 1);
+            assert!(log.contains(Daemon::Snippets.name()));
+        }
+    }
+
+    #[test]
+    fn every_request_has_exactly_one_receiver() {
+        fn check<R: Serves>(receiver: Daemon) {
+            assert_eq!(R::SERVER, receiver);
+            for (target, request) in [
+                (Daemon::Secrets, SecretsRequest::SecretsState.into()),
+                (Daemon::Profile, HubRequest::Status.into()),
+                (Daemon::Wm, WindowManagerRequest::WmListWindows.into()),
+                (
+                    Daemon::Launcher,
+                    LauncherRequest::LaunchUsage {
+                        profile: None,
+                        query: None,
+                    }
+                    .into(),
+                ),
+                (
+                    Daemon::Clipboard,
+                    ClipboardRequest::ClipboardClear { profile: work() }.into(),
+                ),
+                (Daemon::Input, InputRequest::InputStatus.into()),
+                (
+                    Daemon::Snippets,
+                    SnippetsRequest::SnippetList { profile: work() }.into(),
+                ),
+            ]
+            .into_iter()
+            .chain(Daemon::ALL.into_iter().map(|daemon| {
+                (
+                    daemon,
+                    Request::Daemon {
+                        daemon,
+                        request: DaemonRequest::ConfigStatus,
+                    },
+                )
+            })) {
+                let name = request.name();
+                assert_eq!(request.server(), target, "{name}");
+                let explicit = matches!(request, Request::Daemon { .. });
+                match served_by::<R, _, _>(&request) {
+                    Ok(served) => {
+                        assert_eq!(receiver, target, "{name}");
+                        assert_eq!(matches!(served, Served::OfItself(_)), explicit, "{name}");
+                    }
+                    Err(returned) => {
+                        assert!(std::ptr::eq(returned, &raw const request));
+                        assert_ne!(receiver, target, "{name}");
+                        assert_eq!(returned.server(), target);
+                        assert_eq!(returned.name(), name);
+                    }
+                }
+            }
+        }
+        check::<SecretsRequest>(Daemon::Secrets);
+        check::<HubRequest>(Daemon::Profile);
+        check::<WindowManagerRequest>(Daemon::Wm);
+        check::<LauncherRequest>(Daemon::Launcher);
+        check::<ClipboardRequest>(Daemon::Clipboard);
+        check::<InputRequest>(Daemon::Input);
+        check::<SnippetsRequest>(Daemon::Snippets);
     }
 
     #[test]
@@ -497,26 +680,37 @@ mod tests {
             daemon,
             request: DaemonRequest::ConfigStatus,
         };
-        let own = Served::<InputRequest>::of(of(Daemon::Input)).expect("asked of the input daemon");
-        assert!(matches!(own, Served::OfItself(DaemonRequest::ConfigStatus)));
-        assert_eq!(own.name(), "ConfigStatus");
+        let input = of(Daemon::Input);
+        let own = served_by::<InputRequest, _, _>(&input).expect("asked of the input daemon");
+        let Served::OfItself(selected) = own else {
+            panic!("expected explicit request")
+        };
+        let Request::Daemon { request, .. } = &input else {
+            panic!("expected explicit target")
+        };
+        assert!(std::ptr::eq(selected, request));
 
-        let anothers = Served::<InputRequest>::of(of(Daemon::Secrets))
-            .expect_err("asked of the secrets daemon");
+        let secrets = of(Daemon::Secrets);
+        let anothers =
+            served_by::<InputRequest, _, _>(&secrets).expect_err("asked of the secrets daemon");
         assert_eq!(anothers.server(), Daemon::Secrets);
 
-        let hubs = Served::<HubRequest>::of(of(Daemon::Profile)).expect("asked of the hub");
+        let profile = of(Daemon::Profile);
+        let hubs = served_by::<HubRequest, _, _>(&profile).expect("asked of the hub");
         assert!(matches!(
             hubs,
             Served::OfItself(DaemonRequest::ConfigStatus)
         ));
-        let own = Served::<HubRequest>::of(HubRequest::Status.into()).expect("the hub's own");
+        let status = Request::from(HubRequest::Status);
+        let own = served_by::<HubRequest, _, _>(&status).expect("the hub's own");
         assert!(matches!(own, Served::Own(HubRequest::Status)));
-        assert_eq!(own.name(), "Status");
+        assert_eq!(status.name(), "Status");
     }
 
     #[test]
     fn a_request_is_asked_by_the_user_and_by_the_daemons_that_ask_it_and_by_no_other() {
+        let askers =
+            super::askers::<sesame_types::v1::SensitiveBytes, sesame_types::v1::GuardedText>;
         let secret = askers(
             &SecretsRequest::SecretGet {
                 profile: work(),
@@ -666,7 +860,7 @@ mod tests {
         let (own, anothers) = (DaemonId::new(), DaemonId::new());
         let stated = publisher(&Event::DaemonStopped {
             daemon_id: own,
-            reason: "shutdown".into(),
+            reason: sesame_types::v1::DaemonStop::Shutdown,
         });
         assert_eq!(stated, Publisher::Itself(own));
         assert!(

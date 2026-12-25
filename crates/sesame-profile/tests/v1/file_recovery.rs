@@ -6,10 +6,15 @@ use std::os::unix::fs::OpenOptionsExt;
 use sesame_profile::v1::AuditAction;
 use sesame_profile::v1::audit::attestation::{AuditAuthority, CustodyAuthority};
 use sesame_profile::v1::audit::custody::FileCheckpointCustody;
+use sesame_profile::v1::audit::history::HistoryIdentity;
+use sesame_profile::v1::audit::provisioned::RuntimeIo;
 use sesame_profile::v1::audit::recovery::{RecoveryArchive, UncommittedTail, recover_file};
-use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWriter};
+use sesame_profile::v1::audit::writer::{
+    AuditInstallation, AuthenticatedAuditWriter, SigningHistory,
+};
 use sesame_types::v1::AuditHash;
 use sesame_types::v1::ProfileId;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuditSigner};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -22,8 +27,10 @@ fn create(path: &std::path::Path) -> File {
     options.open(path).unwrap()
 }
 
-#[test]
-fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_returned() {
+#[tokio::test]
+async fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_returned() {
+    let owner = Governance::start();
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
     let directory = tempfile::tempdir().unwrap();
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
@@ -41,18 +48,23 @@ fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_returned() {
     records.write_all(original).unwrap();
     records.sync_all().unwrap();
     let (records, head) = recover_file(
+        &owner,
+        &io,
         records,
         RecoveryArchive {
             file: create(&archive_path),
-            directory: &File::open(directory.path()).unwrap(),
+            directory: File::open(directory.path()).unwrap(),
             tail: UncommittedTail::Remove,
         },
-        &genesis,
-        genesis.log_id,
-        genesis.installation_id,
-        &key.public_key(),
+        HistoryIdentity {
+            genesis: &genesis,
+            log_id: genesis.log_id,
+            installation_id: genesis.installation_id,
+            authority: &key.public_key(),
+        },
         &initial,
     )
+    .await
     .unwrap();
     assert_eq!(head.sequence(), 0);
     assert_eq!(records.metadata().unwrap().len(), 0);
@@ -60,11 +72,90 @@ fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_returned() {
     assert_eq!(std::fs::read(&records_path).unwrap(), b"");
 }
 
+#[tokio::test]
+async fn a_foreign_frame_after_an_admitted_tail_prevents_even_the_archive_write() {
+    let owner = Governance::start();
+    let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let genesis = AuditGenesis::create(
+        AuditHash::Blake3,
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+        &key,
+    )
+    .unwrap();
+    let checkpoint = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
+    let identity = HistoryIdentity {
+        genesis: &genesis,
+        log_id: genesis.log_id,
+        installation_id: genesis.installation_id,
+        authority: &key.public_key(),
+    };
+    let current = concat!(
+        r#"{"schema_version":2,"sequence":1,"timestamp_ms":2,"#,
+        r#""action":{"PostureEvaluated":{"composite":500}},"#,
+        r#""prev_hash":"abababababababababababababababababababababababababababababababab"}"#,
+        "\n"
+    );
+    for version in [
+        "",
+        "\"schema_version\":1,",
+        "\"schema_version\":3,",
+        "\"schema_version\":null,",
+        "\"schema_version\":2,",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let records_path = directory.path().join("records");
+        let archive_path = directory.path().join("archive");
+        let frame = current.replace("\"schema_version\":2,", version);
+        let original = format!("{current}{frame}{{partial");
+        let mut records = create(&records_path);
+        records.write_all(original.as_bytes()).unwrap();
+        drop(records);
+        drop(create(&archive_path));
+        for _ in 0..2 {
+            let open = |path: &std::path::Path| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+            };
+            let recovered = recover_file(
+                &owner,
+                &RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT),
+                open(&records_path),
+                RecoveryArchive {
+                    file: open(&archive_path),
+                    directory: File::open(directory.path()).unwrap(),
+                    tail: UncommittedTail::Remove,
+                },
+                identity,
+                &checkpoint,
+            )
+            .await;
+            if frame == current {
+                assert_eq!(recovered.unwrap().1.sequence(), 0);
+                assert_eq!(std::fs::read(&archive_path).unwrap(), original.as_bytes());
+                assert_eq!(std::fs::metadata(&records_path).unwrap().len(), 0);
+                break;
+            }
+            assert!(matches!(
+                recovered,
+                Err(sesame_types::v1::Error::InvalidRecord { .. })
+            ));
+            assert_eq!(std::fs::read(&records_path).unwrap(), original.as_bytes());
+            assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), 0);
+        }
+    }
+}
+
 /// Recovery that may remove nothing refuses a log that runs past the
 /// retained checkpoint, naming how far, and leaves the log and the archive
 /// as they were; a log that ends at the checkpoint is recovered under it.
-#[test]
-fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
+#[tokio::test]
+async fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
+    let owner = Governance::start();
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
     let directory = tempfile::tempdir().unwrap();
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
@@ -77,27 +168,32 @@ fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
     )
     .unwrap();
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
-    let recover = |records: File, archive: File| {
+    let recover = async |records: File, archive: File| {
         recover_file(
+            &owner,
+            &io,
             records,
             RecoveryArchive {
                 file: archive,
-                directory: &File::open(directory.path()).unwrap(),
+                directory: File::open(directory.path()).unwrap(),
                 tail: UncommittedTail::Refuse,
             },
-            &genesis,
-            genesis.log_id,
-            genesis.installation_id,
-            &key.public_key(),
+            HistoryIdentity {
+                genesis: &genesis,
+                log_id: genesis.log_id,
+                installation_id: genesis.installation_id,
+                authority: &key.public_key(),
+            },
             &initial,
         )
+        .await
     };
 
     let mut records = create(&records_path);
     let original = b"{\"a record custody did not acknowledge\"}\n";
     records.write_all(original).unwrap();
     records.sync_all().unwrap();
-    let Err(refused) = recover(records, create(&archive_path)) else {
+    let Err(refused) = recover(records, create(&archive_path)).await else {
         panic!("recovered a log past its retained checkpoint");
     };
     let said = refused.to_string();
@@ -111,12 +207,14 @@ fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
 
     std::fs::remove_file(&records_path).unwrap();
     std::fs::remove_file(&archive_path).unwrap();
-    let (_, head) = recover(create(&records_path), create(&archive_path)).unwrap();
+    let (_, head) = recover(create(&records_path), create(&archive_path))
+        .await
+        .unwrap();
     assert_eq!(head.sequence(), 0);
 }
 
-#[test]
-fn missing_committed_history_is_never_repaired_into_an_empty_history() {
+#[tokio::test]
+async fn missing_committed_history_is_never_repaired_into_an_empty_history() {
     let directory = tempfile::tempdir().unwrap();
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
@@ -134,26 +232,33 @@ fn missing_committed_history_is_never_repaired_into_an_empty_history() {
     records.sync_all().unwrap();
     assert!(
         recover_file(
+            &Governance::start(),
+            &RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT),
             records,
             RecoveryArchive {
                 file: create(&archive_path),
-                directory: &File::open(directory.path()).unwrap(),
+                directory: File::open(directory.path()).unwrap(),
                 tail: UncommittedTail::Remove,
             },
-            &genesis,
-            genesis.log_id,
-            genesis.installation_id,
-            &key.public_key(),
+            HistoryIdentity {
+                genesis: &genesis,
+                log_id: genesis.log_id,
+                installation_id: genesis.installation_id,
+                authority: &key.public_key()
+            },
             &checkpoint
         )
+        .await
         .is_err()
     );
     assert_eq!(std::fs::read(&records_path).unwrap(), b"{partial");
     assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), 0);
 }
 
-#[test]
-fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_records() {
+#[tokio::test]
+async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_records() {
+    let owner = std::sync::Arc::new(Governance::start());
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
     let directory = tempfile::tempdir().unwrap();
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
@@ -169,46 +274,64 @@ fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_records()
     )
     .unwrap();
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
-    let custody =
-        FileCheckpointCustody::enroll(create(&custody_path), initial, key.public_key(), custodian)
-            .unwrap();
+    let custody = FileCheckpointCustody::enroll(
+        &owner,
+        &io,
+        create(&custody_path),
+        initial,
+        key.public_key(),
+        custodian,
+    )
+    .await
+    .unwrap();
     let mut records = create(&records_path);
     records.write_all(b"{partial").unwrap();
     records.sync_all().unwrap();
     let archive_directory = File::open(directory.path()).unwrap();
     let mut writer = AuthenticatedAuditWriter::recover(
+        &owner,
+        &io,
         records,
         RecoveryArchive {
             file: create(&archive_path),
-            directory: &archive_directory,
+            directory: archive_directory,
             tail: UncommittedTail::Remove,
         },
         custody,
-        genesis.clone(),
-        key,
+        SigningHistory {
+            genesis: genesis.clone(),
+            authority: key,
+            agent: None,
+        },
         AuditInstallation {
             log_id: genesis.log_id,
             installation_id: genesis.installation_id,
             custody_authority,
             hash: AuditHash::Blake3,
         },
-        None,
     )
+    .await
     .unwrap();
     assert_eq!(std::fs::read(&archive_path).unwrap(), b"{partial");
     assert_eq!(writer.sequence(), 0);
     assert_eq!(std::fs::read(&records_path).unwrap(), b"");
     writer
-        .append(AuditAction::ProfileActivated {
-            target: ProfileId::from_uuid(Uuid::from_u128(3)),
-            duration_ms: 1,
-        })
+        .append(
+            &io,
+            AuditAction::ProfileActivated {
+                target: ProfileId::from_uuid(Uuid::from_u128(3)),
+                duration_ms: 1,
+            },
+        )
+        .await
         .unwrap();
     let committed = writer.checkpoint().clone();
     assert_eq!(writer.sequence(), 1);
     drop(writer);
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let custody = FileCheckpointCustody::open(
+        &owner,
+        &io,
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -218,6 +341,7 @@ fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_records()
         key.public_key(),
         CustodyAuthority::from_seed(Zeroizing::new([8; 32])),
     )
+    .await
     .unwrap();
     assert_eq!(custody.current(), &committed);
     assert_eq!(
@@ -229,8 +353,31 @@ fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_records()
     );
 }
 
-#[test]
-fn foreign_installation_is_rejected_before_recovery_modifies_evidence() {
+struct ForbiddenCustody;
+
+impl sesame_profile::v1::audit::writer::CheckpointCustody<RuntimeIo> for ForbiddenCustody {
+    fn retained(
+        &mut self,
+        _: &RuntimeIo,
+    ) -> impl Future<Output = sesame_types::v1::Result<AuditCheckpoint>> {
+        std::future::poll_fn(|_| panic!("requested a checkpoint for a foreign installation"))
+    }
+
+    fn commit(
+        &mut self,
+        _: &RuntimeIo,
+        _: &AuditCheckpoint,
+        _: &AuditCheckpoint,
+    ) -> impl Future<Output = sesame_types::v1::Result<sesame_types::v1::CustodyAcknowledgement>>
+    {
+        std::future::poll_fn(|_| panic!("committed a checkpoint for a foreign installation"))
+    }
+}
+
+#[tokio::test]
+async fn foreign_installation_is_rejected_before_custody_or_repair() {
+    let owner = std::sync::Arc::new(Governance::start());
+    let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
     let directory = tempfile::tempdir().unwrap();
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
@@ -244,37 +391,34 @@ fn foreign_installation_is_rejected_before_recovery_modifies_evidence() {
         &key,
     )
     .unwrap();
-    let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
-    let custody = FileCheckpointCustody::enroll(
-        create(&directory.path().join("custody")),
-        initial,
-        key.public_key(),
-        custodian,
-    )
-    .unwrap();
     let mut records = create(&records_path);
     records.write_all(b"{partial").unwrap();
     records.sync_all().unwrap();
     let archive_directory = File::open(directory.path()).unwrap();
     assert!(
         AuthenticatedAuditWriter::recover(
+            &owner,
+            &io,
             records,
             RecoveryArchive {
                 file: create(&archive_path),
-                directory: &archive_directory,
+                directory: archive_directory,
                 tail: UncommittedTail::Remove,
             },
-            custody,
-            genesis.clone(),
-            key,
+            ForbiddenCustody,
+            SigningHistory {
+                genesis: genesis.clone(),
+                authority: key,
+                agent: None,
+            },
             AuditInstallation {
                 log_id: genesis.log_id,
                 installation_id: Uuid::from_u128(99),
                 custody_authority,
                 hash: AuditHash::Blake3,
             },
-            None,
         )
+        .await
         .is_err()
     );
     assert_eq!(std::fs::read(records_path).unwrap(), b"{partial");

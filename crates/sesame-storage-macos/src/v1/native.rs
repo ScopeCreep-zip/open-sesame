@@ -108,7 +108,7 @@ pub trait Native: Send + Sync + 'static {
     /// # Errors
     ///
     /// They are not created now; they are at the next boot.
-    fn materialize_synthetic(&self) -> std::io::Result<()>;
+    fn materialize_synthetic(&self) -> Result<(), synthetic::MaterializationError>;
 
     /// Whether the synthetic directory `/name` exists, not following a
     /// link.
@@ -165,10 +165,6 @@ fn widen(mode: impl Into<u64>) -> u64 {
     mode.into()
 }
 
-fn narrow<T: TryFrom<u32>>(mode: u32) -> Option<T> {
-    T::try_from(mode).ok()
-}
-
 fn io(operation: &'static str, errno: rustix::io::Errno) -> BackendError {
     BackendError::Io {
         operation,
@@ -222,7 +218,7 @@ impl Native for System {
         mount::force_unmount_path(path)
     }
 
-    fn materialize_synthetic(&self) -> std::io::Result<()> {
+    fn materialize_synthetic(&self) -> Result<(), synthetic::MaterializationError> {
         synthetic::materialize()
     }
 
@@ -270,6 +266,12 @@ impl Native for System {
         gid: u32,
         mode: u32,
     ) -> Result<(), BackendError> {
+        let mode = sesame_platform_unix::v1::publication::permissions(mode).map_err(|source| {
+            BackendError::Io {
+                operation: "mode mount root",
+                source,
+            }
+        })?;
         let root = rustix::fs::openat(
             CWD,
             mount_point,
@@ -283,16 +285,7 @@ impl Native for System {
             Some(rustix::process::Gid::from_raw(gid)),
         )
         .map_err(|errno| io("fchown mount root", errno))?;
-        // The mode type is 16 bits on macOS and 32 on Linux; permission
-        // bits fit both, and a value that does not is refused.
-        let bits = narrow(mode).ok_or_else(|| BackendError::Inconsistent {
-            detail: format!(
-                "mode {mode:o} for {} does not fit the platform's mode type",
-                mount_point.display()
-            ),
-        })?;
-        rustix::fs::fchmod(&root, Mode::from_raw_mode(bits))
-            .map_err(|errno| io("fchmod mount root", errno))
+        rustix::fs::fchmod(&root, mode).map_err(|errno| io("fchmod mount root", errno))
     }
 
     fn service_registration(&self, label: &str) -> Result<ServiceRegistration, LaunchctlError> {

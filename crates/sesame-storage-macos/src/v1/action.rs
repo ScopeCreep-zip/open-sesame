@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sesame_platform_unix::v1::custody::{ReconcileError, TrustedDirectory};
 use sesame_storage_backend::v1::enrollment::{EnrolledVolume, EnrollmentRecord};
-use sesame_storage_backend::v1::{ActionOutcome, BackendError};
+use sesame_storage_backend::v1::{ActionOutcome, BackendError, InvalidIntent, NativeIntent};
 use sesame_storage_types::v1::identity::StorageIdentity;
 use sesame_storage_types::v1::outcome::DeferralReason;
 use sesame_types::v1::MOUNTER_LAUNCHD_LABEL;
@@ -33,7 +33,7 @@ use super::boot::{LaunchctlError, ServiceRegistration};
 use super::condition::VolumeRef;
 use super::diskutil::DiskUtilError;
 use super::evidence::{self, MAX_CONFIGURATION_BYTES};
-use super::mount::MountedAt;
+use super::mount::{MountedAt, absolute_target, component};
 use super::native::Native;
 use super::{fstab, synthetic};
 
@@ -104,6 +104,142 @@ pub enum MacOsAction {
     ForgetEnrollment,
     /// Remove the plain directory entry `name` from `synthetic.conf`.
     RemoveSyntheticEntry { name: String },
+}
+
+impl sesame_types::v1::exact::Payload for MacOsAction {
+    type Storage = Vec<u8>;
+}
+
+impl NativeIntent for MacOsAction {
+    type Durable = Self;
+
+    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+        use sesame_types::v1::{own_path, own_text};
+        Ok(match *self {
+            Self::CreateVolume {
+                container,
+                ref container_reference,
+                ref reserved_name,
+                case_sensitive,
+            } => Self::CreateVolume {
+                container,
+                container_reference: own_text(container_reference)?,
+                reserved_name: own_text(reserved_name)?,
+                case_sensitive,
+            },
+            Self::RenameVolume { volume, ref name } => Self::RenameVolume {
+                volume,
+                name: own_text(name)?,
+            },
+            Self::RecordEnrollment {
+                volume,
+                ref label,
+                ref mount_point,
+            } => Self::RecordEnrollment {
+                volume,
+                label: own_text(label)?,
+                mount_point: own_path(mount_point)?,
+            },
+            Self::WriteSyntheticEntry { ref name } => Self::WriteSyntheticEntry {
+                name: own_text(name)?,
+            },
+            Self::WriteFstabEntry {
+                volume,
+                ref mount_point,
+            } => Self::WriteFstabEntry {
+                volume,
+                mount_point: own_path(mount_point)?,
+            },
+            Self::Unmount {
+                volume,
+                ref path,
+                force,
+            } => Self::Unmount {
+                volume,
+                path: own_path(path)?,
+                force,
+            },
+            Self::Mount {
+                volume,
+                ref mount_point,
+            } => Self::Mount {
+                volume,
+                mount_point: own_path(mount_point)?,
+            },
+            Self::EnableOwnership { volume } => Self::EnableOwnership { volume },
+            Self::SetRootOwnership {
+                volume,
+                ref mount_point,
+                uid,
+                gid,
+                mode,
+            } => Self::SetRootOwnership {
+                volume,
+                mount_point: own_path(mount_point)?,
+                uid,
+                gid,
+                mode,
+            },
+            Self::EnsureBootService => Self::EnsureBootService,
+            Self::RemoveBootService => Self::RemoveBootService,
+            Self::RemoveFstabEntry { ref mount_point } => Self::RemoveFstabEntry {
+                mount_point: own_path(mount_point)?,
+            },
+            Self::DeleteVolume { volume } => Self::DeleteVolume { volume },
+            Self::ForgetEnrollment => Self::ForgetEnrollment,
+            Self::RemoveSyntheticEntry { ref name } => Self::RemoveSyntheticEntry {
+                name: own_text(name)?,
+            },
+        })
+    }
+
+    fn durable(&self) -> &Self {
+        self
+    }
+
+    fn replay(value: Self) -> Result<Self, InvalidIntent> {
+        let valid = match &value {
+            Self::CreateVolume {
+                container,
+                container_reference,
+                reserved_name,
+                ..
+            } => !container.is_nil() && component(container_reference) && component(reserved_name),
+            Self::RenameVolume { volume, name } => volume.valid() && component(name),
+            Self::RecordEnrollment {
+                volume,
+                label,
+                mount_point,
+            } => volume.valid() && component(label) && absolute_target(mount_point),
+            Self::WriteSyntheticEntry { name } | Self::RemoveSyntheticEntry { name } => {
+                component(name)
+            }
+            Self::WriteFstabEntry {
+                volume,
+                mount_point,
+            }
+            | Self::Mount {
+                volume,
+                mount_point,
+            } => volume.valid() && absolute_target(mount_point),
+            Self::Unmount { volume, path, .. } => !volume.is_nil() && absolute_target(path),
+            Self::EnableOwnership { volume } => volume.valid(),
+            Self::SetRootOwnership {
+                volume,
+                mount_point,
+                mode,
+                ..
+            } => volume.valid() && absolute_target(mount_point) && *mode <= 0o7777,
+            Self::RemoveFstabEntry { mount_point } => absolute_target(mount_point),
+            Self::DeleteVolume { volume } => !volume.is_nil(),
+            Self::EnsureBootService | Self::RemoveBootService | Self::ForgetEnrollment => true,
+        };
+        valid.then_some(value).ok_or(InvalidIntent)
+    }
+
+    fn reclaim(self) {
+        drop(self);
+    }
 }
 
 fn diskutil(error: DiskUtilError) -> BackendError {
@@ -214,10 +350,6 @@ fn mount_point_text(mount_point: &Path) -> Result<&str, BackendError> {
         })
 }
 
-fn executed(detail: String) -> ActionOutcome {
-    ActionOutcome::Executed { detail }
-}
-
 /// Execute one action.
 ///
 /// # Errors
@@ -242,45 +374,39 @@ pub(super) fn execute(
             native
                 .create_volume(container_reference, reserved_name, *case_sensitive)
                 .map_err(diskutil)?;
-            Ok(executed(format!(
-                "created APFS volume {reserved_name} in {container_reference}"
-            )))
         }
         MacOsAction::RenameVolume { volume, name } => {
             let (_, volume) = volume.resolve(established)?;
             native
                 .rename_volume(&device_of(native, volume)?, name)
                 .map_err(diskutil)?;
-            Ok(executed(format!("renamed {volume} to {name}")))
         }
         MacOsAction::RecordEnrollment {
             volume,
             label,
             mount_point,
-        } => record_enrollment(enrollment, volume.resolve(established)?, label, mount_point),
-        MacOsAction::WriteSyntheticEntry { name } => write_synthetic_entry(native, roots, name),
+        } => record_enrollment(enrollment, volume.resolve(established)?, label, mount_point)?,
+        MacOsAction::WriteSyntheticEntry { name } => {
+            return write_synthetic_entry(native, roots, name);
+        }
         MacOsAction::WriteFstabEntry {
             volume,
             mount_point,
-        } => write_fstab_entry(roots, volume.resolve(established)?.1, mount_point),
+        } => write_fstab_entry(roots, volume.resolve(established)?.1, mount_point)?,
         MacOsAction::Unmount {
             volume,
             path,
             force,
-        } => unmount(native, *volume, path, *force),
+        } => unmount(native, *volume, path, *force)?,
         MacOsAction::Mount {
             volume,
             mount_point,
         } => {
             let (_, volume) = volume.resolve(established)?;
             native.mount(volume, mount_point).map_err(diskutil)?;
-            Ok(executed(format!(
-                "mounted {volume} at {}",
-                mount_point.display()
-            )))
         }
         MacOsAction::EnableOwnership { volume } => {
-            enable_ownership(native, volume.resolve(established)?.1)
+            enable_ownership(native, volume.resolve(established)?.1)?;
         }
         MacOsAction::SetRootOwnership {
             volume,
@@ -292,33 +418,26 @@ pub(super) fn execute(
             let (_, volume) = volume.resolve(established)?;
             require_mounted(native, volume, mount_point)?;
             native.set_root_ownership(mount_point, *uid, *gid, *mode)?;
-            Ok(executed(format!(
-                "root of {volume} owned by {uid}:{gid} mode {mode:o}"
-            )))
         }
-        MacOsAction::EnsureBootService => ensure_boot_service(native, roots),
-        MacOsAction::RemoveBootService => remove_boot_service(native, roots),
+        MacOsAction::EnsureBootService => ensure_boot_service(native, roots)?,
+        MacOsAction::RemoveBootService => remove_boot_service(native, roots)?,
         MacOsAction::RemoveFstabEntry { mount_point } => {
             let text = mount_point_text(mount_point)?;
             let directory = roots.configuration()?;
             reconcile_text(&directory, fstab::FSTAB, |current| {
                 fstab::without_entry(current, text)
             })?;
-            Ok(executed(format!("fstab names nothing at {text}")))
         }
-        MacOsAction::DeleteVolume { volume } => delete_volume(native, *volume),
-        MacOsAction::ForgetEnrollment => {
-            enrollment.forget()?;
-            Ok(executed("enrollment removed".into()))
-        }
+        MacOsAction::DeleteVolume { volume } => delete_volume(native, *volume)?,
+        MacOsAction::ForgetEnrollment => enrollment.forget()?,
         MacOsAction::RemoveSyntheticEntry { name } => {
             let directory = roots.configuration()?;
             reconcile_text(&directory, synthetic::SYNTHETIC_CONF, |current| {
                 synthetic::without_entry(current, name)
             })?;
-            Ok(executed(format!("synthetic entry {name} removed")))
         }
     }
+    Ok(ActionOutcome::Executed)
 }
 
 /// [`MacOsAction::WriteFstabEntry`] naming `volume` at `mount_point`.
@@ -326,14 +445,14 @@ fn write_fstab_entry(
     roots: &MacOsRoots,
     volume: Uuid,
     mount_point: &Path,
-) -> Result<ActionOutcome, BackendError> {
+) -> Result<(), BackendError> {
     let mount_point = mount_point_text(mount_point)?;
     let directory = roots.configuration()?;
     let uuid = volume.as_hyphenated().to_string();
     reconcile_text(&directory, fstab::FSTAB, |current| {
         fstab::with_entry(current, &uuid, mount_point)
     })?;
-    Ok(executed(format!("fstab names {volume} at {mount_point}")))
+    Ok(())
 }
 
 /// [`MacOsAction::Unmount`] of `volume` from `path`, where the host shows
@@ -343,18 +462,14 @@ fn unmount(
     volume: Uuid,
     path: &Path,
     force: bool,
-) -> Result<ActionOutcome, BackendError> {
+) -> Result<(), BackendError> {
     require_mounted(native, volume, path)?;
     let unmounted = if force {
         native.force_unmount(path)
     } else {
         native.unmount(path)
     };
-    unmounted.map_err(diskutil)?;
-    Ok(executed(format!(
-        "unmounted {volume} from {}",
-        path.display()
-    )))
+    unmounted.map_err(diskutil)
 }
 
 /// [`MacOsAction::RecordEnrollment`] of the resolved `(container, volume)`.
@@ -363,7 +478,7 @@ fn record_enrollment(
     (container, volume): (Uuid, Uuid),
     label: &str,
     mount_point: &Path,
-) -> Result<ActionOutcome, BackendError> {
+) -> Result<(), BackendError> {
     let identity =
         StorageIdentity::apfs(container, volume).map_err(|source| BackendError::Inaccessible {
             subject: format!("APFS identity {container}:{volume} to enroll"),
@@ -373,11 +488,7 @@ fn record_enrollment(
         identity,
         label: label.to_owned(),
         mount_point: mount_point.to_owned(),
-    })?;
-    Ok(executed(format!(
-        "enrolled {container}:{volume} at {}",
-        mount_point.display()
-    )))
+    })
 }
 
 /// [`MacOsAction::WriteSyntheticEntry`]: the entry written, then
@@ -393,35 +504,33 @@ fn write_synthetic_entry(
         synthetic::with_entry(current, name)
     })?;
     Ok(match native.materialize_synthetic() {
-        Ok(()) => executed(format!("synthetic entry {name} written and materialized")),
-        Err(error) => ActionOutcome::Deferred {
-            reason: DeferralReason::RebootRequired,
-            detail: format!(
-                "synthetic entry {name} written; apfs.util did not materialize it: {error}"
-            ),
-        },
+        Ok(()) => ActionOutcome::Executed,
+        Err(error) => {
+            tracing::warn!(
+                errno = sesame_types::v1::PrivateCause::errno(&error),
+                exit_code = error.exit_code(),
+                "synthetic entry deferred to reboot"
+            );
+            ActionOutcome::Deferred(DeferralReason::RebootRequired)
+        }
     })
 }
 
 /// [`MacOsAction::EnableOwnership`] on `volume`, where it is not enabled.
-fn enable_ownership(native: &impl Native, volume: Uuid) -> Result<ActionOutcome, BackendError> {
+fn enable_ownership(native: &impl Native, volume: Uuid) -> Result<(), BackendError> {
     let device = device_of(native, volume)?;
     if native
         .volume_info(&device)
         .map_err(diskutil)?
         .global_permissions_enabled
     {
-        return Ok(executed(format!("ownership is enabled on {volume}")));
+        return Ok(());
     }
-    native.enable_ownership(&device).map_err(diskutil)?;
-    Ok(executed(format!("enabled ownership on {volume}")))
+    native.enable_ownership(&device).map_err(diskutil)
 }
 
 /// [`MacOsAction::EnsureBootService`].
-fn ensure_boot_service(
-    native: &impl Native,
-    roots: &MacOsRoots,
-) -> Result<ActionOutcome, BackendError> {
+fn ensure_boot_service(native: &impl Native, roots: &MacOsRoots) -> Result<(), BackendError> {
     let daemons = roots.launch_daemons()?;
     let name = evidence::mounter_plist_name()?;
     let rendered = evidence::rendered_mounter_plist();
@@ -446,16 +555,11 @@ fn ensure_boot_service(
         })?;
         native.bootstrap(plist).map_err(launchctl)?;
     }
-    Ok(executed(format!(
-        "boot mounter {MOUNTER_LAUNCHD_LABEL} registered"
-    )))
+    Ok(())
 }
 
 /// [`MacOsAction::RemoveBootService`].
-fn remove_boot_service(
-    native: &impl Native,
-    roots: &MacOsRoots,
-) -> Result<ActionOutcome, BackendError> {
+fn remove_boot_service(native: &impl Native, roots: &MacOsRoots) -> Result<(), BackendError> {
     if native
         .service_registration(MOUNTER_LAUNCHD_LABEL)
         .map_err(launchctl)?
@@ -471,13 +575,11 @@ fn remove_boot_service(
             subject: format!("{}/{name}", daemons.path().display()),
             source: Box::new(error),
         })?;
-    Ok(executed(format!(
-        "boot mounter {MOUNTER_LAUNCHD_LABEL} removed"
-    )))
+    Ok(())
 }
 
 /// [`MacOsAction::DeleteVolume`] of `volume`, refused while it is mounted.
-fn delete_volume(native: &impl Native, volume: Uuid) -> Result<ActionOutcome, BackendError> {
+fn delete_volume(native: &impl Native, volume: Uuid) -> Result<(), BackendError> {
     let device = device_of(native, volume)?;
     let info = native.volume_info(&device).map_err(diskutil)?;
     if let Some(mounted) = info.mount_point.filter(|path| !path.as_os_str().is_empty()) {
@@ -489,8 +591,7 @@ fn delete_volume(native: &impl Native, volume: Uuid) -> Result<ActionOutcome, Ba
             ),
         });
     }
-    native.delete_volume(&device).map_err(diskutil)?;
-    Ok(executed(format!("deleted volume {volume}")))
+    native.delete_volume(&device).map_err(diskutil)
 }
 
 #[cfg(test)]
@@ -515,7 +616,7 @@ mod tests {
     fn actions_reject_unknown_fields() {
         let json =
             r#"{"Mount":{"volume":"Established","mount_point":"/workspace","device":"disk3s7"}}"#;
-        assert!(serde_json::from_str::<MacOsAction>(json).is_err());
+        assert!(sesame_types::v1::archive::decode::<MacOsAction>(json.as_bytes()).is_err());
     }
 
     /// One value of every variant. The match is exhaustive on purpose: a
@@ -603,10 +704,26 @@ mod tests {
         assert_eq!(all.len(), 15);
         for action in all {
             let json = serde_json::to_string(&action).unwrap();
-            let back: MacOsAction = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, action, "{json}");
+            let back: MacOsAction = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
+            let admitted = MacOsAction::replay(back).unwrap();
+            let retained = admitted.try_retain().unwrap();
+            admitted.reclaim();
+            assert_eq!(retained, action, "{json}");
+            retained.reclaim();
             assert!(!json.contains("disk3s"), "no device node in {json}");
         }
+        assert_eq!(
+            MacOsAction::replay(MacOsAction::WriteSyntheticEntry {
+                name: "../other".into()
+            }),
+            Err(InvalidIntent)
+        );
+        assert_eq!(
+            MacOsAction::replay(MacOsAction::DeleteVolume {
+                volume: Uuid::nil()
+            }),
+            Err(InvalidIntent)
+        );
     }
 
     #[test]

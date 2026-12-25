@@ -1,0 +1,10 @@
+error[E0308]: mismatched types
+ --> tests/ui/wrong_storage.rs:4:5
+  |
+3 | fn acquire(request: &BorrowedRequest<'_>) -> SecretsRequest {
+  |                                              -------------- expected `SecretsBody` because of return type
+4 |     SecretsRequest::of(request).unwrap()
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `SecretsBody`, found `&SecretsBody<&[u8]>`
+  |
+  = note:   expected enum `SecretsBody<SensitiveBytes>`
+          found reference `&SecretsBody<&[u8]>`

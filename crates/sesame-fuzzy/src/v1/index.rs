@@ -570,7 +570,7 @@ mod tests {
             "both words are prefixes"
         );
         assert_eq!(tier("draw"), Some(Tier::Substring), "w is inside draw");
-        assert!(matched(entries(), "lib calc").is_empty());
+        assert_eq!(matched(entries(), "lib calc"), []);
     }
 
     /// A word's match is taken from the field of the lowest rank among its

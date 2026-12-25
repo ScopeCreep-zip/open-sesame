@@ -11,13 +11,14 @@
 //! cargo test -p sesame-daemon-launcher --test v1_service_start -- --ignored
 //! ```
 
+use sesame_daemon_launcher::v1::environment::{self, Variables};
 use sesame_daemon_launcher::v1::spawn::{Start, Starter, Wrapper};
-use sesame_types::v1::{LaunchDenial, LaunchFailure};
-use std::collections::BTreeMap;
+use sesame_types::v1::{
+    LaunchDenial, LaunchFailure, LaunchFault, LaunchUnconfirmed, ReportFailure,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 const ENTRY_ID: &str = "sesame-test";
 
@@ -26,13 +27,14 @@ const REPORTS_WITHIN: Duration = Duration::from_secs(15);
 
 /// The session's starter, its services running `helper`.
 async fn starter_running(helper: &Path) -> Starter {
-    let session = zbus::Connection::session()
+    let session = sesame_platform_linux_bus::v1::dbus::Session::connect()
         .await
         .expect("a session bus is required");
     Starter::connect(
         &session,
         helper.to_str().unwrap().to_owned(),
         PathBuf::from("/proc"),
+        std::sync::Arc::new(sesame_types::v1::exact::driver::Governance::start()),
     )
     .await
     .expect("a user service manager is required")
@@ -65,17 +67,15 @@ fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|&arg| arg.to_owned()).collect()
 }
 
-fn variables(set: &[(&str, &str)]) -> BTreeMap<String, Zeroizing<String>> {
-    set.iter()
-        .map(|&(name, value)| (name.to_owned(), Zeroizing::new(value.to_owned())))
-        .collect()
+fn variables<'a>(set: &[(&'a str, &'a str)]) -> Variables<'a> {
+    let mut variables = Variables::default();
+    for &(name, value) in set {
+        variables.set(name, value).unwrap();
+    }
+    variables
 }
 
-fn start<'a>(
-    argv: &'a [String],
-    set: &'a BTreeMap<String, Zeroizing<String>>,
-    working_dir: &'a Path,
-) -> Start<'a> {
+fn start<'a>(argv: &'a [String], set: &'a Variables<'a>, working_dir: &'a Path) -> Start<'a> {
     Start {
         entry_id: ENTRY_ID,
         description: "open-sesame service start test",
@@ -106,10 +106,12 @@ async fn written(path: &Path) -> String {
 
 /// What the script below writes, one field per `|`: its process id, its
 /// GIO process id, `API_TOKEN`, `XDG_ACTIVATION_TOKEN`, its working
-/// directory, a variable only the test process has, and its cgroup.
-const REPORT_SCRIPT: &str = "printf '%s|%s|%s|%s|%s|%s|%s\\n' \"$$\" \
-     \"$GIO_LAUNCHED_DESKTOP_FILE_PID\" \"$API_TOKEN\" \"${XDG_ACTIVATION_TOKEN-unset}\" \
-     \"$PWD\" \"${SESAME_TEST_ONLY_IN_TEST-absent}\" \"$(cat /proc/self/cgroup)\" > out; sleep 2";
+/// directory, a variable only the test process has, its cgroup and the
+/// presence of the X11 startup identifier.
+const REPORT_SCRIPT: &str = "printf '%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$$\" \
+     \"$GIO_LAUNCHED_DESKTOP_FILE_PID\" \"$API_TOKEN\" \"xdg:${XDG_ACTIVATION_TOKEN+present}\" \
+     \"$PWD\" \"${SESAME_TEST_ONLY_IN_TEST-absent}\" \"$(cat /proc/self/cgroup)\" \
+     \"x11:${DESKTOP_STARTUP_ID+present}\" > out; sleep 2";
 
 /// The fields [`REPORT_SCRIPT`] wrote in `dir`.
 async fn report(dir: &Path) -> Vec<String> {
@@ -154,7 +156,7 @@ async fn an_executed_program_runs_as_the_reported_process() {
         .to_string();
     assert_eq!(fields[0], pid, "the reported process runs it");
     assert_eq!(fields[1], pid, "its GIO id is its own");
-    assert_eq!(fields[2], "secret value");
+    assert!(fields[2] == "secret value", "application variable mismatch");
     assert_eq!(
         Path::new(&fields[4]).canonicalize().unwrap(),
         dir.path().canonicalize().unwrap()
@@ -193,27 +195,48 @@ async fn a_program_that_exits_at_once_is_started() {
 async fn a_wrapped_program_is_the_reported_process() {
     let dir = tempfile::tempdir().unwrap();
     let argv = argv(&["sh", "-c", REPORT_SCRIPT]);
-    let set = variables(&[("API_TOKEN", "secret value")]);
+    let mut profile = environment::ProfileEnv::default();
+    for (name, value) in [
+        ("API_TOKEN", "secret value"),
+        ("XDG_ACTIVATION_TOKEN", "stale"),
+    ] {
+        profile
+            .set(name.into(), zeroize::Zeroizing::new(value.into()))
+            .unwrap();
+    }
+    let gpu = [("DESKTOP_STARTUP_ID".into(), "stale".into())];
+    let projected = environment::project(
+        environment::Launch {
+            activation_token: Some("token"),
+            desktop_file: "/dev/null",
+            gpu: &gpu,
+            profile_env: &profile,
+            sesame_profile: "work",
+            sesame_app_id: ENTRY_ID,
+            sesame_socket: "/run/bus.sock",
+        },
+        true,
+    )
+    .unwrap();
     let prefix = self::argv(&[
         "sh",
         "-c",
-        "printf '%s|%s\\n' \"${API_TOKEN-unset}\" \"$XDG_ACTIVATION_TOKEN\" > wrapper; exec \"$@\"",
+        "printf '%s|%s|%s\\n' \"${API_TOKEN-unset}\" \"$XDG_ACTIVATION_TOKEN\" \
+         \"$DESKTOP_STARTUP_ID\" > wrapper; exec \"$@\"",
         "wrapper",
     ]);
-    let wrapper_set = variables(&[("XDG_ACTIVATION_TOKEN", "token")]);
-    let mut wrapped = start(&argv, &set, dir.path());
+    let mut wrapped = start(&argv, &projected.application, dir.path());
     wrapped.wrapper = Some(Wrapper {
         prefix: &prefix,
-        set: &wrapper_set,
+        set: &projected.wrapper,
     });
     let started = starter()
         .await
         .start(&wrapped, soon())
         .await
         .expect("the application executes inside the wrapper");
-    assert_eq!(
-        written(&dir.path().join("wrapper")).await,
-        "unset|token\n",
+    assert!(
+        written(&dir.path().join("wrapper")).await == "unset|token|token\n",
         "the wrapper has the activation token and none of the application's variables"
     );
     let fields = report(dir.path()).await;
@@ -223,11 +246,9 @@ async fn a_wrapped_program_is_the_reported_process() {
         .to_string();
     assert_eq!(fields[0], pid, "the application's process");
     assert_eq!(fields[1], pid);
-    assert_eq!(fields[2], "secret value");
-    assert_eq!(
-        fields[3], "unset",
-        "the token was the wrapper's, removed here"
-    );
+    assert!(fields[2] == "secret value", "application variable mismatch");
+    assert_eq!(fields[3], "xdg:", "the activation token was removed");
+    assert_eq!(fields[7], "x11:", "the X11 startup identifier was removed");
 }
 
 /// A wrapper that hands the command to another service, as a
@@ -258,7 +279,7 @@ async fn a_program_run_elsewhere_by_its_wrapper_is_confirmed() {
         .expect("a process this session sees")
         .to_string();
     assert_eq!(fields[0], pid);
-    assert_eq!(fields[2], "secret value", "applied where it runs");
+    assert!(fields[2] == "secret value", "applied where it runs");
     assert_eq!(
         Path::new(&fields[4]).canonicalize().unwrap(),
         dir.path().canonicalize().unwrap(),
@@ -334,17 +355,21 @@ async fn a_program_that_does_not_execute_is_a_failure() {
     let script = dir.path().join("broken");
     std::fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let argv = argv(&[script.to_str().unwrap()]);
-    let set = variables(&[]);
+    let executable = script.to_str().unwrap();
+    let argv = argv(&[executable, "private-argument"]);
+    let set = variables(&[("API_TOKEN", "private-environment")]);
     let failure = starter()
         .await
         .start(&start(&argv, &set, dir.path()), soon())
         .await
         .expect_err("the interpreter is missing");
-    assert!(
-        matches!(&failure, LaunchFailure::Failed(reason) if reason.contains("broken") && reason.contains("did not execute")),
-        "{failure:?}"
+    assert_eq!(
+        failure,
+        LaunchFailure::Failed(LaunchFault::Execution {
+            path: executable.into()
+        })
     );
+    assert_eq!(failure.to_string(), format!("{executable} did not execute"));
 }
 
 /// A working directory that does not exist is a failure, not a program
@@ -397,7 +422,13 @@ async fn a_start_without_a_report_is_stopped_at_its_deadline() {
         .expect_err("nothing reports");
     assert!(before.elapsed() >= wait);
     assert!(
-        matches!(&failure, LaunchFailure::Unconfirmed(reason) if reason.contains("is stopped")),
+        matches!(
+            &failure,
+            LaunchFailure::Unconfirmed(LaunchUnconfirmed::Stopped {
+                reason: ReportFailure::Deadline,
+                ..
+            })
+        ),
         "{failure:?}"
     );
     assert!(gone(&pid_file).await, "the silent helper still runs");
@@ -445,8 +476,13 @@ async fn a_failed_wrapper_does_not_wait_for_the_report_deadline() {
     let failure = starter().await.start(&request, soon()).await.unwrap_err();
     assert!(before.elapsed() < Duration::from_secs(10), "{failure:?}");
     assert!(
-        matches!(&failure, LaunchFailure::Unconfirmed(reason)
-            if reason.contains("wrapper service failed") && reason.contains("is stopped")),
+        matches!(
+            &failure,
+            LaunchFailure::Unconfirmed(LaunchUnconfirmed::Stopped {
+                reason: ReportFailure::Wrapper,
+                ..
+            })
+        ),
         "{failure:?}"
     );
 }

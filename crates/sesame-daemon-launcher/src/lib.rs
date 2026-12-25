@@ -8,4 +8,6 @@
 //! manager are what it is built on. On any other target the generation
 //! holds only `v1::main`, which fails saying so.
 
+#![deny(clippy::unreachable)]
+
 pub mod v1;

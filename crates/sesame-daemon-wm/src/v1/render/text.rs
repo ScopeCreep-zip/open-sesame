@@ -264,7 +264,9 @@ mod tests {
         assert!(
             pixmap
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|px| px[3] > 0 && px[1] > px[0]),
             "the marked span is drawn in its own color"
         );
@@ -313,7 +315,7 @@ mod tests {
             Color::rgb(255, 255, 255),
         );
         assert!(w > 0.0 && h > 0.0);
-        assert!(pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
+        assert!(pixmap.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         assert_eq!(
             pixmap.pixel(199, 39).unwrap().alpha(),
             0,

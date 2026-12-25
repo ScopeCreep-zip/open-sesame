@@ -55,6 +55,7 @@ impl WorkspaceKind {
 /// spelling, transport, port, or user information. Those belong in
 /// `RemoteEndpoint`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceCoordinate {
     host: GitHost,
     namespace: NamespaceDir,
@@ -335,10 +336,32 @@ mod tests {
     }
 
     #[test]
+    fn placement_refuses_unknown_fields_and_noncanonical_components() {
+        use sesame_types::v1::archive::decode;
+        let input = r#"{"host":"github.com","namespace":"org","kind":{"repository":"repo"}}"#;
+        assert_eq!(
+            decode::<WorkspaceCoordinate>(input.as_bytes())
+                .unwrap()
+                .components(),
+            ["github.com", "org", "repo"]
+        );
+        for invalid in [
+            input.replace("\"kind\"", "\"user\":\"root\",\"kind\""),
+            input.replace("github.com", "GitHub.com"),
+            input.replace("github.com", ".."),
+            input.replace("\"org\"", "\"Org\""),
+            input.replace("\"repo\"", "\"Repo\""),
+        ] {
+            assert!(decode::<WorkspaceCoordinate>(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn serde_roundtrip() {
         let coord = github_repo();
         let json = serde_json::to_string(&coord).unwrap();
-        let parsed: WorkspaceCoordinate = serde_json::from_str(&json).unwrap();
+        let parsed: WorkspaceCoordinate =
+            sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
         assert_eq!(coord, parsed);
     }
 }

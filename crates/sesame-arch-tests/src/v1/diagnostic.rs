@@ -41,7 +41,7 @@ impl std::fmt::Display for Diagnostic {
 
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
-    #[error("cannot inspect {path}: {source}")]
+    #[error("cannot inspect {path}")]
     Io {
         path: PathBuf,
         source: std::io::Error,

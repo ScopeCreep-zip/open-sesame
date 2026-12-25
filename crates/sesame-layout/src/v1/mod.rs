@@ -42,7 +42,7 @@ pub enum Error {
     },
     /// An input the location derives from is set, but not in the one form
     /// it is derived from.
-    #[error("cannot determine the {location}: {input} is {value:?}; {expected}")]
+    #[error("cannot determine the {location}: {input} is malformed; {expected}")]
     Malformed {
         /// The location that was requested.
         location: &'static str,
@@ -57,7 +57,7 @@ pub enum Error {
 
 impl From<Error> for sesame_types::v1::Error {
     fn from(e: Error) -> Self {
-        Self::Config(e.to_string())
+        Self::Config(e.to_string().into())
     }
 }
 
@@ -2161,10 +2161,9 @@ mod tests {
             conventional.ssh_agent_sockets(),
             [PathBuf::from("/home/alice/.ssh/agent.sock")]
         );
-        assert!(
-            Layout::new(Environment::default())
-                .ssh_agent_sockets()
-                .is_empty()
+        assert_eq!(
+            Layout::new(Environment::default()).ssh_agent_sockets(),
+            Vec::<PathBuf>::new()
         );
     }
 
@@ -2227,7 +2226,7 @@ mod tests {
         assert_eq!(layout.current_desktops(), ["gnome"]);
         assert_eq!(layout.system_config_dirs(), [Path::new("/etc/xdg")]);
         let none = Layout::new(Environment::default());
-        assert!(none.current_desktops().is_empty());
+        assert_eq!(none.current_desktops(), Vec::<String>::new());
         assert_eq!(
             none.mimeapps_lists(),
             [
@@ -2339,11 +2338,12 @@ mod tests {
             ["sr_RS@latin", "sr_RS", "sr@latin", "sr"],
             "LC_ALL overrides LANG; the specification's matching order"
         );
-        assert!(
-            with(Some("fr"), None, Some("C.UTF-8")).is_empty(),
+        assert_eq!(
+            with(Some("fr"), None, Some("C.UTF-8")),
+            Vec::<String>::new(),
             "LANGUAGE is ignored in the C locale"
         );
-        assert!(with(None, None, None).is_empty());
+        assert_eq!(with(None, None, None), Vec::<String>::new());
     }
 
     #[test]
@@ -2394,6 +2394,9 @@ mod tests {
 
     #[test]
     fn a_system_bus_address_of_another_form_is_named() {
+        let error = system_bus_with(Some("private-marker")).unwrap_err();
+        assert!(error.to_string().contains("$DBUS_SYSTEM_BUS_ADDRESS"));
+        assert!(!error.to_string().contains("private-marker"));
         for address in [
             "unix:abstract=/tmp/dbus-x",
             "tcp:host=localhost,port=1",

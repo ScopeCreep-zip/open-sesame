@@ -4,8 +4,8 @@
 //! generation it depends on (`sesame_platform_linux::v1::sandbox`); the
 //! crate root exports nothing else.
 //!
-//! `unsafe` is denied by the workspace lints. `v1::peer` and
-//! `v1::membership::handle` state exceptions, each on one call into the
-//! kernel that has no safe form.
+//! The workspace denies `unsafe` by default. `sesame-arch-tests` limits
+//! local exceptions to reviewed Linux API bindings. Each exception states
+//! why the binding needs it and documents the safety conditions at the call.
 
 pub mod v1;

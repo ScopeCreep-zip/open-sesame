@@ -228,11 +228,11 @@
         "tuios": "tuios"
       },
       "locked": {
-        "lastModified": 1797785215,
-        "narHash": "sha256-MNuVssNrcLDzMbLqXD73ljN3ANOSqp1wh1w1JwouUB8=",
+        "lastModified": 1797815283,
+        "narHash": "sha256-L2lZqmO1EJ9cVE8yeLoRGEbDpgWDxMABym4CB1LfoyA=",
         "owner": "braincraftio",
         "repo": "konductor",
-        "rev": "506fb5e0a2a9a12fee17bfcf7cd92b1f1de33168",
+        "rev": "fce6c92baaf161db928993fd13ab276ac5ce9c7a",
         "type": "github"
       },
       "original": {

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE description="Check macOS platform and storage tests from Linux"
+set -euo pipefail
+
+# Zig supplies Darwin C headers for native dependencies. The CLI also
+# needs CoreFoundation headers for libgit2 and runs on the macOS runner.
+exec cargo-zigbuild check --locked --target aarch64-apple-darwin --tests \
+	-p sesame-platform-unix -p sesame-platform-macos -p sesame-storage-macos \
+	-p sesame-storage-engine -p sesame-storage-helper

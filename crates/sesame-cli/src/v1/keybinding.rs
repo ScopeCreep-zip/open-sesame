@@ -28,7 +28,7 @@ impl Backend {
     /// `GlobalShortcuts` and COSMIC's shortcut defaults are not installed.
     pub(crate) async fn of_session(layout: &Layout) -> Option<Self> {
         Self::choose(
-            sesame_platform_linux::v1::global_shortcuts::session_has_portal().await,
+            sesame_platform_linux_bus::v1::global_shortcuts::session_has_portal().await,
             sesame_platform_linux::v1::cosmic_keys::shortcuts_supported(layout),
         )
     }

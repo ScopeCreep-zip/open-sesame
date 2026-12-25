@@ -1,7 +1,7 @@
 //! The clipboard history daemon.
 //!
 //! Captures each text selection of the Wayland clipboard
-//! (`sesame_platform_linux::v1::clipboard`, the data-control protocols)
+//! (`sesame_platform_linux_bus::v1::clipboard`, the data-control protocols)
 //! into the history of the default profile as the hub states it
 //! (`HubRequest::Status` at startup, then each `DefaultProfileChanged` it
 //! publishes, subscribed to before the status is asked so that no change
@@ -29,20 +29,22 @@
 use anyhow::Context;
 use clap::Parser;
 use rusqlite::Connection;
-use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{Dialler, Events};
 use sesame_config::v1::{ClipboardConfig, Config};
-use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
+use sesame_daemon::v1::{DaemonIdentity, EventLoop, Refusal, Shutdown, Wake};
 use sesame_types::v1::{
-    ClipboardEntry, ClipboardEntryId, ClipboardRequest, Daemon, Event, HubRequest, ProfileId,
-    REPLY_TIMEOUT, Reply, SecurityLevel, SensitiveBytes, SensitivityClass, TrustProfileName,
+    ClipboardEntry, ClipboardEntryId, ClipboardRequest, Daemon, Event, GuardedText, HubRequest,
+    ProfileId, ProtectedAllocError, REPLY_TIMEOUT, Reply, SecurityLevel, SensitiveBytes,
+    SensitivityClass, TrustProfileName,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sesame_types::v1::BusCapability;
 
 const IDENTITY: DaemonIdentity = DaemonIdentity {
     daemon: Daemon::Clipboard,
     version: env!("CARGO_PKG_VERSION"),
-    capabilities: &["clipboard", "history"],
+    capabilities: &[BusCapability::Clipboard, BusCapability::History],
 };
 
 /// How many characters of an entry its preview shows.
@@ -124,13 +126,13 @@ fn uuid_column(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<uuid::Uu
 
 /// Decode one row of `SELECT entry_id, profile_id, content_type,
 /// sensitivity, preview, timestamp_ms`.
-fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
+fn entry_from_row(row: &rusqlite::Row<'_>) -> Result<ClipboardEntry, RecordError> {
     let label: String = row.get(3)?;
     let sensitivity = parse_sensitivity(&label).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             3,
             rusqlite::types::Type::Text,
-            format!("unknown sensitivity label {label:?}").into(),
+            "unknown sensitivity label".into(),
         )
     })?;
     let timestamp: i64 = row.get(5)?;
@@ -141,18 +143,32 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
         profile_id: ProfileId::from_uuid(uuid_column(row, 1)?),
         content_type: row.get(2)?,
         sensitivity,
-        preview: row.get(4)?,
+        preview: guarded_column(row, 4)?,
         timestamp_ms,
     })
 }
 
 /// The preview of `text`: its first [`PREVIEW_CHARS`] characters, with
 /// line breaks and other control characters shown as spaces.
-fn preview(text: &str) -> String {
-    text.chars()
-        .take(PREVIEW_CHARS)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+fn preview(text: &str) -> Result<GuardedText, RecordError> {
+    GuardedText::preview(text, PREVIEW_CHARS, "", |c| {
+        if c.is_control() { ' ' } else { c }
+    })
+    .map_err(RecordError::Capacity)
+}
+
+fn text_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    row.get_ref(index)?.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn guarded_column(row: &rusqlite::Row<'_>, index: usize) -> Result<GuardedText, RecordError> {
+    GuardedText::try_from(text_column(row, index)?).map_err(RecordError::Capacity)
 }
 
 /// Milliseconds since the Unix epoch.
@@ -164,26 +180,49 @@ fn now_ms() -> u64 {
 
 /// An entry held in memory as a secret until `expires`.
 struct Held {
-    entry: ClipboardEntry,
+    entry: ClipboardEntry<&'static str>,
     content: SensitiveBytes,
     expires: Instant,
 }
 
 /// Why a selection was not recorded.
-#[derive(Debug)]
 enum RecordError {
     /// The history database's error.
     Database(rusqlite::Error),
     /// The secret was not taken into protected memory: the allocation's
     /// error, the locked-memory limit's refusal among them.
-    Memory(String),
+    Memory(ProtectedAllocError),
+    HeldText(std::str::Utf8Error),
+    Deadline,
+    Capacity(std::collections::TryReserveError),
+}
+
+impl std::fmt::Debug for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for RecordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Memory(error) => Some(error),
+            Self::HeldText(error) => Some(error),
+            Self::Capacity(error) => Some(error),
+            Self::Deadline => None,
+        }
+    }
 }
 
 impl std::fmt::Display for RecordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database(error) => write!(f, "{error}"),
-            Self::Memory(error) => write!(f, "the secret is not held: {error}"),
+            Self::Database(_) => f.write_str("clipboard database unavailable"),
+            Self::Memory(_) => f.write_str("protected clipboard storage unavailable"),
+            Self::HeldText(_) => f.write_str("invalid protected clipboard text"),
+            Self::Capacity(_) => f.write_str("clipboard history allocation refused"),
+            Self::Deadline => f.write_str("clipboard expiry out of range"),
         }
     }
 }
@@ -202,6 +241,25 @@ struct Selection<'a> {
     secret_hint: bool,
 }
 
+impl Selection<'_> {
+    fn entry<T>(
+        &self,
+        profile_id: ProfileId,
+        timestamp_ms: u64,
+        sensitivity: SensitivityClass,
+        preview: T,
+    ) -> ClipboardEntry<T> {
+        ClipboardEntry {
+            entry_id: ClipboardEntryId::new(),
+            content_type: self.content_type.to_owned(),
+            sensitivity,
+            profile_id,
+            preview,
+            timestamp_ms,
+        }
+    }
+}
+
 /// The clipboard history: the database of persisted entries and the
 /// secrets held in memory.
 struct History {
@@ -218,7 +276,7 @@ impl History {
     }
 
     /// Record `selection` in `profile`'s history under its `config`, at
-    /// `timestamp_ms` (`now` for expiry): the new entry, or `None` when
+    /// `timestamp_ms` (`captured_at` for expiry): the new entry, or `None` when
     /// nothing is kept (it repeats the newest entry, `max_history` is 0,
     /// or a secret's `sensitive_ttl_s` is 0).
     ///
@@ -232,40 +290,43 @@ impl History {
         config: &ClipboardConfig,
         selection: &Selection<'_>,
         timestamp_ms: u64,
+        captured_at: Instant,
         now: Instant,
     ) -> Result<Option<ClipboardEntry>, RecordError> {
-        let secret = config.detect_sensitive && selection.secret_hint;
-        let entry = ClipboardEntry {
-            entry_id: ClipboardEntryId::new(),
-            content_type: selection.content_type.to_owned(),
-            sensitivity: if secret {
-                SensitivityClass::Secret
-            } else {
-                SensitivityClass::Public
-            },
-            profile_id: profile,
-            preview: if secret {
-                SECRET_PREVIEW.to_owned()
-            } else {
-                preview(selection.text)
-            },
-            timestamp_ms,
-        };
-        if secret {
-            if config.sensitive_ttl_s == 0 {
+        if config.detect_sensitive && selection.secret_hint {
+            let expires = captured_at
+                .checked_add(Duration::from_secs(config.sensitive_ttl_s))
+                .ok_or(RecordError::Deadline)?;
+            if expires <= now {
                 return Ok(None);
             }
+            self.held.try_reserve(1).map_err(RecordError::Capacity)?;
+            let entry = selection.entry(
+                profile,
+                timestamp_ms,
+                SensitivityClass::Secret,
+                SECRET_PREVIEW,
+            );
+            let summary = entry
+                .try_map_preview(GuardedText::try_from)
+                .map_err(RecordError::Capacity)?;
             self.held.push(Held {
-                entry: entry.clone(),
+                entry,
                 content: SensitiveBytes::try_from_slice(selection.text.as_bytes())
-                    .map_err(|refused| RecordError::Memory(refused.to_string()))?,
-                expires: now + Duration::from_secs(config.sensitive_ttl_s),
+                    .map_err(RecordError::Memory)?,
+                expires,
             });
-            return Ok(Some(entry));
+            return Ok(Some(summary));
         }
         if config.max_history == 0 || self.repeats_newest(profile, selection)? {
             return Ok(None);
         }
+        let entry = selection.entry(
+            profile,
+            timestamp_ms,
+            SensitivityClass::Public,
+            preview(selection.text)?,
+        );
         let label = sensitivity_label(entry.sensitivity).ok_or_else(|| {
             rusqlite::Error::ToSqlConversionFailure(
                 format!("no stored label for {:?}", entry.sensitivity).into(),
@@ -284,7 +345,7 @@ impl History {
                 selection.text,
                 entry.content_type,
                 label,
-                entry.preview,
+                entry.preview.as_ref(),
                 timestamp
             ],
         )?;
@@ -308,18 +369,34 @@ impl History {
             "SELECT content, content_type FROM clipboard_entries WHERE profile_id = ?1
              ORDER BY timestamp_ms DESC, entry_id DESC LIMIT 1",
             rusqlite::params![profile.as_uuid().to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok(text_column(row, 0)? == selection.text
+                    && text_column(row, 1)? == selection.content_type)
+            },
         ) {
-            Ok((content, content_type)) => {
-                Ok(content == selection.text && content_type == selection.content_type)
-            }
+            Ok(repeated) => Ok(repeated),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
+    // A bus request can win the select against an already due expiry.
+    // Keep the expired entry for the timer's single notification, never for a reader.
+    fn live(&self, now: Instant) -> impl Iterator<Item = &Held> {
+        self.held.iter().filter(move |held| held.expires > now)
+    }
+
     /// `profile`'s `limit` newest entries, held and persisted, newest first.
-    fn history(&self, profile: ProfileId, limit: u32) -> rusqlite::Result<Vec<ClipboardEntry>> {
+    fn history(&self, profile: ProfileId, limit: u32) -> Result<Vec<ClipboardEntry>, RecordError> {
+        self.history_at(profile, limit, Instant::now())
+    }
+
+    fn history_at(
+        &self,
+        profile: ProfileId,
+        limit: u32,
+        now: Instant,
+    ) -> Result<Vec<ClipboardEntry>, RecordError> {
         let mut entries: Vec<ClipboardEntry> = self
             .db
             .prepare(
@@ -327,17 +404,22 @@ impl History {
                  FROM clipboard_entries WHERE profile_id = ?1
                  ORDER BY timestamp_ms DESC, entry_id DESC LIMIT ?2",
             )?
-            .query_map(
+            .query_and_then(
                 rusqlite::params![profile.as_uuid().to_string(), limit],
                 entry_from_row,
             )?
-            .collect::<rusqlite::Result<_>>()?;
-        entries.extend(
-            self.held
-                .iter()
-                .filter(|held| held.entry.profile_id == profile)
-                .map(|held| held.entry.clone()),
-        );
+            .collect::<Result<_, RecordError>>()?;
+        for held in self
+            .live(now)
+            .filter(|held| held.entry.profile_id == profile)
+        {
+            entries.try_reserve(1).map_err(RecordError::Capacity)?;
+            entries.push(
+                held.entry
+                    .try_map_preview(GuardedText::try_from)
+                    .map_err(RecordError::Capacity)?,
+            );
+        }
         entries.sort_by(|a, b| {
             b.timestamp_ms
                 .cmp(&a.timestamp_ms)
@@ -349,26 +431,34 @@ impl History {
 
     /// The content and content type of `entry_id`, `None` when absent or
     /// expired.
-    fn content(&self, entry_id: &ClipboardEntryId) -> rusqlite::Result<Option<(String, String)>> {
-        if let Some(held) = self
-            .held
-            .iter()
-            .find(|held| held.entry.entry_id == *entry_id)
-        {
+    fn content(
+        &self,
+        entry_id: &ClipboardEntryId,
+    ) -> Result<Option<(GuardedText, String)>, RecordError> {
+        self.content_at(entry_id, Instant::now())
+    }
+
+    fn content_at(
+        &self,
+        entry_id: &ClipboardEntryId,
+        now: Instant,
+    ) -> Result<Option<(GuardedText, String)>, RecordError> {
+        if let Some(held) = self.live(now).find(|held| held.entry.entry_id == *entry_id) {
             return Ok(Some((
-                String::from_utf8_lossy(held.content.as_bytes()).into_owned(),
+                GuardedText::try_from(
+                    std::str::from_utf8(held.content.as_bytes()).map_err(RecordError::HeldText)?,
+                )
+                .map_err(RecordError::Capacity)?,
                 held.entry.content_type.clone(),
             )));
         }
-        match self.db.query_row(
-            "SELECT content, content_type FROM clipboard_entries WHERE entry_id = ?1",
-            rusqlite::params![entry_id.as_uuid().to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ) {
-            Ok(found) => Ok(Some(found)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e),
-        }
+        let mut statement = self
+            .db
+            .prepare("SELECT content, content_type FROM clipboard_entries WHERE entry_id = ?1")?;
+        let mut rows = statement.query(rusqlite::params![entry_id.as_uuid().to_string()])?;
+        rows.next()?
+            .map(|row| Ok((guarded_column(row, 0)?, row.get(1)?)))
+            .transpose()
     }
 
     /// Delete `profile`'s entries, held and persisted: how many.
@@ -471,24 +561,23 @@ fn installation_namespace(snapshot: &sesame_config::v1::ConfigSnapshot) -> Optio
 ///
 /// # Errors
 ///
-/// The history database's error. The request is then refused with it: a
-/// reply states what the history holds, and a failed query states nothing.
+/// Database errors remain local. A failed query cannot establish an empty history.
 fn serve(
     history: &mut History,
     scope: &Scope,
-    request: ClipboardRequest,
-) -> rusqlite::Result<Reply> {
+    request: &ClipboardRequest,
+) -> Result<Reply, RecordError> {
     Ok(match request {
         ClipboardRequest::ClipboardHistory { profile, limit } => {
-            let entries = match scope.id(&profile) {
-                Some(id) => history.history(id, limit)?,
+            let entries = match scope.id(profile) {
+                Some(id) => history.history(id, *limit)?,
                 None => vec![],
             };
             tracing::debug!(%profile, count = entries.len(), "ClipboardHistory");
             Reply::ClipboardHistory { entries }
         }
         ClipboardRequest::ClipboardClear { profile } => {
-            let success = if let Some(id) = scope.id(&profile) {
+            let success = if let Some(id) = scope.id(profile) {
                 let deleted = history.clear(id)?;
                 tracing::info!(%profile, deleted, "ClipboardClear");
                 true
@@ -499,7 +588,7 @@ fn serve(
             Reply::ClipboardClear { success }
         }
         ClipboardRequest::ClipboardGet { entry_id } => {
-            let (content, content_type) = history.content(&entry_id)?.unzip();
+            let (content, content_type) = history.content(entry_id)?.unzip();
             Reply::ClipboardGet {
                 content,
                 content_type,
@@ -516,10 +605,11 @@ fn serve(
 /// history database, the sandbox, the runtime, the bus, the subscription to
 /// the default profile's changes), or when the session with the hub or
 /// that subscription ends. systemd restarts it.
-pub(crate) fn main() -> anyhow::Result<()> {
+pub(crate) fn main(owner: sesame_types::v1::exact::driver::Governance) -> anyhow::Result<()> {
     let cli = Cli::parse();
     cli.logging.install()?;
-    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
+    let owner = std::sync::Arc::new(owner);
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon, &owner)?;
     sesame_daemon::v1::prepare_resources(&config, 4096)?;
     let db = init_db(&layout.clipboard_db()?)?;
 
@@ -536,13 +626,14 @@ pub(crate) fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(&layout, config, History::new(db), confinement))
+        .block_on(run(&owner, &layout, config, History::new(db), confinement))
 }
 
 /// The selections captured from the compositor, `None` when capture is
 /// unavailable.
 #[cfg(target_os = "linux")]
-type Captures = Option<tokio::sync::mpsc::Receiver<sesame_platform_linux::v1::clipboard::Capture>>;
+type Captures =
+    Option<tokio::sync::mpsc::Receiver<sesame_platform_linux_bus::v1::clipboard::Capture>>;
 #[cfg(not(target_os = "linux"))]
 type Captures = ();
 
@@ -561,7 +652,7 @@ fn start_capture(layout: &sesame_layout::v1::Layout) -> Captures {
         }
     };
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    match sesame_platform_linux::v1::clipboard::spawn_capture(&socket, tx) {
+    match sesame_platform_linux_bus::v1::clipboard::spawn_capture(&socket, tx) {
         Ok(()) => {
             tracing::info!("clipboard capture started");
             Some(rx)
@@ -583,7 +674,7 @@ fn start_capture(_layout: &sesame_layout::v1::Layout) -> Captures {}
 /// What the daemon's own sources produce.
 enum Source {
     #[cfg(target_os = "linux")]
-    Captured(sesame_platform_linux::v1::clipboard::Capture),
+    Captured(sesame_platform_linux_bus::v1::clipboard::Capture),
     /// A held secret's time is up.
     Expired,
     /// The hub announced that the default profile is now this one; `None`
@@ -662,6 +753,7 @@ async fn next_source(
 
 /// The daemon, from bus connection to shutdown, inside the sandbox.
 async fn run(
+    owner: &std::sync::Arc<sesame_types::v1::exact::driver::Governance>,
     layout: &sesame_layout::v1::Layout,
     config: Config,
     mut history: History,
@@ -680,7 +772,7 @@ async fn run(
     };
     let mut config_now = initial.snapshot.config.clone();
     let mut captures = start_capture(layout);
-    let client = sesame_daemon::v1::connect_bus(layout, &IDENTITY).await?;
+    let client = sesame_daemon::v1::connect_bus(owner, layout, &IDENTITY).await?;
     // Subscribed before the status is asked: a default changed between
     // the two is announced to this subscription.
     let mut defaults = client
@@ -699,7 +791,7 @@ async fn run(
 
     sesame_daemon::v1::announce_started(&client, &IDENTITY, confinement).await;
     #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::systemd::notify_ready();
+    sesame_platform_linux::v1::notify::notify_ready();
     tracing::info!(daemon = %IDENTITY.daemon, profile = %scope.default, "ready, entering event loop");
 
     let ended = loop {
@@ -709,21 +801,19 @@ async fn run(
             Err(error) => break Err(error),
         };
         match wake {
-            Wake::Asked {
-                asker: _,
-                request,
-                level: _,
-                owed,
-            } => {
+            Wake::Asked(owed) => {
+                let request = owed.request();
                 let name = request.name();
                 match serve(&mut history, &scope, request) {
                     Ok(reply) => sesame_daemon::v1::answer(owed, &reply).await,
                     Err(error) => {
-                        tracing::error!(request = name, %error, "the history database did not serve a request");
-                        let detail = format!(
-                            "the clipboard history database does not serve {name}: {error}"
-                        );
-                        sesame_daemon::v1::refuse(owed, Refusal::Failed, &detail).await;
+                        tracing::error!(request = name, %error, "clipboard history did not serve a request");
+                        sesame_daemon::v1::refuse(
+                            owed,
+                            Refusal::Failed,
+                            "clipboard history unavailable",
+                        )
+                        .await;
                     }
                 }
             }
@@ -734,9 +824,8 @@ async fn run(
                 reloaded.applied(&client).await;
             }
             #[cfg(target_os = "linux")]
-            Wake::Own(Source::Captured(mut capture)) => {
-                record(&client, &mut history, &scope, &config_now, &capture).await;
-                zeroize::Zeroize::zeroize(&mut capture.text);
+            Wake::Own(Source::Captured(capture)) => {
+                record(&client, &mut history, &scope, &config_now, capture).await;
             }
             Wake::Own(Source::Expired) => {
                 for entry_id in history.expire(Instant::now()) {
@@ -774,7 +863,7 @@ async fn record(
     history: &mut History,
     scope: &Scope,
     config: &Config,
-    capture: &sesame_platform_linux::v1::clipboard::Capture,
+    capture: sesame_platform_linux_bus::v1::clipboard::Capture,
 ) {
     if scope
         .reported_default
@@ -794,10 +883,19 @@ async fn record(
         .unwrap_or_default();
     let selection = Selection {
         content_type: &capture.content_type,
-        text: &capture.text,
+        text: capture.text.as_ref(),
         secret_hint: capture.password_manager_hint,
     };
-    match history.record(profile, &clipboard, &selection, now_ms(), Instant::now()) {
+    let recorded = history.record(
+        profile,
+        &clipboard,
+        &selection,
+        now_ms(),
+        capture.captured_at,
+        Instant::now(),
+    );
+    drop(capture);
+    match recorded {
         Ok(Some(entry)) => {
             tracing::debug!(
                 entry_id = ?entry.entry_id,
@@ -879,8 +977,10 @@ mod tests {
         .unwrap();
     }
 
-    fn decode(conn: &Connection, entry_id: &str) -> rusqlite::Result<ClipboardEntry> {
-        conn.query_row(SELECT_ENTRY, rusqlite::params![entry_id], entry_from_row)
+    fn decode(conn: &Connection, entry_id: &str) -> Result<ClipboardEntry, RecordError> {
+        let mut statement = conn.prepare(SELECT_ENTRY)?;
+        let mut rows = statement.query(rusqlite::params![entry_id])?;
+        entry_from_row(rows.next()?.unwrap())
     }
 
     fn profile(name: &str) -> TrustProfileName {
@@ -943,7 +1043,9 @@ mod tests {
         insert(&conn, &id, &uuid::Uuid::now_v7().to_string(), "unknown", 1);
         assert!(matches!(
             decode(&conn, &id),
-            Err(rusqlite::Error::FromSqlConversionFailure(3, _, _))
+            Err(RecordError::Database(
+                rusqlite::Error::FromSqlConversionFailure(3, _, _)
+            ))
         ));
     }
 
@@ -954,14 +1056,18 @@ mod tests {
         insert(&conn, "not-a-uuid", &profile, "public", 1);
         assert!(matches!(
             decode(&conn, "not-a-uuid"),
-            Err(rusqlite::Error::FromSqlConversionFailure(0, _, _))
+            Err(RecordError::Database(
+                rusqlite::Error::FromSqlConversionFailure(0, _, _)
+            ))
         ));
 
         let id = uuid::Uuid::now_v7().to_string();
         insert(&conn, &id, "p1", "public", 1);
         assert!(matches!(
             decode(&conn, &id),
-            Err(rusqlite::Error::FromSqlConversionFailure(1, _, _))
+            Err(RecordError::Database(
+                rusqlite::Error::FromSqlConversionFailure(1, _, _)
+            ))
         ));
     }
 
@@ -972,14 +1078,19 @@ mod tests {
         insert(&conn, &id, &uuid::Uuid::now_v7().to_string(), "public", -1);
         assert!(matches!(
             decode(&conn, &id),
-            Err(rusqlite::Error::IntegralValueOutOfRange(5, -1))
+            Err(RecordError::Database(
+                rusqlite::Error::IntegralValueOutOfRange(5, -1)
+            ))
         ));
     }
 
     #[test]
     fn previews_are_one_line_and_bounded() {
-        assert_eq!(preview("a\nb\tc"), "a b c");
-        assert_eq!(preview(&"x".repeat(200)).chars().count(), PREVIEW_CHARS);
+        assert_eq!(preview("a\nb\tc").unwrap(), "a b c");
+        assert_eq!(
+            preview(&"x".repeat(200)).unwrap().as_ref().chars().count(),
+            PREVIEW_CHARS
+        );
     }
 
     #[test]
@@ -994,6 +1105,7 @@ mod tests {
                 &text("copied", false),
                 5,
                 Instant::now(),
+                Instant::now(),
             )
             .unwrap()
             .unwrap();
@@ -1005,7 +1117,7 @@ mod tests {
             limit: 10,
         };
         assert!(matches!(
-            serve(&mut history, &scope, request),
+            serve(&mut history, &scope, &request),
             Ok(Reply::ClipboardHistory { entries })
                 if entries.len() == 1 && entries[0].entry_id == entry.entry_id
                     && entries[0].preview == "copied"
@@ -1015,22 +1127,31 @@ mod tests {
             limit: 10,
         };
         assert!(matches!(
-            serve(&mut history, &scope, other),
+            serve(&mut history, &scope, &other),
             Ok(Reply::ClipboardHistory { entries }) if entries.is_empty()
         ));
         let get = ClipboardRequest::ClipboardGet {
             entry_id: entry.entry_id,
         };
-        assert!(matches!(
-            serve(&mut history, &scope, get),
-            Ok(Reply::ClipboardGet { content: Some(c), content_type: Some(t) })
-                if c == "copied" && t == "text/plain;charset=utf-8"
-        ));
+        let Reply::ClipboardGet {
+            content,
+            content_type,
+        } = serve(&mut history, &scope, &get).unwrap()
+        else {
+            panic!("wrong reply");
+        };
+        assert_eq!(
+            (content, content_type.as_deref()),
+            (
+                Some(GuardedText::try_from("copied").unwrap()),
+                Some("text/plain;charset=utf-8")
+            )
+        );
         let absent = ClipboardRequest::ClipboardGet {
             entry_id: ClipboardEntryId::new(),
         };
         assert!(matches!(
-            serve(&mut history, &scope, absent),
+            serve(&mut history, &scope, &absent),
             Ok(Reply::ClipboardGet {
                 content: None,
                 content_type: None
@@ -1062,7 +1183,7 @@ mod tests {
             },
         ] {
             let name = request.name();
-            assert!(serve(&mut history, &scope, request).is_err(), "{name}");
+            assert!(serve(&mut history, &scope, &request).is_err(), "{name}");
         }
     }
 
@@ -1083,29 +1204,29 @@ mod tests {
         let cfg = config(2, 30);
         assert!(
             history
-                .record(work, &cfg, &text("a", false), 1, now)
+                .record(work, &cfg, &text("a", false), 1, now, now)
                 .unwrap()
                 .is_some()
         );
         assert!(
             history
-                .record(work, &cfg, &text("a", false), 2, now)
+                .record(work, &cfg, &text("a", false), 2, now, now)
                 .unwrap()
                 .is_none()
         );
         assert!(
             history
-                .record(work, &cfg, &text("b", false), 3, now)
+                .record(work, &cfg, &text("b", false), 3, now, now)
                 .unwrap()
                 .is_some()
         );
         assert!(
             history
-                .record(work, &cfg, &text("c", false), 4, now)
+                .record(work, &cfg, &text("c", false), 4, now, now)
                 .unwrap()
                 .is_some()
         );
-        let previews: Vec<String> = history
+        let previews: Vec<GuardedText> = history
             .history(work, 10)
             .unwrap()
             .into_iter()
@@ -1114,10 +1235,79 @@ mod tests {
         assert_eq!(previews, ["c", "b"]);
         assert!(
             history
-                .record(work, &config(0, 30), &text("d", false), 5, now)
+                .record(work, &config(0, 30), &text("d", false), 5, now, now)
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn expiry_denies_reads_even_before_the_timer_runs() {
+        let work = ProfileId::of_profile(&ns(), "work");
+        let mut history = History::new(schema());
+        let now = Instant::now();
+        let selection = text("private", true);
+        let deadline = now + Duration::from_secs(1);
+        let before = deadline.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(
+            history
+                .record(work, &config(10, 1), &selection, 0, now, deadline)
+                .unwrap()
+                .is_none()
+        );
+        assert!(history.history(work, 1).unwrap().is_empty());
+        assert!(matches!(
+            history.record(work, &config(10, u64::MAX), &selection, 1, now, now),
+            Err(RecordError::Deadline)
+        ));
+        assert_eq!(history.next_expiry(), None);
+        let id = history
+            .record(work, &config(10, 1), &selection, 2, now, before)
+            .unwrap()
+            .unwrap()
+            .entry_id;
+        assert_eq!(history.history_at(work, 1, before).unwrap().len(), 1);
+        assert!(history.content_at(&id, before).unwrap().is_some());
+        assert!(history.content_at(&id, deadline).unwrap().is_none());
+        assert!(history.history_at(work, 1, deadline).unwrap().is_empty());
+        assert_eq!(history.expire(deadline), [id]);
+        assert_eq!(history.expire(deadline), Vec::<ClipboardEntryId>::new());
+    }
+
+    #[test]
+    fn invalid_held_text_is_not_a_database_failure() {
+        use std::error::Error;
+        let work = ProfileId::of_profile(&ns(), "work");
+        let mut history = History::new(schema());
+        let now = Instant::now();
+        let entry = history
+            .record(work, &config(1, 1), &text("private", true), 0, now, now)
+            .unwrap()
+            .unwrap();
+        history.held[0].content = SensitiveBytes::try_from_slice(b"private\xff").unwrap();
+        let error = history.content_at(&entry.entry_id, now).unwrap_err();
+        assert!(matches!(error, RecordError::HeldText(_)));
+        assert!(error.source().unwrap().is::<std::str::Utf8Error>());
+        assert_eq!(error.to_string(), "invalid protected clipboard text");
+    }
+
+    #[test]
+    fn recording_errors_keep_the_cause_out_of_diagnostics() {
+        use std::error::Error;
+        let error = RecordError::from(rusqlite::Error::ToSqlConversionFailure("private".into()));
+        assert!(error.source().unwrap().is::<rusqlite::Error>());
+        assert!(!format!("{error} {error:?}").contains("private"));
+        let error = RecordError::Memory(ProtectedAllocError::Unsupported);
+        assert!(error.source().unwrap().is::<ProtectedAllocError>());
+        let refused = Vec::<Held>::new().try_reserve(usize::MAX).unwrap_err();
+        let error = RecordError::Capacity(refused);
+        assert!(
+            error
+                .source()
+                .unwrap()
+                .is::<std::collections::TryReserveError>()
+        );
+        assert!(RecordError::Deadline.source().is_none());
     }
 
     #[test]
@@ -1126,7 +1316,7 @@ mod tests {
         let mut history = History::new(schema());
         let now = Instant::now();
         let entry = history
-            .record(work, &config(10, 30), &text("hunter2", true), 7, now)
+            .record(work, &config(10, 30), &text("hunter2", true), 7, now, now)
             .unwrap()
             .unwrap();
         assert_eq!(entry.sensitivity, SensitivityClass::Secret);
@@ -1138,25 +1328,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(persisted, 0, "a secret is never written to the database");
+        let (content, mime) = history.content(&entry.entry_id).unwrap().unwrap();
         assert_eq!(
-            history.content(&entry.entry_id).unwrap(),
-            Some(("hunter2".into(), "text/plain;charset=utf-8".into()))
+            (content, mime.as_str()),
+            (
+                GuardedText::try_from("hunter2").unwrap(),
+                "text/plain;charset=utf-8"
+            )
         );
         assert_eq!(history.history(work, 10).unwrap().len(), 1);
 
         assert_eq!(history.next_expiry(), Some(now + Duration::from_secs(30)));
-        assert!(history.expire(now).is_empty());
+        assert_eq!(history.expire(now), Vec::<ClipboardEntryId>::new());
         assert_eq!(
             history.expire(now + Duration::from_secs(30)),
             [entry.entry_id]
         );
-        assert_eq!(history.content(&entry.entry_id).unwrap(), None);
+        assert!(history.content(&entry.entry_id).unwrap().is_none());
         assert_eq!(history.next_expiry(), None);
 
         // A TTL of 0 keeps no secret; without detection the hint is ignored.
         assert!(
             history
-                .record(work, &config(10, 0), &text("x", true), 8, now)
+                .record(work, &config(10, 0), &text("x", true), 8, now, now)
                 .unwrap()
                 .is_none()
         );
@@ -1165,10 +1359,11 @@ mod tests {
             ..config(10, 30)
         };
         let public = history
-            .record(work, &undetected, &text("y", true), 9, now)
+            .record(work, &undetected, &text("y", true), 9, now, now)
             .unwrap()
             .unwrap();
         assert_eq!(public.sensitivity, SensitivityClass::Public);
+        assert_eq!(public.preview, "y");
     }
 
     #[test]
@@ -1179,19 +1374,19 @@ mod tests {
         let mut history = History::new(schema());
         let now = Instant::now();
         history
-            .record(work, &config(10, 30), &text("a", false), 1, now)
+            .record(work, &config(10, 30), &text("a", false), 1, now, now)
             .unwrap();
         history
-            .record(work, &config(10, 30), &text("s", true), 2, now)
+            .record(work, &config(10, 30), &text("s", true), 2, now, now)
             .unwrap();
         history
-            .record(home, &config(10, 30), &text("h", false), 3, now)
+            .record(home, &config(10, 30), &text("h", false), 3, now, now)
             .unwrap();
         assert!(matches!(
             serve(
                 &mut history,
                 &scope,
-                ClipboardRequest::ClipboardClear {
+                &ClipboardRequest::ClipboardClear {
                     profile: profile("work")
                 }
             ),
@@ -1214,7 +1409,7 @@ mod tests {
             serve(
                 &mut history,
                 &scope,
-                ClipboardRequest::ClipboardClear {
+                &ClipboardRequest::ClipboardClear {
                     profile: profile("work")
                 }
             ),
@@ -1224,7 +1419,7 @@ mod tests {
             serve(
                 &mut history,
                 &scope,
-                ClipboardRequest::ClipboardHistory {
+                &ClipboardRequest::ClipboardHistory {
                     profile: profile("work"),
                     limit: 10
                 }

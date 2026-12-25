@@ -55,26 +55,26 @@ const PF_EXITING: u64 = 0x4;
 /// Why no agent was registered, or why one did not end as asked.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
-    #[error("the controlling terminal cannot be opened: {0}")]
+    #[error("the controlling terminal cannot be opened")]
     Terminal(#[source] Errno),
     #[error(
         "an authentication agent is started from the main thread only: its parent-death signal \
          follows the thread that starts it"
     )]
     NotMainThread,
-    #[error("the agent's notify pipe cannot be made: {0}")]
+    #[error("the agent's notify pipe cannot be made")]
     Pipe(#[source] Errno),
-    #[error("{program} does not start: {source}")]
+    #[error("{program} does not start")]
     Spawn {
         program: String,
         #[source]
         source: io::Error,
     },
-    #[error("the agent's process cannot be watched or signalled: {0}")]
+    #[error("the agent's process cannot be watched or signalled")]
     Process(#[source] Errno),
-    #[error("the agent's process state cannot be read: {0}")]
+    #[error("the agent's process state cannot be read")]
     State(#[source] io::Error),
-    #[error("waiting for the agent to register failed: {0}")]
+    #[error("waiting for the agent to register failed")]
     Wait(#[source] Errno),
     #[error("{program} did not register within {} s and is ended", .within.as_secs())]
     Unregistered { program: String, within: Duration },
@@ -85,9 +85,9 @@ pub enum AgentError {
     EndedUnregistered { program: String, status: ExitStatus },
     #[error("{program} ended before it was closed ({status})")]
     EndedEarly { program: String, status: ExitStatus },
-    #[error("the agent cannot be reaped: {0}")]
+    #[error("the agent cannot be reaped")]
     Reap(#[source] io::Error),
-    #[error("the controlling terminal's attributes are not restored after the agent: {0}")]
+    #[error("the controlling terminal's attributes are not restored after the agent")]
     Restore(#[source] Errno),
 }
 

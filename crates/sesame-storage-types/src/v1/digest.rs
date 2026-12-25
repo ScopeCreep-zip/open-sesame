@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 /// identity, freshness, custody, or rollback resistance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Digest(pub [u8; 32]);
+pub struct Digest(
+    #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")] pub [u8; 32],
+);
 
 pub use Digest as ContentDigest;
 

@@ -9,11 +9,11 @@ use crate::v1::render::OverlayTheme;
 use crate::v1::surface::wayland::{self, OverlayCmd, OverlayEvent};
 use crate::v1::winlist::Refresh;
 use anyhow::Context;
-use sesame_bus::v1::dialler::{Dialler, Owed};
+use sesame_bus::v1::dialler::{Asked, Dialler};
 use sesame_config::v1::{Config, WmConfig};
 use sesame_types::v1::{
-    LauncherRequest, OverlayRequest, REPLY_TIMEOUT, Reply, ResolvedApps, SecurityLevel,
-    WindowManagerRequest,
+    ApplicationFailure, LauncherRequest, OverlayRequest, PrivateCause, REPLY_TIMEOUT, Reply,
+    ResolvedApps, SecurityLevel, WindowManagerRequest,
 };
 use std::time::{Duration, Instant};
 
@@ -211,7 +211,7 @@ impl Runtime {
     pub fn overlay_died(&mut self, respawns: &mut Respawns) -> anyhow::Result<()> {
         tracing::error!("overlay thread has died (event channel closed), scheduling respawn");
         self.config_state
-            .resource_lost("overlay thread exited".into());
+            .resource_lost(ApplicationFailure::RendererUnavailable, None);
         respawns.schedule()?;
         self.controller.force_idle();
         self.launch_pending.discard();
@@ -266,25 +266,50 @@ impl Runtime {
             .send(Self::reconfiguration(&candidate, Some(reply)))
             .is_err()
         {
-            reload.reject("overlay command channel closed".into());
+            reload.reject(ApplicationFailure::RendererUnavailable, None);
             anyhow::bail!("overlay unavailable during configuration application");
         }
-        match tokio::time::timeout(RECONFIGURE_TIMEOUT, acknowledged).await {
-            Ok(Ok(Ok(()))) => {
-                self.wm_config = candidate;
-                reload.applied(&self.client).await;
-                Ok(())
-            }
+        if let Some(confirmed) =
+            Self::acknowledge_renderer(reload, acknowledged, RECONFIGURE_TIMEOUT).await?
+        {
+            self.wm_config = candidate;
+            confirmed.applied(&self.client).await;
+        }
+        Ok(())
+    }
+
+    /// Only a positive acknowledgement returns the authority to commit.
+    /// A refusal leaves both sides on the old settings; an indeterminate
+    /// outcome requires a restart before serving further requests.
+    async fn acknowledge_renderer(
+        reload: sesame_daemon::v1::Reload,
+        acknowledged: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<sesame_daemon::v1::Reload>> {
+        match tokio::time::timeout(timeout, acknowledged).await {
+            Ok(Ok(Ok(()))) => Ok(Some(reload)),
             Ok(Ok(Err(reason))) => {
-                reload.reject(reason);
-                Ok(())
+                reload.reject(
+                    ApplicationFailure::Preparation,
+                    Some(PrivateCause::new(reason)),
+                );
+                Ok(None)
             }
-            other => {
-                let reason = format!("overlay configuration acknowledgement failed: {other:?}");
-                reload.reject(reason.clone());
+            Ok(Err(error)) => {
+                reload.reject(
+                    ApplicationFailure::RendererUnavailable,
+                    Some(PrivateCause::new(error)),
+                );
+                anyhow::bail!("overlay configuration acknowledgement channel closed")
+            }
+            Err(error) => {
+                reload.reject(
+                    ApplicationFailure::RendererUnconfirmed,
+                    Some(PrivateCause::new(error)),
+                );
                 // An unconfirmed renderer may still apply the queued command;
                 // restarting prevents serving a mixed controller/renderer state.
-                anyhow::bail!(reason)
+                anyhow::bail!("overlay configuration acknowledgement timed out")
             }
         }
     }
@@ -295,18 +320,18 @@ impl Runtime {
         self.overlay(Self::reconfiguration(&self.wm_config, None));
     }
 
-    /// Serve `request`, answering `owed`. An overlay activation is answered
+    /// Serve the admitted request. An overlay activation is answered
     /// as taken before the overlay is driven, so its asker is not held for
     /// the activation.
-    pub async fn serve(&mut self, request: WindowManagerRequest, owed: Owed) {
-        let reply = match request {
+    pub async fn serve(&mut self, owed: Asked<WindowManagerRequest>) {
+        let reply = match owed.request() {
             WindowManagerRequest::WmListWindows => {
                 let mut windows = self.windows.lock().await.clone();
                 mru::reorder(&mut windows, |w| w.id.to_string(), &self.mru.load());
                 Reply::WmListWindows { windows }
             }
             WindowManagerRequest::WmActivateWindow { window_id } => Reply::WmActivateWindow {
-                success: self.activate_by_id(&window_id).await,
+                success: self.activate_by_id(window_id).await,
             },
             WindowManagerRequest::WmHints => {
                 let config = self.controller_config().await;
@@ -317,8 +342,9 @@ impl Runtime {
             }
             WindowManagerRequest::WmActivateOverlay { activation } => {
                 tracing::info!(activation = activation.id(), "overlay activation requested");
+                let event = activation_event(*activation);
                 sesame_daemon::v1::answer(owed, &Reply::WmActivateOverlay).await;
-                self.activate(activation_event(activation)).await;
+                self.activate(event).await;
                 return;
             }
         };
@@ -373,6 +399,95 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn renderer_acknowledgement_controls_commit_restart_and_private_causes() {
+        use sesame_types::v1::{ConfigApplication, ConfigError, DaemonId, Error};
+        use tokio::sync::oneshot;
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = sesame_layout::v1::Layout::under(root.path());
+        layout.bootstrap().unwrap();
+        let mut watch = sesame_daemon::v1::watch_config(&layout, Config::default()).unwrap();
+        let initial = watch.candidate().unwrap();
+        let revision = initial.snapshot.revision;
+        assert!(initial.applied_event(DaemonId::new()).is_some());
+
+        for expected in [
+            ApplicationFailure::Preparation,
+            ApplicationFailure::RendererUnavailable,
+            ApplicationFailure::RendererUnconfirmed,
+        ] {
+            let reload = watch.candidate().unwrap();
+            let (reply, acknowledged) = oneshot::channel();
+            let late = match expected {
+                ApplicationFailure::Preparation => {
+                    reply.send(Err("private-marker".to_owned())).unwrap();
+                    None
+                }
+                ApplicationFailure::RendererUnavailable => {
+                    drop(reply);
+                    None
+                }
+                ApplicationFailure::RendererUnconfirmed => Some(reply),
+                _ => unreachable!(),
+            };
+            let result = Runtime::acknowledge_renderer(reload, acknowledged, Duration::ZERO).await;
+            if expected == ApplicationFailure::Preparation {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err());
+            }
+            if let Some(reply) = late {
+                assert!(reply.send(Ok(())).is_err());
+            }
+            let status = watch.application().status().unwrap();
+            assert_eq!(status.applied, Some(revision));
+            assert_eq!(
+                status.application,
+                ConfigApplication::Rejected {
+                    revision,
+                    reason: expected,
+                }
+            );
+            assert!(!format!("{status:?}").contains("private-marker"));
+            let Error::PolicyUnavailable(local) = watch.application().policy().unwrap_err() else {
+                panic!("renderer failure must block policy");
+            };
+            let Some(Error::Config(ConfigError::Application {
+                reason,
+                cause: Some(native),
+            })) = local.inspect::<Error>()
+            else {
+                panic!("missing renderer failure");
+            };
+            assert_eq!(*reason, expected);
+            assert!(!format!("{native:?}").contains("private-marker"));
+            match expected {
+                ApplicationFailure::RendererUnavailable => {
+                    assert!(native.inspect::<oneshot::error::RecvError>().is_some());
+                }
+                ApplicationFailure::RendererUnconfirmed => {
+                    assert!(native.inspect::<tokio::time::error::Elapsed>().is_some());
+                }
+                ApplicationFailure::Preparation => {}
+                _ => unreachable!(),
+            }
+        }
+
+        let reload = watch.candidate().unwrap();
+        let attempt = reload.attempt();
+        let (reply, acknowledged) = oneshot::channel();
+        reply.send(Ok(())).unwrap();
+        let confirmed = Runtime::acknowledge_renderer(reload, acknowledged, RECONFIGURE_TIMEOUT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed.attempt(), attempt);
+        assert!(watch.application().policy().is_err());
+        assert!(confirmed.applied_event(DaemonId::new()).is_some());
+        assert!(watch.application().policy().is_ok());
+    }
 
     #[test]
     fn wm_config_comes_from_the_default_profile() {

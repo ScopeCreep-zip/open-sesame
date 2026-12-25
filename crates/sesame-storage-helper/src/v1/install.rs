@@ -39,9 +39,7 @@ const MAX_PLIST_BYTES: u64 = 64 * 1024;
 pub enum InstallError {
     #[error("installer must run as root (euid {0})")]
     NotRoot(u32),
-    #[error(
-        "{path} is not a root-owned 0755 regular file under directories only root writes: {source}"
-    )]
+    #[error("{path} is not a root-owned 0755 regular file under directories only root writes")]
     UnsafeBinary {
         path: PathBuf,
         #[source]
@@ -54,14 +52,22 @@ pub enum InstallError {
         installed: String,
         installing: &'static str,
     },
-    #[error("custody: {0}")]
+    #[error("installation file custody failed")]
     Custody(#[from] CustodyError),
-    #[error("authorization database: {0}")]
+    #[error("authorization database operation failed")]
     AuthorizationDb(#[from] AuthorizationDbError),
-    #[error("launchd: {0}")]
+    #[error("launchd registration operation failed")]
     Launchd(#[from] LaunchctlError),
     #[error("generated path {0} has no file name")]
     PathShape(&'static str),
+}
+
+impl From<ReconcileError<CustodyError>> for InstallError {
+    fn from(error: ReconcileError<CustodyError>) -> Self {
+        match error {
+            ReconcileError::Custody(cause) | ReconcileError::Decide(cause) => Self::Custody(cause),
+        }
+    }
 }
 
 /// Report of one installation.
@@ -127,22 +133,16 @@ fn record_version(state: &TrustedDirectory) -> Result<(), InstallError> {
     let installing = Version::parse(env!("CARGO_PKG_VERSION"))
         .ok_or(InstallError::PathShape("CARGO_PKG_VERSION"))?;
     let mut refused = None;
-    state
-        .reconcile_file::<CustodyError>(VERSION_FILE, MAX_VERSION_BYTES, |recorded| {
-            if let Some(recorded) = recorded
-                && let Some(installed) = std::str::from_utf8(recorded).ok().and_then(Version::parse)
-                && installed > installing
-            {
-                refused = Some(installed);
-                return Ok(None);
-            }
-            Ok(Some(env!("CARGO_PKG_VERSION").as_bytes().to_vec()))
-        })
-        .map_err(|error| match error {
-            ReconcileError::Custody(error) | ReconcileError::Decide(error) => {
-                InstallError::Custody(error)
-            }
-        })?;
+    state.reconcile_file::<CustodyError>(VERSION_FILE, MAX_VERSION_BYTES, |recorded| {
+        if let Some(recorded) = recorded
+            && let Some(installed) = std::str::from_utf8(recorded).ok().and_then(Version::parse)
+            && installed > installing
+        {
+            refused = Some(installed);
+            return Ok(None);
+        }
+        Ok(Some(env!("CARGO_PKG_VERSION").as_bytes().to_vec()))
+    })?;
     match refused {
         Some(installed) => Err(InstallError::Downgrade {
             installed: installed.to_string(),
@@ -212,11 +212,7 @@ fn write_plist(name: &str, rendered: &str) -> Result<bool, InstallError> {
         .reconcile_file::<CustodyError>(name, MAX_PLIST_BYTES, |_| {
             Ok(Some(rendered.as_bytes().to_vec()))
         })
-        .map_err(|error| match error {
-            ReconcileError::Custody(error) | ReconcileError::Decide(error) => {
-                InstallError::Custody(error)
-            }
-        })
+        .map_err(InstallError::from)
 }
 
 fn ensure_registered(label: &str, plist_path: &str) -> Result<bool, InstallError> {

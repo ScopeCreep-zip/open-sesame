@@ -23,9 +23,11 @@ use sesame_bus::v1::dialler::Dialler;
 use sesame_bus::v1::transition;
 use sesame_crypto::v1::SecureVec;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
-    AuthFactorId, Daemon, FACTOR_REPLY_TIMEOUT, KEYRING_UNLOCK_REPLY_TIMEOUT, LauncherRequest,
-    ProfileAvailability, REPLY_TIMEOUT, Reply, SecretsRequest, SecurityLevel, TrustProfileName,
+    AuthFactorId, FACTOR_REPLY_TIMEOUT, KEYRING_UNLOCK_REPLY_TIMEOUT, KeyringFailure,
+    LauncherRequest, ProfileAvailability, REPLY_TIMEOUT, Reply, SecretsRequest, SecurityLevel,
+    TrustProfileName,
 };
 
 /// The progress shown while the factors without interaction are submitted.
@@ -41,7 +43,7 @@ fn verifying(profile: &TrustProfileName) -> String {
 /// What follows the password factor's `progress`: the status to report, or
 /// `None` when the vault's policy requires further factors, which are
 /// resolved next.
-fn after_password(progress: FactorProgress) -> Option<UnlockStatus> {
+fn after_password(progress: &FactorProgress) -> Option<UnlockStatus> {
     match progress {
         FactorProgress::Unlocked | FactorProgress::AlreadyUnlocked => Some(UnlockStatus::Unlocked),
         FactorProgress::MoreRequired => None,
@@ -82,9 +84,10 @@ impl Runtime {
     pub(crate) fn resolve_unlock(&mut self, profile: TrustProfileName) {
         tracing::info!(audit = "unlock-flow", event_type = "unlock-resolve", %profile, "resolving vault unlock factors");
         self.show_unlock_progress(authenticating(&profile));
+        let owner = std::sync::Arc::clone(&self.owner);
         let (client, layout) = (self.client.clone(), self.layout.clone());
         self.unlock_pending.set(async move {
-            let status = resolve(&client, &layout, &profile).await;
+            let status = resolve(&owner, &client, &layout, &profile).await;
             Event::UnlockStatus { profile, status }
         });
     }
@@ -101,10 +104,11 @@ impl Runtime {
         // runtime keeps an unallocated one: the next entry allocates its
         // own (`Runtime::password_char`).
         let password = std::mem::take(&mut self.password_buffer);
+        let owner = std::sync::Arc::clone(&self.owner);
         let (client, layout) = (self.client.clone(), self.layout.clone());
         self.unlock_pending.set(async move {
-            let status = match password_factor(&client, &layout, password, &profile).await {
-                Ok(None) => resolve(&client, &layout, &profile).await,
+            let status = match password_factor(&owner, &client, &layout, password, &profile).await {
+                Ok(None) => resolve(&owner, &client, &layout, &profile).await,
                 Ok(Some(status)) | Err(status) => status,
             };
             Event::UnlockStatus { profile, status }
@@ -135,22 +139,34 @@ async fn activate(client: &Dialler, profile: TrustProfileName) {
             return;
         }
     };
-    match transition::execute(client, &intent).await {
+    let result = transition::execute(client, &intent).await;
+    match result {
         Ok(execution) => {
             tracing::info!(audit = "unlock-flow", event_type = "profile-activated", %profile, operation = %intent.operation_id, executor = %execution.executor, "profile activated");
         }
         Err(error) => {
-            tracing::error!(audit = "unlock-flow", event_type = "profile-activate-failed", %profile, %error, "profile activation not applied");
+            if error.is_unconfirmed() {
+                tracing::warn!(audit = "unlock-flow", event_type = "profile-activate-unconfirmed", %profile, operation = %intent.operation_id, %error, "profile activation not confirmed");
+            } else {
+                tracing::error!(audit = "unlock-flow", event_type = "profile-activate-failed", %profile, operation = %intent.operation_id, %error, "profile activation request failed");
+            }
         }
     }
 }
 
 /// The keying `profile`'s factors derive under.
-fn keying(
+async fn keying(
+    owner: &Governance,
     layout: &Layout,
     profile: &TrustProfileName,
 ) -> Result<sesame_auth::v1::VaultKeying, UnlockStatus> {
-    sesame_auth::v1::VaultMetadata::load_keying(layout, profile)
+    owner.scope::<sesame_auth::v1::VaultMetadata>()
+        .run(tokio::time::sleep(FACTOR_REPLY_TIMEOUT), |scope| {
+            sesame_auth::v1::VaultMetadata::load_keying(scope, layout, profile)
+        })
+        .await
+        .map_err(sesame_auth::v1::AuthError::from)
+        .and_then(std::convert::identity)
         .map(|(_, keying)| keying)
         .map_err(|e| {
             tracing::error!(%profile, audit = "unlock-flow", error = %e, "vault keying unavailable");
@@ -190,8 +206,13 @@ async fn remaining_factors(
 /// interaction the first remaining interactive factor requires. A factor
 /// without interaction that is unavailable or fails is logged and the next
 /// one is tried.
-async fn resolve(client: &Dialler, layout: &Layout, profile: &TrustProfileName) -> UnlockStatus {
-    let keying = match keying(layout, profile) {
+async fn resolve(
+    owner: &Governance,
+    client: &Dialler,
+    layout: &Layout,
+    profile: &TrustProfileName,
+) -> UnlockStatus {
+    let keying = match keying(owner, layout, profile).await {
         Ok(keying) => keying,
         Err(status) => return status,
     };
@@ -205,14 +226,19 @@ async fn resolve(client: &Dialler, layout: &Layout, profile: &TrustProfileName) 
     for factor in remaining {
         if factor == AuthFactorId::PlatformKeyring {
             match keyring_factor(client, profile).await {
-                Some(progress) if progress.is_unlocked() => return UnlockStatus::Unlocked,
-                Some(FactorProgress::MoreRequired) => {}
-                Some(progress) => {
+                Ok(Some(progress)) if progress.is_unlocked() => return UnlockStatus::Unlocked,
+                Ok(Some(FactorProgress::MoreRequired)) => {}
+                Ok(Some(progress)) => {
                     tracing::warn!(%profile, %factor, audit = "unlock-flow", ?progress, "factor rejected by the secrets daemon");
                     unavailable.get_or_insert(factor);
                 }
-                None => {
+                Ok(None) => {
                     unavailable.get_or_insert(factor);
+                }
+                Err(reason) => {
+                    return UnlockStatus::Failed {
+                        message: reason.to_string(),
+                    };
                 }
             }
             continue;
@@ -276,12 +302,16 @@ async fn resolve(client: &Dialler, layout: &Layout, profile: &TrustProfileName) 
 /// Have the launcher read and submit `profile`'s platform keyring factor:
 /// the secrets daemon's answer, or `None` when the factor could not be
 /// submitted (no credential store, the keyring locked or its prompt
-/// dismissed, no KEK, or the launcher unreachable), which the unlock treats
-/// as an unavailable factor. The keyring's own prompt waits for the user;
+/// dismissed, no KEK). An uncertain submission stops the unlock before
+/// another factor can be submitted. The keyring's own prompt waits for the user;
 /// [`KEYRING_UNLOCK_REPLY_TIMEOUT`] bounds a prompt left open.
-async fn keyring_factor(client: &Dialler, profile: &TrustProfileName) -> Option<FactorProgress> {
+async fn keyring_factor(
+    client: &Dialler,
+    profile: &TrustProfileName,
+) -> Result<Option<FactorProgress>, KeyringFailure> {
     let request = LauncherRequest::KeyringUnlock {
-        profile: profile.clone(),
+        profile: TrustProfileName::try_from(profile)
+            .map_err(|_| KeyringFailure::StorageUnavailable)?,
     }
     .into();
     let reply = match client
@@ -294,22 +324,58 @@ async fn keyring_factor(client: &Dialler, profile: &TrustProfileName) -> Option<
     {
         Ok(reply) => reply,
         Err(e) => {
-            tracing::warn!(%profile, audit = "unlock-flow", error = %e, "keyring unlock not answered by {}", Daemon::Launcher);
-            return None;
+            tracing::warn!(
+                audit = "unlock-flow",
+                errno = sesame_types::v1::PrivateCause::errno(&e),
+                "keyring unlock not confirmed"
+            );
+            return Err(KeyringFailure::Unconfirmed);
         }
     };
-    if let Reply::KeyringUnlockFailed { reason, .. } = &reply {
-        tracing::info!(%profile, audit = "unlock-flow", %reason, "platform keyring factor unavailable");
-        return None;
+    keyring_answer(profile, reply)
+}
+
+fn keyring_answer(
+    profile: &TrustProfileName,
+    reply: Reply,
+) -> Result<Option<FactorProgress>, KeyringFailure> {
+    match &reply {
+        Reply::KeyringUnlockFailed {
+            profile: target,
+            reason,
+        } if target == profile => {
+            tracing::info!(
+                audit = "unlock-flow",
+                class = reason.class(),
+                "platform keyring factor unavailable"
+            );
+            return match reason {
+                KeyringFailure::Unconfirmed => Err(*reason),
+                KeyringFailure::StoreUnreachable
+                | KeyringFailure::Enrollment(_)
+                | KeyringFailure::FactorRefused
+                | KeyringFailure::TimedOut
+                | KeyringFailure::StorageUnavailable
+                | KeyringFailure::AtCapacity => Ok(None),
+            };
+        }
+        Reply::Factor {
+            profile: target, ..
+        }
+        | Reply::UnlockRejected {
+            profile: Some(target),
+            ..
+        } if target == profile => {}
+        _ => return Err(KeyringFailure::Unconfirmed),
     }
     match FactorProgress::from_response(reply) {
         Ok(progress) => {
             tracing::info!(%profile, audit = "unlock-flow", ?progress, "platform keyring factor submitted by the launcher");
-            Some(progress)
+            Ok(Some(progress))
         }
         Err(e) => {
             tracing::error!(%profile, audit = "unlock-flow", error = %e, "unexpected answer to the keyring unlock request");
-            None
+            Err(KeyringFailure::Unconfirmed)
         }
     }
 }
@@ -325,7 +391,10 @@ async fn submit_factor(
         tracing::error!(%profile, %factor, audit = "unlock-flow", %message, "factor submission failed");
         UnlockStatus::Failed { message }
     };
-    let request = outcome.into_factor_submit(profile).into();
+    let request = outcome
+        .into_factor_submit(profile)
+        .map_err(|_| failed("factor submission storage unavailable".into()))?
+        .into();
     let reply = client
         .ask(&request, SecurityLevel::Internal, FACTOR_REPLY_TIMEOUT)
         .await
@@ -343,6 +412,7 @@ async fn submit_factor(
 /// Unwrap and submit the password factor: the status it settles, or `None`
 /// when the vault requires further factors.
 async fn password_factor(
+    owner: &Governance,
     client: &Dialler,
     layout: &Layout,
     password: SecureVec,
@@ -353,7 +423,7 @@ async fn password_factor(
             error: Some("Enter the password".into()),
         }));
     }
-    let keying = keying(layout, profile)?;
+    let keying = keying(owner, layout, profile).await?;
     let backend = sesame_auth::v1::PasswordBackend::new().with_password(password);
     let outcome = match backend.unlock(profile, layout, &keying).await {
         Ok(outcome) => outcome,
@@ -371,7 +441,7 @@ async fn password_factor(
         }
     };
     Ok(after_password(
-        submit_factor(client, outcome, profile).await?,
+        &submit_factor(client, outcome, profile).await?,
     ))
 }
 
@@ -384,14 +454,46 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_password_of_a_multi_factor_vault_continues_to_the_next_factor() {
-        assert_eq!(after_password(FactorProgress::MoreRequired), None);
+    fn unresolved_keyring_submission_stops_automatic_factor_selection() {
+        let failed = |profile, reason| Reply::KeyringUnlockFailed { profile, reason };
         assert_eq!(
-            after_password(FactorProgress::Unlocked),
+            keyring_answer(&work(), failed(work(), KeyringFailure::FactorRefused)),
+            Ok(None)
+        );
+        for reply in [
+            failed(work(), KeyringFailure::Unconfirmed),
+            failed(
+                TrustProfileName::try_from("other").unwrap(),
+                KeyringFailure::FactorRefused,
+            ),
+            Reply::SetDefaultProfile { success: true },
+        ] {
+            assert_eq!(
+                keyring_answer(&work(), reply),
+                Err(KeyringFailure::Unconfirmed)
+            );
+        }
+        assert_eq!(
+            keyring_answer(
+                &work(),
+                Reply::UnlockRejected {
+                    profile: Some(work()),
+                    reason: sesame_types::v1::UnlockRejectedReason::AlreadyUnlocked,
+                }
+            ),
+            Ok(Some(FactorProgress::AlreadyUnlocked))
+        );
+    }
+
+    #[test]
+    fn an_accepted_password_of_a_multi_factor_vault_continues_to_the_next_factor() {
+        assert_eq!(after_password(&FactorProgress::MoreRequired), None);
+        assert_eq!(
+            after_password(&FactorProgress::Unlocked),
             Some(UnlockStatus::Unlocked)
         );
         assert_eq!(
-            after_password(FactorProgress::AlreadyUnlocked),
+            after_password(&FactorProgress::AlreadyUnlocked),
             Some(UnlockStatus::Unlocked)
         );
     }
@@ -399,11 +501,11 @@ mod tests {
     #[test]
     fn a_rejected_password_factor_shows_the_reason() {
         assert_eq!(
-            after_password(FactorProgress::Rejected {
-                reason: Some("partial unlock expired".into())
+            after_password(&FactorProgress::Rejected {
+                reason: Some(sesame_types::v1::FactorFailure::Expired)
             }),
             Some(UnlockStatus::NeedsPassword {
-                error: Some("Rejected: partial unlock expired".into())
+                error: Some("Rejected: partial unlock expired; submit the factors again".into())
             })
         );
     }

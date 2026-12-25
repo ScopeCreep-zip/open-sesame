@@ -1,239 +1,208 @@
-//! Structured diagnostics for workspace storage operations.
-//!
-//! Diagnostics expose platform-specific details for support and
-//! troubleshooting without making portable control flow branch on
-//! platform-specific strings. They are consumed by inspection
-//! state, reconciliation plans, and operation outcomes.
-//!
-//! Diagnostics support:
-//! - Serialization for persistence in helper journals and receipts.
-//! - Filtering by severity and code prefix for doctor output.
-//! - Aggregation across multiple storage operations.
-//! - Machine-parseable codes for CI integration.
-//! - Severity escalation policies.
-
-use std::collections::BTreeMap;
-use std::fmt;
-use std::path::PathBuf;
+//! Storage observations. Native configuration lines stay in backend evidence.
 
 use serde::{Deserialize, Serialize};
 
-/// A structured diagnostic fact from a storage operation.
-///
-/// Each diagnostic has a hierarchical code, severity, human-readable
-/// summary, and optional structured attributes for programmatic
-/// consumption.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StorageDiagnostic {
-    /// Hierarchical code identifying the diagnostic.
-    ///
-    /// Convention: `{platform}.{subsystem}.{condition}`
-    ///
-    /// Examples:
-    /// - `macos.apfs.duplicate_label`
-    /// - `macos.synthetic.conflicting_entry`
-    /// - `macos.service.requires_approval`
-    /// - `macos.mount.incorrect_location`
-    /// - `macos.encryption.filevault_disabled`
-    /// - `linux.luks.mapper_active`
-    /// - `linux.systemd.unit_failed`
-    /// - `windows.bitlocker.protection_suspended`
-    /// - `storage.ownership.uid_mismatch`
-    /// - `storage.receipt.version_incompatible`
-    pub code: String,
+use super::identity::ResourceUuid;
+use super::specification::PermissionMode;
+use super::state::DirectoryOwner;
 
-    /// Severity of the diagnostic.
-    pub severity: DiagnosticSeverity,
+/// Wire variants: 0 file, 1 symlink, 2 FIFO, 3 socket, 4 character device,
+/// 5 block device, 6 unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum NonDirectory {
+    RegularFile = 0,
+    Symlink = 1,
+    Fifo = 2,
+    Socket = 3,
+    CharacterDevice = 4,
+    BlockDevice = 5,
+    Unknown = 6,
+}
 
-    /// Human-readable summary suitable for display to the user.
-    pub summary: String,
-
-    /// Structured key-value attributes for programmatic consumption.
-    /// Keys use dot-separated hierarchical naming matching the code
-    /// convention.
-    pub attributes: BTreeMap<String, DiagnosticValue>,
+/// Wire variants: 0 wrong node (0 kind), 1 mode (0 expected, 1 actual),
+/// 2 foreign owner (0 expected, 1 actual), 3 missing volume, 4 moved volume,
+/// 5 duplicate label, 6 unadoptable label, 7 malformed identity, 8 non-APFS
+/// enrollment, 9 adoptable volume (0 UUID), 10 foreign mount (0 UUID),
+/// 11 unidentified mount, 12 stale plist, 13 synthetic conflict, 14 fstab
+/// conflict, 15 locked volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(deny_unknown_fields)]
+pub enum StorageDiagnostic {
+    NotDirectory {
+        kind: NonDirectory,
+    } = 0,
+    Mode {
+        expected: PermissionMode,
+        actual: PermissionMode,
+    } = 1,
+    ForeignOwner {
+        expected: DirectoryOwner,
+        actual: DirectoryOwner,
+    } = 2,
+    EnrolledVolumeMissing = 3,
+    EnrolledVolumeMoved = 4,
+    DuplicateLabel = 5,
+    UnenrolledLabel = 6,
+    MalformedIdentity = 7,
+    EnrollmentNotApfs = 8,
+    UnenrolledVolume {
+        volume: ResourceUuid,
+    } = 9,
+    ForeignVolume {
+        volume: ResourceUuid,
+    } = 10,
+    UnidentifiedMount = 11,
+    StalePlist = 12,
+    SyntheticConflict = 13,
+    FstabConflict = 14,
+    LockedVolume = 15,
 }
 
 impl StorageDiagnostic {
-    /// Create a new diagnostic with no attributes.
-    pub fn new(
-        code: impl Into<String>,
-        severity: DiagnosticSeverity,
-        summary: impl Into<String>,
-    ) -> Self {
-        Self {
-            code: code.into(),
-            severity,
-            summary: summary.into(),
-            attributes: BTreeMap::new(),
+    /// A sender cannot downgrade a conflict by supplying its own severity.
+    #[must_use]
+    pub const fn severity(&self) -> DiagnosticSeverity {
+        match self {
+            Self::Mode { .. } | Self::UnenrolledVolume { .. } | Self::StalePlist => {
+                DiagnosticSeverity::Warning
+            }
+            Self::NotDirectory { .. }
+            | Self::ForeignOwner { .. }
+            | Self::EnrolledVolumeMissing
+            | Self::EnrolledVolumeMoved
+            | Self::DuplicateLabel
+            | Self::UnenrolledLabel
+            | Self::MalformedIdentity
+            | Self::EnrollmentNotApfs
+            | Self::ForeignVolume { .. }
+            | Self::UnidentifiedMount
+            | Self::SyntheticConflict
+            | Self::FstabConflict
+            | Self::LockedVolume => DiagnosticSeverity::Error,
         }
     }
 
-    /// Add a string attribute.
     #[must_use]
-    pub fn with_str(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.attributes
-            .insert(key.into(), DiagnosticValue::String(value.into()));
-        self
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NotDirectory { .. } => "storage.workspace.not-directory",
+            Self::Mode { .. } => "storage.workspace.mode",
+            Self::ForeignOwner { .. } => "storage.workspace.foreign-owner",
+            Self::EnrolledVolumeMissing => "macos.apfs.enrolled_volume_missing",
+            Self::EnrolledVolumeMoved => "macos.apfs.enrolled_volume_moved",
+            Self::DuplicateLabel => "macos.apfs.duplicate_label",
+            Self::UnenrolledLabel => "macos.apfs.unenrolled_label",
+            Self::MalformedIdentity => "macos.apfs.malformed_identity",
+            Self::EnrollmentNotApfs => "macos.apfs.enrollment_not_apfs",
+            Self::UnenrolledVolume { .. } => "macos.apfs.unenrolled_volume",
+            Self::ForeignVolume { .. } => "macos.mount.foreign_volume",
+            Self::UnidentifiedMount => "macos.mount.unidentified",
+            Self::StalePlist => "macos.boot.stale_plist",
+            Self::SyntheticConflict => "macos.synthetic.conflicting_entry",
+            Self::FstabConflict => "macos.fstab.conflicting_entry",
+            Self::LockedVolume => "macos.encryption.locked",
+        }
     }
 
-    /// Add a path attribute.
-    #[must_use]
-    pub fn with_path(mut self, key: impl Into<String>, value: impl Into<PathBuf>) -> Self {
-        self.attributes
-            .insert(key.into(), DiagnosticValue::Path(value.into()));
-        self
-    }
-
-    /// Add a boolean attribute.
-    #[must_use]
-    pub fn with_bool(mut self, key: impl Into<String>, value: bool) -> Self {
-        self.attributes
-            .insert(key.into(), DiagnosticValue::Bool(value));
-        self
-    }
-
-    /// Add an integer attribute.
-    #[must_use]
-    pub fn with_int(mut self, key: impl Into<String>, value: i64) -> Self {
-        self.attributes
-            .insert(key.into(), DiagnosticValue::Integer(value));
-        self
-    }
-
-    /// Whether this diagnostic matches a code prefix.
-    ///
-    /// Useful for filtering: `diag.matches_prefix("macos.apfs")`
-    /// matches `macos.apfs.duplicate_label` and
-    /// `macos.apfs.container_full`.
     #[must_use]
     pub fn matches_prefix(&self, prefix: &str) -> bool {
-        self.code == prefix || self.code.starts_with(&format!("{prefix}."))
+        self.code()
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 }
 
-impl fmt::Display for StorageDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}] {}: {}", self.severity, self.code, self.summary)
-    }
-}
-
-/// Severity of a diagnostic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Local presentation and health classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiagnosticSeverity {
-    /// Informational — no action required.
     Info,
-    /// Non-critical issue — storage is usable but not ideal.
     Warning,
-    /// Critical issue — storage is unusable or at risk.
     Error,
 }
 
-impl fmt::Display for DiagnosticSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Info => write!(f, "info"),
-            Self::Warning => write!(f, "warning"),
-            Self::Error => write!(f, "error"),
-        }
-    }
-}
-
-/// A typed diagnostic attribute value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DiagnosticValue {
-    String(String),
-    Bool(bool),
-    Integer(i64),
-    Path(PathBuf),
-}
-
-impl fmt::Display for DiagnosticValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::String(s) => write!(f, "{s}"),
-            Self::Bool(b) => write!(f, "{b}"),
-            Self::Integer(i) => write!(f, "{i}"),
-            Self::Path(p) => write!(f, "{}", p.display()),
-        }
+impl std::fmt::Display for DiagnosticSeverity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::{archive, exact};
 
     #[test]
-    fn severity_ordering() {
+    fn codes_are_hierarchical_and_severity_is_local() {
+        for fact in [
+            StorageDiagnostic::NotDirectory {
+                kind: NonDirectory::Socket,
+            },
+            StorageDiagnostic::Mode {
+                expected: PermissionMode::SHARED_ROOT,
+                actual: PermissionMode::PRIVATE_SUBTREE,
+            },
+            StorageDiagnostic::ForeignOwner {
+                expected: DirectoryOwner::new(501, 20),
+                actual: DirectoryOwner::new(0, 0),
+            },
+        ] {
+            assert!(fact.matches_prefix("storage.workspace"));
+            assert!(!fact.matches_prefix("linux"));
+        }
+        let diagnostic = StorageDiagnostic::DuplicateLabel;
+        assert_eq!(diagnostic.severity(), DiagnosticSeverity::Error);
+        assert!(diagnostic.matches_prefix("macos"));
+        assert!(diagnostic.matches_prefix("macos.apfs"));
+        assert!(diagnostic.matches_prefix("macos.apfs.duplicate_label"));
+        assert!(!diagnostic.matches_prefix("macos.ap"));
+        assert!(!diagnostic.matches_prefix("macos.apfs.duplicate_label.extra"));
         assert!(DiagnosticSeverity::Info < DiagnosticSeverity::Warning);
         assert!(DiagnosticSeverity::Warning < DiagnosticSeverity::Error);
-    }
-
-    #[test]
-    fn severity_display() {
         assert_eq!(DiagnosticSeverity::Info.to_string(), "info");
         assert_eq!(DiagnosticSeverity::Warning.to_string(), "warning");
         assert_eq!(DiagnosticSeverity::Error.to_string(), "error");
     }
 
     #[test]
-    fn diagnostic_display() {
-        let d = StorageDiagnostic::new(
-            "macos.apfs.duplicate_label",
-            DiagnosticSeverity::Warning,
-            "Multiple APFS volumes named 'Workspace'",
+    fn diagnostic_fields_are_closed() {
+        assert_eq!(
+            exact::decode::<StorageDiagnostic>(&[5]).unwrap(),
+            StorageDiagnostic::DuplicateLabel
         );
         assert_eq!(
-            d.to_string(),
-            "[warning] macos.apfs.duplicate_label: Multiple APFS volumes named 'Workspace'",
+            exact::decode::<StorageDiagnostic>(&[1, 1, 2])
+                .unwrap()
+                .severity(),
+            DiagnosticSeverity::Warning
         );
-    }
-
-    #[test]
-    fn diagnostic_builder() {
-        let d = StorageDiagnostic::new(
-            "macos.mount.incorrect_location",
-            DiagnosticSeverity::Error,
-            "Volume mounted at wrong path",
-        )
-        .with_path("expected", "/workspace")
-        .with_path("actual", "/Volumes/Workspace")
-        .with_bool("remountable", true);
-
-        assert_eq!(d.attributes.len(), 3);
-        assert_eq!(
-            d.attributes.get("expected"),
-            Some(&DiagnosticValue::Path("/workspace".into())),
-        );
-        assert_eq!(
-            d.attributes.get("remountable"),
-            Some(&DiagnosticValue::Bool(true)),
-        );
-    }
-
-    #[test]
-    fn diagnostic_prefix_matching() {
-        let d = StorageDiagnostic::new(
-            "macos.apfs.duplicate_label",
-            DiagnosticSeverity::Warning,
-            "test",
-        );
-        assert!(d.matches_prefix("macos"));
-        assert!(d.matches_prefix("macos.apfs"));
-        assert!(d.matches_prefix("macos.apfs.duplicate_label"));
-        assert!(!d.matches_prefix("macos.synthetic"));
-        assert!(!d.matches_prefix("linux"));
-        assert!(!d.matches_prefix("macos.apfs.duplicate_label.extra"));
-    }
-
-    #[test]
-    fn diagnostic_value_display() {
-        assert_eq!(DiagnosticValue::String("test".into()).to_string(), "test");
-        assert_eq!(DiagnosticValue::Bool(true).to_string(), "true");
-        assert_eq!(DiagnosticValue::Integer(42).to_string(), "42");
-        assert_eq!(
-            DiagnosticValue::Path("/workspace".into()).to_string(),
-            "/workspace",
-        );
+        for bytes in [
+            &[16][..],
+            &[0, 7],
+            &[1, 128, 32, 0],
+            &[1, 0, 128, 32],
+            &[2, 0],
+            &[2, 0, 0, 0],
+            &[9, 0],
+            &[10, 0],
+            &[12, 0],
+        ] {
+            assert!(exact::decode::<StorageDiagnostic>(bytes).is_err());
+        }
+        for bytes in [
+            br#"{"code":"x","severity":"Info","summary":"private","attributes":{}}"#.as_slice(),
+            br#"{"Mode":{"expected":1,"actual":2,"severity":"Info"}}"#,
+            br#"{"NotDirectory":{"kind":"private"}}"#,
+            br#"{"ForeignVolume":{"volume":"00000000-0000-0000-0000-000000000000"}}"#,
+            br#"{"UnenrolledVolume":{"volume":"00000000-0000-0000-0000-000000000000"}}"#,
+            br#"{"FstabConflict":{"line":"private"}}"#,
+        ] {
+            assert!(archive::decode::<StorageDiagnostic>(bytes).is_err());
+        }
     }
 }

@@ -9,11 +9,12 @@ use clap::Parser;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::Asked;
 use sesame_bus::v1::hub::{Hub, Inboxes};
-use sesame_bus::v1::serve::{Principal, Served};
+use sesame_bus::v1::serve::Served;
 use sesame_config::v1::Config;
 use sesame_daemon::v1::{ConfigWatch, Reload, Shutdown, Watchdog};
 use sesame_layout::v1::Layout;
 use sesame_profile::v1::ContextSignal;
+use sesame_types::v1::Principal;
 use sesame_types::v1::{
     AgentId, AuditMeters, Confinement, Daemon, DaemonEnforcement, DaemonRequest, Event, HubRequest,
     Reply, TrustProfileName, VaultsObserved,
@@ -48,7 +49,7 @@ fn spawn_context_monitors(
 ) {
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     {
-        use sesame_platform_linux::v1::{compositor, dbus};
+        use sesame_platform_linux_bus::v1::{compositor, dbus};
 
         match layout.system_bus_socket() {
             Ok(system_bus) => {
@@ -142,7 +143,7 @@ struct Cli {
 /// # Errors
 ///
 /// When startup fails or the daemon stops for a failure of its own.
-pub(crate) fn main() -> anyhow::Result<()> {
+pub(crate) fn main(owner: sesame_types::v1::exact::driver::Governance) -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     cli.logging.install()?;
@@ -150,7 +151,8 @@ pub(crate) fn main() -> anyhow::Result<()> {
     // An invalid configuration fails startup here, before the bus is
     // bound. The configuration used at runtime is read again once
     // installation.toml exists: `sesame init` writes config.toml with it.
-    let (layout, startup_config) = sesame_daemon::v1::startup(Daemon::Profile)?;
+    let owner = Arc::new(owner);
+    let (layout, startup_config) = sesame_daemon::v1::startup(Daemon::Profile, &owner)?;
     sesame_daemon::v1::prepare_resources(&startup_config, 4096)?;
 
     // The sandbox is applied on the only thread; the runtime's threads
@@ -166,14 +168,19 @@ pub(crate) fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, startup_config, confinement))
+        .block_on(run(&owner, layout, startup_config, confinement))
 }
 
 /// The hub opened under the configured Noise suite: a key issued to every
 /// principal the hub admits, the socket bound, the endpoint published.
-async fn open_bus(layout: &Layout, config: &Config) -> anyhow::Result<Hub> {
+async fn open_bus(
+    owner: &Arc<sesame_types::v1::exact::driver::Governance>,
+    layout: &Layout,
+    config: &Config,
+) -> anyhow::Result<Hub> {
     let crypto = config.crypto().context("invalid [crypto] configuration")?;
     let hub = Hub::open(
+        owner,
         layout,
         &Principal::ADMITTED,
         crypto.noise_cipher,
@@ -287,7 +294,7 @@ async fn await_installation(
     // its requests answered. A daemon that starts with an installation is
     // ready once its audit log is opened, and not before.
     #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::systemd::notify_ready();
+    sesame_platform_linux::v1::notify::notify_ready();
 
     let own = hub.daemon_id();
     let _ = initial.applied_event(own);
@@ -305,7 +312,7 @@ async fn await_installation(
                 if reload.snapshot.installation.is_some() {
                     tracing::info!("installation.toml found, transitioning to full mode");
                     #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_reloading();
+                    sesame_platform_linux::v1::notify::notify_reloading();
                     return Ok(Some(Installed { reload, pending: None }));
                 }
                 let _ = reload.applied_event(own);
@@ -340,7 +347,7 @@ async fn await_installation(
                 // audit log is opened.
                 tracing::info!("SIGHUP received before installation, reading the configuration");
                 #[cfg(target_os = "linux")]
-                sesame_platform_linux::v1::systemd::notify_reloading();
+                sesame_platform_linux::v1::notify::notify_reloading();
                 match configuration_now(config_watch).await {
                     Ok(reload) if reload.snapshot.installation.is_some() => {
                         tracing::info!("installation.toml found on a reload, transitioning to full mode");
@@ -352,7 +359,7 @@ async fn await_installation(
                     Err(error) => tracing::warn!(%error, "explicit reload rejected; retaining the applied configuration"),
                 }
                 #[cfg(target_os = "linux")]
-                sesame_platform_linux::v1::systemd::notify_ready();
+                sesame_platform_linux::v1::notify::notify_ready();
             }
             signal = shutdown.wait() => {
                 tracing::info!(signal = ?signal?, "shutting down while waiting for installation.toml");
@@ -374,15 +381,15 @@ async fn answer_before_installation(
     default_profile: &TrustProfileName,
     enforcements: &Enforcements,
 ) -> anyhow::Result<Option<Installed>> {
-    let name = asked.request.name();
-    tracing::info!(request = name, asker = %asked.asker.name, "request received before installation");
-    match &asked.request {
+    let name = asked.request().name();
+    tracing::info!(request = name, asker = %asked.asker().name, "request received before installation");
+    match asked.request() {
         Served::Own(HubRequest::Status) => {
             let status = Reply::Status {
                 default_profile: default_profile.clone(),
                 daemon_uptimes_ms: vec![],
                 vaults: VaultsObserved::Unknown {
-                    reason: "installation is not initialized: no vault exists yet".into(),
+                    reason: sesame_types::v1::AccountFailure::Uninitialized,
                 },
                 enforcement: enforcements.report(&hub.connected()),
                 connections: hub.connections(None),
@@ -410,7 +417,7 @@ async fn answer_before_installation(
                     "installation.toml found on a request, transitioning to full mode"
                 );
                 #[cfg(target_os = "linux")]
-                sesame_platform_linux::v1::systemd::notify_reloading();
+                sesame_platform_linux::v1::notify::notify_reloading();
                 return Ok(Some(Installed {
                     reload,
                     pending: Some(asked),
@@ -482,11 +489,11 @@ impl Orchestrator {
                 _ = rotation_timer.tick() => {
                     // Phase 1 returns at once; phase 2 is scheduled after
                     // the grace period so the event loop stays responsive.
-                    if let Err(error) = self.begin_key_rotation().await? {
-                        tracing::error!(error, "key rotation phase 1 did not complete");
+                    if let Err(error) = self.begin_key_rotation(&super::audit::daemon_io()).await? {
+                        tracing::error!(%error, "key rotation phase 1 did not complete");
                     }
                 }
-                Some(()) = sources.rotation_done_rx.recv() => self.finish_key_rotation()?,
+                Some(()) = sources.rotation_done_rx.recv() => self.finish_key_rotation().await?,
                 Some(joined) = self.children.join_next(), if !self.children.is_empty() => {
                     if let Err(error) = joined
                         && !error.is_cancelled()
@@ -497,11 +504,11 @@ impl Orchestrator {
                 error = bus.ended() => return Err(error),
                 Some(asked) = hub.asked() => self.serve(asked).await?,
                 Some(told) = hub.told() => self.told(told).await?,
-                Some(refused) = hub.refused() => self.refused(refused)?,
-                Some(signal) = sources.context_rx.recv() => self.context_changed(&signal)?,
+                Some(refused) = hub.refused() => self.refused(refused).await?,
+                Some(signal) = sources.context_rx.recv() => self.context_changed(&signal).await?,
                 candidate = sources.config_watch.reload() => {
                     match candidate {
-                        Ok(reload) => self.reload(reload)?,
+                        Ok(reload) => self.reload(reload).await?,
                         Err(error) => tracing::warn!(%error, "configuration candidate unavailable"),
                     }
                 }
@@ -509,13 +516,13 @@ impl Orchestrator {
                     // Type=notify-reload: RELOADING=1, the work, READY=1.
                     tracing::info!("SIGHUP received, reloading the configuration");
                     #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_reloading();
+                    sesame_platform_linux::v1::notify::notify_reloading();
                     match configuration_now(&mut sources.config_watch).await {
-                        Ok(reload) => self.reload(reload)?,
+                        Ok(reload) => self.reload(reload).await?,
                         Err(error) => tracing::warn!(%error, "explicit reload rejected; retaining the applied configuration"),
                     }
                     #[cfg(target_os = "linux")]
-                    sesame_platform_linux::v1::systemd::notify_ready();
+                    sesame_platform_linux::v1::notify::notify_ready();
                 }
                 signal = sources.shutdown.wait() => {
                     tracing::info!(signal = ?signal?, "shutting down");
@@ -529,16 +536,18 @@ impl Orchestrator {
 /// The daemon inside the sandbox: the hub opened and served until
 /// shutdown, then stopped and joined.
 async fn run(
+    owner: &Arc<sesame_types::v1::exact::driver::Governance>,
     layout: Layout,
     startup_config: Config,
     own_confinement: Confinement,
 ) -> anyhow::Result<()> {
     let shutdown = Shutdown::register()?;
-    let hub = Arc::new(open_bus(&layout, &startup_config).await?);
+    let hub = Arc::new(open_bus(owner, &layout, &startup_config).await?);
     let mut bus = BusService::spawn(Arc::clone(&hub));
     // The loop's whole state is this future's: on the heap, not in the
     // future of every caller up to the runtime's entry.
     let outcome = Box::pin(orchestrate(
+        owner,
         &layout,
         startup_config,
         own_confinement,
@@ -555,7 +564,8 @@ async fn run(
 /// The installation's audit log, recording under this user's agent (its
 /// id derived from the installation's namespace and the uid), its history
 /// hashed under the configured algorithm.
-fn open_audit(
+async fn open_audit(
+    owner: &Arc<sesame_types::v1::exact::driver::Governance>,
     layout: &Layout,
     installation: &sesame_config::v1::InstallationConfig,
     config: &Config,
@@ -570,12 +580,14 @@ fn open_audit(
         .context("invalid [crypto] configuration")?
         .audit_hash;
     let (audit, meters) = audit::open(
+        owner,
         layout,
         agent,
         installation.id,
         audit_hash,
         &config.global.audit.custody,
     )
+    .await
     .context("the audit log is not opened")?;
     tracing::info!(
         path = %layout.audit_file(sesame_layout::v1::AuditFile::Log)?.display(),
@@ -588,6 +600,7 @@ fn open_audit(
 /// From the hub opened to shutdown: the wait for the installation, the
 /// audit log, the event loop, and the join of every task the daemon owns.
 async fn orchestrate(
+    owner: &Arc<sesame_types::v1::exact::driver::Governance>,
     layout: &Layout,
     startup_config: Config,
     own_confinement: Confinement,
@@ -632,7 +645,7 @@ async fn orchestrate(
     let install_ns = installation.namespace;
     let config = initial.snapshot.config.clone();
     tracing::info!(default_profile = %config.global.default_profile, "config loaded");
-    let (audit, audit_meters) = open_audit(layout, &installation, &config)?;
+    let (audit, audit_meters) = open_audit(owner, layout, &installation, &config).await?;
 
     let (ctx_tx, context_rx) = mpsc::channel::<ContextSignal>(64);
     // Rotation phase 2 runs on the event loop, signalled after the grace
@@ -646,9 +659,7 @@ async fn orchestrate(
         started,
         audit,
         audit_meters,
-        vaults: Vaults::unknown(
-            "the secrets daemon has given no account of its vaults since the profile daemon started",
-        ),
+        vaults: Vaults::unknown(sesame_types::v1::AccountFailure::Awaiting),
         default_profile_name: config.global.default_profile.clone(),
         config_profile_names: context::profile_names(&config),
         install_ns,
@@ -662,7 +673,7 @@ async fn orchestrate(
     spawn_context_monitors(layout, ctx_tx, &mut orchestrator.children);
 
     let served = async {
-        orchestrator.reload(initial)?;
+        orchestrator.reload(initial).await?;
         // Ready with the audit log opened and the configuration applied:
         // the first READY=1 of a daemon started with its installation,
         // and for one that waited for `sesame init`, the end of the
@@ -670,7 +681,7 @@ async fn orchestrate(
         // which the package's post-install step observes as the unit's
         // state.
         #[cfg(target_os = "linux")]
-        sesame_platform_linux::v1::systemd::notify_ready();
+        sesame_platform_linux::v1::notify::notify_ready();
         tracing::info!("{} ready", Daemon::Profile);
         // The request that found the installation is answered first.
         if let Some(asked) = pending {
@@ -751,6 +762,7 @@ mod tests {
             let config_watch = sesame_daemon::v1::watch_config(&layout, Config::default()).unwrap();
             let hub = Arc::new(
                 Hub::open(
+                    &Arc::new(sesame_types::v1::exact::driver::Governance::start()),
                     &layout,
                     &Principal::ADMITTED,
                     NoiseCipher::default(),
@@ -786,9 +798,14 @@ mod tests {
 
         /// The user's end (the command line's), in session with the hub.
         async fn user(layout: &Layout) -> Dialler {
-            Dialler::join(layout, Principal::User, Attempts::ONCE)
-                .await
-                .unwrap()
+            Dialler::join(
+                &Arc::new(sesame_types::v1::exact::driver::Governance::start()),
+                layout,
+                Principal::User,
+                Attempts::ONCE,
+            )
+            .await
+            .unwrap()
         }
     }
 
@@ -884,7 +901,10 @@ mod tests {
                 .expect("still in the hub's inbox")
                 .expect("the hub is open"),
         };
-        assert!(matches!(left.request, Served::Own(HubRequest::ProfileList)));
+        assert!(matches!(
+            left.request(),
+            Served::Own(HubRequest::ProfileList)
+        ));
         pre.hub.stop();
     }
 }

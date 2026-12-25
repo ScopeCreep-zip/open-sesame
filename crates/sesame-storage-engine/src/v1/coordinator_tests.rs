@@ -8,7 +8,7 @@ use sesame_storage_types::v1::authorization::{
     AuthorizationEvidence, AuthorizationExternalFormBytes,
 };
 use sesame_storage_types::v1::operation::OperationState;
-use sesame_storage_types::v1::outcome::{DeferralReason, WorkspaceStorageOutcome};
+use sesame_storage_types::v1::outcome::{Completion, DeferralReason, WorkspaceStorageOutcome};
 use sesame_storage_types::v1::plan::{
     AuthorizationRequirement, InterruptionRequirement, PlanToken, StorageEffect,
     WorkspaceStoragePlan,
@@ -21,29 +21,18 @@ use sesame_types::v1::AuthorizationInteraction;
 use crate::v1::authentication::{
     AuthorizationError, AuthorizationRefusal, OperationAuthorization, OperationAuthorizer,
 };
-use crate::v1::coordinator::{Coordinator, CoordinatorError};
+use crate::v1::coordinator::{CoordinatorError, Phase};
 use crate::v1::journal::{ActionState, JournalEvent};
 use crate::v1::plan_store::{PLAN_LIFETIME, PlanState, PlanStoreError};
+use crate::v1::test_seams::backend::{
+    BackendCall, FakeAction, FakeCondition, FakeEvidence, action, derived, state,
+};
 use crate::v1::test_seams::{FakeClock, FakeEntropy};
 use crate::v1::testing::TestPrincipal as AuthenticatedClient;
-use crate::v1::testing::backend::{BackendCall, action, derived, state};
-use crate::v1::testing::{
-    FakeAction, FakeAuthorizer, FakeBackend, FakeCondition, FakeJournal, InjectedFailure,
-    PROTOCOL_VERSION,
-};
-use crate::v1::traits::Clock;
+use crate::v1::testing::{FakeJournal, Harness, InjectedFailure};
+use crate::v1::traits::{Clock, JournalStore};
 use sesame_storage_backend::v1::{ActionOutcome, NativeAction};
 use sesame_storage_types::v1::identity::StorageIdentity;
-
-type TestCoordinator = Coordinator<FakeBackend>;
-
-struct Harness {
-    backend: Arc<FakeBackend>,
-    clock: FakeClock,
-    journal: Arc<FakeJournal<FakeAction, FakeCondition>>,
-    authorizer: Arc<FakeAuthorizer>,
-    coordinator: TestCoordinator,
-}
 
 fn spec() -> WorkspaceStorageSpec {
     WorkspaceStorageSpec::default_for_user(
@@ -55,34 +44,12 @@ fn client() -> AuthenticatedClient {
     AuthenticatedClient::test_default()
 }
 
-fn harness_with(authorizer: Arc<dyn OperationAuthorizer>, fake: Arc<FakeAuthorizer>) -> Harness {
-    let backend = Arc::new(FakeBackend::new());
-    let clock = FakeClock::new();
+fn harness() -> Harness {
     let entropy = FakeEntropy::new();
     for seed in 1..=8_u8 {
         entropy.push(vec![seed; 32]);
     }
-    let journal = Arc::new(FakeJournal::new());
-    let coordinator = Coordinator::new(
-        Arc::clone(&backend),
-        Arc::new(clock.clone()),
-        Box::new(entropy),
-        Arc::clone(&journal) as Arc<_>,
-        authorizer,
-        PROTOCOL_VERSION,
-    );
-    Harness {
-        backend,
-        clock,
-        journal,
-        authorizer: fake,
-        coordinator,
-    }
-}
-
-fn harness() -> Harness {
-    let authorizer = Arc::new(FakeAuthorizer::new());
-    harness_with(Arc::clone(&authorizer) as Arc<_>, authorizer)
+    Harness::new(FakeJournal::new(), entropy)
 }
 
 fn create_actions() -> Vec<NativeAction<FakeAction, FakeCondition>> {
@@ -114,14 +81,14 @@ fn apply(
 fn queue_successful_apply(h: &Harness) {
     h.backend.queue_inspection(b"evidence-1");
     h.backend.queue_plan(derived(create_actions()));
+    queue_converging_creation(h);
+}
+
+fn queue_converging_creation(h: &Harness) {
     h.backend.queue_condition("create.post", false);
     h.backend.queue_condition("create.pre", true);
-    h.backend.queue_execution(
-        "create",
-        Ok(ActionOutcome::Executed {
-            detail: "created".into(),
-        }),
-    );
+    h.backend
+        .queue_execution("create", Ok(ActionOutcome::Executed));
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
 }
@@ -130,8 +97,25 @@ fn plan_state(h: &Harness, id: &sesame_storage_types::v1::plan::PlanId) -> PlanS
     h.coordinator.plan_store.state_for_test(id)
 }
 
+#[track_caller]
 fn calls_after_prepare(h: &Harness) -> Vec<BackendCall> {
-    h.backend.calls().into_iter().skip(2).collect()
+    let mut calls = h.backend.calls().into_iter();
+    assert_eq!(calls.next(), Some(BackendCall::Inspect));
+    assert_eq!(calls.next(), Some(BackendCall::Derive));
+    calls.collect()
+}
+
+#[track_caller]
+fn no_intent_or_mutation(h: &Harness) {
+    assert_eq!(h.journal.events().len(), 0);
+    assert_eq!(h.backend.applied(), Vec::<String>::new());
+}
+
+#[track_caller]
+fn stopped_before_authorization(h: &Harness) {
+    assert_eq!(h.authorizer.observed().len(), 0);
+    assert_eq!(calls_after_prepare(h), []);
+    no_intent_or_mutation(h);
 }
 
 // ============================================================================
@@ -152,13 +136,130 @@ fn prepare_derives_requirement_and_uses_injected_wall_clock() {
 
 #[test]
 fn prepare_rejects_conflicting_state() {
+    use sesame_storage_types::v1::StorageDiagnostic;
+
     let h = harness();
-    h.backend
-        .queue_inspection_state(state(StorageAvailability::Conflicting), b"e");
+    let mut conflict = state(StorageAvailability::Conflicting);
+    conflict.diagnostics = vec![
+        StorageDiagnostic::StalePlist,
+        StorageDiagnostic::DuplicateLabel,
+    ];
+    h.backend.queue_inspection_state(conflict, b"e");
     assert!(matches!(
         h.coordinator.prepare(&client(), &spec()),
-        Err(CoordinatorError::Conflict { .. })
+        Err(CoordinatorError::Conflict {
+            diagnostic: Some(StorageDiagnostic::DuplicateLabel)
+        })
     ));
+    assert_eq!(h.backend.calls(), [BackendCall::Inspect]);
+    no_intent_or_mutation(&h);
+}
+
+#[test]
+fn evidence_limit_includes_both_string_delimiters() {
+    #[derive(serde::Serialize)]
+    #[serde(transparent)]
+    struct Transcript(String);
+    impl sesame_types::v1::exact::Payload for Transcript {
+        type Storage = Vec<u8>;
+    }
+
+    let owner = sesame_types::v1::exact::driver::Governance::start();
+    let mut input = Transcript("x".repeat(4 * 1024 * 1024 - 2));
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"\"");
+    expected.update(input.0.as_bytes());
+    expected.update(b"\"");
+    assert_eq!(
+        super::plan_digest(&owner, &super::NativeEvidence(&input)).unwrap(),
+        super::Digest::from_bytes(*expected.finalize().as_bytes())
+    );
+    input.0.push('x');
+    assert!(matches!(
+        super::plan_digest(&owner, &super::NativeEvidence(&input)),
+        Err(CoordinatorError::Digest)
+    ));
+}
+
+#[test]
+fn specification_limit_includes_the_complete_policy() {
+    use super::{Specification, plan_digest};
+    use sesame_storage_types::v1::WorkspaceMountPoint;
+
+    let owner = sesame_types::v1::exact::driver::Governance::start();
+    let prefix = br#"{"mount_point":{"path":[47"#;
+    let suffix = br#"]},"owner":"test","encryption":{"enforcement":"Preferred","scope":"PlatformManaged"},"availability":"AtBoot","volume_name":"Workspace","case_sensitive":false,"root_mode":493,"conflict_resolution":"Reject","destruction":"PreserveData"}"#;
+    let remaining = owner.scope::<Specification<'_>>().bytes() - prefix.len() - suffix.len();
+    // Each 'a' contributes ",97"; each 'x' contributes ",120".
+    let wide = remaining % 3;
+    let narrow = (remaining - 4 * wide) / 3;
+    let mut name = "x".repeat(wide);
+    name.push_str(&"a".repeat(narrow));
+    let mut expected = blake3::Hasher::new();
+    expected
+        .update(prefix)
+        .update(",120".repeat(wide).as_bytes())
+        .update(",97".repeat(narrow).as_bytes())
+        .update(suffix);
+    let mut policy = spec();
+    policy.mount_point = WorkspaceMountPoint::new(format!("/{name}")).unwrap();
+    assert_eq!(
+        plan_digest(&owner, &Specification(&policy)).unwrap(),
+        super::Digest::from_bytes(*expected.finalize().as_bytes())
+    );
+    name.replace_range(wide..=wide, "x");
+    policy.mount_point = WorkspaceMountPoint::new(format!("/{name}")).unwrap();
+    assert!(matches!(
+        plan_digest(&owner, &Specification(&policy)),
+        Err(CoordinatorError::Digest)
+    ));
+}
+
+#[test]
+fn ordered_effect_limit_includes_separators_and_preserves_order() {
+    use super::{OrderedEffects, plan_digest};
+
+    let owner = sesame_types::v1::exact::driver::Governance::start();
+    // Opening bracket, 524283 eight-byte entries, then 17 and 22 bytes.
+    let mut effects = vec![StorageEffect::Mount; 524_283];
+    effects.extend([
+        StorageEffect::DestroyStorage,
+        StorageEffect::ConfigureMountPoint,
+    ]);
+    let mut bytes = String::from("[");
+    bytes.push_str(&"\"Mount\",".repeat(524_283));
+    bytes.push_str(r#""DestroyStorage","ConfigureMountPoint"]"#);
+    assert_eq!(bytes.len(), 4 * 1024 * 1024);
+    assert_eq!(
+        plan_digest(&owner, &OrderedEffects(&effects)).unwrap(),
+        super::Digest::from_bytes(*blake3::hash(bytes.as_bytes()).as_bytes())
+    );
+    effects[524_283] = StorageEffect::RepairOwnership;
+    assert!(matches!(
+        plan_digest(&owner, &OrderedEffects(&effects)),
+        Err(CoordinatorError::Digest)
+    ));
+}
+
+#[test]
+fn partial_evidence_encoding_cannot_publish_a_plan() {
+    // A single issuance is possible. An orphaned ready entry would
+    // consume this entropy and prevent the follow-up plan from issuing.
+    let entropy = FakeEntropy::new();
+    entropy.push(vec![1; 32]);
+    let h = Harness::new(FakeJournal::new(), entropy);
+    h.backend.queue_evidence(FakeEvidence::refused());
+    h.backend.queue_plan(derived(create_actions()));
+    assert!(matches!(
+        h.coordinator.prepare(&client(), &spec()),
+        Err(CoordinatorError::Digest)
+    ));
+    stopped_before_authorization(&h);
+    let plan = prepare(&h);
+    h.authorizer.grant();
+    queue_successful_apply(&h);
+    apply(&h, &client(), plan).unwrap();
+    assert_eq!(h.backend.applied(), ["create"]);
 }
 
 // ============================================================================
@@ -288,8 +389,7 @@ fn wrong_token_is_rejected_before_authorization() {
             )
             .is_err()
     );
-    assert!(h.authorizer.observed().is_empty());
-    assert!(calls_after_prepare(&h).is_empty());
+    stopped_before_authorization(&h);
 }
 
 #[test]
@@ -298,8 +398,7 @@ fn wrong_principal_or_session_is_rejected_before_authorization() {
     let plan = prepare(&h);
     let other_session = client().with_session(9);
     assert!(apply(&h, &other_session, plan).is_err());
-    assert!(h.authorizer.observed().is_empty());
-    assert!(calls_after_prepare(&h).is_empty());
+    stopped_before_authorization(&h);
 }
 
 #[test]
@@ -312,6 +411,7 @@ fn concurrent_mutation_is_busy() {
         apply(&h, &client(), plan),
         Err(CoordinatorError::MutationBusy)
     ));
+    stopped_before_authorization(&h);
     assert_eq!(plan_state(&h, &plan_id), PlanState::Ready);
 }
 
@@ -331,6 +431,7 @@ fn poisoned_lock_is_not_busy() {
         apply(&h, &client(), plan),
         Err(CoordinatorError::MutationLockPoisoned)
     ));
+    stopped_before_authorization(&h);
 }
 
 // ============================================================================
@@ -355,8 +456,9 @@ fn every_authorization_refusal_releases_without_further_work() {
             other => panic!("expected authorization error, got {other:?}"),
         }
         assert_eq!(plan_state(&h, &plan_id), PlanState::Ready);
-        assert!(calls_after_prepare(&h).is_empty(), "{refusal:?}");
-        assert!(h.journal.events().is_empty());
+        assert_eq!(h.authorizer.observed().len(), 1, "{refusal:?}");
+        assert_eq!(calls_after_prepare(&h), [], "{refusal:?}");
+        no_intent_or_mutation(&h);
     }
 }
 
@@ -372,7 +474,7 @@ fn classification_drift_cancels_before_authorization() {
         apply(&h, &client(), plan),
         Err(CoordinatorError::AuthorizationClassificationDrift { .. })
     ));
-    assert!(h.authorizer.observed().is_empty());
+    stopped_before_authorization(&h);
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
 }
 
@@ -390,8 +492,7 @@ impl OperationAuthorizer for SlowAuthorizer {
 
 #[test]
 fn expiry_during_authorization_cancels() {
-    let fake = Arc::new(FakeAuthorizer::new());
-    let mut h = harness_with(Arc::clone(&fake) as Arc<_>, fake);
+    let mut h = harness();
     let clock = h.clock.clone();
     h.coordinator.authorizer = Arc::new(SlowAuthorizer { clock });
     let plan = prepare(&h);
@@ -401,12 +502,71 @@ fn expiry_during_authorization_cancels() {
         Err(CoordinatorError::ExpiredAfterAuthorization)
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
-    assert!(calls_after_prepare(&h).is_empty());
+    assert_eq!(calls_after_prepare(&h), []);
+    no_intent_or_mutation(&h);
 }
 
 // ============================================================================
 // Drift after authorization cancels
 // ============================================================================
+
+#[test]
+fn plan_and_durable_intent_commit_the_same_evidence_transcript() {
+    let h = harness();
+    h.backend.queue_inspection(&[0, 42, 255]);
+    h.backend.queue_plan(derived(create_actions()));
+    let plan = h.coordinator.prepare(&client(), &spec()).unwrap();
+    let expected =
+        sesame_storage_types::v1::plan::Digest::from_bytes(*blake3::hash(b"[0,42,255]").as_bytes());
+    assert_eq!(plan.evidence_digest(), &expected);
+    h.authorizer.grant();
+    h.backend.queue_inspection(&[0, 42, 255]);
+    h.backend.queue_plan(derived(create_actions()));
+    h.backend.queue_condition("create.post", true);
+    h.backend.queue_final(true);
+    apply(&h, &client(), plan).unwrap();
+    assert!(matches!(
+        h.journal.events().first(),
+        Some(JournalEvent::Established { intent }) if intent.evidence_digest == expected
+    ));
+}
+
+#[test]
+fn equal_transcripts_cannot_hide_different_observations() {
+    let h = harness();
+    let plan = prepare(&h);
+    let id = *plan.plan_id();
+    h.authorizer.grant();
+    h.backend
+        .queue_evidence(FakeEvidence::omitted_field(b"evidence-1"));
+    assert!(matches!(
+        apply(&h, &client(), plan),
+        Err(CoordinatorError::EvidenceDrift)
+    ));
+    assert_eq!(plan_state(&h, &id), PlanState::Cancelled);
+    assert_eq!(calls_after_prepare(&h), [BackendCall::Inspect]);
+    no_intent_or_mutation(&h);
+}
+
+#[test]
+fn encoding_refusal_releases_the_reservation_without_disclosing_adapter_details() {
+    let h = harness();
+    let (id, token, _) = prepare(&h).approve().into_parts();
+    h.backend.queue_evidence(FakeEvidence::refused());
+    let attempt = || {
+        h.authorizer.grant();
+        h.coordinator
+            .apply(&client(), &id, &token, &AuthorizationEvidence::default())
+    };
+    let error = attempt().unwrap_err();
+    assert_eq!(error.to_string(), "plan commitment encoding failed");
+    assert_eq!(plan_state(&h, &id), PlanState::Ready);
+    assert_eq!(calls_after_prepare(&h), [BackendCall::Inspect]);
+    no_intent_or_mutation(&h);
+    queue_successful_apply(&h);
+    attempt().unwrap();
+    assert_eq!(h.backend.applied(), ["create"]);
+}
 
 #[test]
 fn evidence_drift_cancels_without_intent() {
@@ -420,8 +580,7 @@ fn evidence_drift_cancels_without_intent() {
         Err(CoordinatorError::EvidenceDrift)
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
-    assert!(h.journal.events().is_empty());
-    assert!(h.backend.applied().is_empty());
+    no_intent_or_mutation(&h);
 }
 
 #[test]
@@ -441,7 +600,72 @@ fn effect_drift_cancels_without_intent() {
         Err(CoordinatorError::EffectDrift)
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
-    assert!(h.journal.events().is_empty());
+    no_intent_or_mutation(&h);
+}
+
+#[test]
+fn conflict_on_reinspection_cancels_even_with_unchanged_evidence() {
+    let h = harness();
+    let plan = prepare(&h);
+    let id = *plan.plan_id();
+    h.authorizer.grant();
+    h.backend
+        .queue_inspection_state(state(StorageAvailability::Conflicting), b"evidence-1");
+    assert!(matches!(
+        apply(&h, &client(), plan),
+        Err(CoordinatorError::Conflict { .. })
+    ));
+    assert_eq!(calls_after_prepare(&h), [BackendCall::Inspect]);
+    assert_eq!(plan_state(&h, &id), PlanState::Cancelled);
+    no_intent_or_mutation(&h);
+}
+
+#[test]
+fn expiry_during_materialization_prevents_establishment() {
+    let h = harness();
+    let plan = prepare(&h);
+    let id = *plan.plan_id();
+    h.authorizer.grant();
+    queue_successful_apply(&h);
+    h.backend
+        .delay_materialization(h.clock.clone(), PLAN_LIFETIME);
+    assert!(matches!(
+        apply(&h, &client(), plan),
+        Err(CoordinatorError::ExpiredAfterAuthorization)
+    ));
+    assert!(matches!(
+        calls_after_prepare(&h).as_slice(),
+        [
+            BackendCall::Inspect,
+            BackendCall::Derive,
+            BackendCall::PlanActions(_)
+        ]
+    ));
+    assert_eq!(plan_state(&h, &id), PlanState::Cancelled);
+    no_intent_or_mutation(&h);
+}
+
+#[test]
+fn materialized_actions_must_match_the_authorized_effects() {
+    let h = harness();
+    let mut declared = derived(create_actions());
+    declared.native_plan.0[0].effect = StorageEffect::DestroyStorage;
+    h.backend.queue_inspection(b"evidence-1");
+    h.backend.queue_plan(declared);
+    let plan = h.coordinator.prepare(&client(), &spec()).unwrap();
+    let id = *plan.plan_id();
+    h.authorizer.grant();
+    queue_successful_apply(&h);
+    assert!(matches!(
+        apply(&h, &client(), plan),
+        Err(CoordinatorError::EffectSemanticDrift)
+    ));
+    assert!(matches!(
+        calls_after_prepare(&h).last(),
+        Some(BackendCall::PlanActions(_))
+    ));
+    no_intent_or_mutation(&h);
+    assert_eq!(plan_state(&h, &id), PlanState::Cancelled);
 }
 
 #[test]
@@ -459,20 +683,67 @@ fn identity_drift_cancels_without_intent() {
         apply(&h, &client(), plan),
         Err(CoordinatorError::StorageIdentityChanged)
     ));
+    no_intent_or_mutation(&h);
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
 }
 
 #[test]
-fn reinspection_failure_releases() {
+fn retryable_prepublication_failures_preserve_the_original_authority() {
+    use crate::v1::test_seams::backend::REFUSE_CONDITION;
+
+    for expected in [Phase::Inspect, Phase::Derive, Phase::Materialize] {
+        let h = harness();
+        let (id, token, _) = prepare(&h).approve().into_parts();
+        let attempt = || {
+            h.authorizer.grant();
+            h.coordinator
+                .apply(&client(), &id, &token, &AuthorizationEvidence::default())
+        };
+        if expected != Phase::Inspect {
+            h.backend.queue_inspection(b"evidence-1");
+        }
+        if expected == Phase::Materialize {
+            h.backend.queue_plan(derived(create_actions()));
+            REFUSE_CONDITION.set(Some(1));
+        }
+        assert!(matches!(
+            attempt(),
+            Err(CoordinatorError::Backend { phase, .. }) if phase == expected
+        ));
+        assert_eq!(plan_state(&h, &id), PlanState::Ready);
+        assert_eq!(REFUSE_CONDITION.get(), None);
+        no_intent_or_mutation(&h);
+        queue_successful_apply(&h);
+        attempt().unwrap();
+        assert_eq!(plan_state(&h, &id), PlanState::Consumed);
+        assert_eq!(h.backend.applied(), ["create"]);
+    }
+}
+
+#[test]
+fn reinspection_cannot_substitute_native_actions_or_backend_attribution() {
     let h = harness();
     let plan = prepare(&h);
-    let plan_id = *plan.plan_id();
     h.authorizer.grant();
-    assert!(matches!(
-        apply(&h, &client(), plan),
-        Err(CoordinatorError::Backend { .. })
-    ));
-    assert_eq!(plan_state(&h, &plan_id), PlanState::Ready);
+    h.backend.queue_inspection(b"evidence-1");
+    let mut replacement = derived(vec![action(
+        "substitute",
+        StorageEffect::CreateStorage,
+        RecoveryPolicy::RetryIfPreconditionsUnchanged,
+    )]);
+    replacement.backend_version = "replacement-2".into();
+    h.backend.queue_plan(replacement);
+    queue_converging_creation(&h);
+    let outcome = apply(&h, &client(), plan).unwrap();
+    let restored = h
+        .journal
+        .reload()
+        .operation(*outcome.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.intent.backend_version, "fake-1");
+    assert_eq!(restored.intent.actions, create_actions());
+    assert_eq!(h.backend.applied(), ["create"]);
 }
 
 // ============================================================================
@@ -493,7 +764,7 @@ fn intent_not_written_releases_and_never_mutates() {
         Err(CoordinatorError::Journal(_))
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Ready);
-    assert!(h.backend.applied().is_empty());
+    no_intent_or_mutation(&h);
 }
 
 #[test]
@@ -511,7 +782,11 @@ fn indeterminate_intent_quarantines_and_never_mutates() {
         Err(CoordinatorError::Journal(_))
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Reserved);
-    assert!(h.backend.applied().is_empty());
+    assert_eq!(h.backend.applied(), Vec::<String>::new());
+    assert!(matches!(
+        h.journal.events().as_slice(),
+        [JournalEvent::Established { intent }] if intent.plan_id == plan_id
+    ));
 }
 
 #[test]
@@ -529,11 +804,7 @@ fn indeterminate_before_write_quarantines_without_persisting_event() {
         Err(CoordinatorError::Journal(_))
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Reserved);
-    assert!(h.backend.applied().is_empty());
-    assert!(
-        h.journal.events().is_empty(),
-        "IndeterminateBeforeWrite must not persist the event"
-    );
+    no_intent_or_mutation(&h);
 }
 
 #[test]
@@ -547,10 +818,11 @@ fn started_record_failure_prevents_mutation() {
     h.backend.queue_condition("create.pre", true);
     h.journal.fail_append(1, InjectedFailure::NotWritten);
     assert!(apply(&h, &client(), plan).is_err());
-    assert!(
-        h.backend.applied().is_empty(),
-        "Started must precede mutation"
-    );
+    assert_eq!(h.backend.applied(), Vec::<String>::new());
+    assert!(matches!(
+        h.journal.events().as_slice(),
+        [JournalEvent::Established { .. }]
+    ));
 }
 
 // ============================================================================
@@ -567,12 +839,8 @@ fn unconverged_action_requires_recovery_after_consumption() {
     h.backend.queue_plan(derived(create_actions()));
     h.backend.queue_condition("create.post", false);
     h.backend.queue_condition("create.pre", true);
-    h.backend.queue_execution(
-        "create",
-        Ok(ActionOutcome::Executed {
-            detail: "ran".into(),
-        }),
-    );
+    h.backend
+        .queue_execution("create", Ok(ActionOutcome::Executed));
     for _ in 0..8 {
         h.backend.queue_condition("create.post", false);
     }
@@ -586,7 +854,7 @@ fn unconverged_action_requires_recovery_after_consumption() {
     assert!(events.iter().any(|event| matches!(
         event,
         JournalEvent::Action {
-            state: ActionState::Failed { .. },
+            state: ActionState::Failed,
             ..
         }
     )));
@@ -614,8 +882,9 @@ fn pre_satisfied_postcondition_is_already_satisfied_not_completed() {
     h.backend.queue_final(true);
     let outcome = apply(&h, &client(), plan).unwrap();
     assert_eq!(outcome.already_satisfied(), &[StorageEffect::CreateStorage]);
-    assert!(outcome.completed().is_empty());
-    assert!(h.backend.applied().is_empty());
+    assert_eq!(outcome.completed().len(), 0);
+    assert_eq!(outcome.deferred().len(), 0);
+    assert_eq!(h.backend.applied(), Vec::<String>::new());
 }
 
 #[test]
@@ -629,10 +898,7 @@ fn approval_deferral_is_not_reported_as_reboot() {
     h.backend.queue_condition("create.pre", true);
     h.backend.queue_execution(
         "create",
-        Ok(ActionOutcome::Deferred {
-            reason: DeferralReason::ApprovalRequired,
-            detail: "registered".into(),
-        }),
+        Ok(ActionOutcome::Deferred(DeferralReason::ApprovalRequired)),
     );
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
@@ -648,12 +914,6 @@ fn command_failure() -> sesame_storage_backend::v1::BackendError {
     }
 }
 
-fn executed() -> ActionOutcome {
-    ActionOutcome::Executed {
-        detail: "ran".into(),
-    }
-}
-
 /// Reinspection and plan for an apply of `create`, and the two
 /// inspections `execute` makes before it applies anything.
 fn queue_apply_up_to_the_first_application(h: &Harness) {
@@ -664,6 +924,211 @@ fn queue_apply_up_to_the_first_application(h: &Harness) {
     h.backend.queue_condition("create.pre", true);
 }
 
+fn file_journal(
+    path: &std::path::Path,
+) -> crate::v1::journal::FileJournal<FakeAction, FakeCondition> {
+    use crate::v1::journal::{FileJournal, JournalIdentity};
+    use sesame_platform_unix::v1::custody::CustodyPolicy;
+    FileJournal::open(
+        path,
+        CustodyPolicy::user_private(),
+        "journal",
+        &JournalIdentity {
+            product_domain: "io.example.test".into(),
+            helper_version: "test".into(),
+        },
+    )
+    .unwrap()
+}
+
+fn escaped_device_identity() -> StorageIdentity {
+    use sesame_storage_types::v1::identity::{BackingIdentity, DeviceIdentifier, ResourceUuid};
+
+    StorageIdentity::LinuxDedicated {
+        filesystem_uuid: ResourceUuid::new(uuid::Uuid::from_u128(1)).unwrap(),
+        luks_uuid: None,
+        backing: BackingIdentity::Device {
+            persistent_id: DeviceIdentifier::new("\"".repeat(255)).unwrap(),
+            size_bytes: std::num::NonZeroU64::new(4096).unwrap(),
+        },
+    }
+}
+
+#[test]
+fn reserved_outcomes_survive_identity_admission_and_reopen() {
+    use sesame_platform_unix::v1::test_seams::CustodyRoot;
+    use sesame_storage_types::v1::operation::ActionId;
+
+    enum Case {
+        Success,
+        Failure,
+        EscapedIdentity,
+        RefusedIdentity,
+    }
+    for case in [
+        Case::Success,
+        Case::Failure,
+        Case::EscapedIdentity,
+        Case::RefusedIdentity,
+    ] {
+        let root = CustodyRoot::new();
+        let open = || file_journal(root.path());
+        let mut h = harness();
+        h.coordinator.journal = Arc::new(open());
+        let plan = prepare(&h);
+        queue_apply_up_to_the_first_application(&h);
+        h.backend
+            .queue_execution("create", Ok(ActionOutcome::Executed));
+        let observed_identity = match case {
+            Case::Success | Case::Failure => None,
+            Case::EscapedIdentity | Case::RefusedIdentity => Some(escaped_device_identity()),
+        };
+        for _ in 0..5 {
+            h.backend.queue_condition_result(
+                "create.post",
+                sesame_storage_backend::v1::ConditionResult {
+                    satisfied: !matches!(case, Case::Failure),
+                    observed_identity: observed_identity.clone(),
+                },
+            );
+        }
+        h.backend.queue_condition("create.pre", true);
+        h.backend.queue_final(true);
+        if matches!(case, Case::RefusedIdentity) {
+            crate::v1::journal::REFUSE_IDENTITY.set(true);
+        }
+        let result = apply(&h, &client(), plan);
+        assert!(!crate::v1::journal::REFUSE_IDENTITY.get());
+        assert_eq!(h.backend.applied(), ["create"]);
+        let (id, failure) = match result {
+            Ok(outcome) => {
+                assert!(matches!(case, Case::Success | Case::EscapedIdentity));
+                assert_eq!(outcome.completed()[0].completion, Completion::Executed);
+                (*outcome.operation_id(), None)
+            }
+            Err(CoordinatorError::RecoveryRequired {
+                operation_id,
+                failure,
+            }) => (operation_id, Some(failure)),
+            Err(error) => panic!("lost reserved outcome: {error}"),
+        };
+        drop(h);
+        let operation = open().operation(id).unwrap().unwrap();
+        if let Some(reason) = failure {
+            assert_eq!(operation.state, OperationState::RecoveryRequired { reason });
+        }
+        let action = &operation.actions[&ActionId::new("create").unwrap()];
+        match case {
+            Case::Success | Case::EscapedIdentity => {
+                assert_eq!(operation.state, OperationState::Completed);
+                assert!(
+                    matches!(action, ActionState::Completed { observed_identity: saved, .. }
+                    if saved == &observed_identity)
+                );
+            }
+            Case::Failure => {
+                assert_eq!(failure, Some(super::OperationFailure::Application));
+                assert!(matches!(action, ActionState::Failed));
+            }
+            Case::RefusedIdentity => {
+                assert_eq!(failure, Some(super::OperationFailure::Indeterminate));
+                assert!(matches!(action, ActionState::Indeterminate));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_outcome_write_leaves_started_for_recovery_without_repeating_the_effect() {
+    let h = harness();
+    let plan = prepare(&h);
+    let id = *plan.plan_id();
+    queue_apply_up_to_the_first_application(&h);
+    h.backend
+        .queue_execution("create", Ok(ActionOutcome::Executed));
+    // No postcondition result: the executor must record Indeterminate.
+    h.journal.fail_append(2, InjectedFailure::NotWritten);
+    assert!(matches!(
+        apply(&h, &client(), plan),
+        Err(CoordinatorError::Journal(
+            crate::v1::traits::JournalAppendError::NotWritten { .. }
+        ))
+    ));
+    assert_eq!(plan_state(&h, &id), PlanState::Consumed);
+    assert!(matches!(
+        h.journal.events().last(),
+        Some(JournalEvent::Action {
+            state: ActionState::Started,
+            ..
+        })
+    ));
+    h.backend.queue_condition("create.post", true);
+    h.backend.queue_final(true);
+    assert!(matches!(
+        h.coordinator.recover_on_startup().unwrap().as_slice(),
+        [(_, crate::v1::recovery::StartupResult::Completed(outcome))]
+            if outcome.completed()[0].completion == Completion::VerifiedOnRecovery
+    ));
+    assert_eq!(h.backend.applied(), ["create"]);
+}
+
+#[test]
+fn late_completion_during_backoff_prevents_a_second_application() {
+    let h = harness();
+    let plan = prepare(&h);
+    queue_apply_up_to_the_first_application(&h);
+    h.backend.queue_execution("create", Err(command_failure()));
+    h.backend.queue_condition("create.post", false);
+    h.backend.queue_condition("create.pre", true);
+    h.backend.queue_condition("create.post", true);
+    h.backend.queue_final(true);
+    let outcome = apply(&h, &client(), plan).unwrap();
+    assert_eq!(
+        outcome.completed()[0].completion,
+        Completion::ConvergedAfterError
+    );
+    assert_eq!(h.backend.applied(), ["create"]);
+    assert_eq!(h.clock.sleeps(), [Duration::from_millis(500)]);
+}
+
+#[test]
+fn precondition_lost_during_backoff_allows_only_observation() {
+    for converges in [false, true] {
+        let h = harness();
+        let plan = prepare(&h);
+        queue_apply_up_to_the_first_application(&h);
+        h.backend.queue_execution("create", Err(command_failure()));
+        for unchanged in [true, false] {
+            h.backend.queue_condition("create.post", false);
+            h.backend.queue_condition("create.pre", unchanged);
+        }
+        for _ in 0..4 {
+            h.backend.queue_condition("create.post", converges);
+        }
+        h.backend.queue_condition("create.pre", false);
+        h.backend.queue_final(true);
+        let result = apply(&h, &client(), plan);
+        assert_eq!(h.backend.applied(), ["create"]);
+        if converges {
+            assert_eq!(result.unwrap().completed().len(), 1);
+            assert_eq!(h.clock.sleeps(), [Duration::from_millis(500)]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(CoordinatorError::RecoveryRequired { .. })
+            ));
+            assert_eq!(h.clock.sleeps(), [Duration::from_millis(500); 4]);
+            assert!(h.journal.events().iter().any(|event| matches!(
+                event,
+                JournalEvent::Action {
+                    state: ActionState::Indeterminate,
+                    ..
+                }
+            )));
+        }
+    }
+}
+
 #[test]
 fn a_failed_command_is_applied_again_while_its_precondition_holds() {
     let h = harness();
@@ -672,7 +1137,10 @@ fn a_failed_command_is_applied_again_while_its_precondition_holds() {
     h.backend.queue_execution("create", Err(command_failure()));
     h.backend.queue_condition("create.post", false);
     h.backend.queue_condition("create.pre", true);
-    h.backend.queue_execution("create", Ok(executed()));
+    h.backend.queue_condition("create.post", false);
+    h.backend.queue_condition("create.pre", true);
+    h.backend
+        .queue_execution("create", Ok(ActionOutcome::Executed));
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
 
@@ -705,10 +1173,82 @@ fn a_failed_command_is_not_applied_again_once_its_precondition_is_gone() {
     assert!(h.journal.events().iter().any(|event| matches!(
         event,
         JournalEvent::Action {
-            state: ActionState::Indeterminate { .. },
+            state: ActionState::Indeterminate,
             ..
         }
     )));
+}
+
+fn prepare_create_then_mount(h: &Harness) -> WorkspaceStoragePlan {
+    let create_then_mount = || {
+        let mut actions = create_actions();
+        actions.push(action(
+            "mount",
+            StorageEffect::Mount,
+            RecoveryPolicy::RetryIfPreconditionsUnchanged,
+        ));
+        derived(actions)
+    };
+    h.backend.queue_inspection(b"evidence-1");
+    h.backend.queue_plan(create_then_mount());
+    let plan = h.coordinator.prepare(&client(), &spec()).unwrap();
+    h.authorizer.grant();
+    h.backend.queue_inspection(b"evidence-1");
+    h.backend.queue_plan(create_then_mount());
+    plan
+}
+
+#[test]
+fn final_verification_refuses_every_incomplete_action_without_publishing_success() {
+    use sesame_storage_types::v1::operation::ActionId;
+
+    let h = harness();
+    let plan = prepare_create_then_mount(&h);
+    h.backend.queue_condition("create.post", true);
+    h.backend.queue_condition("mount.post", true);
+    h.backend.queue_final(true);
+    let outcome = apply(&h, &client(), plan).unwrap();
+    let id = *outcome.operation_id();
+    for prior in [
+        None,
+        Some(ActionState::Started),
+        Some(ActionState::Failed),
+        Some(ActionState::Indeterminate),
+    ] {
+        let mut events = h.journal.events();
+        events.truncate(1);
+        let retry = Harness::new(FakeJournal::from_events(events), FakeEntropy::new());
+        let mut snapshot = retry.coordinator.operation(id).unwrap();
+        // Break the prefix invariant while keeping its length and final
+        // entry intact. The fast cursor alone cannot detect this snapshot.
+        let satisfied = || ActionState::AlreadySatisfied {
+            observed_identity: None,
+        };
+        snapshot
+            .actions
+            .insert(ActionId::new("mount").unwrap(), satisfied());
+        let (first, state) =
+            prior.map_or_else(|| ("foreign", satisfied()), |state| ("create", state));
+        snapshot
+            .actions
+            .insert(ActionId::new(first).unwrap(), state);
+        assert!(snapshot.next_incomplete().is_none());
+        retry.backend.queue_final(true);
+        assert!(matches!(
+            retry.coordinator.finish_operation(&snapshot),
+            Err(CoordinatorError::RecoveryRequired {
+                operation_id,
+                failure: super::OperationFailure::Verification,
+            }) if operation_id == id
+        ));
+        assert_eq!(
+            retry.journal.reload().operation(id).unwrap().unwrap().state,
+            OperationState::RecoveryRequired {
+                reason: super::OperationFailure::Verification,
+            }
+        );
+        assert_eq!(retry.backend.applied(), Vec::<String>::new());
+    }
 }
 
 #[test]
@@ -723,14 +1263,30 @@ fn applications_of_a_failing_command_end_at_the_actions_deadline() {
         h.backend.queue_condition("create.post", false);
         if application < 3 {
             h.backend.queue_condition("create.pre", true);
+            h.backend.queue_condition("create.post", false);
+            h.backend.queue_condition("create.pre", true);
         }
     }
     h.backend.queue_condition("create.pre", true);
 
-    assert!(matches!(
-        apply(&h, &client(), plan),
-        Err(CoordinatorError::RecoveryRequired { .. })
-    ));
+    let Err(CoordinatorError::RecoveryRequired {
+        operation_id,
+        failure: super::OperationFailure::Application,
+    }) = apply(&h, &client(), plan)
+    else {
+        panic!("expected a verified application failure");
+    };
+    assert_eq!(
+        h.journal
+            .reload()
+            .operation(operation_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        OperationState::RecoveryRequired {
+            reason: super::OperationFailure::Application,
+        }
+    );
     assert_eq!(h.backend.applied().len(), 4);
     assert_eq!(
         h.clock.sleeps(),
@@ -743,7 +1299,7 @@ fn applications_of_a_failing_command_end_at_the_actions_deadline() {
     assert!(h.journal.events().iter().any(|event| matches!(
         event,
         JournalEvent::Action {
-            state: ActionState::Failed { .. },
+            state: ActionState::Failed,
             ..
         }
     )));
@@ -752,43 +1308,25 @@ fn applications_of_a_failing_command_end_at_the_actions_deadline() {
 #[test]
 fn the_identity_an_action_observes_is_given_to_the_actions_after_it() {
     let h = harness();
-    let create_then_mount = || {
-        derived(vec![
-            action(
-                "create",
-                StorageEffect::CreateStorage,
-                RecoveryPolicy::RetryIfPreconditionsUnchanged,
-            ),
-            action(
-                "mount",
-                StorageEffect::Mount,
-                RecoveryPolicy::RetryIfPreconditionsUnchanged,
-            ),
-        ])
-    };
-    h.backend.queue_inspection(b"evidence-1");
-    h.backend.queue_plan(create_then_mount());
-    let plan = h.coordinator.prepare(&client(), &spec()).unwrap();
+    let plan = prepare_create_then_mount(&h);
 
     let created =
         StorageIdentity::apfs(uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2)).unwrap();
-    h.authorizer.grant();
-    h.backend.queue_inspection(b"evidence-1");
-    h.backend.queue_plan(create_then_mount());
     h.backend.queue_condition("create.post", false);
     h.backend.queue_condition("create.pre", true);
-    h.backend.queue_execution("create", Ok(executed()));
+    h.backend
+        .queue_execution("create", Ok(ActionOutcome::Executed));
     h.backend.queue_condition_result(
         "create.post",
         sesame_storage_backend::v1::ConditionResult {
             satisfied: true,
-            detail: "created".into(),
             observed_identity: Some(created.clone()),
         },
     );
     h.backend.queue_condition("mount.post", false);
     h.backend.queue_condition("mount.pre", true);
-    h.backend.queue_execution("mount", Ok(executed()));
+    h.backend
+        .queue_execution("mount", Ok(ActionOutcome::Executed));
     h.backend.queue_condition("mount.post", true);
     h.backend.queue_final(true);
     apply(&h, &client(), plan).unwrap();
@@ -844,7 +1382,7 @@ fn cancel_prepared_plan_prevents_apply() {
             )
             .is_err()
     );
-    assert!(h.authorizer.observed().is_empty());
+    stopped_before_authorization(&h);
 }
 
 #[test]

@@ -1,58 +1,78 @@
 //! Authenticated append ordering and recovery-required failure handling.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Write};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::attestation::AuditAuthority;
-use super::history::{AuthenticatedAuditHead, MAX_RECORD_BYTES, byte_count, link_digest};
-use super::receipt::AuditReceipt;
+use super::history::{
+    AuthenticatedAuditHead, HistoricalReader, HistoryIdentity, Record, invalid_history,
+};
+use super::provisioned::{AuditIo, Steps};
+use super::receipt::Receipt;
 use super::recovery::{RecoveryArchive, recover_file};
 use crate::v1::{AuditAction, AuditEntry};
+use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::log_frame::Frame;
 use sesame_types::v1::{
-    AgentId, AuditCheckpoint, AuditDigest, AuditGenesis, AuditHash, AuditSigner,
+    AgentId, AuditCheckpoint, AuditDigest, AuditFrame, AuditGenesis, AuditHash, AuditSigner,
     CustodyAcknowledgement, Error, Result, TransitionIntent,
 };
 use uuid::Uuid;
 
 /// Independently retained checkpoint authority. A successful commit means the
 /// checkpoint is durable; compare-and-swap must reject a stale expected head.
-pub trait CheckpointCustody {
+pub trait CheckpointCustody<I: AuditIo> {
     /// Read the durably retained head from independent custody.
     /// # Errors
     /// Returns custody read or authentication failures.
-    fn retained(&mut self) -> Result<AuditCheckpoint>;
+    fn retained(&mut self, io: &I) -> impl Future<Output = Result<AuditCheckpoint>>;
     /// Durably commit an exact successor, or acknowledge its retained retry.
     /// # Errors
     /// Rejects stale or conflicting checkpoints and persistence failures.
     fn commit(
         &mut self,
+        io: &I,
         expected: &AuditCheckpoint,
         next: &AuditCheckpoint,
-    ) -> Result<CustodyAcknowledgement>;
+    ) -> impl Future<Output = Result<CustodyAcknowledgement>>;
 }
 
 /// Historical proofs from the independently retained checkpoint journal.
-pub trait HistoricalCheckpointCustody: CheckpointCustody {
+pub trait HistoricalCheckpointCustody<I: AuditIo>: CheckpointCustody<I> {
     /// Retrieve an original signed commitment without advancing custody.
     /// # Errors
     /// Rejects missing positions and invalid or unavailable custody evidence.
-    fn historical(&mut self, sequence: u64) -> Result<CustodyAcknowledgement>;
+    fn historical(
+        &mut self,
+        io: &I,
+        sequence: u64,
+    ) -> impl Future<Output = Result<CustodyAcknowledgement>>;
 }
 
 /// Persistence boundary for complete audit records. Implementations must make
 /// both bytes and the terminating newline durable before returning success.
 /// `Write::flush` alone is insufficient: it only drains userspace buffers.
-pub trait AuditRecordSink {
+pub trait AuditRecordSink: Send + 'static {
+    /// Persist the supplied frame verbatim, including its final newline.
     /// # Errors
     /// Returns any failure to write and durably synchronize the complete record.
-    fn persist_record(&mut self, record: &[u8]) -> io::Result<()>;
+    fn persist_record(&mut self, record: &Frame) -> io::Result<()>;
 }
 
 /// Replay evidence and the independently retained commitment it must match.
 pub struct AuditResumeState {
     pub head: AuthenticatedAuditHead,
     pub checkpoint: AuditCheckpoint,
+}
+
+/// Only a writer needs the signing key. Verification borrows its public identity.
+pub struct SigningHistory {
+    pub genesis: AuditGenesis,
+    pub authority: AuditAuthority,
+    /// Attribution for new records, independent of the retained checkpoint.
+    pub agent: Option<AgentId>,
 }
 
 /// Installation-provisioned trust, supplied independently of the log contents.
@@ -67,17 +87,17 @@ pub struct AuditInstallation {
 }
 
 impl AuditRecordSink for std::fs::File {
-    fn persist_record(&mut self, record: &[u8]) -> io::Result<()> {
-        self.write_all(record)?;
-        self.write_all(b"\n")?;
+    fn persist_record(&mut self, record: &Frame) -> io::Result<()> {
+        self.write_all(record.stored())?;
         self.sync_all()
     }
 }
 
 /// Writer whose committed position advances only after record durability and
 /// independently retained checkpoint acknowledgement, in that order.
-pub struct AuthenticatedAuditWriter<W: AuditRecordSink, C: CheckpointCustody> {
-    writer: W,
+pub struct AuthenticatedAuditWriter<W: AuditRecordSink, C> {
+    owner: Arc<Governance>,
+    writer: Arc<Mutex<W>>,
     custody: C,
     genesis: AuditGenesis,
     authority: AuditAuthority,
@@ -85,12 +105,25 @@ pub struct AuthenticatedAuditWriter<W: AuditRecordSink, C: CheckpointCustody> {
     head: AuthenticatedAuditHead,
     checkpoint: AuditCheckpoint,
     agent: Option<AgentId>,
-    failed: bool,
-    pending: Option<(AuditEntry, AuditCheckpoint)>,
-    buffer: Vec<u8>,
+    state: Persistence,
 }
 
-impl<C: CheckpointCustody> AuthenticatedAuditWriter<File, C> {
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one inline slot per writer keeps custody recovery independent of heap allocation"
+)]
+enum Persistence {
+    Ready,
+    RecoveryRequired,
+    AwaitingCustody(Pending),
+}
+
+struct Pending {
+    record: Record,
+    checkpoint: AuditCheckpoint,
+}
+
+impl<C> AuthenticatedAuditWriter<File, C> {
     /// Recover the retained file and compose the writer against independently
     /// provisioned installation trust. No signing or new checkpoint commit occurs
     /// during startup. The recovered descriptor and its exclusive lock become
@@ -101,22 +134,26 @@ impl<C: CheckpointCustody> AuthenticatedAuditWriter<File, C> {
     /// the configured one, shared authorities, changed custody commitments,
     /// missing committed history, a log past the retained checkpoint where
     /// `archive.tail` refuses one, and archive or file durability failures.
-    pub fn recover(
+    pub async fn recover<S: Steps>(
+        owner: &Arc<Governance>,
+        io: &S,
         records: File,
-        archive: RecoveryArchive<'_>,
+        archive: RecoveryArchive,
         mut custody: C,
-        genesis: AuditGenesis,
-        authority: AuditAuthority,
+        history: SigningHistory,
         installation: AuditInstallation,
-        agent: Option<AgentId>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        C: CheckpointCustody<S::Io>,
+    {
         let AuditInstallation {
             log_id,
             installation_id,
             custody_authority,
             hash,
         } = installation;
-        let public_key = authority.public_key();
+        let genesis = &history.genesis;
+        let public_key = history.authority.public_key();
         if custody_authority == public_key {
             return Err(Error::Other(
                 "audit and custody authorities must be independent".into(),
@@ -129,147 +166,145 @@ impl<C: CheckpointCustody> AuthenticatedAuditWriter<File, C> {
             )));
         }
         // Validate provisioned identity before recovery can modify either file.
-        genesis.verify(log_id, installation_id, &public_key)?;
-        let checkpoint = custody.retained()?;
-        let (records, head) = recover_file(
-            records,
-            archive,
-            &genesis,
+        let identity = HistoryIdentity {
+            genesis,
             log_id,
             installation_id,
-            &public_key,
-            &checkpoint,
-        )?;
+            authority: &public_key,
+        };
+        identity.origin()?;
+        let checkpoint = custody.retained(&io.step()).await?;
+        let (records, head) =
+            recover_file(owner, io, records, archive, identity, &checkpoint).await?;
         Self::resume(
+            owner,
+            &io.step(),
             records,
             custody,
-            genesis,
-            authority,
+            history,
             custody_authority,
             AuditResumeState { head, checkpoint },
-            agent,
         )
+        .await
     }
 }
 
-impl<C: HistoricalCheckpointCustody> AuthenticatedAuditWriter<File, C> {
+impl<C> AuthenticatedAuditWriter<File, C> {
     /// Reconstruct an execution receipt from the retained descriptor and original
     /// independent commitment. This never signs, appends, or infers live authority.
     /// # Errors
     /// Rejects corrupt committed history, conflicting operation evidence, failed
-    /// custody lookup, or descriptor-position restoration failures.
-    pub fn execution_receipt(&mut self, intent: &TransitionIntent) -> Result<Option<AuditReceipt>> {
+    /// custody lookup, or an interrupted read.
+    pub async fn execution_receipt<I: AuditIo>(
+        &mut self,
+        io: &I,
+        intent: &TransitionIntent,
+    ) -> Result<Option<Receipt>>
+    where
+        C: HistoricalCheckpointCustody<I>,
+    {
         intent.validate()?;
-        if self.failed {
+        if !matches!(self.state, Persistence::Ready) {
             return Err(Error::Other(
                 "audit receipt lookup requires recovery".into(),
             ));
         }
-        self.writer.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-        let result = self.find_execution(intent);
-        let restore = self.writer.seek(SeekFrom::End(0)).map_err(Error::Io);
-        match (result, restore) {
-            (Ok(entry), Ok(_)) => {
-                let Some(entry) = entry else {
-                    return Ok(None);
-                };
-                let acknowledgement = self.custody.historical(entry.sequence)?;
-                AuditReceipt::recover(
-                    entry,
-                    acknowledgement,
-                    &self.genesis,
-                    self.genesis.log_id,
-                    self.genesis.installation_id,
-                    &self.authority.public_key(),
-                    &self.custody_authority,
-                )
-                .map(Some)
-            }
-            (Err(error), Ok(_)) | (Ok(_), Err(error)) => {
-                self.failed = true;
-                Err(error)
-            }
-            (Err(commit), Err(reconciliation)) => {
-                self.failed = true;
-                Err(Error::Io(io::Error::other(AuditCommitRecoveryFailure {
-                    commit,
-                    reconciliation,
-                })))
-            }
-        }
+        let writer = Arc::clone(&self.writer);
+        let file = io
+            .blocking(move || {
+                let file = writer
+                    .lock()
+                    .map_err(|_| Error::Other("audit sink poisoned".into()))?;
+                HistoricalReader::new(&file)
+            })
+            .await?;
+        let Some(entry) = self.find_execution(io, file, intent).await? else {
+            return Ok(None);
+        };
+        let acknowledgement = self.custody.historical(io, entry.entry().sequence).await?;
+        let receipt = Receipt::committed(entry, acknowledgement);
+        receipt.verify(
+            HistoryIdentity {
+                genesis: &self.genesis,
+                log_id: self.genesis.log_id,
+                installation_id: self.genesis.installation_id,
+                authority: &self.authority.public_key(),
+            },
+            &self.custody_authority,
+        )?;
+        Ok(Some(receipt))
     }
 
-    fn find_execution(&mut self, intent: &TransitionIntent) -> Result<Option<AuditEntry>> {
-        let mut reader = BufReader::new(&mut self.writer);
-        let mut line = Vec::new();
-        let mut previous = self.genesis.digest();
-        let mut found = None;
-        let most_read = byte_count(MAX_RECORD_BYTES + 2)?;
-        for sequence in 1..=self.checkpoint.sequence {
-            line.clear();
-            Read::by_ref(&mut reader)
-                .take(most_read)
-                .read_until(b'\n', &mut line)
-                .map_err(Error::Io)?;
-            if line.last() != Some(&b'\n') || line.len() > MAX_RECORD_BYTES + 1 {
-                return Err(Error::Other(
-                    "committed audit record is incomplete or oversized".into(),
-                ));
-            }
-            line.pop();
-            let entry: AuditEntry = serde_json::from_slice(&line)
-                .map_err(|error| Error::Other(format!("historical audit record: {error}")))?;
-            if entry.sequence != sequence || entry.prev_hash != hex::encode(previous.as_bytes()) {
-                return Err(Error::Other("historical audit linkage mismatch".into()));
-            }
-            previous = link_digest(self.genesis.digest(), previous, sequence, &line)?;
-            if let AuditAction::ProfileTransitionExecuted { execution } = &entry.action
-                && execution.intent.operation_id == intent.operation_id
-            {
-                execution.validate()?;
-                if &execution.intent != intent {
-                    return Err(Error::Other("historical operation intent conflict".into()));
-                }
-                if let Some(prior) = &found {
-                    let prior: &AuditEntry = prior;
-                    if serde_json::to_vec(&prior.action).map_err(|e| Error::Other(e.to_string()))?
-                        != serde_json::to_vec(&entry.action)
-                            .map_err(|e| Error::Other(e.to_string()))?
-                    {
-                        return Err(Error::Other("conflicting historical executions".into()));
+    async fn find_execution<I: AuditIo>(
+        &mut self,
+        io: &I,
+        file: HistoricalReader,
+        intent: &TransitionIntent,
+    ) -> Result<Option<Record>> {
+        let mut found: Option<Record> = None;
+        let mut conflict = None;
+        let replay = AuthenticatedAuditHead::replay(
+            &self.owner, io,
+            self.head.origin(),
+            &self.checkpoint,
+            BufReader::new(file),
+            |record| {
+                if let AuditAction::ProfileTransitionExecuted { execution } = &record.entry().action
+                    && execution.intent.operation_id == intent.operation_id
+                {
+                    if let Err(error) = execution.validate() {
+                        conflict = Some(error);
+                    } else if &execution.intent != intent {
+                        conflict = Some(Error::Other("historical operation intent conflict".into()));
+                    } else if let Some(prior) = &found {
+                        if !matches!(&prior.entry().action, AuditAction::ProfileTransitionExecuted { execution: earlier } if earlier == execution)
+                        {
+                            conflict = Some(Error::Other("conflicting historical executions".into()));
+                        }
+                    } else {
+                        found = Some(record);
                     }
-                } else {
-                    found = Some(entry);
                 }
+                Ok(())
+            },
+        ).await.inspect_err(|error| {
+            if invalid_history(error) {
+                self.state = Persistence::RecoveryRequired;
             }
-        }
-        if previous != self.checkpoint.head {
-            return Err(Error::Other(
-                "historical audit differs from retained commitment".into(),
+        })?;
+        if replay.has_uncommitted_tail {
+            self.state = Persistence::RecoveryRequired;
+            return Err(Error::InvalidHistory(
+                "audit log changed outside the writer".into(),
             ));
         }
-        Ok(found)
+        conflict.map_or(Ok(found), Err)
     }
 }
 
-impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
+impl<W: AuditRecordSink, C> AuthenticatedAuditWriter<W, C> {
     /// Append once and make one bounded attempt to recover a lost custody reply.
     /// An already-failed writer cannot substitute an earlier pending receipt for
     /// this action. Sink failures are never retried by this method.
     /// # Errors
     /// Retains both the original commit and reconciliation causes when recovery
     /// fails. The exact pending record remains owned by the poisoned writer.
-    pub fn append_and_reconcile(&mut self, action: AuditAction) -> Result<AuditReceipt> {
-        if self.failed {
-            return self.append(action);
-        }
-        match self.append(action) {
+    pub async fn append_and_reconcile<I: AuditIo>(
+        &mut self,
+        io: &I,
+        action: AuditAction,
+    ) -> Result<Receipt>
+    where
+        C: CheckpointCustody<I>,
+    {
+        let ready = matches!(self.state, Persistence::Ready);
+        match self.append(io, action).await {
             Ok(receipt) => Ok(receipt),
             Err(commit) => {
-                if self.pending.is_none() {
+                if !ready || !matches!(self.state, Persistence::AwaitingCustody(_)) {
                     return Err(commit);
                 }
-                match self.reconcile_checkpoint() {
+                match self.reconcile_checkpoint(io).await {
                     Ok(Some(receipt)) => Ok(receipt),
                     Ok(None) => Err(commit),
                     Err(reconciliation) => {
@@ -288,26 +323,36 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
     /// # Errors
     /// Rejects non-independent authorities, origin or checkpoint mismatch,
     /// and failures to read the current custody commitment.
-    pub fn resume(
+    pub async fn resume<I: AuditIo>(
+        owner: &Arc<Governance>,
+        io: &I,
         writer: W,
         mut custody: C,
-        genesis: AuditGenesis,
-        authority: AuditAuthority,
+        history: SigningHistory,
         custody_authority: [u8; 32],
         replay: AuditResumeState,
-        agent: Option<AgentId>,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        C: CheckpointCustody<I>,
+    {
+        let SigningHistory {
+            genesis,
+            authority,
+            agent,
+        } = history;
         let AuditResumeState { head, checkpoint } = replay;
         if custody_authority == authority.public_key() {
             return Err(Error::Other(
                 "audit and custody authorities must be independent".into(),
             ));
         }
-        let origin = genesis.verify(
-            genesis.log_id,
-            genesis.installation_id,
-            &authority.public_key(),
-        )?;
+        let origin = HistoryIdentity {
+            genesis: &genesis,
+            log_id: genesis.log_id,
+            installation_id: genesis.installation_id,
+            authority: &authority.public_key(),
+        }
+        .origin()?;
         if origin != head.origin() {
             return Err(Error::Other("audit writer origin mismatch".into()));
         }
@@ -317,13 +362,14 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
             head.sequence(),
             head.digest(),
         )?;
-        if custody.retained()? != checkpoint {
+        if custody.retained(io).await? != checkpoint {
             return Err(Error::Other(
                 "audit resume checkpoint is no longer current".into(),
             ));
         }
         Ok(Self {
-            writer,
+            owner: Arc::clone(owner),
+            writer: Arc::new(Mutex::new(writer)),
             custody,
             genesis,
             authority,
@@ -331,9 +377,7 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
             head,
             checkpoint,
             agent,
-            failed: false,
-            pending: None,
-            buffer: Vec::with_capacity(1024),
+            state: Persistence::Ready,
         })
     }
 
@@ -341,8 +385,11 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
     /// # Errors
     /// Returns encoding, signing, persistence, or custody failures; uncertain
     /// persistence disables further append until recovery or reconciliation.
-    pub fn append(&mut self, action: AuditAction) -> Result<AuditReceipt> {
-        if self.failed {
+    pub async fn append<I: AuditIo>(&mut self, io: &I, action: AuditAction) -> Result<Receipt>
+    where
+        C: CheckpointCustody<I>,
+    {
+        if !matches!(self.state, Persistence::Ready) {
             return Err(Error::Other(
                 "authenticated audit writer requires recovery".into(),
             ));
@@ -354,39 +401,44 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
             .ok_or_else(|| Error::Other("audit sequence exhausted".into()))?;
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|e| Error::Other(format!("audit clock: {e}")))?;
+            .map_err(Error::audit_custody("audit clock precedes the epoch"))?;
         let timestamp_ms = u64::try_from(elapsed.as_millis())
-            .map_err(|e| Error::Other(format!("audit timestamp: {e}")))?;
+            .map_err(Error::audit_custody("audit timestamp overflow"))?;
         let entry = AuditEntry {
             sequence,
             timestamp_ms,
             action,
-            prev_hash: hex::encode(self.head.digest().as_bytes()),
+            prev_hash: (*self.head.digest().as_bytes()).into(),
             agent_id: self.agent,
         };
-        self.buffer.clear();
-        serde_json::to_writer(LimitedBuffer(&mut self.buffer), &entry)
-            .map_err(|e| Error::Other(format!("audit record encoding: {e}")))?;
-        let digest = link_digest(
-            self.head.origin(),
-            self.head.digest(),
-            sequence,
-            &self.buffer,
-        )?;
+        let scope = self.owner.scope::<AuditFrame>();
+        let frame = scope
+            .run(io.deadline(), |turn| {
+                sesame_types::v1::archive::frame(turn, &entry)
+                    .map_err(Error::audit_custody("audit record encoding refused"))
+            })
+            .await
+            .map_err(Error::audit_custody("audit record encoding stopped"))??;
+        let record = Record::admit(&self.owner, io, frame).await?;
+        let digest = record.link(self.head.origin(), self.head.digest())?;
         let checkpoint = AuditCheckpoint::create(&self.genesis, sequence, digest, &self.authority)?;
         // Any error after touching the sink leaves an uncertain persisted tail.
         // The old committed head remains authoritative and further writes stop.
-        self.failed = true;
-        self.writer
-            .persist_record(&self.buffer)
-            .map_err(Error::Io)?;
-        self.pending = Some((entry, checkpoint.clone()));
-        let acknowledgement = self.custody.commit(&self.checkpoint, &checkpoint)?;
-        acknowledgement.verify(&self.custody_authority, &checkpoint)?;
-        self.head.committed(sequence, digest);
-        self.checkpoint = checkpoint;
-        self.failed = false;
-        self.take_receipt(acknowledgement)
+        let pending = Pending { record, checkpoint };
+        self.state = Persistence::RecoveryRequired;
+        let writer = Arc::clone(&self.writer);
+        let pending = io
+            .blocking(move || {
+                writer
+                    .lock()
+                    .map_err(|_| Error::Other("audit sink poisoned".into()))?
+                    .persist_record(pending.record.frame())
+                    .map_err(Error::Io)?;
+                Ok(pending)
+            })
+            .await?;
+        self.state = Persistence::AwaitingCustody(pending);
+        self.commit_pending(io).await
     }
 
     /// Resolve a lost custody acknowledgement without writing the record again.
@@ -394,45 +446,62 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
     /// # Errors
     /// Rejects unresolved sink durability, competing checkpoints, and custody
     /// read, commit, or acknowledgement authentication failures.
-    pub fn reconcile_checkpoint(&mut self) -> Result<Option<AuditReceipt>> {
-        let Some(next) = self
-            .pending
-            .as_ref()
-            .map(|(_, checkpoint)| checkpoint.clone())
-        else {
-            return if self.failed {
-                Err(Error::Other(
+    pub async fn reconcile_checkpoint<I: AuditIo>(&mut self, io: &I) -> Result<Option<Receipt>>
+    where
+        C: CheckpointCustody<I>,
+    {
+        let pending = match &self.state {
+            Persistence::Ready => {
+                return Ok(None);
+            }
+            Persistence::RecoveryRequired => {
+                return Err(Error::Other(
                     "audit sink durability is unresolved; reopen for recovery".into(),
-                ))
-            } else {
-                Ok(None)
-            };
+                ));
+            }
+            Persistence::AwaitingCustody(pending) => pending,
         };
-        let retained = self.custody.retained()?;
+        let retained = self.custody.retained(io).await?;
         retained.verify(
             self.head.origin(),
             &self.authority.public_key(),
             retained.sequence,
             retained.head,
         )?;
-        if retained != self.checkpoint && retained != next {
+        if retained != self.checkpoint && retained != pending.checkpoint {
             return Err(Error::Other(
                 "audit custody contains a competing checkpoint".into(),
             ));
         }
-        let acknowledgement = self.custody.commit(&self.checkpoint, &next)?;
-        acknowledgement.verify(&self.custody_authority, &next)?;
-        self.head.committed(next.sequence, next.head);
-        self.checkpoint = next;
-        self.failed = false;
-        self.take_receipt(acknowledgement).map(Some)
+        self.commit_pending(io).await.map(Some)
     }
 
-    fn take_receipt(&mut self, acknowledgement: CustodyAcknowledgement) -> Result<AuditReceipt> {
-        self.pending
-            .take()
-            .map(|(entry, _)| AuditReceipt::committed(entry, acknowledgement))
-            .ok_or_else(|| Error::Other("committed audit record has no receipt state".into()))
+    async fn commit_pending<I: AuditIo>(&mut self, io: &I) -> Result<Receipt>
+    where
+        C: CheckpointCustody<I>,
+    {
+        // Keep the durable frame in the writer across every suspension,
+        // including loss of the task waiting for the acknowledgement.
+        let Persistence::AwaitingCustody(pending) = &self.state else {
+            return Err(Error::Other(
+                "no durable audit record awaits custody".into(),
+            ));
+        };
+        let acknowledgement = self
+            .custody
+            .commit(io, &self.checkpoint, &pending.checkpoint)
+            .await?;
+        acknowledgement.verify(&self.custody_authority, &pending.checkpoint)?;
+        let Persistence::AwaitingCustody(pending) =
+            std::mem::replace(&mut self.state, Persistence::RecoveryRequired)
+        else {
+            return Err(Error::Other("audit custody lost its pending record".into()));
+        };
+        self.checkpoint = pending.checkpoint;
+        self.head
+            .committed(self.checkpoint.sequence, self.checkpoint.head);
+        self.state = Persistence::Ready;
+        Ok(Receipt::committed(pending.record, acknowledgement))
     }
 
     /// Last checkpoint acknowledged by custody.
@@ -454,27 +523,11 @@ impl<W: AuditRecordSink, C: CheckpointCustody> AuthenticatedAuditWriter<W, C> {
     }
 }
 
-struct LimitedBuffer<'a>(&'a mut Vec<u8>);
-
 /// Both failures at an uncertain independent-custody boundary.
 #[derive(Debug, thiserror::Error)]
-#[error("audit commit failed: {commit}; reconciliation failed: {reconciliation}")]
+#[error("audit commit and reconciliation failed")]
 pub struct AuditCommitRecoveryFailure {
     #[source]
     pub commit: Error,
     pub reconciliation: Error,
-}
-
-impl Write for LimitedBuffer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_RECORD_BYTES.saturating_sub(self.0.len()) {
-            return Err(io::Error::other("audit record exceeds encoding limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

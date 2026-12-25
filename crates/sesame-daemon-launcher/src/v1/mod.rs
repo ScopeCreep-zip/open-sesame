@@ -30,6 +30,31 @@ pub mod terminal;
 #[cfg(target_os = "linux")]
 pub mod watch;
 
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    static REFUSE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+// Exercise the allocator's real capacity refusal at a selected preparation step.
+#[cfg(target_os = "linux")]
+fn reservation(count: usize) -> usize {
+    #[cfg(test)]
+    if let Some(remaining) = REFUSE_AFTER.get() {
+        REFUSE_AFTER.set(remaining.checked_sub(1));
+        if remaining == 0 {
+            return usize::MAX;
+        }
+    }
+    count
+}
+
+#[cfg(target_os = "linux")]
+fn rows<T>(count: usize) -> Result<Vec<T>, std::collections::TryReserveError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(reservation(count))?;
+    Ok(values)
+}
+
 /// The executable's entry: the launcher daemon, or with the `exec`
 /// subcommand the helper an application process starts as
 /// (`daemon::main`).
@@ -42,6 +67,8 @@ pub use daemon::main;
 ///
 /// Always: the launcher daemon runs on Linux only.
 #[cfg(not(target_os = "linux"))]
-pub fn main() -> anyhow::Result<std::process::ExitCode> {
+pub fn main(
+    _: sesame_types::v1::exact::driver::Governance,
+) -> anyhow::Result<std::process::ExitCode> {
     anyhow::bail!("the launcher daemon runs on Linux only")
 }

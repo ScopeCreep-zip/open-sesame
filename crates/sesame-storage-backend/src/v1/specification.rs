@@ -10,6 +10,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sesame_storage_types::v1::policy::{ConflictResolution, WorkspaceStorageSpec};
+use sesame_storage_types::v1::specification::PermissionMode;
+use sesame_storage_types::v1::state::{DirectoryOwner, OwnershipState};
 
 use super::BackendError;
 
@@ -24,6 +26,39 @@ pub const PERMISSION_BITS: u32 = 0o777;
 pub struct OwnerAccount {
     pub uid: u32,
     pub gid: u32,
+}
+
+impl OwnerAccount {
+    /// Compare the no-follow directory observation with the resolved owner and mode.
+    /// # Errors
+    /// File-type bits in the reported mode indicate malformed native evidence.
+    pub fn ownership(
+        self,
+        expected_mode: PermissionMode,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<OwnershipState, BackendError> {
+        let actual_mode =
+            PermissionMode::new(mode).map_err(|_| BackendError::MalformedEvidence {
+                tool: "stat",
+                detail: "invalid directory mode".into(),
+            })?;
+        let actual_owner = DirectoryOwner::new(uid, gid);
+        let expected_owner = DirectoryOwner::new(self.uid, self.gid);
+        Ok(
+            if actual_owner == expected_owner && actual_mode == expected_mode {
+                OwnershipState::Correct
+            } else {
+                OwnershipState::Incorrect {
+                    expected_owner,
+                    actual_owner,
+                    expected_mode,
+                    actual_mode,
+                }
+            },
+        )
+    }
 }
 
 /// Resolves an owner name to its account. The helper gives each backend
@@ -64,15 +99,16 @@ pub fn owner(
 ///
 /// The mode holds set-ID or sticky bits.
 pub fn permission_bits(spec: &WorkspaceStorageSpec) -> Result<u32, BackendError> {
-    if spec.root_mode & !PERMISSION_BITS == 0 {
-        Ok(spec.root_mode)
+    let mode = spec.root_mode.bits();
+    if mode & !PERMISSION_BITS == 0 {
+        Ok(mode)
     } else {
         Err(BackendError::Inconsistent {
             detail: format!(
                 "root_mode = {:o} holds set-ID or sticky bits ({:o}); a workspace root takes \
                  permission bits only ({PERMISSION_BITS:o})",
-                spec.root_mode,
-                spec.root_mode & !PERMISSION_BITS
+                mode,
+                mode & !PERMISSION_BITS
             ),
         })
     }
@@ -150,6 +186,28 @@ mod tests {
     }
 
     #[test]
+    fn directory_ownership_checks_mode_and_both_native_ids() {
+        let owner = OwnerAccount { uid: 7, gid: 8 };
+        let observe = |uid, gid, mode| owner.ownership(PermissionMode::SHARED_ROOT, uid, gid, mode);
+        assert_eq!(observe(7, 8, 0o755).unwrap(), OwnershipState::Correct);
+        for (uid, gid, mode) in [(0, 8, 0o755), (7, 0, 0o755), (7, 8, 0o1755)] {
+            assert_eq!(
+                observe(uid, gid, mode).unwrap(),
+                OwnershipState::Incorrect {
+                    expected_owner: DirectoryOwner::new(7, 8),
+                    actual_owner: DirectoryOwner::new(uid, gid),
+                    expected_mode: PermissionMode::SHARED_ROOT,
+                    actual_mode: PermissionMode::new(mode).unwrap(),
+                }
+            );
+        }
+        assert!(matches!(
+            observe(7, 8, 0o40755),
+            Err(BackendError::MalformedEvidence { .. })
+        ));
+    }
+
+    #[test]
     fn an_owner_name_with_no_account_is_refused_by_name() {
         let account = OwnerAccount { uid: 501, gid: 20 };
         assert_eq!(owner(&Fixed(Some(account)), &spec()).unwrap(), account);
@@ -159,9 +217,9 @@ mod tests {
     #[test]
     fn a_mode_with_set_id_or_sticky_bits_is_refused_with_the_bits() {
         let mut spec = spec();
-        spec.root_mode = 0o750;
+        spec.root_mode = 0o750_u32.try_into().unwrap();
         assert_eq!(permission_bits(&spec).unwrap(), 0o750);
-        spec.root_mode = 0o4755;
+        spec.root_mode = 0o4755_u32.try_into().unwrap();
         let detail = refusal(permission_bits(&spec));
         assert!(
             detail.contains("4755") && detail.contains("4000"),

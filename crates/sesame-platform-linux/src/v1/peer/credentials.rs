@@ -11,7 +11,7 @@ use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 use libc::c_int;
-use sesame_types::v1::{Condition, PeerAttestation};
+use sesame_types::v1::PeerAttestation;
 
 use super::PeerError;
 use super::abi::{self, PIDFD_INFO_CGROUPID, PIDFD_INFO_CREDS, PIDFD_INFO_PID, PidfdInfo};
@@ -267,21 +267,14 @@ fn peer_groups(socket: BorrowedFd<'_>) -> Result<Vec<u32>, PeerError> {
         let mut bytes = vec![0_u8; capacity];
         match sys::getsockopt_bytes(socket, abi::SO_PEERGROUPS, &mut bytes, OPERATION)? {
             Ok(written) => {
-                if written % size_of::<u32>() != 0 || written > bytes.len() {
+                let Some((words, [])) = bytes.get(..written).map(<[u8]>::as_chunks::<4>) else {
                     return Err(PeerError::Length {
                         operation: OPERATION,
                         actual: written,
                         expected: capacity,
                     });
-                }
-                let groups: Vec<u32> = bytes
-                    .get(..written)
-                    .ok_or(PeerError::OutOfRange {
-                        field: "SO_PEERGROUPS length",
-                    })?
-                    .chunks_exact(size_of::<u32>())
-                    .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-                    .collect();
+                };
+                let groups: Vec<u32> = words.iter().copied().map(u32::from_ne_bytes).collect();
                 if groups.contains(&NO_ID) {
                     return Err(PeerError::Unmapped {
                         field: "supplementary group",

@@ -17,7 +17,6 @@ sesame-types = { workspace = true }
 ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
@@ -39,6 +38,11 @@ rustix = { workspace = true }
 # protocol, over its platform's connection.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 sesame-storage-protocol = { workspace = true }
+sesame-storage-tokio = { workspace = true, features = ["helper"] }
+
+# File custody uses the same deadline timer without a helper transport.
+[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))'.dependencies]
+sesame-storage-tokio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sesame-platform-linux = { workspace = true }
@@ -47,6 +51,9 @@ sesame-platform-linux = { workspace = true }
 sesame-platform-macos = { workspace = true }
 
 [dev-dependencies]
+sesame-types = { workspace = true, features = ["test-seams"] }
+tokio = { workspace = true, features = ["test-util"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

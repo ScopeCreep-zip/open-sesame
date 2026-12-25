@@ -9,9 +9,15 @@
 // Every type has one path: this module. Its defining module is private.
 // `keysym` and `secret_env` are public namespaces whose items are named
 // through them (`keysym::TAB`, `secret_env::env_var_name`).
+#[macro_use]
+mod configuration_names;
+pub use crate::configuration_names;
+
+pub mod archive;
 mod attestation;
 mod audit_custody;
 mod auth;
+mod bounded_output;
 mod config;
 mod connection;
 mod constants;
@@ -22,13 +28,16 @@ mod default_apps;
 mod denial;
 mod error;
 mod events;
+pub mod exact;
 mod exit;
 mod future;
 mod ids;
 pub mod keysym;
 mod lifecycle;
+pub mod log_frame;
 mod oci;
 mod overlay;
+mod per_mille;
 mod product_identity;
 mod profile;
 mod rpc;
@@ -37,12 +46,14 @@ pub mod secret_env;
 mod security;
 mod sensitive;
 mod shortcut;
+mod text;
 mod uri;
 mod window;
 
 pub use attestation::*;
 pub use audit_custody::*;
 pub use auth::*;
+pub use bounded_output::*;
 pub use config::*;
 pub use connection::*;
 pub use constants::*;
@@ -59,6 +70,7 @@ pub use ids::*;
 pub use lifecycle::*;
 pub use oci::*;
 pub use overlay::*;
+pub use per_mille::*;
 pub use product_identity::*;
 pub use profile::*;
 pub use rpc::*;
@@ -66,8 +78,27 @@ pub use sandbox::*;
 pub use security::*;
 pub use sensitive::*;
 pub use shortcut::*;
+pub use text::{own_path, own_text};
 pub use uri::*;
 pub use window::*;
+
+// Reserve independent storage only for a known count of admitted fields.
+fn reserved<T>(count: usize) -> std::result::Result<Vec<T>, std::collections::TryReserveError> {
+    let mut values = Vec::new();
+    #[cfg(test)]
+    let count = if count != 0 && REFUSE_VECTOR.take() {
+        usize::MAX
+    } else {
+        count
+    };
+    values.try_reserve_exact(count)?;
+    Ok(values)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static REFUSE_VECTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Initialize the secure memory subsystem. **Must be called before seccomp
 /// sandbox is applied** in every daemon process.
@@ -95,6 +126,35 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use uuid::Uuid;
+
+    macro_rules! public_fixtures {
+        ($($ty:ty),+) => {$(
+            impl exact::Payload for $ty {
+                type Storage = Vec<u8>;
+            }
+        )+};
+    }
+    public_fixtures!(
+        ProfileId,
+        TrustProfileName,
+        Geometry,
+        AgentId,
+        CryptoConfig,
+        InstallationId,
+        Connections,
+        DaemonUptime,
+        DelegationGrant,
+        ForgetResult,
+        exact::IdentifierBytes<17>,
+        OverlayRequest
+    );
+
+    fn public_message<M: serde::Serialize>(storage: MessageStorage<'_, M>) -> Vec<u8> {
+        let MessageStorage::Public(message) = storage else {
+            panic!("expected a public variant")
+        };
+        exact::encode(&message).unwrap()
+    }
 
     #[test]
     fn an_app_is_named_by_its_id_or_its_last_segment_ignoring_case() {
@@ -205,8 +265,8 @@ mod tests {
         #[test]
         fn profile_id_roundtrip_postcard(n in any::<u128>()) {
             let id = ProfileId::from_uuid(Uuid::from_u128(n));
-            let bytes = postcard::to_allocvec(&id).unwrap();
-            let decoded: ProfileId = postcard::from_bytes(&bytes).unwrap();
+            let bytes = exact::encode(&id).unwrap();
+            let decoded: ProfileId = exact::decode(&bytes).unwrap();
             prop_assert_eq!(id, decoded);
         }
 
@@ -214,7 +274,7 @@ mod tests {
         fn window_id_roundtrip_json(n in any::<u128>()) {
             let id = WindowId::from_uuid(Uuid::from_u128(n));
             let json = serde_json::to_string(&id).unwrap();
-            let decoded: WindowId = serde_json::from_str(&json).unwrap();
+            let decoded: WindowId = archive::decode(json.as_bytes()).unwrap();
             prop_assert_eq!(id, decoded);
         }
 
@@ -222,7 +282,7 @@ mod tests {
         fn app_id_roundtrip_json(s in "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}") {
             let id = AppId::new(s);
             let json = serde_json::to_string(&id).unwrap();
-            let decoded: AppId = serde_json::from_str(&json).unwrap();
+            let decoded: AppId = archive::decode(json.as_bytes()).unwrap();
             prop_assert_eq!(id, decoded);
         }
 
@@ -235,23 +295,23 @@ mod tests {
                 _ => SensitivityClass::TopSecret,
             };
             let json = serde_json::to_string(&class).unwrap();
-            let decoded: SensitivityClass = serde_json::from_str(&json).unwrap();
+            let decoded: SensitivityClass = archive::decode(json.as_bytes()).unwrap();
             prop_assert_eq!(class, decoded);
         }
 
         #[test]
         fn trust_profile_name_roundtrip_postcard_prop(s in "[a-zA-Z][a-zA-Z0-9_-]{0,63}") {
             let name = TrustProfileName::try_from(s).unwrap();
-            let bytes = postcard::to_allocvec(&name).unwrap();
-            let decoded: TrustProfileName = postcard::from_bytes(&bytes).unwrap();
+            let bytes = exact::encode(&name).unwrap();
+            let decoded: TrustProfileName = exact::decode(&bytes).unwrap();
             prop_assert_eq!(name, decoded);
         }
 
         #[test]
         fn geometry_roundtrip_postcard(x in any::<i32>(), y in any::<i32>(), w in any::<u32>(), h in any::<u32>()) {
             let geo = Geometry { x, y, width: w, height: h };
-            let bytes = postcard::to_allocvec(&geo).unwrap();
-            let decoded: Geometry = postcard::from_bytes(&bytes).unwrap();
+            let bytes = exact::encode(&geo).unwrap();
+            let decoded: Geometry = exact::decode(&bytes).unwrap();
             prop_assert_eq!(geo, decoded);
         }
     }
@@ -312,22 +372,21 @@ mod tests {
         let name = TrustProfileName::try_from("corporate-aws").unwrap();
         let json = serde_json::to_string(&name).unwrap();
         assert_eq!(json, "\"corporate-aws\"");
-        let decoded: TrustProfileName = serde_json::from_str(&json).unwrap();
+        let decoded: TrustProfileName = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(decoded, name);
     }
 
     #[test]
     fn trust_profile_name_roundtrip_postcard() {
         let name = TrustProfileName::try_from("my-profile").unwrap();
-        let bytes = postcard::to_allocvec(&name).unwrap();
-        let decoded: TrustProfileName = postcard::from_bytes(&bytes).unwrap();
+        let bytes = exact::encode(&name).unwrap();
+        let decoded: TrustProfileName = exact::decode(&bytes).unwrap();
         assert_eq!(decoded, name);
     }
 
     #[test]
     fn trust_profile_name_json_rejects_invalid() {
-        let result: std::result::Result<TrustProfileName, _> =
-            serde_json::from_str("\"../../etc\"");
+        let result: std::result::Result<TrustProfileName, _> = archive::decode(br#""../../etc""#);
         assert!(result.is_err());
     }
 
@@ -396,7 +455,7 @@ mod tests {
             ConflictPolicy::Last,
         ] {
             let json = serde_json::to_string(&policy).unwrap();
-            let decoded: ConflictPolicy = serde_json::from_str(&json).unwrap();
+            let decoded: ConflictPolicy = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(decoded, policy);
         }
     }
@@ -472,19 +531,19 @@ mod tests {
     #[test]
     fn sensitive_bytes_postcard_round_trip() {
         let original = sensitive(b"test secret value");
-        let encoded = postcard::to_stdvec(&original).unwrap();
-        let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded.as_bytes(), b"test secret value");
+        let encoded = exact::encode_guarded(&original).unwrap();
+        let decoded: SensitiveBytes = exact::decode(encoded.as_ref()).unwrap();
+        assert_eq!(decoded, original);
         assert_eq!(decoded.len(), 17);
     }
 
     #[test]
     fn sensitive_bytes_postcard_round_trip_empty() {
         let original = sensitive(&[]);
-        let encoded = postcard::to_stdvec(&original).unwrap();
-        let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
+        let encoded = exact::encode_guarded(&original).unwrap();
+        let decoded: SensitiveBytes = exact::decode(encoded.as_ref()).unwrap();
         assert!(decoded.is_empty());
-        assert_eq!(decoded.as_bytes(), b"");
+        assert_eq!(decoded, original);
     }
 
     #[test]
@@ -492,23 +551,18 @@ mod tests {
         // All byte values 0x00..0xFF to verify no encoding issues.
         let data: Vec<u8> = (0..=255).collect();
         let original = sensitive(&data);
-        let encoded = postcard::to_stdvec(&original).unwrap();
-        let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded.as_bytes(), &data);
+        let encoded = exact::encode_guarded(&original).unwrap();
+        let decoded: SensitiveBytes = exact::decode(encoded.as_ref()).unwrap();
+        assert_eq!(decoded, original);
     }
 
     #[test]
     fn sensitive_bytes_postcard_encoding_is_a_byte_string() {
         // Serialize writes a length-prefixed byte string, the encoding
         // the deserializer's `visit_bytes` zero-copy path reads.
-        let data = b"wire compat test".to_vec();
-        let sb = sensitive(&data);
-        let sb_encoded = postcard::to_stdvec(&sb).unwrap();
-        let vec_encoded = postcard::to_stdvec(&data).unwrap();
-        assert_eq!(
-            sb_encoded, vec_encoded,
-            "SensitiveBytes and Vec<u8> must produce identical postcard encoding"
-        );
+        let encoded = exact::encode_guarded(&sensitive(b"wire compat test")).unwrap();
+        let expected = GuardedRecord::try_from(&b"\x10wire compat test"[..]).unwrap();
+        assert_eq!(encoded, expected);
     }
 
     #[test]
@@ -522,7 +576,7 @@ mod tests {
     fn sensitive_bytes_from_slice_empty() {
         let sb = sensitive(b"");
         assert!(sb.is_empty());
-        assert_eq!(sb.as_bytes(), b"");
+        assert_eq!(sb, SensitiveBytes::empty());
     }
 
     #[test]
@@ -542,9 +596,9 @@ mod tests {
         let alloc =
             sesame_memory::v1::ProtectedAlloc::from_slice(b"wire-test").expect("alloc failed");
         let sb = SensitiveBytes::from_protected(alloc, 9);
-        let encoded = postcard::to_stdvec(&sb).unwrap();
-        let decoded: SensitiveBytes = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded.as_bytes(), b"wire-test");
+        let encoded = exact::encode_guarded(&sb).unwrap();
+        let decoded: SensitiveBytes = exact::decode(encoded.as_ref()).unwrap();
+        assert_eq!(decoded, sb);
     }
 
     // -- Bus message Debug redaction --
@@ -555,7 +609,7 @@ mod tests {
             factor_id: AuthFactorId::Password,
             key_material: sensitive(b"hunter2"),
             profile: TrustProfileName::try_from("myprofile").unwrap(),
-            audit_metadata: std::collections::BTreeMap::new(),
+            audit_metadata: FactorMetadata::default(),
         });
         assert_eq!(factor.name(), "FactorSubmit");
         let debug = format!("{factor:?}");
@@ -591,7 +645,8 @@ mod tests {
         let announcement = DaemonAnnouncement {
             incarnation: Uuid::from_u128(7),
             version: "0.1.0".into(),
-            capabilities: vec!["wm".into(), "tiling".into()],
+            capabilities: BusCapabilities::new([BusCapability::Wm, BusCapability::WindowSwitcher])
+                .unwrap(),
             confinement: Confinement::UnitOnly,
             process: ProcessEnforcement {
                 transport_io: TransportIo::Ring,
@@ -608,9 +663,9 @@ mod tests {
         };
         assert_eq!(event.name(), "DaemonStarted");
         let json = serde_json::to_string(&event).unwrap();
-        let decoded: Event = serde_json::from_str(&json).unwrap();
+        let decoded: BorrowedEvent<'_> = archive::decode(json.as_bytes()).unwrap();
         assert!(
-            matches!(decoded, Event::DaemonStarted { announcement: a, .. } if a == announcement)
+            matches!(decoded, BorrowedEvent::DaemonStarted { announcement: a, .. } if a == announcement)
         );
     }
 
@@ -657,30 +712,30 @@ mod tests {
         let status = serde_json::to_string(&Request::from(InputRequest::InputStatus)).unwrap();
         assert_eq!(status, r#"{"Input":"InputStatus"}"#);
         assert!(matches!(
-            serde_json::from_str::<Request>(&status).unwrap(),
-            Request::Input(InputRequest::InputStatus)
+            archive::decode::<BorrowedRequest<'_>>(status.as_bytes()).unwrap(),
+            BorrowedRequest::Input(InputRequest::InputStatus)
         ));
         // The same request stated as another server's is no request.
-        assert!(serde_json::from_str::<Request>(r#"{"Clipboard":"InputStatus"}"#).is_err());
-        assert!(serde_json::from_str::<Request>(r#""InputStatus""#).is_err());
+        assert!(archive::decode::<BorrowedRequest<'_>>(br#"{"Clipboard":"InputStatus"}"#).is_err());
+        assert!(archive::decode::<BorrowedRequest<'_>>(br#""InputStatus""#).is_err());
         // A request does not decode as the reply of the same name.
         let list = serde_json::to_string(&Request::from(SecretsRequest::SecretList {
             profile: TrustProfileName::try_from("work").unwrap(),
         }))
         .unwrap();
-        assert!(serde_json::from_str::<Reply>(&list).is_err());
+        assert!(archive::decode::<BorrowedReply<'_>>(list.as_bytes()).is_err());
     }
 
     #[test]
     fn an_overlay_activation_round_trips_in_its_request() {
         for activation in OverlayRequest::ALL {
             let request = Request::from(WindowManagerRequest::WmActivateOverlay { activation });
-            let wire = postcard::to_allocvec(&request).unwrap();
-            match postcard::from_bytes::<Request>(&wire).unwrap() {
-                Request::WindowManager(WindowManagerRequest::WmActivateOverlay {
+            let wire = public_message(request.storage());
+            match exact::decode::<BorrowedRequest<'_>>(wire.as_ref()).unwrap() {
+                BorrowedRequest::WindowManager(WindowManagerRequest::WmActivateOverlay {
                     activation: decoded,
                 }) => assert_eq!(decoded, activation),
-                other => panic!("wrong variant: {other:?}"),
+                other => panic!("wrong variant: {}", other.name()),
             }
         }
     }
@@ -699,41 +754,49 @@ mod tests {
         let request = Request::from(HubRequest::ProfileTransition {
             intent: intent.clone(),
         });
-        let wire = postcard::to_allocvec(&request).unwrap();
-        match postcard::from_bytes::<Request>(&wire).unwrap() {
-            Request::Hub(HubRequest::ProfileTransition { intent: decoded }) => {
+        let wire = public_message(request.storage());
+        match exact::decode::<BorrowedRequest<'_>>(wire.as_ref()).unwrap() {
+            BorrowedRequest::Hub(HubRequest::ProfileTransition { intent: decoded }) => {
                 assert_eq!(decoded, intent);
             }
-            other => panic!("wrong variant: {other:?}"),
+            other => panic!("wrong variant: {}", other.name()),
         }
-        let reply = Reply::ProfileTransition {
-            operation_id: intent.operation_id,
-            result: Err(TransitionFailure::Conflict),
-        };
-        let wire = postcard::to_allocvec(&reply).unwrap();
-        match postcard::from_bytes::<Reply>(&wire).unwrap() {
-            Reply::ProfileTransition {
+        let reply = intent.answer(Err(TransitionFailure::Conflict));
+        let wire = public_message(reply.storage());
+        assert_eq!(
+            wire.as_slice(),
+            &[4, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 1, 0]
+        );
+        match exact::decode::<BorrowedReply<'_>>(wire.as_ref()).unwrap() {
+            BorrowedReply::ProfileTransition {
                 operation_id,
                 result,
             } => {
                 assert_eq!(operation_id, intent.operation_id);
-                assert_eq!(result, Err(TransitionFailure::Conflict));
+                assert_eq!(
+                    result,
+                    TransitionResult::Refused(TransitionFailure::Conflict)
+                );
             }
-            other => panic!("wrong variant: {other:?}"),
+            other => panic!("wrong variant: {}", other.name()),
         }
     }
 
     /// A sandboxed daemon's enforcement.
     fn sandboxed() -> SandboxEnforcement {
         SandboxEnforcement {
-            architecture: "x86_64".into(),
-            capabilities: vec!["BusClient".into(), "Notify".into()],
+            architecture: Architecture::X86_64,
+            capabilities: DaemonCapabilities::new([
+                DaemonCapability::BusClient,
+                DaemonCapability::Notify,
+            ])
+            .unwrap(),
             kernel: KernelEnforcement {
                 landlock: LandlockEnforcement::PartiallyEnforced,
                 unenforced: vec![SandboxProtection::Udp],
             },
             required: vec![SandboxProtection::Filesystem],
-            allowed_calls: vec!["read".into(), "write".into()],
+            allowed_calls: 2,
         }
     }
 
@@ -753,8 +816,8 @@ mod tests {
         #[test]
         fn agent_id_roundtrip_postcard(n in any::<u128>()) {
             let id = AgentId::from_uuid(Uuid::from_u128(n));
-            let bytes = postcard::to_allocvec(&id).unwrap();
-            let decoded: AgentId = postcard::from_bytes(&bytes).unwrap();
+            let bytes = exact::encode(&id).unwrap();
+            let decoded: AgentId = exact::decode(&bytes).unwrap();
             prop_assert_eq!(id, decoded);
         }
 
@@ -762,7 +825,7 @@ mod tests {
         fn agent_id_roundtrip_json(n in any::<u128>()) {
             let id = AgentId::from_uuid(Uuid::from_u128(n));
             let json = serde_json::to_string(&id).unwrap();
-            let decoded: AgentId = serde_json::from_str(&json).unwrap();
+            let decoded: AgentId = archive::decode(json.as_bytes()).unwrap();
             prop_assert_eq!(id, decoded);
         }
     }
@@ -784,7 +847,7 @@ mod tests {
     fn kdf_algorithm_roundtrip_json() {
         for alg in [KdfAlgorithm::Argon2id, KdfAlgorithm::Pbkdf2Sha256] {
             let json = serde_json::to_string(&alg).unwrap();
-            let decoded: KdfAlgorithm = serde_json::from_str(&json).unwrap();
+            let decoded: KdfAlgorithm = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(alg, decoded);
         }
     }
@@ -793,7 +856,7 @@ mod tests {
     fn hkdf_algorithm_roundtrip_json() {
         for alg in [HkdfAlgorithm::Blake3, HkdfAlgorithm::HkdfSha256] {
             let json = serde_json::to_string(&alg).unwrap();
-            let decoded: HkdfAlgorithm = serde_json::from_str(&json).unwrap();
+            let decoded: HkdfAlgorithm = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(alg, decoded);
         }
     }
@@ -802,7 +865,7 @@ mod tests {
     fn noise_cipher_roundtrip_json() {
         for c in [NoiseCipher::ChaChaPoly, NoiseCipher::AesGcm] {
             let json = serde_json::to_string(&c).unwrap();
-            let decoded: NoiseCipher = serde_json::from_str(&json).unwrap();
+            let decoded: NoiseCipher = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(c, decoded);
         }
     }
@@ -811,7 +874,7 @@ mod tests {
     fn noise_hash_roundtrip_json() {
         for h in [NoiseHash::Blake2s, NoiseHash::Sha256] {
             let json = serde_json::to_string(&h).unwrap();
-            let decoded: NoiseHash = serde_json::from_str(&json).unwrap();
+            let decoded: NoiseHash = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(h, decoded);
         }
     }
@@ -820,7 +883,7 @@ mod tests {
     fn audit_hash_roundtrip_json() {
         for h in [AuditHash::Blake3, AuditHash::Sha256] {
             let json = serde_json::to_string(&h).unwrap();
-            let decoded: AuditHash = serde_json::from_str(&json).unwrap();
+            let decoded: AuditHash = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(h, decoded);
         }
     }
@@ -833,7 +896,7 @@ mod tests {
             CryptoProfile::Custom,
         ] {
             let json = serde_json::to_string(&p).unwrap();
-            let decoded: CryptoProfile = serde_json::from_str(&json).unwrap();
+            let decoded: CryptoProfile = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(p, decoded);
         }
     }
@@ -841,17 +904,19 @@ mod tests {
     #[test]
     fn crypto_config_roundtrip_postcard() {
         let cfg = CryptoConfig::default();
-        let bytes = postcard::to_allocvec(&cfg).unwrap();
-        let decoded: CryptoConfig = postcard::from_bytes(&bytes).unwrap();
+        let bytes = exact::encode(&cfg).unwrap();
+        let decoded: CryptoConfig = exact::decode(&bytes).unwrap();
         assert_eq!(cfg, decoded);
     }
 
     #[test]
-    fn kdf_algorithm_kebab_case_serialization() {
+    fn vault_algorithm_names_are_independent_of_configuration() {
         let json = serde_json::to_string(&KdfAlgorithm::Pbkdf2Sha256).unwrap();
-        assert_eq!(json, "\"pbkdf2-sha256\"");
+        assert_eq!(json, "\"Pbkdf2Sha256\"");
         let json = serde_json::to_string(&KdfAlgorithm::Argon2id).unwrap();
-        assert_eq!(json, "\"argon2id\"");
+        assert_eq!(json, "\"Argon2id\"");
+        assert!(archive::decode::<KdfAlgorithm>(br#""argon2id""#).is_err());
+        assert!(archive::decode::<HkdfAlgorithm>(br#""blake3""#).is_err());
     }
 
     // -- InstallationId --
@@ -871,7 +936,7 @@ mod tests {
             }),
         };
         let json = serde_json::to_string(&install).unwrap();
-        let decoded: InstallationId = serde_json::from_str(&json).unwrap();
+        let decoded: InstallationId = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(install, decoded);
     }
 
@@ -883,8 +948,8 @@ mod tests {
             namespace: Uuid::from_u128(2),
             machine_binding: None,
         };
-        let bytes = postcard::to_allocvec(&install).unwrap();
-        let decoded: InstallationId = postcard::from_bytes(&bytes).unwrap();
+        let bytes = exact::encode(&install).unwrap();
+        let decoded: InstallationId = exact::decode(&bytes).unwrap();
         assert_eq!(install, decoded);
     }
 
@@ -972,7 +1037,7 @@ mod tests {
     fn oci_reference_roundtrip_json() {
         let r = OciReference::parse("reg.io/org/ext:1.0@sha256:abc").unwrap();
         let json = serde_json::to_string(&r).unwrap();
-        let decoded: OciReference = serde_json::from_str(&json).unwrap();
+        let decoded: OciReference = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(r, decoded);
     }
 
@@ -980,41 +1045,45 @@ mod tests {
 
     #[test]
     fn capability_set_empty_is_subset_of_all() {
-        assert!(CapabilitySet::empty().is_subset(&CapabilitySet::all()));
+        assert!(CapabilitySet::empty().is_subset(&CapabilitySet::all().unwrap()));
     }
 
     #[test]
     fn capability_set_all_is_superset_of_empty() {
-        assert!(CapabilitySet::all().is_superset(&CapabilitySet::empty()));
+        assert!(
+            CapabilitySet::all()
+                .unwrap()
+                .is_superset(&CapabilitySet::empty())
+        );
     }
 
     #[test]
     fn capability_set_union_identity() {
-        let a = CapabilitySet::all();
+        let a = CapabilitySet::all().unwrap();
         let empty = CapabilitySet::empty();
-        assert_eq!(a.union(&empty), a);
-        assert_eq!(empty.union(&a), a);
+        assert_eq!(a.union(&empty).unwrap(), a);
+        assert_eq!(empty.union(&a).unwrap(), a);
     }
 
     #[test]
     fn capability_set_intersection_identity() {
-        let a = CapabilitySet::all();
+        let a = CapabilitySet::all().unwrap();
         let empty = CapabilitySet::empty();
-        assert_eq!(a.intersection(&empty), empty);
-        assert_eq!(empty.intersection(&a), empty);
+        assert_eq!(a.intersection(&empty).unwrap(), empty);
+        assert_eq!(empty.intersection(&a).unwrap(), empty);
     }
 
     #[test]
     fn capability_set_intersection_self_is_self() {
-        let a = CapabilitySet::all();
-        assert_eq!(a.intersection(&a), a);
+        let a = CapabilitySet::all().unwrap();
+        assert_eq!(a.intersection(&a).unwrap(), a);
     }
 
     #[test]
     fn capability_set_roundtrip_json() {
-        let cs = CapabilitySet::all();
+        let cs = CapabilitySet::all().unwrap();
         let json = serde_json::to_string(&cs).unwrap();
-        let decoded: CapabilitySet = serde_json::from_str(&json).unwrap();
+        let decoded: CapabilitySet = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(cs, decoded);
     }
 
@@ -1022,10 +1091,10 @@ mod tests {
     fn capability_delegate_roundtrip_json() {
         let cap = Capability::Delegate {
             max_depth: 3,
-            scope: Box::new(CapabilitySet::empty()),
+            scope: CapabilitySet::empty(),
         };
         let json = serde_json::to_string(&cap).unwrap();
-        let decoded: Capability = serde_json::from_str(&json).unwrap();
+        let decoded: Capability = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(cap, decoded);
     }
 
@@ -1041,11 +1110,28 @@ mod tests {
             heartbeat_interval: Duration::from_mins(1),
             nonce: [0xAA; 16],
             point_of_use_filter: None,
-            signature: vec![0xBB; 64],
+            signature: [0xBB; 64].into(),
         };
         let json = serde_json::to_string(&grant).unwrap();
-        let decoded: DelegationGrant = serde_json::from_str(&json).unwrap();
+        let decoded: DelegationGrant = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(grant, decoded);
+        let wire = exact::encode(&grant).unwrap();
+        let (prefix, signature) = wire.split_last_chunk::<65>().unwrap();
+        assert_eq!(signature[0], 64);
+        assert_eq!(&signature[1..], grant.signature.as_ref());
+        assert_eq!(exact::decode::<DelegationGrant>(&wire).unwrap(), grant);
+        for width in [63_u8, 65] {
+            let mut bytes = prefix.to_vec();
+            bytes.push(width);
+            bytes.extend(vec![0xbb; usize::from(width)]);
+            assert!(exact::decode::<DelegationGrant>(&bytes).is_err());
+            let mut document = serde_json::to_value(&grant).unwrap();
+            document["signature"] = serde_json::json!(vec![187; usize::from(width)]);
+            assert!(
+                archive::decode::<DelegationGrant>(&serde_json::to_vec(&document).unwrap())
+                    .is_err()
+            );
+        }
     }
 
     // -- Attestation --
@@ -1058,7 +1144,7 @@ mod tests {
             gid: 1000,
         };
         let json = serde_json::to_string(&att).unwrap();
-        let decoded: Attestation = serde_json::from_str(&json).unwrap();
+        let decoded: Attestation = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(att, decoded);
     }
 
@@ -1070,7 +1156,7 @@ mod tests {
             chain_depth: 2,
         };
         let json = serde_json::to_string(&att).unwrap();
-        let decoded: Attestation = serde_json::from_str(&json).unwrap();
+        let decoded: Attestation = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(att, decoded);
     }
 
@@ -1084,7 +1170,7 @@ mod tests {
             AttestationType::DeviceAttestation,
         ] {
             let json = serde_json::to_string(&at).unwrap();
-            let decoded: AttestationType = serde_json::from_str(&json).unwrap();
+            let decoded: AttestationType = archive::decode(json.as_bytes()).unwrap();
             assert_eq!(at, decoded);
         }
     }
@@ -1097,7 +1183,7 @@ mod tests {
             model_family: "claude".into(),
         };
         let json = serde_json::to_string(&at).unwrap();
-        let decoded: AgentType = serde_json::from_str(&json).unwrap();
+        let decoded: AgentType = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(at, decoded);
     }
 
@@ -1118,11 +1204,11 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
             }],
-            session_scope: CapabilitySet::all(),
+            session_scope: CapabilitySet::all().unwrap(),
             delegation_chain: vec![],
         };
         let json = serde_json::to_string(&identity).unwrap();
-        let decoded: AgentIdentity = serde_json::from_str(&json).unwrap();
+        let decoded: AgentIdentity = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(identity, decoded);
     }
 
@@ -1154,12 +1240,12 @@ mod tests {
             authn_strength: TrustLevel::High,
             authz_freshness: Duration::from_secs(30),
             delegation_depth: 0,
-            device_posture: 0.95,
+            device_posture: PerMille::try_from(950).unwrap(),
             network_exposure: NetworkTrust::Local,
             agent_type: AgentType::Human,
         };
         let json = serde_json::to_string(&tv).unwrap();
-        let decoded: TrustVector = serde_json::from_str(&json).unwrap();
+        let decoded: TrustVector = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(tv, decoded);
     }
 
@@ -1178,67 +1264,56 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&pr).unwrap();
-        let decoded: ProfileRef = serde_json::from_str(&json).unwrap();
+        let decoded: ProfileRef = archive::decode(json.as_bytes()).unwrap();
         assert_eq!(pr, decoded);
     }
 
     // -- CapabilitySet lattice property tests --
 
     #[test]
-    fn capability_set_lattice_properties() {
-        let caps_a = CapabilitySet {
-            capabilities: [
-                Capability::SecretRead { key_pattern: None },
-                Capability::SecretWrite { key_pattern: None },
-                Capability::ProfileActivate,
-            ]
-            .into_iter()
-            .collect(),
-        };
-        let caps_b = CapabilitySet {
-            capabilities: [
-                Capability::SecretWrite { key_pattern: None },
-                Capability::Admin,
-                Capability::StatusRead,
-            ]
-            .into_iter()
-            .collect(),
-        };
-        let caps_c = CapabilitySet {
-            capabilities: [
-                Capability::SecretRead { key_pattern: None },
-                Capability::Admin,
-                Capability::Lock,
-            ]
-            .into_iter()
-            .collect(),
-        };
+    fn capability_set_lattice_properties()
+    -> std::result::Result<(), std::collections::TryReserveError> {
+        let caps_a = CapabilitySet::try_from([
+            Capability::SecretRead { key_pattern: None },
+            Capability::SecretWrite { key_pattern: None },
+            Capability::ProfileActivate,
+        ])?;
+        let caps_b = CapabilitySet::try_from([
+            Capability::SecretWrite { key_pattern: None },
+            Capability::Admin,
+            Capability::StatusRead,
+        ])?;
+        let caps_c = CapabilitySet::try_from([
+            Capability::SecretRead { key_pattern: None },
+            Capability::Admin,
+            Capability::Lock,
+        ])?;
 
         // Commutativity of intersection
-        assert_eq!(caps_a.intersection(&caps_b), caps_b.intersection(&caps_a));
+        assert_eq!(caps_a.intersection(&caps_b)?, caps_b.intersection(&caps_a)?);
 
         // Commutativity of union
-        assert_eq!(caps_a.union(&caps_b), caps_b.union(&caps_a));
+        assert_eq!(caps_a.union(&caps_b)?, caps_b.union(&caps_a)?);
 
         // Associativity of intersection
         assert_eq!(
-            caps_a.intersection(&caps_b).intersection(&caps_c),
-            caps_a.intersection(&caps_b.intersection(&caps_c))
+            caps_a.intersection(&caps_b)?.intersection(&caps_c)?,
+            caps_a.intersection(&caps_b.intersection(&caps_c)?)?
         );
 
         // Associativity of union
         assert_eq!(
-            caps_a.union(&caps_b).union(&caps_c),
-            caps_a.union(&caps_b.union(&caps_c))
+            caps_a.union(&caps_b)?.union(&caps_c)?,
+            caps_a.union(&caps_b.union(&caps_c)?)?
         );
 
         // Union is superset of both operands
-        let ab = caps_a.union(&caps_b);
+        let ab = caps_a.union(&caps_b)?;
         assert!(ab.is_superset(&caps_a));
         assert!(ab.is_superset(&caps_b));
 
         // Intersection is subset of both operands
-        let ab_inter = caps_a.intersection(&caps_b);
+        let ab_inter = caps_a.intersection(&caps_b)?;
         assert!(caps_a.is_superset(&ab_inter));
         assert!(caps_b.is_superset(&ab_inter));
 
@@ -1249,19 +1324,20 @@ mod tests {
         assert!(caps_c.is_superset(&empty));
 
         // All is superset of everything
-        let all = CapabilitySet::all();
+        let all = CapabilitySet::all()?;
         assert!(all.is_superset(&caps_a));
         assert!(all.is_superset(&caps_b));
         assert!(all.is_superset(&caps_c));
 
         // Idempotence: union with self is self
-        assert_eq!(caps_a.union(&caps_a), caps_a);
+        assert_eq!(caps_a.union(&caps_a)?, caps_a);
 
         // Idempotence: intersection with self is self
-        assert_eq!(caps_a.intersection(&caps_a), caps_a);
+        assert_eq!(caps_a.intersection(&caps_a)?, caps_a);
 
         // Absorption: a union (a intersect b) == a
-        assert_eq!(caps_a.union(&caps_a.intersection(&caps_b)), caps_a);
+        assert_eq!(caps_a.union(&caps_a.intersection(&caps_b)?)?, caps_a);
+        Ok(())
     }
 
     // -- Namespace derivation determinism --
@@ -1335,8 +1411,11 @@ mod tests {
                 profiles: vec![work],
             },
         ] {
-            let bytes = postcard::to_allocvec(&event).unwrap();
-            let decoded: Event = postcard::from_bytes(&bytes).unwrap();
+            let bytes = public_message(event.storage());
+            let decoded = exact::decode::<BorrowedEvent<'_>>(bytes.as_ref())
+                .unwrap()
+                .protect(GuardedText::try_from)
+                .unwrap();
             assert_eq!(format!("{decoded:?}"), format!("{event:?}"));
         }
     }
@@ -1364,15 +1443,16 @@ mod tests {
                     program: "viewer".into(),
                 }),
             },
-            LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
-                "start not confirmed; its unit is stopped".into(),
-            )),
+            LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(LaunchUnconfirmed::Stopped {
+                unit: "app.service".into(),
+                reason: ReportFailure::Deadline,
+            })),
             denied(LaunchDenial::UriInvalid {
                 uri: "file://other/x".into(),
-                reason: "names another host".into(),
+                reason: FileUriError::AnotherHost,
             }),
             denied(LaunchDenial::ServiceManagerUnavailable {
-                reason: "no session bus".into(),
+                reason: ManagerFailure::NoSession,
             }),
             LaunchOutcome::Activated {
                 bus_name: "com.system76.CosmicFiles".into(),
@@ -1390,17 +1470,17 @@ mod tests {
             denied(LaunchDenial::ProgramNotExecutable {
                 path: "/opt/app/run".into(),
             }),
-            LaunchOutcome::NotLaunched(LaunchFailure::Failed("spawn failed".into())),
+            LaunchOutcome::NotLaunched(LaunchFailure::Failed(LaunchFault::AtCapacity)),
         ] {
             let reply = Reply::LaunchExecute {
                 outcome: outcome.clone(),
             };
-            let bytes = postcard::to_allocvec(&reply).unwrap();
-            match postcard::from_bytes::<Reply>(&bytes).unwrap() {
-                Reply::LaunchExecute { outcome: decoded } => {
+            let bytes = public_message(reply.storage());
+            match exact::decode::<BorrowedReply<'_>>(bytes.as_ref()).unwrap() {
+                BorrowedReply::LaunchExecute { outcome: decoded } => {
                     assert_eq!(decoded, outcome);
                 }
-                other => panic!("wrong variant: {other:?}"),
+                other => panic!("wrong variant: {}", other.name()),
             }
         }
     }
@@ -1422,23 +1502,23 @@ mod tests {
         let reply = Reply::LaunchDefaultApps {
             resolved: resolved.clone(),
         };
-        let bytes = postcard::to_allocvec(&reply).unwrap();
-        match postcard::from_bytes::<Reply>(&bytes).unwrap() {
-            Reply::LaunchDefaultApps { resolved: decoded } => {
+        let bytes = public_message(reply.storage());
+        match exact::decode::<BorrowedReply<'_>>(bytes.as_ref()).unwrap() {
+            BorrowedReply::LaunchDefaultApps { resolved: decoded } => {
                 assert_eq!(decoded, resolved);
             }
-            other => panic!("wrong variant: {other:?}"),
+            other => panic!("wrong variant: {}", other.name()),
         }
         let names = vec!["chromium".to_owned(), "code".to_owned()];
         let request = Request::from(LauncherRequest::LaunchDefaultApps {
             launch_names: names.clone(),
         });
-        let bytes = postcard::to_allocvec(&request).unwrap();
-        match postcard::from_bytes::<Request>(&bytes).unwrap() {
-            Request::Launcher(LauncherRequest::LaunchDefaultApps { launch_names }) => {
+        let bytes = public_message(request.storage());
+        match exact::decode::<BorrowedRequest<'_>>(bytes.as_ref()).unwrap() {
+            BorrowedRequest::Launcher(LauncherRequest::LaunchDefaultApps { launch_names }) => {
                 assert_eq!(launch_names, names);
             }
-            other => panic!("wrong variant: {other:?}"),
+            other => panic!("wrong variant: {}", other.name()),
         }
     }
 
@@ -1450,11 +1530,14 @@ mod tests {
             r#"{"SecretSet":{"denial":null}}"#,
             r#"{"Status":{"active_profiles":["work"],"default_profile":"work","daemon_uptimes_ms":[],"lock_state":null}}"#,
         ] {
-            assert!(serde_json::from_str::<Reply>(json).is_err(), "{json}");
+            assert!(
+                archive::decode::<BorrowedReply<'_>>(json.as_bytes()).is_err(),
+                "{json}"
+            );
         }
         assert!(
-            serde_json::from_str::<Request>(
-                r#"{"Clipboard":{"ClipboardHistory":{"profile":"work"}}}"#
+            archive::decode::<BorrowedRequest<'_>>(
+                br#"{"Clipboard":{"ClipboardHistory":{"profile":"work"}}}"#
             )
             .is_err(),
             "a history request without its limit"
@@ -1463,22 +1546,17 @@ mod tests {
 
     #[test]
     fn an_unknown_variant_is_a_decode_error() {
-        let json = r#""FutureEventV99""#;
-        assert!(serde_json::from_str::<Event>(json).is_err());
-        assert!(serde_json::from_str::<Request>(json).is_err());
-        assert!(serde_json::from_str::<Reply>(json).is_err());
-        let past_last = postcard::to_allocvec(&u32::MAX).unwrap();
-        assert!(postcard::from_bytes::<Event>(&past_last).is_err());
-        assert!(postcard::from_bytes::<Request>(&past_last).is_err());
-        assert!(postcard::from_bytes::<Reply>(&past_last).is_err());
+        let json = br#""FutureEventV99""#;
+        assert!(archive::decode::<BorrowedEvent<'_>>(json).is_err());
+        assert!(archive::decode::<BorrowedRequest<'_>>(json).is_err());
+        assert!(archive::decode::<BorrowedReply<'_>>(json).is_err());
+        let past_last = [0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert!(exact::decode::<BorrowedEvent<'_>>(&past_last).is_err());
+        assert!(exact::decode::<BorrowedRequest<'_>>(&past_last).is_err());
+        assert!(exact::decode::<BorrowedReply<'_>>(&past_last).is_err());
     }
 
-    #[test]
-    fn test_status_response_lock_state_roundtrips() {
-        let mut lock_state = std::collections::BTreeMap::new();
-        lock_state.insert(TrustProfileName::try_from("work").unwrap(), false);
-        lock_state.insert(TrustProfileName::try_from("personal").unwrap(), true);
-
+    fn enforcement_reports() -> Vec<EnforcementReport> {
         let process =
             |transport_io, user_namespace, custody_home: Option<&str>| ProcessEnforcement {
                 transport_io,
@@ -1492,10 +1570,10 @@ mod tests {
             confinement,
             process,
         };
-        let enforcements = vec![
-            (
-                Daemon::Profile,
-                reported(
+        vec![
+            EnforcementReport {
+                daemon: Daemon::Profile,
+                enforcement: reported(
                     Confinement::Sandboxed(sandboxed()),
                     process(
                         TransportIo::Ring,
@@ -1503,34 +1581,40 @@ mod tests {
                         Some("/home/alice"),
                     ),
                 ),
-            ),
-            (
-                Daemon::Launcher,
-                reported(
+            },
+            EnforcementReport {
+                daemon: Daemon::Launcher,
+                enforcement: reported(
                     Confinement::UnitOnly,
                     process(
                         TransportIo::Blocking {
-                            cause: "io_uring_setup returned ENOSYS".into(),
+                            refusal: RingRefusal::Absent,
                         },
                         UserNamespace::Initial,
                         None,
                     ),
                 ),
-            ),
-            (
-                Daemon::Snippets,
-                reported(
+            },
+            EnforcementReport {
+                daemon: Daemon::Snippets,
+                enforcement: reported(
                     Confinement::Unsupported,
                     process(TransportIo::Ring, UserNamespace::Unsupported, None),
                 ),
-            ),
-        ];
+            },
+        ]
+    }
+
+    #[test]
+    fn status_preserves_lock_state_enforcement_and_connections() {
+        let mut lock_state = std::collections::BTreeMap::new();
+        lock_state.insert(TrustProfileName::try_from("work").unwrap(), false);
+        lock_state.insert(TrustProfileName::try_from("personal").unwrap(), true);
         let vaults = VaultsObserved::Observed {
             observed_ms_ago: 12,
-            locked: false,
             active_profiles: vec![TrustProfileName::try_from("work").unwrap()],
-            lock_state: Ok(lock_state),
-            unrenewed: Some("the secrets daemon did not answer".into()),
+            lock_state: VaultInventory::Known(lock_state.try_into().unwrap()),
+            unrenewed: Some(AccountFailure::Unanswered),
         };
         let meter = ConnectionMeter::default();
         meter.opened();
@@ -1542,35 +1626,57 @@ mod tests {
                 admissions: 2,
             }],
             user_sessions: 1,
-            audit: Some(Box::new(AuditConnections {
+            audit: Some(AuditConnections {
                 holder: CustodyHolder::Helper,
                 custody: Some(meter.measured()),
                 witness: None,
-            })),
+            }),
         };
+        let uptime = DaemonUptime {
+            daemon_id: DaemonId::from_uuid(uuid::Uuid::nil()),
+            uptime_ms: 128,
+        };
+        assert_eq!(
+            exact::encode(&uptime).unwrap().as_slice(),
+            &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1]
+        );
         let reply = Reply::Status {
             default_profile: TrustProfileName::try_from("work").unwrap(),
-            daemon_uptimes_ms: vec![],
-            vaults: vaults.clone(),
-            enforcement: enforcements.clone(),
-            connections: connections.clone(),
+            daemon_uptimes_ms: vec![uptime],
+            vaults,
+            enforcement: enforcement_reports(),
+            connections,
+        };
+        let Reply::Status {
+            vaults,
+            enforcement: enforcements,
+            connections,
+            ..
+        } = &reply
+        else {
+            panic!("expected status")
         };
         let json = serde_json::to_string(&reply).unwrap();
-        let decoded: Reply = serde_json::from_str(&json).unwrap();
-        let wire = postcard::to_allocvec(&reply).unwrap();
-        for decoded in [decoded, postcard::from_bytes::<Reply>(&wire).unwrap()] {
+        let decoded: BorrowedReply<'_> = archive::decode(json.as_bytes()).unwrap();
+        let wire = public_message(reply.storage());
+        for decoded in [
+            decoded,
+            exact::decode::<BorrowedReply<'_>>(wire.as_ref()).unwrap(),
+        ] {
             match decoded {
-                Reply::Status {
+                BorrowedReply::Status {
+                    daemon_uptimes_ms,
                     vaults: v,
                     enforcement: e,
                     connections: c,
                     ..
                 } => {
-                    assert_eq!(v, vaults);
-                    assert_eq!(e, enforcements);
-                    assert_eq!(c, connections);
+                    assert_eq!(daemon_uptimes_ms, [uptime]);
+                    assert_eq!(&v, vaults);
+                    assert_eq!(&e, enforcements);
+                    assert_eq!(&c, connections);
                 }
-                other => panic!("wrong variant: {other:?}"),
+                other => panic!("wrong variant: {}", other.name()),
             }
         }
     }
@@ -1582,23 +1688,28 @@ mod tests {
     fn vaults_not_known_an_unread_inventory_and_no_vaults_are_distinct() {
         let observed = |lock_state| VaultsObserved::Observed {
             observed_ms_ago: 0,
-            locked: true,
             active_profiles: vec![],
             lock_state,
             unrenewed: None,
         };
         let each = [
             VaultsObserved::Unknown {
-                reason: "the secrets daemon did not answer".into(),
+                reason: AccountFailure::Unanswered,
             },
-            observed(Err("inventory unavailable".into())),
-            observed(Ok(std::collections::BTreeMap::new())),
+            observed(VaultInventory::Unavailable(InventoryFailure::Io)),
+            observed(VaultInventory::Known(VaultLocks::default())),
         ];
-        for vaults in &each {
+        assert_eq!(
+            each.each_ref().map(VaultsObserved::locked),
+            [None, None, Some(true)]
+        );
+        assert_ne!(each[0], each[1]);
+        assert_ne!(each[1], each[2]);
+        for vaults in each {
             let reply = Reply::Status {
                 default_profile: TrustProfileName::try_from("work").unwrap(),
                 daemon_uptimes_ms: vec![],
-                vaults: vaults.clone(),
+                vaults,
                 enforcement: vec![],
                 connections: Connections {
                     sessions: vec![],
@@ -1606,13 +1717,14 @@ mod tests {
                     audit: None,
                 },
             };
-            let wire = postcard::to_allocvec(&reply).unwrap();
-            match postcard::from_bytes::<Reply>(&wire).unwrap() {
-                Reply::Status { vaults: read, .. } => assert_eq!(&read, vaults),
-                other => panic!("wrong variant: {other:?}"),
+            let wire = public_message(reply.storage());
+            let Reply::Status { vaults, .. } = &reply else {
+                panic!("expected status")
+            };
+            match exact::decode::<BorrowedReply<'_>>(wire.as_ref()).unwrap() {
+                BorrowedReply::Status { vaults: read, .. } => assert_eq!(&read, vaults),
+                other => panic!("wrong variant: {}", other.name()),
             }
         }
-        assert_ne!(each[0], each[1]);
-        assert_ne!(each[1], each[2]);
     }
 }

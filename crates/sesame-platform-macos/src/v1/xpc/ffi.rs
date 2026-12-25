@@ -11,11 +11,12 @@
 //!   [D] diagnostic only — must not enter principal or authorization
 //!   [P] product policy selection — bound but restricted by safe layer
 //!
-//! Sources, `MacOSX26.0.sdk`:
+//! Sources, `MacOSX26.5.sdk`:
 //!   `usr/include/xpc/connection.h`
 //!   `usr/include/xpc/peer_requirement.h`
 //!   `usr/include/xpc/rich_error.h`
 //!   `usr/include/xpc/xpc.h`
+//!   `usr/include/dispatch/data.h`
 //!   `usr/include/dispatch/queue.h`
 //!   `Security.framework/Headers/SecCode.h`
 //!   `Security.framework/Headers/SecRequirement.h`
@@ -48,6 +49,7 @@ pub(crate) type xpc_connection_t = xpc_object_t;
 pub(crate) type xpc_peer_requirement_t = xpc_object_t;
 pub(crate) type xpc_rich_error_t = xpc_object_t;
 pub(crate) type dispatch_queue_t = *mut c_void;
+pub(crate) type dispatch_data_t = *mut c_void;
 pub(crate) type dispatch_queue_attr_t = *const c_void;
 /// `dispatch_function_t`: `void (*)(void *)`. Nullable because
 /// `dispatch_set_finalizer_f` accepts null to clear a finalizer.
@@ -181,12 +183,6 @@ unsafe extern "C" {
         dictionary: xpc_object_t,
         key: *const c_char,
     ) -> xpc_object_t;
-    pub(crate) fn xpc_dictionary_set_data(
-        dictionary: xpc_object_t,
-        key: *const c_char,
-        bytes: *const c_void,
-        length: usize,
-    );
     pub(crate) fn xpc_dictionary_get_data(
         dictionary: xpc_object_t,
         key: *const c_char,
@@ -209,7 +205,7 @@ unsafe extern "C" {
     // Data
     // ====================================================================
 
-    pub(crate) fn xpc_data_create(bytes: *const c_void, length: usize) -> xpc_object_t;
+    pub(crate) fn xpc_data_create_with_dispatch_data(data: dispatch_data_t) -> xpc_object_t;
     pub(crate) fn xpc_data_get_length(xdata: xpc_object_t) -> usize;
     pub(crate) fn xpc_data_get_bytes_ptr(xdata: xpc_object_t) -> *const c_void;
     /// Bounded copy of `length` bytes at `offset`; returns bytes copied.
@@ -238,6 +234,16 @@ unsafe extern "C" {
     // ====================================================================
     // Connection lifecycle [A]
     // ====================================================================
+
+    #[cfg(test)]
+    pub(crate) fn xpc_connection_create(
+        name: *const c_char,
+        queue: dispatch_queue_t,
+    ) -> xpc_connection_t;
+    #[cfg(test)]
+    pub(crate) fn xpc_endpoint_create(connection: xpc_connection_t) -> xpc_object_t;
+    #[cfg(test)]
+    pub(crate) fn xpc_connection_create_from_endpoint(endpoint: xpc_object_t) -> xpc_connection_t;
 
     pub(crate) fn xpc_connection_create_mach_service(
         name: *const c_char,
@@ -406,7 +412,14 @@ unsafe extern "C" {
         attr: dispatch_queue_attr_t,
     ) -> dispatch_queue_t;
 
-    pub(crate) fn dispatch_release(object: dispatch_queue_t);
+    pub(crate) fn dispatch_data_create(
+        buffer: *const c_void,
+        size: usize,
+        queue: dispatch_queue_t,
+        destructor: dispatch_block_t,
+    ) -> dispatch_data_t;
+
+    pub(crate) fn dispatch_release(object: *mut c_void);
 
     /// Add a reference to a dispatch object.
     pub(crate) fn dispatch_retain(object: dispatch_queue_t);

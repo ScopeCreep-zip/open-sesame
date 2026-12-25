@@ -12,7 +12,11 @@
 //! because `/etc` is a symbolic link.
 
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+use sesame_types::v1::PrivateCause;
 
 /// Filename inside the system configuration directory.
 pub const SYNTHETIC_CONF: &str = "synthetic.conf";
@@ -80,6 +84,34 @@ pub fn without_entry(contents: &str, name: &str) -> String {
     out
 }
 
+/// An OS error and a child exit status occupy different numeric domains.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub enum MaterializationError {
+    #[error("synthetic directory command failed")]
+    Io(#[source] PrivateCause),
+    #[error("synthetic directory command did not succeed")]
+    Exit(Option<i32>),
+}
+
+#[cfg(unix)]
+impl From<std::io::Error> for MaterializationError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(PrivateCause::new(error))
+    }
+}
+
+#[cfg(unix)]
+impl MaterializationError {
+    #[must_use]
+    pub const fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Io(_) => None,
+            Self::Exit(code) => *code,
+        }
+    }
+}
+
 /// Ask APFS to create synthetic entities from the current file without
 /// a reboot.
 ///
@@ -87,7 +119,8 @@ pub fn without_entry(contents: &str, name: &str) -> String {
 ///
 /// Execution failure or non-zero exit; the caller then defers to a
 /// reboot.
-pub fn materialize() -> Result<(), std::io::Error> {
+#[cfg(unix)]
+pub fn materialize() -> Result<(), MaterializationError> {
     let status = Command::new(APFS_UTIL)
         .arg("-t")
         .stdin(Stdio::null())
@@ -97,10 +130,7 @@ pub fn materialize() -> Result<(), std::io::Error> {
     if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::other(format!(
-            "apfs.util -t exited with {:?}",
-            status.code()
-        )))
+        Err(MaterializationError::Exit(status.code()))
     }
 }
 

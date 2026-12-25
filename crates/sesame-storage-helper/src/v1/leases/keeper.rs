@@ -6,33 +6,34 @@
 //! open goes to [`LeaseCustody::hold_ended`] and an empty scope to
 //! [`LeaseCustody::membership_ended`], each of which decides again under
 //! custody's lock (systemd-homed `home_dispatch_pipe_eof`). A watch that
-//! cannot be read stays watched: an unknown state is never an ended one.
+//! cannot be read is retried with backoff. On exhaustion custody retains
+//! the suspension in the record or in memory for the next reconciliation.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags};
-use sesame_platform_unix::v1::custody::held;
+use sesame_platform_unix::v1::custody::{Hold, held};
+use sesame_storage_engine::v1::traits::Clock;
 
-use super::{LeaseCustody, LeaseCustodyError, Watch, Watched};
+use super::{LeaseCustody, LeaseCustodyError, SuspensionReason, Watch, Watched};
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeeperError {
-    #[error("lease custody: {0}")]
+    #[error("lease custody failed")]
     Custody(#[from] LeaseCustodyError),
-    #[error("the keeper's wake pipe: {0}")]
+    #[error("the keeper's wake pipe failed")]
     Wake(#[source] std::io::Error),
-    #[error("starting the keeper: {0}")]
+    #[error("starting the keeper failed")]
     Spawn(#[source] std::io::Error),
-    #[error("the keeper has stopped")]
-    Stopped,
 }
 
 /// Issues leases through custody and watches their holds.
 pub struct Keeper {
     custody: Arc<LeaseCustody>,
-    register: Mutex<Sender<Watch>>,
+    register: Sender<Watch>,
     wake: OwnedFd,
 }
 
@@ -48,21 +49,41 @@ impl Keeper {
         cgroupfs: BorrowedFd<'_>,
     ) -> Result<Arc<Self>, KeeperError> {
         let watches = custody.watches(cgroupfs)?;
+        let (keeper, registered, wake_read) = Self::channel(custody)?;
+        let watching = Arc::clone(&keeper.custody);
+        std::thread::Builder::new()
+            .name("lease-keeper".to_owned())
+            .spawn(move || {
+                watch(
+                    watches,
+                    registered,
+                    &wake_read,
+                    &watching,
+                    rustix::event::poll,
+                    |item, attempt| observe(&watching, item, attempt),
+                );
+            })
+            .map_err(KeeperError::Spawn)?;
+        Ok(Arc::new(keeper))
+    }
+
+    pub(super) fn channel(
+        custody: Arc<LeaseCustody>,
+    ) -> Result<(Self, Receiver<Watch>, OwnedFd), KeeperError> {
         let (wake_read, wake) = rustix::pipe::pipe_with(
             rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
         )
         .map_err(|errno| KeeperError::Wake(errno.into()))?;
         let (register, registered) = mpsc::channel();
-        let watching = Arc::clone(&custody);
-        std::thread::Builder::new()
-            .name("lease-keeper".to_owned())
-            .spawn(move || watch(&watching, watches, &registered, &wake_read))
-            .map_err(KeeperError::Spawn)?;
-        Ok(Arc::new(Self {
-            custody,
-            register: Mutex::new(register),
-            wake,
-        }))
+        Ok((
+            Self {
+                custody,
+                register,
+                wake,
+            },
+            registered,
+            wake_read,
+        ))
     }
 
     #[must_use]
@@ -73,103 +94,264 @@ impl Keeper {
     /// Watch `watch` from now on.
     ///
     /// # Errors
-    /// The keeper's thread has stopped, or its wake pipe failed.
-    pub fn keep(&self, watch: Watch) -> Result<(), KeeperError> {
-        self.register
-            .lock()
-            .map_err(|_| KeeperError::Stopped)?
-            .send(watch)
-            .map_err(|_| KeeperError::Stopped)?;
-        match rustix::io::write(&self.wake, &[1]) {
-            // A full wake pipe has wake-ups pending already.
-            Ok(_) | Err(rustix::io::Errno::AGAIN) => Ok(()),
-            Err(errno) => Err(KeeperError::Wake(errno.into())),
+    /// Custody refuses admission or observation has permanently stopped.
+    pub fn keep(&self, watch: Watch) -> Result<(), LeaseCustodyError> {
+        // Serialize registration with shutdown. The wake pipe is nonblocking.
+        let mut durability = self.custody.admit()?;
+        if self.register.send(watch).is_err() {
+            return Err(self.custody.stop_keeper(&mut durability));
+        }
+        loop {
+            match rustix::io::write(&self.wake, &[1]) {
+                Ok(_) | Err(rustix::io::Errno::AGAIN) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(errno) => {
+                    tracing::error!(%errno, "lease keeper wake failed");
+                    return Err(self.custody.stop_keeper(&mut durability));
+                }
+            }
         }
     }
 }
 
-/// The keeper's thread: returns when the keeper is dropped or `poll`
-/// fails, which is logged; holds are then kept until the helper restarts
-/// and reopens them.
-fn watch(
-    custody: &LeaseCustody,
+// After the final recheck, return the observation failure to custody.
+const RETRIES: [Duration; 7] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+];
+
+const REGISTRATIONS_PER_POLL: usize = 64;
+
+fn registrations(registered: &Receiver<Watch>, watches: &mut Vec<Watch>) -> Option<bool> {
+    for _ in 0..REGISTRATIONS_PER_POLL {
+        match registered.try_recv() {
+            Ok(watch) => watches.push(watch),
+            Err(TryRecvError::Empty) => return Some(false),
+            Err(TryRecvError::Disconnected) => return None,
+        }
+    }
+    Some(true)
+}
+
+/// A fatal poll error stops observation of every lease, including watches
+/// waiting on a retry deadline or queued for registration.
+pub(super) fn watch(
     mut watches: Vec<Watch>,
-    registered: &Receiver<Watch>,
+    registered: Receiver<Watch>,
     wake: &OwnedFd,
+    custody: &LeaseCustody,
+    mut poll: impl FnMut(
+        &mut [PollFd<'_>],
+        Option<&rustix::event::Timespec>,
+    ) -> rustix::io::Result<usize>,
+    mut observe_watch: impl FnMut(&Watch, usize) -> Observation,
 ) {
+    let clock = custody.clock.as_ref();
+    let mut retries = std::collections::BTreeMap::<Instant, Vec<(Watch, usize)>>::new();
+    // Startup may have consumed the last buffered byte of a reopened FIFO
+    // without a writer. There need not be another readiness notification.
+    let mut backlog = watches.iter().any(Watch::has_data);
     loop {
+        // A FIFO hangup stays ready; a cgroup notification can be consumed
+        // by the first read. Recheck both on a timer outside the poll set.
+        let Ok(timeout) = retries
+            .first_key_value()
+            .map(|(deadline, _)| {
+                rustix::event::Timespec::try_from(
+                    deadline.saturating_duration_since(clock.monotonic_now()),
+                )
+            })
+            .transpose()
+        else {
+            tracing::error!("lease watch deadline cannot be represented; custody requires restart");
+            break;
+        };
         let ready = {
             let mut descriptors = Vec::with_capacity(watches.len() + 1);
             descriptors.push(PollFd::new(wake, PollFlags::IN));
             descriptors.extend(watches.iter().map(|watch| match &watch.watched {
-                Watched::Hold(hold) => PollFd::from_borrowed_fd(hold.as_fd(), PollFlags::IN),
-                Watched::Scope(events) => PollFd::from_borrowed_fd(events.as_fd(), PollFlags::PRI),
+                Watched::Hold { reader, .. } => {
+                    PollFd::from_borrowed_fd(reader.as_fd(), PollFlags::IN)
+                }
+                Watched::Scope { events, .. } => {
+                    PollFd::from_borrowed_fd(events.as_fd(), PollFlags::PRI)
+                }
             }));
-            match rustix::event::poll(&mut descriptors, None) {
+            // A full wake pipe coalesces notifications. After a full batch
+            // poll once without waiting, even if no wake byte remains.
+            let immediate = rustix::event::Timespec::default();
+            let wait = if backlog {
+                Some(&immediate)
+            } else {
+                timeout.as_ref()
+            };
+            match poll(&mut descriptors, wait) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(errno) => {
-                    tracing::error!(%errno, "lease keeper cannot poll its holds; they are kept until restart");
-                    return;
+                    tracing::error!(%errno, "lease keeper cannot poll its holds");
+                    break;
                 }
             }
-            descriptors
-                .iter()
-                .skip(1)
-                .map(|descriptor| !descriptor.revents().is_empty())
+            let interests = descriptors.iter().skip(1);
+            debug_assert_eq!(interests.len(), watches.len());
+            interests
+                .zip(&watches)
+                .map(|(descriptor, watch)| !descriptor.revents().is_empty() || watch.has_data())
                 .collect::<Vec<_>>()
         };
-        drain(wake);
-        let mut index = 0;
-        watches.retain(|watch| {
-            let woken = ready.get(index).copied().unwrap_or(false);
-            index += 1;
-            !woken || keeps(custody, watch)
-        });
-        loop {
-            match registered.try_recv() {
-                Ok(watch) => watches.push(watch),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+        // A remaining byte keeps the pipe readable for the next poll.
+        // Continuous registrations must not starve existing observations.
+        match rustix::io::read(wake, &mut [0_u8; REGISTRATIONS_PER_POLL]) {
+            Ok(_) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+            Err(errno) => {
+                tracing::error!(%errno, "lease keeper wake read failed");
+                break;
             }
+        }
+        let mut pending = Vec::new();
+        while retries
+            .first_key_value()
+            .is_some_and(|(due, _)| *due <= clock.monotonic_now())
+        {
+            if let Some((_, due)) = retries.pop_first() {
+                pending.extend(due);
+            }
+        }
+        for (index, woken) in ready.into_iter().enumerate().rev() {
+            if woken {
+                pending.push((watches.swap_remove(index), 0));
+            }
+        }
+        for (mut watch, attempt) in pending {
+            let decision = observe_watch(&watch, attempt);
+            if let Watched::Hold { data, .. } = &mut watch.watched {
+                *data = false;
+            }
+            match decision {
+                Observation::Active => watches.push(watch),
+                Observation::Finished => {}
+                Observation::Retry { attempt, deadline } => {
+                    retries.entry(deadline).or_default().push((watch, attempt));
+                }
+                Observation::Suspended(_)
+                | Observation::Indeterminate
+                | Observation::LockPoisoned => {
+                    tracing::error!(lease = %watch.lease.lease_id, attempt, reason = ?decision, "lease watch stopped");
+                }
+            }
+        }
+        let Some(more) = registrations(&registered, &mut watches) else {
+            return;
+        };
+        backlog = more;
+    }
+    // Keep the receiver alive until admission closes under the same lock
+    // used by keep. Every registration that won the race is reconciled.
+    match custody.decide() {
+        Ok(mut durability) => {
+            custody.stop_keeper(&mut durability);
+        }
+        Err(error) => tracing::error!(%error, "lease custody unavailable at keeper shutdown"),
+    }
+    drop(registered);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Observation {
+    Active,
+    Finished,
+    Retry { attempt: usize, deadline: Instant },
+    Suspended(SuspensionReason),
+    // Custody refuses all decisions, including writing a suspension.
+    Indeterminate,
+    LockPoisoned,
+}
+
+impl Observation {
+    fn retry(clock: &dyn Clock, attempt: usize) -> Self {
+        let Some(delay) = RETRIES.get(attempt) else {
+            return Self::Suspended(SuspensionReason::RetriesExhausted);
+        };
+        match clock.monotonic_now().checked_add(*delay) {
+            Some(deadline) => Self::Retry {
+                attempt: attempt + 1,
+                deadline,
+            },
+            None => Self::Suspended(SuspensionReason::DeadlineOverflow),
         }
     }
 }
 
-/// Whether `watch` is still watched after a wake-up: read it, and when
-/// what holds the lease has ended hand the lease to custody.
-fn keeps(custody: &LeaseCustody, watch: &Watch) -> bool {
-    type Unreadable = Box<dyn std::error::Error + Send + Sync>;
+impl Watch {
+    fn has_data(&self) -> bool {
+        matches!(self.watched, Watched::Hold { data: true, .. })
+    }
+}
+
+pub(super) fn observe(custody: &LeaseCustody, watch: &Watch, attempt: usize) -> Observation {
     let lease = watch.lease;
-    let (holding, what): (Result<bool, Unreadable>, &str) = match &watch.watched {
-        Watched::Hold(hold) => (held(hold).map_err(Unreadable::from), "hold"),
-        Watched::Scope(events) => (events.populated().map_err(Unreadable::from), "scope"),
+    let (holding, what) = match &watch.watched {
+        Watched::Hold { reader, data } => (
+            if *data {
+                Ok(Hold::Data)
+            } else {
+                held(reader).map_err(|error| super::native_cause(&error))
+            },
+            "hold",
+        ),
+        Watched::Scope { events, .. } => (
+            events
+                .populated()
+                .map(|active| if active { Hold::Open } else { Hold::Closed })
+                .map_err(|error| super::native_cause(&error)),
+            "scope",
+        ),
     };
-    match holding {
-        Ok(true) => true,
-        Ok(false) => {
+    let decision = match holding {
+        Ok(Hold::Data) => {
+            if attempt == 0 {
+                tracing::warn!(lease = %lease.lease_id, class = "unexpected hold data", "lease FIFO protocol violation");
+            }
+            Observation::retry(custody.clock.as_ref(), attempt)
+        }
+        Ok(Hold::Open) => Observation::Active,
+        Ok(Hold::Closed) => {
             let ended = match &watch.watched {
-                Watched::Hold(_) => custody.hold_ended(lease),
-                Watched::Scope(_) => custody.membership_ended(lease),
+                Watched::Hold { .. } => custody.hold_ended(lease),
+                Watched::Scope { scope, .. } => custody.membership_ended(lease, scope),
             };
             match ended {
                 Ok(status) => {
-                    tracing::info!(lease = %lease.lease_id, what, state = ?status.state, "lease holder ended");
+                    tracing::info!(lease = %lease.lease_id, what, retained = status.state.retains_mount(), "lease watch ended");
+                    Observation::Finished
                 }
+                Err(LeaseCustodyError::Indeterminate) => Observation::Indeterminate,
+                Err(LeaseCustodyError::LockPoisoned) => Observation::LockPoisoned,
                 Err(error) => {
                     tracing::error!(lease = %lease.lease_id, what, %error, "lease holder ended; custody did not record it");
+                    Observation::retry(custody.clock.as_ref(), attempt)
                 }
             }
-            false
         }
-        Err(error) => {
-            tracing::error!(lease = %lease.lease_id, what, %error, "lease watch unreadable; still watched");
-            true
+        Err((class, errno)) => {
+            tracing::error!(lease = %lease.lease_id, what, class, errno, "lease watch unreadable");
+            Observation::retry(custody.clock.as_ref(), attempt)
+        }
+    };
+    if let Observation::Suspended(reason) = decision {
+        let scope = match &watch.watched {
+            Watched::Hold { .. } => None,
+            Watched::Scope { scope, .. } => Some(scope),
+        };
+        if let Err(error) = custody.suspend_watch(lease, scope, reason) {
+            tracing::error!(lease = %lease.lease_id, %error, "lease suspension not persisted");
         }
     }
-}
-
-fn drain(wake: &OwnedFd) {
-    let mut bytes = [0_u8; 64];
-    while matches!(rustix::io::read(wake, &mut bytes), Ok(read) if read > 0) {}
+    decision
 }

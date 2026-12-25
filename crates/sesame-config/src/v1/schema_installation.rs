@@ -14,7 +14,8 @@ const MACHINE_BINDING_CONTEXT: &str = "pds v2 machine-binding";
 ///
 /// Generated once at `sesame init` and never modified unless the user
 /// explicitly re-initializes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstallationConfig {
     /// Unique installation identifier (UUID v4).
     pub id: Uuid,
@@ -23,19 +24,77 @@ pub struct InstallationConfig {
     pub namespace: Uuid,
     /// Optional organizational namespace for enterprise deployments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org: Option<OrganizationNamespace>,
+    org: Option<Organization>,
     /// Optional machine binding for hardware attestation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_binding: Option<MachineBindingConfig>,
+    machine_binding: Option<MachineBindingConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Organization {
+    domain: String,
+    namespace: Uuid,
+}
+
+impl From<OrganizationNamespace> for Organization {
+    fn from(value: OrganizationNamespace) -> Self {
+        let OrganizationNamespace { domain, namespace } = value;
+        Self { domain, namespace }
+    }
+}
+
+impl From<&Organization> for OrganizationNamespace {
+    fn from(value: &Organization) -> Self {
+        Self {
+            domain: value.domain.clone(),
+            namespace: value.namespace,
+        }
+    }
 }
 
 /// Machine binding configuration (the hash serialized as hex in TOML).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MachineBindingConfig {
-    /// Hex-encoded hash of machine identity material.
-    pub binding_hash: String,
-    /// Binding method.
-    pub binding_type: MachineBindingType,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineBindingConfig {
+    #[serde(with = "binding_hash")]
+    binding_hash: blake3::Hash,
+    binding_type: Binding,
+}
+
+mod binding_hash {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(hash: &blake3::Hash, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(hash.to_hex().as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<blake3::Hash, D::Error> {
+        blake3::Hash::from_hex(String::deserialize(input)?).map_err(|_| {
+            serde::de::Error::custom("installation machine binding hash is not 32-byte hex")
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Binding {
+    MachineId,
+    TpmBound,
+}
+
+impl From<&MachineBindingConfig> for MachineBinding {
+    fn from(value: &MachineBindingConfig) -> Self {
+        Self {
+            binding_hash: *value.binding_hash.as_bytes(),
+            binding_type: match value.binding_type {
+                Binding::MachineId => MachineBindingType::MachineId,
+                Binding::TpmBound => MachineBindingType::TpmBound,
+            },
+        }
+    }
 }
 
 impl InstallationConfig {
@@ -49,43 +108,24 @@ impl InstallationConfig {
         Self {
             id,
             namespace: InstallationId::derive_namespace(&id, org.as_ref()),
-            org,
+            org: org.map(Organization::from),
             machine_binding: machine_id.map(|machine_id| MachineBindingConfig {
-                binding_hash: machine_binding_hash(machine_id, &id).to_hex().to_string(),
-                binding_type: MachineBindingType::MachineId,
+                binding_hash: machine_binding_hash(machine_id, &id),
+                binding_type: Binding::MachineId,
             }),
         }
     }
+}
 
-    /// The installation identity carried on bus messages and audit entries.
-    ///
-    /// # Errors
-    ///
-    /// `sesame_types::v1::Error::Config` when the stored binding hash is not a
-    /// 32-byte hex value.
-    pub fn identity(&self) -> sesame_types::v1::Result<InstallationId> {
-        let machine_binding = self
-            .machine_binding
-            .as_ref()
-            .map(|binding| {
-                blake3::Hash::from_hex(&binding.binding_hash)
-                    .map(|hash| MachineBinding {
-                        binding_hash: *hash.as_bytes(),
-                        binding_type: binding.binding_type,
-                    })
-                    .map_err(|e| {
-                        sesame_types::v1::Error::Config(format!(
-                            "installation machine binding hash is not 32-byte hex: {e}"
-                        ))
-                    })
-            })
-            .transpose()?;
-        Ok(InstallationId {
-            id: self.id,
-            org_ns: self.org.clone(),
-            namespace: self.namespace,
-            machine_binding,
-        })
+/// Stored namespaces determine existing profile IDs and must survive reads verbatim.
+impl From<&InstallationConfig> for InstallationId {
+    fn from(value: &InstallationConfig) -> Self {
+        Self {
+            id: value.id,
+            org_ns: value.org.as_ref().map(OrganizationNamespace::from),
+            namespace: value.namespace,
+            machine_binding: value.machine_binding.as_ref().map(MachineBinding::from),
+        }
     }
 }
 
@@ -113,7 +153,7 @@ mod tests {
             config.namespace,
             InstallationId::derive_namespace(&id, Some(&org))
         );
-        assert_eq!(config.org, Some(org));
+        assert_eq!(InstallationId::from(&config).org_ns, Some(org));
         assert!(config.machine_binding.is_none());
     }
 
@@ -121,10 +161,13 @@ mod tests {
     fn identity_carries_every_persisted_field() {
         let id = Uuid::from_u128(7);
         let config = InstallationConfig::new(id, Some("example.invalid"), Some("0123abcd\n"));
-        let identity = config.identity().unwrap();
+        let identity = InstallationId::from(&config);
         assert_eq!(identity.id, id);
         assert_eq!(identity.namespace, config.namespace);
-        assert_eq!(identity.org_ns, config.org);
+        assert_eq!(
+            identity.org_ns,
+            Some(OrganizationNamespace::for_domain("example.invalid"))
+        );
         let binding = identity.machine_binding.unwrap();
         assert_eq!(
             binding.binding_hash,
@@ -146,11 +189,13 @@ mod tests {
 
     #[test]
     fn malformed_binding_hash_is_an_error() {
-        let mut config = InstallationConfig::new(Uuid::from_u128(1), None, Some("0123abcd"));
-        if let Some(binding) = config.machine_binding.as_mut() {
-            binding.binding_hash = "zz".into();
+        let config = InstallationConfig::new(Uuid::from_u128(1), None, Some("0123abcd"));
+        let written = toml::to_string(&config).unwrap();
+        let hash = config.machine_binding.unwrap().binding_hash.to_hex();
+        for invalid in ["zz", &"0".repeat(62), &"0".repeat(66), &"g".repeat(64)] {
+            let malformed = written.replace(hash.as_str(), invalid);
+            assert!(toml::from_str::<InstallationConfig>(&malformed).is_err());
         }
-        assert!(config.identity().is_err());
     }
 
     #[test]
@@ -165,9 +210,25 @@ mod tests {
         let config: InstallationConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.org.as_ref().unwrap().domain, "example.invalid");
         assert_eq!(
-            config.machine_binding.as_ref().unwrap().binding_type,
+            InstallationId::from(&config)
+                .machine_binding
+                .unwrap()
+                .binding_type,
             MachineBindingType::MachineId
         );
+        let tpm: InstallationConfig =
+            toml::from_str(&toml_str.replace("machine-id", "tpm-bound")).unwrap();
+        let identity = InstallationId::from(&tpm);
+        assert_eq!(
+            identity.machine_binding.unwrap().binding_type,
+            MachineBindingType::TpmBound
+        );
+        assert_eq!(identity.namespace, Uuid::from_u128(2));
+        assert_eq!(identity.org_ns.unwrap().namespace, Uuid::from_u128(3));
+        for section in ["id =", "domain =", "binding_hash ="] {
+            let extra = toml_str.replace(section, &format!("extra = true\n{section}"));
+            assert!(toml::from_str::<InstallationConfig>(&extra).is_err());
+        }
         let unknown = toml_str.replace("machine-id\"", "fingerprint\"");
         assert!(toml::from_str::<InstallationConfig>(&unknown).is_err());
     }

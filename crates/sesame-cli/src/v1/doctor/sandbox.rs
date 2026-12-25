@@ -199,8 +199,11 @@ pub(crate) fn process_verdict(
     let process = &enforcement.process;
     let mut status = Status::Pass;
     let mut notes = Vec::new();
-    if let TransportIo::Blocking { cause } = &process.transport_io {
-        notes.push(format!("Bus session I/O: blocking. Cause: {cause}."));
+    if let TransportIo::Blocking { refusal } = &process.transport_io {
+        notes.push(format!(
+            "Bus session I/O: blocking. Cause: {}.",
+            refusal.description()
+        ));
     }
     if let Err(below) = floors
         .require_process
@@ -267,10 +270,14 @@ pub(crate) fn process_verdict(
 /// A `sandbox.<daemon>.confinement` and a `sandbox.<daemon>.process` check
 /// per expected daemon, from what the hub reports in `Reply::Status`, the
 /// process judged under the configured floor.
-fn confinement_checks(hub: Result<&HubStatus, &anyhow::Error>, layout: &Layout) -> Vec<Check> {
-    let daemons = match probe::expected_daemons() {
+fn confinement_checks(
+    hub: Result<&HubStatus, &anyhow::Error>,
+    layout: &Layout,
+    expected: probe::Expected<'_>,
+) -> Vec<Check> {
+    let daemons = match expected {
         Ok(daemons) => daemons,
-        Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, &error)],
+        Err(error) => return vec![Check::probe_failed("sandbox.confinement", CATEGORY, error)],
     };
     let floor = match floors(layout) {
         Ok(floor) => floor,
@@ -281,8 +288,8 @@ fn confinement_checks(hub: Result<&HubStatus, &anyhow::Error>, layout: &Layout) 
         Err(error) => return vec![Check::probe_failed("sandbox.bus", CATEGORY, error)],
     };
     daemons
-        .into_iter()
-        .flat_map(|daemon| {
+        .iter()
+        .flat_map(|&daemon| {
             let reported = enforcement_of(report, daemon);
             let (status, value, description) =
                 confinement_verdict(daemon, reported.map(|enforcement| &enforcement.confinement));
@@ -425,10 +432,14 @@ fn property_check(layout: &Layout, pids: &[(&'static str, u32)], property: &Prop
     }
 }
 
-pub fn checks(hub: Result<&HubStatus, &anyhow::Error>, layout: &Layout) -> Vec<Check> {
-    let mut checks = confinement_checks(hub, layout);
+pub(super) fn checks(
+    hub: Result<&HubStatus, &anyhow::Error>,
+    layout: &Layout,
+    expected: probe::Expected<'_>,
+) -> Vec<Check> {
+    let mut checks = confinement_checks(hub, layout, expected);
     checks.extend(PROPERTIES.iter().map(|property| {
-        match probe::inspectable_daemons(property.id, CATEGORY) {
+        match probe::inspectable_daemons(expected, property.id, CATEGORY) {
             Err(check) => check,
             Ok(pids) => property_check(layout, &pids, property),
         }
@@ -488,8 +499,11 @@ mod tests {
 
     fn sandboxed(enforcement: LandlockEnforcement) -> Confinement {
         Confinement::Sandboxed(sesame_types::v1::SandboxEnforcement {
-            architecture: std::env::consts::ARCH.into(),
-            capabilities: vec!["BusClient".into()],
+            architecture: sesame_types::v1::Architecture::X86_64,
+            capabilities: sesame_types::v1::DaemonCapabilities::new([
+                sesame_types::v1::DaemonCapability::BusClient,
+            ])
+            .unwrap(),
             kernel: sesame_types::v1::KernelEnforcement {
                 landlock: enforcement,
                 unenforced: match enforcement {
@@ -498,7 +512,7 @@ mod tests {
                 },
             },
             required: vec![],
-            allowed_calls: vec!["read".into()],
+            allowed_calls: 1,
         })
     }
 
@@ -568,7 +582,7 @@ mod tests {
         );
     }
 
-    use sesame_types::v1::{Condition, Floor, HelperProtection, ProcessProtection, UserNamespace};
+    use sesame_types::v1::{Floor, HelperProtection, ProcessProtection, UserNamespace};
 
     /// Floors of `unit` and `process`, no other set.
     fn floors(
@@ -593,14 +607,17 @@ mod tests {
     ) -> DaemonEnforcement {
         DaemonEnforcement {
             confinement: Confinement::Sandboxed(sesame_types::v1::SandboxEnforcement {
-                architecture: std::env::consts::ARCH.into(),
-                capabilities: vec!["BusClient".into()],
+                architecture: sesame_types::v1::Architecture::X86_64,
+                capabilities: sesame_types::v1::DaemonCapabilities::new([
+                    sesame_types::v1::DaemonCapability::BusClient,
+                ])
+                .unwrap(),
                 kernel: sesame_types::v1::KernelEnforcement {
                     landlock: LandlockEnforcement::PartiallyEnforced,
                     unenforced: unenforced.to_vec(),
                 },
                 required: vec![],
-                allowed_calls: vec!["read".into()],
+                allowed_calls: 1,
             }),
             process: sesame_types::v1::ProcessEnforcement {
                 transport_io: TransportIo::Ring,
@@ -638,7 +655,7 @@ mod tests {
 
         let mut blocking = whole.clone();
         blocking.process.transport_io = TransportIo::Blocking {
-            cause: "io_uring_setup returned ENOSYS".into(),
+            refusal: sesame_types::v1::RingRefusal::Absent,
         };
         let (status, value, description) = verdict(&blocking, &floors(&[], &[]));
         assert_eq!(status, Status::Pass);
@@ -670,7 +687,7 @@ mod tests {
     /// line after the measured cause.
     #[test]
     fn a_process_the_users_manager_runs_is_a_condition_and_fails_below_the_helper_floor() {
-        let mut users = enforcement(&[], UserNamespace::Initial, UnitProtection::ALL, &[]);
+        let mut users = enforcement(&[], UserNamespace::Initial, &UnitProtection::ALL, &[]);
         users.process.helper_unenforced = HelperProtection::ALL.to_vec();
         let (status, value, description) = verdict(&users, &floors(&[], &[]));
         assert_eq!(status, Status::Info, "{description}");
@@ -766,14 +783,14 @@ mod tests {
         };
         let on = |kernel: &[_], transport_io| {
             let mut reported =
-                enforcement(kernel, UserNamespace::Initial, UnitProtection::ALL, &[]);
+                enforcement(kernel, UserNamespace::Initial, &UnitProtection::ALL, &[]);
             reported.process.transport_io = transport_io;
             verdict(&reported, &floors(&[], &[]))
         };
         let without = |kernel: &[_]| on(kernel, TransportIo::Ring);
         // A process the kernel refuses rings creates none to restrict.
         let blocking = TransportIo::Blocking {
-            cause: "io_uring_setup returned EPERM".into(),
+            refusal: sesame_types::v1::RingRefusal::Forbidden,
         };
         assert_eq!(on(&[IoUringOperations], blocking).0, Status::Pass);
         // A kernel protection no unit protection covers.
@@ -876,14 +893,17 @@ mod tests {
     fn a_kernel_without_the_io_uring_restriction_warns_whatever_its_landlock() {
         let enforcement = |landlock| {
             Confinement::Sandboxed(sesame_types::v1::SandboxEnforcement {
-                architecture: std::env::consts::ARCH.into(),
-                capabilities: vec!["BusClient".into()],
+                architecture: sesame_types::v1::Architecture::X86_64,
+                capabilities: sesame_types::v1::DaemonCapabilities::new([
+                    sesame_types::v1::DaemonCapability::BusClient,
+                ])
+                .unwrap(),
                 kernel: sesame_types::v1::KernelEnforcement {
                     landlock,
                     unenforced: vec![sesame_types::v1::SandboxProtection::IoUringOperations],
                 },
                 required: vec![],
-                allowed_calls: vec!["read".into()],
+                allowed_calls: 1,
             })
         };
         let (status, value, _) = confinement_verdict(

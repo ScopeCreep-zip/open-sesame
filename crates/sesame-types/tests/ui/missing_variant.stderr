@@ -1,0 +1,25 @@
+error[E0004]: non-exhaustive patterns: `&Message::Write` not covered
+  --> tests/ui/../../src/v1/events/named_and_redacted.rs
+   |
+   |                 match self {
+   |                       ^^^^ pattern `&Message::Write` not covered
+   |
+  ::: tests/ui/missing_variant.rs:9:1
+   |
+ 9 | named_and_redacted!(@describe Message {} { Read });
+   | -------------------------------------------------- in this macro invocation
+   |
+note: `Message` defined here
+  --> tests/ui/missing_variant.rs:5:10
+   |
+ 5 | pub enum Message {
+   |          ^^^^^^^
+ 6 |     Read,
+ 7 |     Write,
+   |     ----- not covered
+   = note: the matched value is of type `&Message`
+   = note: this error originates in the macro `named_and_redacted` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+   |
+23 |                     $(Self::$public $({ $($field: _),* })? => (stringify!($public), false), &Message::Write => todo!(),)*
+   |                                                                                           ++++++++++++++++++++++++++++

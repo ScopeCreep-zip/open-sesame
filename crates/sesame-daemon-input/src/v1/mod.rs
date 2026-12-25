@@ -19,7 +19,7 @@ use std::convert::Infallible;
 const IDENTITY: DaemonIdentity = DaemonIdentity {
     daemon: sesame_types::v1::Daemon::Input,
     version: env!("CARGO_PKG_VERSION"),
-    capabilities: &["input"],
+    capabilities: &[sesame_types::v1::BusCapability::Input],
 };
 
 #[derive(Parser, Debug)]
@@ -36,11 +36,12 @@ struct Cli {
 /// When it cannot start (logging, the layout, the configuration, the
 /// sandbox, the runtime, the bus), or when the session with the hub ends.
 /// systemd restarts it.
-pub(crate) fn main() -> anyhow::Result<()> {
+pub(crate) fn main(owner: sesame_types::v1::exact::driver::Governance) -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     cli.logging.install()?;
-    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon)?;
+    let owner = std::sync::Arc::new(owner);
+    let (layout, config) = sesame_daemon::v1::startup(IDENTITY.daemon, &owner)?;
     sesame_daemon::v1::prepare_resources(&config, 4096)?;
 
     // The sandbox is applied on the only thread; the configuration
@@ -56,7 +57,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("failed to start the async runtime")?
-        .block_on(run(layout, config, confinement))
+        .block_on(run(&owner, layout, config, confinement))
 }
 
 /// The reply to `request`: every request this daemon serves, and the hub
@@ -71,6 +72,7 @@ fn serve(request: &InputRequest) -> Reply {
 /// The daemon, from its session with the hub to its end, inside the
 /// sandbox.
 async fn run(
+    owner: &std::sync::Arc<sesame_types::v1::exact::driver::Governance>,
     layout: sesame_layout::v1::Layout,
     config: sesame_config::v1::Config,
     confinement: sesame_types::v1::Confinement,
@@ -80,12 +82,12 @@ async fn run(
         Shutdown::register()?,
         sesame_daemon::v1::watch_config(&layout, config)?,
     );
-    let client = sesame_daemon::v1::connect_bus(&layout, &IDENTITY).await?;
+    let client = sesame_daemon::v1::connect_bus(owner, &layout, &IDENTITY).await?;
     events.candidate()?.applied(&client).await;
 
     sesame_daemon::v1::announce_started(&client, &IDENTITY, confinement).await;
     #[cfg(target_os = "linux")]
-    sesame_platform_linux::v1::systemd::notify_ready();
+    sesame_platform_linux::v1::notify::notify_ready();
     tracing::info!(daemon = %IDENTITY.daemon, "ready, entering event loop");
 
     let ended = loop {
@@ -100,8 +102,9 @@ async fn run(
         };
         match wake {
             Wake::Own(never) => match never {},
-            Wake::Asked { request, owed, .. } => {
-                sesame_daemon::v1::answer(owed, &serve(&request)).await;
+            Wake::Asked(asked) => {
+                let reply = serve(asked.request());
+                sesame_daemon::v1::answer(asked, &reply).await;
             }
             Wake::ConfigReloaded(reload) => {
                 // No input setting is configured yet: nothing to apply.
@@ -164,7 +167,7 @@ mod tests {
             panic!("InputStatus is answered with another reply");
         };
         assert_eq!(active_layer, "default");
-        assert!(grabbed_devices.is_empty());
+        assert_eq!(grabbed_devices, Vec::<String>::new());
         assert!(!remapping_active);
     }
 }

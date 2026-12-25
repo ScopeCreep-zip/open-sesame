@@ -28,11 +28,11 @@ pub(crate) async fn cmd_clipboard_history(
         Reply::ClipboardHistory { entries } => {
             let mut table = table(&["ID", "Type", "Sensitivity", "Preview"]);
             for e in &entries {
-                table.add_row(vec![
-                    e.entry_id.to_string(),
-                    e.content_type.clone(),
-                    format!("{:?}", e.sensitivity),
-                    e.preview.clone(),
+                table.add_row([
+                    e.entry_id.to_string().as_str(),
+                    e.content_type.as_str(),
+                    format!("{:?}", e.sensitivity).as_str(),
+                    e.preview.as_ref(),
                 ]);
             }
             println!("{table}");
@@ -84,7 +84,7 @@ pub(crate) async fn cmd_clipboard_get(
             if let Some(ct) = content_type {
                 eprintln!("Content-Type: {ct}");
             }
-            println!("{content}");
+            println!("{}", content.as_ref());
             Ok(())
         }
         Reply::ClipboardGet { content: None, .. } => {

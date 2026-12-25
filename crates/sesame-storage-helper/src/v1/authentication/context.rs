@@ -187,10 +187,51 @@ pub enum PlatformPrincipal {
 }
 
 /// Immutable principal of one admitted connection.
+///
+/// Persist only the recovery projection:
+///
+/// ```
+/// use sesame_storage_helper::v1::authentication::context::AuthenticatedClient;
+/// use sesame_storage_types::v1::authorization::principal::RecoveryPrincipal;
+/// fn durable<T: sesame_types::v1::exact::Encode + sesame_types::v1::exact::DecodeOwned>() {}
+/// durable::<RecoveryPrincipal>();
+/// let _: fn(&AuthenticatedClient) -> RecoveryPrincipal = AuthenticatedClient::recovery_principal;
+/// ```
+///
+/// A generated record cannot serialize live authority, even under an alias:
+///
+/// ```compile_fail,E0277
+/// use sesame_storage_helper::v1::authentication::context::AuthenticatedClient as Owner;
+/// #[derive(serde::Serialize)]
+/// struct Record { owner: Owner }
+/// ```
+///
+/// Decoding a record cannot create an admitted principal either:
+///
+/// ```compile_fail,E0277
+/// use sesame_storage_helper::v1::authentication::context::AuthenticatedClient as Owner;
+/// #[derive(serde::Deserialize)]
+/// struct Record { owner: Owner }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedClient {
     platform: PlatformPrincipal,
 }
+
+// A codec implementation adds a second candidate for the inferred marker.
+// Type checking sees aliases and macro expansions in every build profile.
+const _: () = {
+    trait LiveOnly<Marker> {
+        const CHECK: () = ();
+    }
+    struct Encodable;
+    struct Decodable;
+    impl<T> LiveOnly<()> for T {}
+    impl<T: sesame_types::v1::exact::Encode> LiveOnly<Encodable> for T {}
+    impl<T: sesame_types::v1::exact::Decode<'static>> LiveOnly<Decodable> for T {}
+
+    const _: () = <AuthenticatedClient as LiveOnly<_>>::CHECK;
+};
 
 impl AuthenticatedClient {
     /// Principal of a macOS connection whose every message passed the
@@ -695,7 +736,7 @@ mod tests {
         assert!(SigningIdentifier::new("a\0b.c").is_err());
         assert!(TeamIdentifier::new("short").is_err());
         let json = r#"{"MacOs":{"code":{"team_identifier":"TESTTEAM01","signing_identifier":"bad..id"},"effective_uid":1}}"#;
-        assert!(serde_json::from_str::<RecoveryPrincipal>(json).is_err());
+        assert!(sesame_types::v1::archive::decode::<RecoveryPrincipal>(json.as_bytes()).is_err());
     }
 
     #[test]

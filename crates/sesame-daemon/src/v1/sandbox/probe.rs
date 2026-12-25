@@ -10,7 +10,7 @@
 //! child is the target binary re-run with the probe's name in its
 //! environment; it confines itself as a daemon does
 //! (`apply_capabilities`, the path of [`super::apply`]: one thread, then
-//! Landlock, then the `io_uring` restriction, then seccomp), runs the work,
+//! ring policy, then Landlock and seccomp), runs the work,
 //! and exits [`COMPLETED`].
 //!
 //! The child's filter is the daemon's allowlist with one difference: a
@@ -36,7 +36,8 @@ use std::time::{Duration, Instant};
 
 use sesame_platform_linux::v1::sandbox::{Refused, Supervisor, Violation};
 
-use super::{Capability, Need, allowed_calls, apply_capabilities, runtime_calls};
+use super::{Grants, Need, allowed_calls, apply_capabilities, runtime_calls};
+use sesame_types::v1::DaemonCapability;
 
 /// The child's exit status when its work completed inside the sandbox.
 pub const COMPLETED: i32 = 42;
@@ -78,8 +79,8 @@ pub const WAYLAND_DISPLAY: &str = "probe-wayland";
 pub enum Proves {
     /// The runtime's calls ([`runtime_calls`]).
     Runtime,
-    /// One capability's calls ([`Capability::calls`]).
-    Capability(Capability),
+    /// One capability's calls ([`Grants::calls`]).
+    Capability(DaemonCapability),
 }
 
 impl Proves {
@@ -104,7 +105,7 @@ pub struct Probe {
     /// that selects it.
     pub name: &'static str,
     /// The capabilities the child is granted.
-    pub capabilities: &'static [Capability],
+    pub capabilities: &'static [DaemonCapability],
     /// The table entries its removal runs prove.
     pub proves: Proves,
     /// In the parent, before each run: set up the run's fresh directory
@@ -307,15 +308,13 @@ impl Probe {
         crate::v1::enforcement::state_helper(
             <sesame_types::v1::HelperProtection as sesame_types::v1::Condition>::ALL.to_vec(),
         );
-        crate::v1::enforcement::fix(&layout)
-            .expect("the probe child reads its process enforcement");
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
             allowed.remove(without.to_string_lossy().as_ref());
         }
         let enforcement = apply_capabilities(
             &layout,
-            &sesame_types::v1::Floor::default(),
+            &sesame_config::v1::Config::default(),
             DAEMON,
             self.capabilities,
             allowed,

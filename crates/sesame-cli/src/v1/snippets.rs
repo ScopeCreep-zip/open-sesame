@@ -24,7 +24,7 @@ pub(crate) async fn cmd_snippet_list(
         Reply::SnippetList { snippets } => {
             let mut table = table(&["Trigger", "Template Preview"]);
             for s in &snippets {
-                table.add_row(vec![s.trigger.clone(), s.template_preview.clone()]);
+                table.add_row([s.trigger.as_str(), s.template_preview.as_ref()]);
             }
             println!("{table}");
         }
@@ -47,7 +47,7 @@ pub(crate) async fn cmd_snippet_expand(
         Reply::SnippetExpand {
             expanded: Some(text),
         } => {
-            println!("{text}");
+            println!("{}", text.as_ref());
             Ok(())
         }
         Reply::SnippetExpand { expanded: None } => {
@@ -67,7 +67,7 @@ pub(crate) async fn cmd_snippet_add(
     let request = SnippetsRequest::SnippetAdd {
         profile,
         trigger: trigger.to_owned(),
-        template: template.to_owned(),
+        template: template.try_into()?,
     };
     match rpc(client, request, SecurityLevel::Internal).await? {
         Reply::SnippetAdd { success: true } => {

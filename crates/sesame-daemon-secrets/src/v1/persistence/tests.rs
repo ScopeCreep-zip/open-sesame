@@ -16,9 +16,57 @@ use super::OperationCustody;
 
 mod hot_journal;
 
+fn owner() -> Arc<super::Governance> {
+    Arc::new(super::Governance::start())
+}
+
+use crate::v1::test_support::transition_deadline as deadline;
+
+// The process-wide fork exclusion guard must stay on this test thread.
+fn run<T>(work: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(work)
+}
+
 /// The record in `operations/` beneath `config`.
 fn open(config: &Path) -> anyhow::Result<OperationCustody> {
-    super::unix::open(&config.join("operations"))
+    super::unix::open(&owner(), &config.join("operations")).map(|(store, _)| store)
+}
+
+#[test]
+fn regulation_keeps_the_original_directory_and_lock_after_sqlite_closes() {
+    let _no_spawn = no_spawn();
+    let (_root, path) = directory();
+    let original = path.join("operations");
+    let moved = path.join("retained");
+    let (store, table) = super::unix::open(&owner(), &original).unwrap();
+    drop(store);
+    assert!(open(&path).is_err());
+    fs::rename(&original, &moved).unwrap();
+    fs::create_dir(&original).unwrap();
+    table.replace(b"{}").unwrap();
+    assert_eq!(table.read(2).unwrap().unwrap(), b"{}");
+    assert!(table.read(1).is_err());
+    assert!(!original.join(super::RegulationFile::NAME).exists());
+    assert_eq!(
+        fs::read(moved.join(super::RegulationFile::NAME)).unwrap(),
+        b"{}"
+    );
+    drop(table);
+    super::unix::open(&owner(), &moved).unwrap();
+}
+
+#[test]
+fn portable_writer_excludes_a_second_handle_until_close() {
+    let _no_spawn = no_spawn();
+    let (_root, path) = directory();
+    let lock = super::lock_writer(&path).unwrap();
+    assert!(super::lock_writer(&path).is_err());
+    drop(lock);
+    super::lock_writer(&path).unwrap();
 }
 
 /// Keeps a child's spawn apart from every test that holds custody.
@@ -65,6 +113,140 @@ fn intent() -> TransitionIntent {
 }
 
 #[test]
+fn cancelled_worker_keeps_custody_and_cannot_admit_a_late_write() {
+    let _no_spawn = no_spawn();
+    let (_root, path) = directory();
+    let mut custody = open(&path).unwrap();
+    let request = intent();
+    let retained = request.clone();
+    run(async {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let caller = std::thread::current().id();
+        {
+            let work = custody.run(deadline(), async move |store, stop| {
+                started.send(std::thread::current().id()).unwrap();
+                wait.await.unwrap();
+                store.admit(&retained, DaemonId::new(), stop).await
+            });
+            tokio::select! {
+                id = running => assert_ne!(id.unwrap(), caller),
+                _ = work => panic!("worker returned before release"),
+            }
+        }
+        assert!(open(&path).is_err());
+        // The first job still owns the worker. Poll once to fill its only
+        // queue slot, then abandon the receiver before releasing the worker.
+        let (entered, mut started) = tokio::sync::oneshot::channel();
+        {
+            let mut queued = std::pin::pin!(custody.run(deadline(), async move |_, _| {
+                let _ = entered.send(());
+                Ok(())
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(queued.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        let super::State::Serving { jobs, .. } = &custody.0 else {
+            panic!("worker stopped with an active job");
+        };
+        assert_eq!(jobs.capacity(), 0);
+        assert_eq!(
+            started.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            custody.lookup(&request, deadline()).await.unwrap(),
+            TransitionStatus::Unknown
+        );
+        assert!(started.await.is_err());
+        custody.shutdown().await.unwrap();
+    });
+    open(&path).unwrap();
+}
+
+#[test]
+fn worker_timer_advances_after_the_callers_runtime_is_gone() {
+    let _no_spawn = no_spawn();
+    let (_root, path) = directory();
+    let mut custody = open(&path).unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    run(async {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let job = custody.run(deadline(), async move |_, stop| {
+            entered.send(()).unwrap();
+            wait.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            stop.await;
+            finished.send(()).unwrap();
+            Ok(())
+        });
+        tokio::select! {
+            signal = started => signal.unwrap(),
+            _ = job => panic!("worker returned before release"),
+        }
+    });
+    release.send(()).unwrap();
+    result
+        .recv_timeout(sesame_types::v1::TRANSITION_REPLY_TIMEOUT)
+        .unwrap();
+    run(custody.shutdown()).unwrap();
+    open(&path).unwrap();
+}
+
+#[test]
+fn caller_loss_after_row_confirmation_rolls_back_without_poisoning() {
+    let _no_spawn = no_spawn();
+    let (_root, path) = directory();
+    let mut custody = open(&path).unwrap();
+    let request = intent();
+    let retained = TransitionIntent::try_from(&request).unwrap();
+    run(async {
+        let (confirmed, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        {
+            let work = custody.run(deadline(), async move |store, mut stop| {
+                let mut confirmed = Some(confirmed);
+                let mut polls = 0;
+                let paused = std::future::poll_fn(|cx| {
+                    polls += 1;
+                    // Admission and publication of the encode turn, then
+                    // admission and publication of the transactional turn.
+                    if polls == 4 {
+                        confirmed.take().unwrap().send(()).unwrap();
+                        wait.recv_timeout(sesame_types::v1::TRANSITION_REPLY_TIMEOUT)
+                            .unwrap();
+                    }
+                    stop.as_mut().poll(cx)
+                });
+                store.admit(&retained, DaemonId::new(), paused).await
+            });
+            tokio::select! {
+                result = ready => result.unwrap(),
+                _ = work => panic!("write finished before cancellation"),
+            }
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            custody.lookup(&request, deadline()).await.unwrap(),
+            TransitionStatus::Unknown
+        );
+        custody.check_health().unwrap();
+        custody.shutdown().await.unwrap();
+        let mut reopened = open(&path).unwrap();
+        assert_eq!(
+            reopened.lookup(&request, deadline()).await.unwrap(),
+            TransitionStatus::Unknown
+        );
+        reopened.shutdown().await.unwrap();
+    });
+}
+
+#[test]
 fn production_custody_excludes_second_writer_and_reopens_exact_execution() {
     let _no_spawn = no_spawn();
     let (_root, path) = directory();
@@ -76,16 +258,15 @@ fn production_custody_excludes_second_writer_and_reopens_exact_execution() {
         actual: ProfileAvailability::Active,
         outcome: TransitionOutcome::Applied,
     };
-    custody
-        .admit(&execution.intent, execution.executor)
-        .unwrap();
-    custody.complete(&execution).unwrap();
-    drop(custody);
-    let reopened = open(&path).unwrap();
+    run(custody.admit(&execution.intent, execution.executor, deadline())).unwrap();
+    run(custody.complete(&execution, deadline())).unwrap();
+    run(custody.shutdown()).unwrap();
+    let mut reopened = open(&path).unwrap();
     assert_eq!(
-        reopened.lookup(&execution.intent).unwrap(),
+        run(reopened.lookup(&execution.intent, deadline())).unwrap(),
         TransitionStatus::Executed(execution)
     );
+    run(reopened.shutdown()).unwrap();
 }
 
 #[test]
@@ -107,17 +288,19 @@ fn production_writer_failure_closes_admission_until_custody_reopens() {
         let request = intent();
         let executor = DaemonId::new();
         let error = if mutation == "UPDATE" {
-            custody.admit(&request, executor).unwrap();
-            custody
-                .complete(&TransitionExecution {
+            run(custody.admit(&request, executor, deadline())).unwrap();
+            run(custody.complete(
+                &TransitionExecution {
                     intent: request.clone(),
                     executor,
                     actual: ProfileAvailability::Active,
                     outcome: TransitionOutcome::Applied,
-                })
-                .unwrap_err()
+                },
+                deadline(),
+            ))
+            .unwrap_err()
         } else {
-            match custody.admit(&request, executor) {
+            match run(custody.admit(&request, executor, deadline())) {
                 Err(error) => error,
                 Ok(_) => panic!("production admission hid native statement failure"),
             }
@@ -131,12 +314,15 @@ fn production_writer_failure_closes_admission_until_custody_reopens() {
         assert!(Arc::ptr_eq(&original, &retained));
         let mut other = intent();
         other.profile = TrustProfileName::try_from("other").unwrap();
-        match custody.admit(&other, executor) {
+        match run(custody.admit(&other, executor, deadline())) {
             Err(LifecycleError::Database(retained)) => assert!(Arc::ptr_eq(&original, &retained)),
             _ => panic!("another profile bypassed failure custody"),
         }
-        drop(custody);
-        let recovered = open(&path).unwrap();
+        assert!(matches!(
+            run(custody.shutdown()),
+            Err(LifecycleError::Database(source)) if Arc::ptr_eq(&source, &original)
+        ));
+        let mut recovered = open(&path).unwrap();
         recovered.check_health().unwrap();
         let expected = if mutation == "UPDATE" {
             TransitionStatus::Interrupted {
@@ -146,8 +332,15 @@ fn production_writer_failure_closes_admission_until_custody_reopens() {
         } else {
             TransitionStatus::Unknown
         };
-        assert_eq!(recovered.lookup(&request).unwrap(), expected);
-        assert_eq!(recovered.lookup(&other).unwrap(), TransitionStatus::Unknown);
+        assert_eq!(
+            run(recovered.lookup(&request, deadline())).unwrap(),
+            expected
+        );
+        assert_eq!(
+            run(recovered.lookup(&other, deadline())).unwrap(),
+            TransitionStatus::Unknown
+        );
+        run(recovered.shutdown()).unwrap();
     }
 }
 
@@ -162,17 +355,18 @@ fn renamed_parent_cannot_redirect_sqlite_journal_or_execution() {
     fs::set_permissions(path.join("operations"), fs::Permissions::from_mode(0o700)).unwrap();
     let intent = intent();
     let executor = DaemonId::new();
-    custody.admit(&intent, executor).unwrap();
+    run(custody.admit(&intent, executor, deadline())).unwrap();
     assert!(!path.join("operations/lifecycle.db").exists());
     assert!(moved.join("lifecycle.db").exists());
-    drop(custody);
+    run(custody.shutdown()).unwrap();
     fs::remove_dir(path.join("operations")).unwrap();
     fs::rename(&moved, path.join("operations")).unwrap();
-    let reopened = open(&path).unwrap();
+    let mut reopened = open(&path).unwrap();
     assert_eq!(
-        reopened.lookup(&intent).unwrap(),
+        run(reopened.lookup(&intent, deadline())).unwrap(),
         TransitionStatus::Interrupted { intent, executor }
     );
+    run(reopened.shutdown()).unwrap();
 }
 
 #[test]

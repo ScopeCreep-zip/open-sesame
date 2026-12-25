@@ -1,9 +1,8 @@
 //! Filesystem and syscall sandboxing via Landlock, `io_uring` restrictions
 //! and seccomp-bpf.
 //!
-//! [`apply_sandbox`] applies Landlock, then the `io_uring` restriction, then
-//! seccomp. Order matters: Landlock setup and the restriction's
-//! registration require syscalls the seccomp filter blocks.
+//! [`restrict_io_uring`] precedes transport selection. [`apply_sandbox`]
+//! then applies Landlock before the final seccomp allowlist.
 //!
 //! Landlock: unprivileged filesystem, network, and IPC sandboxing. The
 //! ruleset requests every access right and scope of Landlock ABI 10
@@ -26,16 +25,15 @@
 //! [`restrict_io_uring`] registers the task's restriction
 //! ([`IoUringAllowance`], Linux 7.0), which the kernel copies onto every
 //! ring the process creates afterwards; a kernel without it is the
-//! protection `IoUringOperations` unenforced. A process whose kernel
-//! refuses it every ring has none to restrict, and [`apply_sandbox`]
-//! registers nothing for it.
+//! protection `IoUringOperations` unenforced. A policy refusal of task
+//! registration closes ring access before the transport probes it.
 //! seccomp-bpf: syscall filtering via libseccomp (C library); sockets of
 //! any family but `AF_UNIX` are refused. A refused call kills a daemon
 //! ([`Violation::KillProcess`]); in a capability probe's child it is told
 //! to the parent's [`Supervisor`], which names it ([`Violation::Notify`]).
 //!
 //! Libraries this crate loads with `dlopen(3)` (libwayland-client, desktop
-//! builds) are loaded by [`apply_sandbox`] before either layer applies: a
+//! builds) are loaded by the caller before [`apply_sandbox`]: a
 //! confined process never resolves a library, so no grant names a library
 //! directory.
 
@@ -49,7 +47,7 @@ use landlock::{
 };
 use rustix::io_uring::{IoringOp, IoringRegisterOp, IoringSqeFlags};
 use sesame_types::v1::{
-    Condition, Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, describe,
+    Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, describe,
 };
 
 /// The Landlock ABI the ruleset is written against: every right and scope
@@ -402,6 +400,14 @@ fn io_uring_restrictable() -> bool {
     }
 }
 
+/// The policy in force before the transport's first setup probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingPolicy {
+    Restricted,
+    Disabled,
+    Unsupported,
+}
+
 /// Restrict every `io_uring` ring this process creates from now on to
 /// `allowance`: the restriction is registered for the calling task, which
 /// the kernel copies to each thread it starts and onto each ring created
@@ -410,14 +416,17 @@ fn io_uring_restrictable() -> bool {
 /// `no_new_privs`, which the kernel requires of an unprivileged task. Call
 /// it while the calling thread is the process's only thread.
 ///
+/// A policy refusal closes all three ring calls before the transport
+/// chooses its backend. Older kernels report the missing restriction to
+/// the configured floor through [`kernel_gaps`].
+///
 /// # Errors
 ///
 /// `sesame_types::v1::Error::Platform` when `allowance` names operations
 /// but no registration (the kernel would leave registrations
-/// unrestricted), `no_new_privs` cannot be set, the kernel takes no task
-/// restriction (Linux before 7.0: [`kernel_gaps`] reports it), or refuses
-/// this one.
-pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Result<()> {
+/// unrestricted), `no_new_privs` cannot be set, registration fails for
+/// another reason or ring access cannot be closed.
+pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Result<RingPolicy> {
     use rustix::io_uring::{
         IoringRestrictionOp, io_uring_restriction, register_or_sqe_op_or_sqe_flags_union as Union,
     };
@@ -482,17 +491,32 @@ pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Resu
                 registrations = ?allowance.registrations,
                 "io_uring: restriction registered"
             );
-            Ok(())
+            Ok(RingPolicy::Restricted)
         }
-        Ok(TaskRestricted::NoIoUring) => {
-            tracing::info!("io_uring: absent from this kernel, none to restrict");
-            Ok(())
+        refusal @ (Ok(TaskRestricted::NoIoUring)
+        | Err(rustix::io::Errno::PERM | rustix::io::Errno::ACCESS)) => {
+            // A container can allow setup but deny task registration. A
+            // permanent errno filter makes Rekindle's first setup probe
+            // select blocking I/O and also covers inherited descriptors.
+            use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+            let errno = refusal.map_or_else(rustix::io::Errno::raw_os_error, |_| libc::ENOSYS);
+            let failed = |e| platform(format!("cannot disable rings: {e}"));
+            let mut filter = ScmpFilterContext::new(ScmpAction::Allow).map_err(failed)?;
+            filter.set_ctl_tsync(true).map_err(failed)?;
+            for name in RING_CALLS {
+                let syscall = ScmpSyscall::from_name(name).map_err(failed)?;
+                filter
+                    .add_rule(ScmpAction::Errno(errno), syscall)
+                    .map_err(failed)?;
+            }
+            filter.load().map_err(failed)?;
+            tracing::warn!(
+                errno,
+                "io_uring: task registration unavailable, ring calls disabled"
+            );
+            Ok(RingPolicy::Disabled)
         }
-        Ok(TaskRestricted::Unsupported) => Err(platform(format!(
-            "{} {}",
-            running_kernel(),
-            describe(&[SandboxProtection::IoUringOperations])
-        ))),
+        Ok(TaskRestricted::Unsupported) => Ok(RingPolicy::Unsupported),
         Err(errno) => Err(platform(format!("refused: {errno}"))),
     }
 }
@@ -806,7 +830,7 @@ struct Mapping {
 }
 
 /// The stack bytes a trace scans above the stack pointer.
-const STACK_SCAN: u64 = 64 << 10;
+const STACK_SCAN: usize = 64 << 10;
 /// The return-address candidates a trace keeps.
 const TRACE_FRAMES: usize = 48;
 
@@ -823,14 +847,17 @@ fn trace(proc_root: &Path, tid: u32, pc: u64) -> Result<Vec<Frame>, String> {
     let maps = std::fs::read_to_string(task.join("maps"))
         .map(|maps| executable_mappings(&maps))
         .map_err(|e| format!("maps unreadable: {e}"))?;
-    let words = stack_pointer(&task)
+    let stack = stack_pointer(&task)
         .and_then(|sp| read_stack(&task, sp))
         .map_err(|e| format!("stack unreadable: {e}"))?;
+    let (words, _) = stack.as_chunks::<8>();
     let mapping = |address: u64| maps.iter().find(|m| (m.start..m.end).contains(&address));
     Ok(std::iter::once(pc)
         .chain(
             words
-                .into_iter()
+                .iter()
+                .copied()
+                .map(u64::from_ne_bytes)
                 .filter(|&word| mapping(word).is_some())
                 .take(TRACE_FRAMES),
         )
@@ -891,27 +918,28 @@ fn stack_pointer(task: &Path) -> Result<u64, String> {
     u64::from_str_radix(sp.trim_start_matches("0x"), 16).map_err(|e| format!("{sp}: {e}"))
 }
 
-/// Up to [`STACK_SCAN`] bytes of the stack from `sp` (`<task>/mem`), as
-/// native words; the scan ends at the first byte it cannot read (the end
+/// Up to [`STACK_SCAN`] bytes of the stack from `sp` (`<task>/mem`).
+/// The scan ends at the first byte it cannot read (the end
 /// of the stack's mapping).
-fn read_stack(task: &Path, sp: u64) -> Result<Vec<u64>, String> {
+fn read_stack(task: &Path, sp: u64) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     use std::os::unix::fs::FileExt;
     let mem = std::fs::File::open(task.join("mem")).map_err(|e| e.to_string())?;
-    let mut bytes = vec![0u8; usize::try_from(STACK_SCAN).unwrap_or(usize::MAX)];
+    let mut bytes = zeroize::Zeroizing::new(vec![0u8; STACK_SCAN]);
     let mut filled = 0usize;
     while filled < bytes.len() {
-        match mem.read_at(&mut bytes[filled..], sp + filled as u64) {
+        let offset = u64::try_from(filled)
+            .ok()
+            .and_then(|count| sp.checked_add(count))
+            .ok_or_else(|| "stack address overflow".to_owned())?;
+        match mem.read_at(&mut bytes[filled..], offset) {
             Ok(0) | Err(_) if filled > 0 => break,
             Ok(0) => return Err("empty stack read".to_owned()),
             Ok(n) => filled += n,
             Err(e) => return Err(format!("stack at {sp:#x}: {e}")),
         }
     }
-    Ok(bytes[..filled]
-        .chunks_exact(8)
-        .filter_map(|word| <[u8; 8]>::try_from(word).ok())
-        .map(u64::from_ne_bytes)
-        .collect())
+    bytes.truncate(filled);
+    Ok(bytes)
 }
 
 /// Each located frame's function and source line, by binutils' `addr2line`
@@ -1123,15 +1151,11 @@ impl Supervisor {
 /// and is gone, so only a failing listener repeats.
 const RECEIVE_ATTEMPTS: usize = 8;
 
-/// Apply the full sandbox stack for a daemon: the libraries this crate
-/// loads with `dlopen(3)` (desktop builds: libwayland-client,
-/// `crate::v1::wayland`), then Landlock, then the `io_uring` restriction of
-/// `io_uring`, then seccomp. Returns what the kernel enforces.
-///
-/// `io_uring` is `None` for a process whose kernel refuses its rings, and
-/// no restriction is registered for it. Docker's default seccomp profile
-/// refuses `io_uring_register` with `io_uring_setup`, so a registration
-/// there fails the daemon.
+/// Calls unavailable to a transport running on blocking descriptors.
+pub const RING_CALLS: [&str; 3] = ["io_uring_setup", "io_uring_register", "io_uring_enter"];
+
+/// Apply Landlock and the final seccomp filter after the caller has
+/// restricted ring access, selected its transport and loaded its libraries.
 ///
 /// Landlock and the `io_uring` restriction hold for the calling thread and
 /// the threads it starts later, not threads that already exist: call this
@@ -1149,39 +1173,9 @@ const RECEIVE_ATTEMPTS: usize = 8;
 pub fn apply_sandbox(
     landlock_rules: &[LandlockRule],
     required: &Floor<SandboxProtection>,
-    io_uring: Option<&IoUringAllowance>,
     seccomp_profile: &SeccompProfile,
 ) -> sesame_types::v1::Result<KernelEnforcement> {
-    // An installation without libwayland-client fails each connection
-    // instead (wayland::ConnectFailure::NoLibrary); a daemon that makes
-    // none (the input daemon) does not need it.
-    #[cfg(feature = "desktop")]
-    if crate::v1::wayland::load_client_library() {
-        tracing::info!("libwayland-client loaded before the sandbox");
-    } else {
-        tracing::warn!(
-            "libwayland-client.so.0 not found by the dynamic loader: every Wayland \
-             connection of this process fails"
-        );
-    }
     let kernel = apply_landlock(landlock_rules, required)?;
-    match io_uring {
-        None => tracing::info!("io_uring: kernel refuses rings to this process, none to restrict"),
-        Some(_)
-            if kernel
-                .unenforced
-                .contains(&SandboxProtection::IoUringOperations) =>
-        {
-            let off = [SandboxProtection::IoUringOperations];
-            tracing::warn!(
-                kernel = %running_kernel(),
-                unenforced = %sesame_types::v1::names(&off),
-                detail = %describe(&off),
-                "io_uring: operations unrestricted"
-            );
-        }
-        Some(allowance) => restrict_io_uring(allowance)?,
-    }
     apply_seccomp(seccomp_profile)?;
     Ok(kernel)
 }
@@ -1193,6 +1187,24 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::ExitStatus;
+
+    #[test]
+    fn stack_scan_keeps_only_complete_mapped_addresses() {
+        let root = tempfile::tempdir().unwrap();
+        let task = root.path().join("7");
+        std::fs::create_dir(&task).unwrap();
+        std::fs::write(task.join("maps"), "1000-2000 r-xp 0 00:00 1 /probe\n").unwrap();
+        std::fs::write(task.join("syscall"), "0 0x1 0x1000").unwrap();
+        let mut stack = vec![0];
+        stack.extend(0x2000_u64.to_ne_bytes());
+        stack.extend(0x1001_u64.to_ne_bytes());
+        stack.extend(&0x1002_u64.to_ne_bytes()[..7]);
+        std::fs::write(task.join("mem"), stack).unwrap();
+        let frames = trace(root.path(), 7, 0x1000).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].address, 0x1000);
+        assert_eq!(frames[1].location, Some(("/probe".into(), 1)));
+    }
 
     /// Marks the re-run child and carries what it acts on.
     const CHILD: &str = "PDS_SANDBOX_TEST_CHILD";
@@ -1393,6 +1405,41 @@ mod tests {
     }
 
     #[test]
+    fn denied_registration_blocks_ring_creation() {
+        use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+        use rustix::io_uring::{io_uring_params, io_uring_setup};
+
+        if child_input().is_some() {
+            let mut policy = ScmpFilterContext::new(ScmpAction::Allow).unwrap();
+            policy
+                .add_rule(
+                    ScmpAction::Errno(libc::EPERM),
+                    ScmpSyscall::from_name("io_uring_register").unwrap(),
+                )
+                .unwrap();
+            policy.load().unwrap();
+            assert_eq!(
+                restrict_io_uring(&IoUringAllowance::NONE).unwrap(),
+                RingPolicy::Disabled
+            );
+            let mut params = io_uring_params::default();
+            // SAFETY: the output buffer lives through the call.
+            #[expect(unsafe_code, reason = "the kernel fills the supplied parameters")]
+            let created = unsafe { io_uring_setup(4, &mut params) };
+            assert_eq!(created.unwrap_err(), rustix::io::Errno::PERM);
+            std::process::exit(DENIED);
+        }
+        assert_eq!(
+            run_child(
+                "v1::sandbox::tests::denied_registration_blocks_ring_creation",
+                Path::new("denied"),
+            )
+            .code(),
+            Some(DENIED)
+        );
+    }
+
+    #[test]
     fn a_repeated_name_is_refused_before_loading() {
         let error = apply_seccomp(&SeccompProfile {
             daemon_name: "repeat-test".into(),
@@ -1416,7 +1463,7 @@ mod tests {
             LandlockEnforcement::PartiallyEnforced
         );
         assert_eq!(
-            landlock_enforcement(SandboxProtection::ALL),
+            landlock_enforcement(&SandboxProtection::ALL),
             LandlockEnforcement::NotEnforced
         );
     }
@@ -1467,7 +1514,7 @@ mod tests {
                 .collect()
         };
         let gaps = landlock(&kernel_gaps());
-        let all = landlock(SandboxProtection::ALL);
+        let all = landlock(&SandboxProtection::ALL);
         assert_eq!(gaps.as_slice(), &all[all.len() - gaps.len()..]);
     }
 
@@ -1533,8 +1580,13 @@ mod tests {
                     flags: IoringSqeFlags::empty(),
                 }
             };
-            if restrict_io_uring(&allowance).is_err() {
-                std::process::exit(UNRESTRICTED);
+            match restrict_io_uring(&allowance).unwrap() {
+                RingPolicy::Unsupported => std::process::exit(UNRESTRICTED),
+                RingPolicy::Disabled => {
+                    assert!(refused(&created()));
+                    std::process::exit(DENIED);
+                }
+                RingPolicy::Restricted => {}
             }
             let after = ring();
             assert!(

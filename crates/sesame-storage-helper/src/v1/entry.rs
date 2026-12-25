@@ -20,6 +20,23 @@ use super::install;
 use super::packaging;
 use super::transport;
 use sesame_types::v1::IDENTITY_MANIFEST_JSON;
+use sesame_types::v1::exact::driver::Governance;
+
+fn service_failed(error: &(dyn std::error::Error + 'static)) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        use sesame_platform_linux_bus::v1::systemd::UnitError;
+        let manager = UnitError::in_chain(error);
+        tracing::error!(
+            %error, class = manager.map(UnitError::class),
+            method_error = manager.and_then(UnitError::refusal),
+            errno = sesame_types::v1::PrivateCause::errno(error), "service failed"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    tracing::error!(%error, "service failed");
+    ExitCode::FAILURE
+}
 
 /// Install the helper's subscriber, the one every process of the product
 /// installs: `sesame_logging::v1::Process::Helper` states its stream, its
@@ -39,7 +56,8 @@ fn logging_installed() -> bool {
 const USAGE: &str = "usage: sesame-storage-helper [render-linux-units <dir> | identity]";
 
 #[cfg(target_os = "linux")]
-pub fn run() -> ExitCode {
+#[must_use]
+pub fn run(owner: Governance) -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     match arguments.next() {
         None => {
@@ -59,12 +77,9 @@ pub fn run() -> ExitCode {
             if !logging_installed() {
                 return ExitCode::FAILURE;
             }
-            match transport::run(activation) {
+            match transport::run(activation, owner) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    tracing::error!(%error, "service failed");
-                    ExitCode::FAILURE
-                }
+                Err(error) => service_failed(&error),
             }
         }
         Some(command) if command == "render-linux-units" => {
@@ -100,7 +115,8 @@ pub fn run() -> ExitCode {
 const USAGE: &str = "usage: sesame-storage-helper serve | install | uninstall | identity";
 
 #[cfg(target_os = "macos")]
-pub fn run() -> ExitCode {
+#[must_use]
+pub fn run(owner: Governance) -> ExitCode {
     if !logging_installed() {
         return ExitCode::FAILURE;
     }
@@ -111,12 +127,9 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
     match command.as_deref().and_then(|command| command.to_str()) {
-        Some("serve") => match transport::run() {
+        Some("serve") => match transport::run(owner) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                tracing::error!(%error, "service failed");
-                ExitCode::FAILURE
-            }
+            Err(error) => service_failed(&error),
         },
         Some("install") => match install::install() {
             Ok(report) => {
@@ -143,5 +156,25 @@ pub fn run() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use super::transport::linux::ServiceError;
+    #[cfg(target_os = "macos")]
+    use super::transport::macos::ServiceError;
+    use super::*;
+    use sesame_storage_engine::v1::journal::JournalOpenError;
+
+    #[test]
+    fn unsupported_journal_stops_the_service() {
+        let failure = ServiceError::Journal(JournalOpenError::UnsupportedSchema { found: 1 });
+        let (exit, log) =
+            sesame_logging::v1::capture_log(tracing::Level::ERROR, || service_failed(&failure));
+        assert_eq!(exit, ExitCode::FAILURE);
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("service failed"));
     }
 }

@@ -1150,11 +1150,9 @@ expect_match "after the malformed files are removed, sesame secret get returns t
 
 # The secrets daemon is stopped, and has exited, before the status is
 # asked. It leaves its session with the hub as it ends. A status asked
-# while it is still ending finds the session held, asks the daemon, and is
-# answered "did not answer: the session with the hub ended", and the
-# transport logs the request it could not finish as an ERROR in the
-# profile daemon. That is the status of a daemon caught ending, not of one
-# stopped, which is what this check is of.
+# during shutdown can reach a session that ends before the daemon answers.
+# The transport then logs the unfinished request as an ERROR in the profile
+# daemon. This check requires the session to have ended before the request.
 if alive "$SECRETS_DAEMON"; then
     secrets_pid=$(<"$ROOT/pids/$SECRETS_DAEMON")
     kill -TERM "$secrets_pid"
@@ -1172,9 +1170,10 @@ fi
 # and says that it is not renewed: neither locked nor as it last was is
 # guessed, and the status is answered at once, not after a wait for a
 # daemon that holds no session.
-wait_for "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub" 10 status
-expect_match "with the secrets daemon stopped, sesame status shows the last vault state and 'not renewed' with the cause" \
-    "not renewed: the secrets daemon did not answer: $SECRETS_DAEMON holds no session with the hub"
+disconnected="^ +not renewed: $SECRETS_DAEMON holds no session with the hub$"
+wait_for "$disconnected" 10 status
+expect_match "with the secrets daemon stopped, sesame status shows the last vault state" "^ +$PROFILE +unlocked$"
+expect_match "sesame status reports the disconnected session as the reason for 'not renewed'" "$disconnected"
 
 # -- Containment and shutdown -------------------------------------------------
 

@@ -1,22 +1,25 @@
 use rusqlite::{Connection, Error as DatabaseError};
 use sesame_config::v1::Config;
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError, LifecycleStore};
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
     DaemonId, ProfileAvailability, TransitionExecution, TransitionFailure, TransitionIntent,
     TransitionOutcome, TransitionStatus, TrustProfileName,
 };
+use std::future::pending;
 use std::sync::Arc;
 
 use super::{authorization, close_unfinished, complete, test_support};
 
 /// The applied policy that configures `intent`'s profile.
-fn configured(intent: &TransitionIntent) -> impl Fn() -> anyhow::Result<Config> {
+fn configured(intent: &TransitionIntent) -> impl Fn() -> sesame_types::v1::Result<Config> {
     let config = test_support::config(intent);
     move || Ok(config.clone())
 }
 
 #[tokio::test]
 async fn an_execution_that_is_not_recorded_revokes_its_grant_and_stays_interrupted_on_reopen() {
+    let owner = Arc::new(Governance::start());
     for fault in [
         "CREATE TRIGGER reject_completion BEFORE UPDATE ON lifecycle_operations
          BEGIN SELECT RAISE(ABORT, 'injected completion statement failure'); END;",
@@ -30,14 +33,17 @@ async fn an_execution_that_is_not_recorded_revokes_its_grant_and_stays_interrupt
     ] {
         let directory = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
         let database = directory.path().join("operations.db");
-        drop(LifecycleStore::new(Connection::open(&database).unwrap()).unwrap());
+        drop(LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap());
         let connection = Connection::open(&database).unwrap();
         connection.execute_batch(fault).unwrap();
-        let mut operations = LifecycleStore::new(connection).unwrap();
+        let mut operations = LifecycleStore::new(&owner, connection).unwrap();
         let intent = test_support::intent();
         let executor = DaemonId::new();
         assert!(matches!(
-            operations.admit(&intent, executor).unwrap(),
+            operations
+                .admit(&intent, executor, pending())
+                .await
+                .unwrap(),
             Admission::Fresh
         ));
         let mut state = test_support::state(directory.path(), &intent);
@@ -54,11 +60,12 @@ async fn an_execution_that_is_not_recorded_revokes_its_grant_and_stays_interrupt
         };
         let mut original = None;
         assert_eq!(
-            complete(&mut state, execution, false, |execution| {
-                let result = operations.complete(execution);
+            complete(&mut state, execution, false, async |execution| {
+                let result = operations.complete(execution, pending()).await;
                 original = result.as_ref().err().cloned();
                 result
-            }),
+            })
+            .await,
             Err(TransitionFailure::PersistenceUnavailable)
         );
         assert!(!state.active_profiles.contains(&intent.profile));
@@ -70,21 +77,69 @@ async fn an_execution_that_is_not_recorded_revokes_its_grant_and_stays_interrupt
             panic!("the writer's health is another failure than the completion's");
         };
         assert!(Arc::ptr_eq(&original, &retained));
-        let LifecycleError::Database(retained) = operations.lookup(&intent).unwrap_err() else {
+        let LifecycleError::Database(retained) =
+            operations.lookup(&intent, pending()).await.unwrap_err()
+        else {
             panic!("a lookup is another failure than the completion's");
         };
         assert!(Arc::ptr_eq(&original, &retained));
         drop(operations);
-        let mut recovered = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+        let mut recovered =
+            LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
         let retained = TransitionStatus::Interrupted {
             intent: intent.clone(),
             executor,
         };
-        assert_eq!(recovered.lookup(&intent).unwrap(), retained);
+        assert_eq!(
+            recovered.lookup(&intent, pending()).await.unwrap(),
+            retained
+        );
         assert!(matches!(
-            recovered.admit(&intent, DaemonId::new()).unwrap(),
+            recovered.admit(&intent, DaemonId::new(), pending()).await.unwrap(),
             Admission::Retained(status) if status == retained
         ));
+        state.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_completion_revokes_only_the_new_activation() {
+    for previously_active in [false, true] {
+        let directory = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let intent = test_support::intent();
+        let mut state = test_support::state(directory.path(), &intent);
+        let outcome = authorization::mutate(&mut state, &configured(&intent), &intent)
+            .await
+            .unwrap();
+        assert_eq!(outcome, TransitionOutcome::Applied);
+        let other = TrustProfileName::try_from("other").unwrap();
+        state.active_profiles.insert(other.clone());
+        let execution = TransitionExecution {
+            intent: intent.clone(),
+            executor: DaemonId::new(),
+            actual: ProfileAvailability::Active,
+            outcome,
+        };
+        {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let completion = complete(&mut state, execution, previously_active, async move |_| {
+                entered.send(()).unwrap();
+                pending().await
+            });
+            tokio::select! {
+                signal = started => signal.unwrap(),
+                _ = completion => panic!("completion returned without durable confirmation"),
+            }
+        }
+        assert_eq!(
+            state.active_profiles.contains(&intent.profile),
+            previously_active
+        );
+        assert_eq!(
+            state.vault_for(&intent.profile).await.is_ok(),
+            previously_active
+        );
+        assert!(state.active_profiles.contains(&other));
         state.shutdown().await.unwrap();
     }
 }
@@ -109,9 +164,10 @@ async fn an_unrecorded_execution_revokes_no_earlier_grant_and_no_other_profiles(
         outcome: TransitionOutcome::Applied,
     };
     assert_eq!(
-        complete(&mut state, execution, true, |_| {
+        complete(&mut state, execution, true, async |_| {
             Err(LifecycleError::from(DatabaseError::InvalidQuery))
-        }),
+        })
+        .await,
         Err(TransitionFailure::PersistenceUnavailable)
     );
     assert!(state.active_profiles.contains(&intent.profile));
@@ -123,8 +179,9 @@ async fn an_unrecorded_execution_revokes_no_earlier_grant_and_no_other_profiles(
 /// An admission left without its execution refuses the profile's next
 /// transition until it is closed. Closed, it states the profile's
 /// availability as it is, and a revocation is admitted.
-#[test]
-fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
+#[tokio::test]
+async fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
+    let owner = Arc::new(Governance::start());
     for (active, desired, outcome) in [
         (
             false,
@@ -152,17 +209,22 @@ fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
         let mut unfinished = test_support::intent();
         unfinished.desired = desired;
         let admitted_to = DaemonId::new();
-        let mut stopped = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
-        stopped.admit(&unfinished, admitted_to).unwrap();
+        let mut stopped =
+            LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
+        stopped
+            .admit(&unfinished, admitted_to, pending())
+            .await
+            .unwrap();
         drop(stopped);
 
-        let mut operations = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+        let mut operations =
+            LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
         let mut revocation = unfinished.clone();
         revocation.operation_id = uuid::Uuid::new_v4();
         revocation.desired = ProfileAvailability::Inactive;
         let executor = DaemonId::new();
         assert!(matches!(
-            operations.admit(&revocation, executor),
+            operations.admit(&revocation, executor, pending()).await,
             Err(LifecycleError::Conflict)
         ));
         let actual = if active {
@@ -170,11 +232,18 @@ fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
         } else {
             ProfileAvailability::Inactive
         };
-        let pending = operations.pending(&unfinished.profile).unwrap();
-        assert_eq!(pending, Some((unfinished.clone(), admitted_to)));
-        close_unfinished(pending, actual, |execution| operations.complete(execution)).unwrap();
+        let waiting = operations
+            .pending(&unfinished.profile, pending())
+            .await
+            .unwrap();
+        assert_eq!(waiting, Some((unfinished.clone(), admitted_to)));
+        close_unfinished(waiting, actual, async |execution| {
+            operations.complete(execution, pending()).await
+        })
+        .await
+        .unwrap();
         assert_eq!(
-            operations.lookup(&unfinished).unwrap(),
+            operations.lookup(&unfinished, pending()).await.unwrap(),
             TransitionStatus::Executed(TransitionExecution {
                 intent: unfinished.clone(),
                 executor: admitted_to,
@@ -182,9 +251,18 @@ fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
                 outcome,
             })
         );
-        assert_eq!(operations.pending(&unfinished.profile).unwrap(), None);
+        assert_eq!(
+            operations
+                .pending(&unfinished.profile, pending())
+                .await
+                .unwrap(),
+            None
+        );
         assert!(matches!(
-            operations.admit(&revocation, executor).unwrap(),
+            operations
+                .admit(&revocation, executor, pending())
+                .await
+                .unwrap(),
             Admission::Fresh
         ));
     }
@@ -192,18 +270,20 @@ fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitted() {
 
 /// With no admission left unfinished nothing is recorded, and a closing
 /// that is not recorded is the failure of the transition asked.
-#[test]
-fn nothing_is_closed_without_an_unfinished_admission_and_a_closing_not_recorded_fails() {
-    close_unfinished(None, ProfileAvailability::Inactive, |_| {
+#[tokio::test]
+async fn nothing_is_closed_without_an_unfinished_admission_and_a_closing_not_recorded_fails() {
+    close_unfinished(None, ProfileAvailability::Inactive, async |_| {
         panic!("nothing is recorded")
     })
+    .await
     .unwrap();
     assert_eq!(
         close_unfinished(
             Some((test_support::intent(), DaemonId::new())),
             ProfileAvailability::Inactive,
-            |_| Err(LifecycleError::from(DatabaseError::InvalidQuery)),
-        ),
+            async |_| Err(LifecycleError::from(DatabaseError::InvalidQuery)),
+        )
+        .await,
         Err(TransitionFailure::PersistenceUnavailable)
     );
 }
@@ -212,11 +292,15 @@ fn nothing_is_closed_without_an_unfinished_admission_and_a_closing_not_recorded_
 async fn a_vault_that_is_closed_interrupts_the_transition_and_does_not_reject_it() {
     let directory = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
     let database = directory.path().join("native-failure-operations.db");
-    let mut operations = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+    let owner = Arc::new(Governance::start());
+    let mut operations = LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
     let intent = test_support::intent();
     let executor = DaemonId::new();
     assert!(matches!(
-        operations.admit(&intent, executor).unwrap(),
+        operations
+            .admit(&intent, executor, pending())
+            .await
+            .unwrap(),
         Admission::Fresh
     ));
     let mut state = test_support::state(directory.path(), &intent);
@@ -232,17 +316,26 @@ async fn a_vault_that_is_closed_interrupts_the_transition_and_does_not_reject_it
     let error = authorization::mutate(&mut state, &configured(&intent), &intent)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("closed"), "{error}");
+    assert_eq!(error.to_string(), "vault transition failed");
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .to_string()
+            .contains("closed")
+    );
     assert!(!state.active_profiles.contains(&intent.profile));
     drop(operations);
-    let mut recovered = LifecycleStore::new(Connection::open(&database).unwrap()).unwrap();
+    let mut recovered = LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
     let interrupted = TransitionStatus::Interrupted {
         intent: intent.clone(),
         executor,
     };
-    assert_eq!(recovered.lookup(&intent).unwrap(), interrupted);
+    assert_eq!(
+        recovered.lookup(&intent, pending()).await.unwrap(),
+        interrupted
+    );
     assert!(matches!(
-        recovered.admit(&intent, DaemonId::new()).unwrap(),
+        recovered.admit(&intent, DaemonId::new(), pending()).await.unwrap(),
         Admission::Retained(status) if status == interrupted
     ));
     state.shutdown().await.unwrap();

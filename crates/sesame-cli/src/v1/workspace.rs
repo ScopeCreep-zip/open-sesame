@@ -7,8 +7,9 @@ use anyhow::Context;
 use sesame_config::v1::{WorkspaceAutoMode, WorkspaceConfig};
 use sesame_layout::v1::Layout;
 use sesame_types::v1::TrustProfileName;
-use sesame_workspace::v1::format::ColumnId;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_workspace::v1::git::{CloneTarget, RemoteProbe};
+use sesame_workspace::v1::listing::{self, ColumnId};
 use sesame_workspace::v1::{
     CloneFailureKind, DiscoveredWorkspace, Field, InspectionResult, RemoteTarget, WorkspaceError,
     WorkspaceLayout,
@@ -26,7 +27,9 @@ pub(crate) async fn cmd_workspace(bus: &mut Bus, cmd: WorkspaceCmd) -> anyhow::R
     let layout = &bus.layout().clone();
     let done = |result: anyhow::Result<()>| result.map(|()| ExitCode::SUCCESS);
     match cmd {
-        WorkspaceCmd::Init { root, ask } => done(init(layout, root, ask.interaction())),
+        WorkspaceCmd::Init { root, ask } => {
+            done(init(bus.owner(), layout, root, ask.interaction()).await)
+        }
         WorkspaceCmd::Clone {
             url,
             depth,
@@ -107,7 +110,7 @@ pub(crate) async fn cmd_workspace(bus: &mut Bus, cmd: WorkspaceCmd) -> anyhow::R
         }
         WorkspaceCmd::Config(WorkspaceConfigCmd::Show { path }) => done(config_show(layout, path)),
         WorkspaceCmd::Normalize { apply } => done(normalize(layout, apply)),
-        WorkspaceCmd::Storage(cmd) => done(storage_operation(layout, cmd)),
+        WorkspaceCmd::Storage(cmd) => done(storage_operation(bus.owner(), layout, cmd).await),
     }
 }
 
@@ -148,7 +151,8 @@ fn write_link(layout: &Layout, path: &Path, profile: &TrustProfileName) -> anyho
 /// reported. Any other root is created as the login user
 /// (`sesame_workspace::v1::platform::ensure_root`), whose refusal names
 /// the canonical root when a root needs privilege.
-fn init(
+async fn init(
+    governance: &Governance,
     layout: &Layout,
     root: Option<PathBuf>,
     interaction: sesame_types::v1::AuthorizationInteraction,
@@ -160,7 +164,7 @@ fn init(
     };
 
     if root == Path::new(sesame_types::v1::CANONICAL_WORKSPACE_MOUNT) {
-        if !establish_canonical_root(layout, &user, interaction)? {
+        if !establish_canonical_root(governance, layout, &user, interaction).await? {
             println!("Cancelled.");
             return Ok(());
         }
@@ -188,39 +192,63 @@ fn init(
 /// expire), the apply, and what it did, deferred and requires. `false` when
 /// the user declined.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn establish_canonical_root(
+async fn establish_canonical_root(
+    governance: &Governance,
     layout: &Layout,
     user: &sesame_workspace_types::v1::WorkspaceUser,
     interaction: sesame_types::v1::AuthorizationInteraction,
 ) -> anyhow::Result<bool> {
     use sesame_storage_types::v1::diagnostic::DiagnosticSeverity;
-    use sesame_storage_types::v1::plan::AuthorizationRequirement;
+    use sesame_storage_types::v1::plan::{AuthorizationRequirement, PlanRisk};
 
     let owner = sesame_storage_types::v1::scope::AccountName::new(user.as_str())
         .with_context(|| format!("'{}' is not a storage account name", user.as_str()))?;
     let spec = sesame_storage_types::v1::policy::WorkspaceStorageSpec::default_for_user(owner);
-    let mut storage = crate::v1::storage::installed(layout, interaction);
+    let mut storage = crate::v1::storage::installed(governance, layout, interaction);
 
     let state = storage
         .inspect(&spec)
+        .await
         .context("inspecting workspace storage")?;
     for diagnostic in &state.diagnostics {
-        match diagnostic.severity {
-            DiagnosticSeverity::Error | DiagnosticSeverity::Warning => eprintln!("{diagnostic}"),
-            DiagnosticSeverity::Info => tracing::info!(%diagnostic, "workspace storage"),
+        match diagnostic.severity() {
+            DiagnosticSeverity::Error | DiagnosticSeverity::Warning => {
+                eprintln!(
+                    "{}",
+                    StorageNotice(diagnostic, Some(spec.mount_point.as_path()))
+                );
+            }
+            DiagnosticSeverity::Info => {
+                tracing::info!(code = diagnostic.code(), "workspace storage");
+            }
         }
     }
 
-    let plan = storage.plan(&spec).context("planning workspace storage")?;
+    let plan = storage
+        .plan(&spec)
+        .await
+        .context("planning workspace storage")?;
     if !plan.effects().is_empty() {
         eprintln!("Workspace storage plan:");
         for effect in plan.effects() {
             eprintln!("  - {effect}");
         }
         for risk in plan.risks() {
-            eprintln!("  risk ({:?}): {}", risk.severity, risk.description);
-            if let Some(mitigation) = &risk.mitigation {
-                eprintln!("    mitigation: {mitigation}");
+            let severity = risk.severity();
+            match risk {
+                PlanRisk::CreateStartupVolume => {
+                    eprintln!(
+                        "  risk ({severity:?}): a new APFS volume will be created in the startup container"
+                    );
+                    eprintln!(
+                        "    mitigation: the volume shares free space with the startup volume"
+                    );
+                }
+                PlanRisk::DeleteVolume { volume } => eprintln!(
+                    "  risk ({severity:?}): APFS volume {} ({:?}) and all of its data will be permanently deleted",
+                    volume.as_uuid(),
+                    spec.volume_name.as_str()
+                ),
             }
         }
     }
@@ -229,59 +257,269 @@ fn establish_canonical_root(
     {
         storage
             .cancel(plan.approve())
+            .await
             .context("cancelling the declined workspace storage plan")?;
         return Ok(false);
     }
 
     let outcome = storage
         .apply(plan.approve())
+        .await
         .context("applying the workspace storage plan")?;
     report_outcome(&outcome);
     Ok(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct StorageNotice<'a>(
+    &'a sesame_storage_types::v1::StorageDiagnostic,
+    Option<&'a std::path::Path>,
+);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::fmt::Display for StorageNotice<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use sesame_storage_types::v1::StorageDiagnostic as Fact;
+        use std::os::unix::ffi::OsStrExt;
+        write!(f, "[{}] {}: ", self.0.severity(), self.0.code())?;
+        let target = self.1.map_or_else(
+            || "the workspace mount point".to_owned(),
+            |path| format!("\"{}\"", path.as_os_str().as_bytes().escape_ascii()),
+        );
+        match self.0 {
+            Fact::NotDirectory { kind } => write!(f, "{target} is a {kind:?}, not a directory"),
+            Fact::Mode { expected, actual } => write!(
+                f,
+                "mode is {:o}, expected {:o}",
+                actual.bits(),
+                expected.bits()
+            ),
+            Fact::ForeignOwner { expected, actual } => write!(
+                f,
+                "{target} exists with owner {}; expected {}. Set conflict_resolution = AdoptIfValid to transfer ownership, or remove the directory",
+                account(*actual),
+                account(*expected)
+            ),
+            Fact::EnrolledVolumeMissing => {
+                f.write_str("the enrolled workspace volume is not present")
+            }
+            Fact::EnrolledVolumeMoved => {
+                f.write_str("the enrolled workspace volume is in a different container")
+            }
+            Fact::DuplicateLabel => f.write_str("multiple APFS volumes carry the workspace label"),
+            Fact::UnenrolledLabel => {
+                f.write_str("a volume carries the workspace label but is not enrolled")
+            }
+            Fact::MalformedIdentity => {
+                f.write_str("diskutil reported a volume without a UUID pair")
+            }
+            Fact::EnrollmentNotApfs => {
+                f.write_str("the enrollment names storage that is not an APFS volume")
+            }
+            Fact::UnenrolledVolume { volume } => write!(
+                f,
+                "volume {} carries the workspace label and will be adopted",
+                volume.as_uuid()
+            ),
+            Fact::ForeignVolume { volume } => write!(
+                f,
+                "a different volume ({}) is mounted at the workspace mount point",
+                volume.as_uuid()
+            ),
+            Fact::UnidentifiedMount => f.write_str(
+                "a filesystem without a valid volume UUID is mounted at the workspace mount point",
+            ),
+            Fact::StalePlist => {
+                f.write_str("the installed boot mounter plist differs from this version")
+            }
+            Fact::SyntheticConflict => {
+                f.write_str("synthetic.conf has a conflicting entry for the workspace mount")
+            }
+            Fact::FstabConflict => {
+                f.write_str("fstab has a conflicting entry for the workspace mount point")
+            }
+            Fact::LockedVolume => f.write_str(
+                "the workspace volume is encrypted and locked; no credential is available",
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn account(owner: sesame_storage_types::v1::state::DirectoryOwner) -> String {
+    format!("{}:{}", owner.uid.as_raw(), owner.gid.as_raw())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ownership(state: sesame_storage_types::v1::OwnershipState) -> String {
+    use sesame_storage_types::v1::OwnershipState;
+    match state {
+        OwnershipState::Correct => "correct".into(),
+        OwnershipState::Unknown => "unknown".into(),
+        OwnershipState::NotApplicable => "not applicable".into(),
+        OwnershipState::Incorrect {
+            expected_owner,
+            actual_owner,
+            expected_mode,
+            actual_mode,
+        } => format!(
+            "{} mode {:o}, expected {} mode {:o}",
+            account(actual_owner),
+            actual_mode.bits(),
+            account(expected_owner),
+            expected_mode.bits()
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn storage_identity(state: &sesame_storage_types::v1::StorageIdentityState) -> String {
+    use sesame_storage_types::v1::StorageIdentityState;
+    use sesame_storage_types::v1::identity::StorageIdentity;
+    let describe = |identity: &StorageIdentity| match identity {
+        StorageIdentity::Apfs {
+            container_uuid,
+            volume_uuid,
+        } => format!(
+            "APFS {}:{}",
+            container_uuid.as_uuid(),
+            volume_uuid.as_uuid()
+        ),
+        StorageIdentity::LinuxDedicated {
+            filesystem_uuid, ..
+        } => format!("filesystem {}", filesystem_uuid.as_uuid()),
+        StorageIdentity::Directory { handle } => {
+            format!("directory on {}", handle.filesystem_uuid.as_uuid())
+        }
+    };
+    match state {
+        StorageIdentityState::None => "none".into(),
+        StorageIdentityState::Unknown => "unknown".into(),
+        StorageIdentityState::Known { identity } => describe(identity),
+        StorageIdentityState::Mismatched { expected, observed } => {
+            format!("{}; expected {}", describe(observed), describe(expected))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn foreign_owner_diagnostic_names_the_resolution_and_both_accounts() {
+    use sesame_storage_types::v1::state::DirectoryOwner;
+    use std::os::unix::ffi::OsStrExt;
+    let notice = sesame_storage_types::v1::StorageDiagnostic::ForeignOwner {
+        expected: DirectoryOwner::new(501, 20),
+        actual: DirectoryOwner::new(0, 0),
+    };
+    let mount = std::path::Path::new("/srv/custom");
+    let text = StorageNotice(&notice, Some(mount)).to_string();
+    assert!(text.starts_with("[error] storage.workspace.foreign-owner: \"/srv/custom\""));
+    assert!(text.contains("owner 0:0; expected 501:20"));
+    assert!(text.contains("conflict_resolution = AdoptIfValid"));
+    let wrong_node = sesame_storage_types::v1::StorageDiagnostic::NotDirectory {
+        kind: sesame_storage_types::v1::diagnostic::NonDirectory::Symlink,
+    };
+    for fact in [&notice, &wrong_node] {
+        let native = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/srv/\xff\n\""));
+        assert!(
+            StorageNotice(fact, Some(native))
+                .to_string()
+                .contains(r#"/srv/\xff\n\""#)
+        );
+        assert!(
+            StorageNotice(fact, Some(mount))
+                .to_string()
+                .contains("/srv/custom")
+        );
+        assert!(
+            StorageNotice(fact, None)
+                .to_string()
+                .contains("the workspace mount point")
+        );
+    }
 }
 
 /// What an apply or a recovery did, deferred and requires, under the
 /// operation's ID (`sesame workspace storage` takes it).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn report_outcome(outcome: &sesame_storage_types::v1::outcome::WorkspaceStorageOutcome) {
+    use sesame_storage_types::v1::outcome::Completion;
     use sesame_storage_types::v1::plan::InterruptionRequirement;
 
     eprintln!("Workspace storage operation {}:", outcome.operation_id());
     for action in outcome.completed() {
-        eprintln!("  done: {}", action.detail);
+        let label = match action.completion {
+            Completion::Executed => "done",
+            Completion::ConvergedAfterError => "verified despite command error",
+            Completion::VerifiedOnRecovery => "verified on recovery",
+        };
+        eprintln!("  {label}: {}", action.effect);
     }
     for effect in outcome.already_satisfied() {
         eprintln!("  already in place: {effect}");
     }
     for action in outcome.deferred() {
         eprintln!(
-            "  deferred: {} ({}): {}",
+            "  deferred: {}: {}",
             action.effect,
-            action.detail,
-            action.reason.user_action()
+            user_action(action.reason)
         );
     }
     for warning in outcome.warnings() {
-        eprintln!("  {warning}");
+        eprintln!(
+            "  {}",
+            StorageNotice(warning, outcome.state().mount.inspected_path())
+        );
     }
     if outcome.interruption() != InterruptionRequirement::None {
         eprintln!("Note: {}", outcome.interruption());
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn user_action(reason: sesame_storage_types::v1::outcome::DeferralReason) -> &'static str {
+    use sesame_storage_types::v1::outcome::DeferralReason;
+    match reason {
+        DeferralReason::RebootRequired => "Restart the computer",
+        DeferralReason::ApprovalRequired => {
+            "Approve Open Sesame in System Settings > General > Login Items"
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn every_deferral_has_a_distinct_user_action() {
+    use sesame_storage_types::v1::outcome::DeferralReason;
+    assert_eq!(
+        user_action(DeferralReason::RebootRequired),
+        "Restart the computer"
+    );
+    assert_eq!(
+        user_action(DeferralReason::ApprovalRequired),
+        "Approve Open Sesame in System Settings > General > Login Items"
+    );
+}
+
 /// `sesame workspace storage`: an operation's status, the recovery of one
 /// paused for authorization, or the verification of what one left. Status
 /// and verification ask no authorization, so the user is never asked.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn storage_operation(layout: &Layout, cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
+async fn storage_operation(
+    governance: &Governance,
+    layout: &Layout,
+    cmd: WorkspaceStorageCmd,
+) -> anyhow::Result<()> {
     use sesame_storage_types::v1::operation::OperationState;
     use sesame_storage_types::v1::plan::{AuthorizationRequirement, InterruptionRequirement};
     use sesame_types::v1::AuthorizationInteraction;
 
+    let client = |interaction| crate::v1::storage::installed(governance, layout, interaction);
     match cmd {
         WorkspaceStorageCmd::Status { operation } => {
-            let status = crate::v1::storage::installed(layout, AuthorizationInteraction::Refused)
+            let status = client(AuthorizationInteraction::Refused)
                 .status(operation)
+                .await
                 .with_context(|| format!("reading workspace storage operation {operation}"))?;
             println!("Operation:    {operation}");
             println!("State:        {}", operation_state(&status.state));
@@ -300,15 +538,17 @@ fn storage_operation(layout: &Layout, cmd: WorkspaceStorageCmd) -> anyhow::Resul
             Ok(())
         }
         WorkspaceStorageCmd::Recover { operation, ask } => {
-            let outcome = crate::v1::storage::installed(layout, ask.interaction())
+            let outcome = client(ask.interaction())
                 .authorize_recovery(operation)
+                .await
                 .with_context(|| format!("recovering workspace storage operation {operation}"))?;
             report_outcome(&outcome);
             Ok(())
         }
         WorkspaceStorageCmd::Verify { operation } => {
-            let verified = crate::v1::storage::installed(layout, AuthorizationInteraction::Refused)
+            let verified = client(AuthorizationInteraction::Refused)
                 .verify(operation)
+                .await
                 .with_context(|| format!("verifying workspace storage operation {operation}"))?;
             let state = &verified.state;
             println!("Operation:      {operation}");
@@ -321,17 +561,20 @@ fn storage_operation(layout: &Layout, cmd: WorkspaceStorageCmd) -> anyhow::Resul
                 }
             );
             println!("Availability:   {:?}", state.availability);
-            println!("Identity:       {:?}", state.identity);
+            println!("Identity:       {}", storage_identity(&state.identity));
             println!("Mount:          {:?}", state.mount);
             println!("Encryption:     {:?}", state.encryption);
-            println!("Ownership:      {:?}", state.ownership);
+            println!("Ownership:      {}", ownership(state.ownership));
             println!("Boot:           {:?}", state.boot);
             println!("Health:         {:?}", state.health);
             if verified.interruption != InterruptionRequirement::None {
                 println!("Interruption:   {}", verified.interruption);
             }
             for diagnostic in &state.diagnostics {
-                eprintln!("{diagnostic}");
+                eprintln!(
+                    "{}",
+                    StorageNotice(diagnostic, state.mount.inspected_path())
+                );
             }
             anyhow::ensure!(
                 verified.postconditions_met,
@@ -345,28 +588,39 @@ fn storage_operation(layout: &Layout, cmd: WorkspaceStorageCmd) -> anyhow::Resul
 /// An operation state as `sesame workspace storage status` prints it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn operation_state(state: &sesame_storage_types::v1::operation::OperationState) -> String {
-    use sesame_storage_types::v1::operation::OperationState;
+    use sesame_storage_types::v1::operation::{OperationFailure, OperationState};
+    let describe = |reason: &OperationFailure| match reason {
+        OperationFailure::PlanConsumption => "plan consumption failed",
+        OperationFailure::Verification => "final verification failed",
+        OperationFailure::PostconditionsUnmet => "final postconditions were not met",
+        OperationFailure::ManualIntervention => "manual intervention required",
+        OperationFailure::Application => "action failed with unchanged preconditions",
+        OperationFailure::FreshAuthorization => "fresh authorization required",
+        OperationFailure::Indeterminate => "action outcome unknown",
+        OperationFailure::Inspection => "condition inspection failed",
+        OperationFailure::PreconditionChanged => "action precondition changed",
+    };
     match state {
         OperationState::Established => "established (its actions are running)".to_owned(),
         OperationState::PendingAuthorization { action_id } => {
             format!("paused before {action_id}, waiting for authorization")
         }
         OperationState::Recovering { action_id } => format!("recovering ({action_id})"),
-        OperationState::RecoveryRequired { reason } => match reason {
-            Some(reason) => format!("recovery required: {reason}"),
-            None => "recovery required".to_owned(),
-        },
+        OperationState::RecoveryRequired { reason } => {
+            format!("recovery required: {}", describe(reason))
+        }
         OperationState::Completed => "completed".to_owned(),
-        OperationState::Failed { reason } => match reason {
-            Some(reason) => format!("failed: {reason}"),
-            None => "failed".to_owned(),
-        },
+        OperationState::Failed { reason } => format!("failed: {}", describe(reason)),
     }
 }
 
 /// No storage helper serves this platform, so it holds no operation.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn storage_operation(_layout: &Layout, _cmd: WorkspaceStorageCmd) -> anyhow::Result<()> {
+async fn storage_operation(
+    _governance: &Governance,
+    _layout: &Layout,
+    _cmd: WorkspaceStorageCmd,
+) -> anyhow::Result<()> {
     anyhow::bail!(
         "workspace storage operations are the storage helper's, which this platform does not have"
     )
@@ -375,7 +629,8 @@ fn storage_operation(_layout: &Layout, _cmd: WorkspaceStorageCmd) -> anyhow::Res
 /// No storage helper serves this platform: the canonical root is the
 /// helper's, so it is refused and any other root is created as the user.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn establish_canonical_root(
+async fn establish_canonical_root(
+    _governance: &Governance,
     _layout: &Layout,
     _user: &sesame_workspace_types::v1::WorkspaceUser,
     _interaction: sesame_types::v1::AuthorizationInteraction,
@@ -930,10 +1185,10 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)
         .context("invalid --stale")?;
     let active_columns = match req.columns {
-        Some(spec) => sesame_workspace::v1::format::parse_columns(spec)
+        Some(spec) => listing::parse_columns(spec)
             .map_err(anyhow::Error::msg)
             .context("invalid --columns")?,
-        None => sesame_workspace::v1::format::DEFAULT_COLUMNS.to_vec(),
+        None => listing::DEFAULT_COLUMNS.to_vec(),
     };
 
     let (config, layout) = load_layout(process_layout)?;
@@ -946,7 +1201,7 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
     let request = match req.format {
         WorkspaceListFormat::Json => sesame_workspace::v1::InspectionRequest::all(),
         WorkspaceListFormat::Table => {
-            let mut request = sesame_workspace::v1::format::inspection_request(&active_columns);
+            let mut request = listing::inspection_request(&active_columns);
             if req.dirty {
                 request.insert(Field::Status);
             }
@@ -979,7 +1234,7 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
             }
         }
         WorkspaceListFormat::Json => {
-            use sesame_workspace::v1::format::{
+            use sesame_workspace::v1::listing::{
                 IssueRecord, ListDocument, SkippedRecord, WorkspaceRecord,
             };
             let document = ListDocument {
@@ -1084,7 +1339,7 @@ fn render_table(
             let line = active_columns
                 .iter()
                 .map(|&col| {
-                    let field = sesame_workspace::v1::format::extract_field(ws, insp, col, now);
+                    let field = listing::extract_field(ws, insp, col, now);
                     let text = field.display().to_string();
                     let width = text.len();
                     let styled = match col {
@@ -1332,16 +1587,15 @@ async fn run_shell(bus: &mut Bus, req: ShellRequest) -> anyhow::Result<ExitCode>
                     .ok_or_else(|| anyhow::anyhow!("$SHELL is not set; pass --shell <path>"))?
                     .to_path_buf(),
             };
-            (shell.into_os_string(), Vec::new(), true)
+            (shell.into_os_string(), &[][..], true)
         }
-        Some((program, args)) => (program.into(), args.to_vec(), false),
+        Some((program, args)) => (program.into(), args, false),
     };
 
     let secrets =
         fetch_multi_profile_secrets(bus.joined().await?, &specs, secret_prefix.as_deref()).await?;
     bus.leave().await;
 
-    let mut child = std::process::Command::new(&program);
     let (set, refused) = workspace_variables(&effective.env);
     for name in refused {
         eprintln!(
@@ -1349,19 +1603,21 @@ async fn run_shell(bus: &mut Bus, req: ShellRequest) -> anyhow::Result<ExitCode>
             "warning".yellow().bold()
         );
     }
-    child
-        .args(&args)
-        .current_dir(&path)
-        .envs(set)
-        .env("SESAME_PROFILES", specs.to_string())
-        .env("SESAME_WORKSPACE", &path);
+    let profiles = specs.to_string();
+    let changes = set
+        .into_iter()
+        .map(|(key, value)| (std::ffi::OsStr::new(key), std::ffi::OsStr::new(value)))
+        .chain([
+            ("SESAME_PROFILES".as_ref(), profiles.as_ref()),
+            ("SESAME_WORKSPACE".as_ref(), path.as_os_str()),
+        ]);
     if interactive {
         println!(
             "Entering workspace shell (profiles: {specs}, {} secrets injected)",
             secrets.len()
         );
     }
-    crate::v1::child::run_with_secrets(child, secrets).await
+    crate::v1::child::run_with_secrets(&program, args, Some(&path), changes, secrets).await
 }
 
 fn config_show(process_layout: &Layout, path: Option<PathBuf>) -> anyhow::Result<()> {
@@ -1600,9 +1856,16 @@ mod tests {
             kind: CloneFailureKind::Other,
             message: "401 auth".into(),
         };
-        assert!(!clone_failure_hint(&auth).is_empty());
-        assert!(clone_failure_hint(&other).is_empty());
-        assert!(clone_failure_hint(&WorkspaceError::GitError("403 auth".into())).is_empty());
+        assert_eq!(
+            clone_failure_hint(&auth),
+            " (authentication required: a private or absent repository, or credentials \
+             missing or refused; configure a git credential helper)"
+        );
+        assert_eq!(clone_failure_hint(&other), "");
+        assert_eq!(
+            clone_failure_hint(&WorkspaceError::GitError("403 auth".into())),
+            ""
+        );
     }
 
     #[test]

@@ -100,73 +100,48 @@ pub enum ControlError {
     reason = "this kernel interface has no safe form; the SAFETY comment states why the call is sound"
 )]
 pub(super) unsafe fn adopt(control: &[u8]) -> ControlMessages {
-    let mut messages = Vec::new();
-    let mut malformed = false;
+    let mut result = ControlMessages {
+        messages: Vec::new(),
+        malformed: false,
+    };
     let mut offset = 0_usize;
 
     while offset < control.len() {
-        let Some(step) = parse_one(control, offset, &mut messages) else {
-            malformed = true;
+        let Some(next) = parse_one(control, offset, &mut result) else {
+            result.malformed = true;
             break;
         };
-        match step {
-            Step::Continue(next) => offset = next,
-            Step::Malformed => {
-                malformed = true;
-                break;
-            }
-        }
+        offset = next;
     }
 
-    ControlMessages {
-        messages,
-        malformed,
-    }
+    result
 }
 
-enum Step {
-    Continue(usize),
-    Malformed,
-}
-
-/// Parse the message at `offset`, pushing it (with adopted descriptors)
-/// before returning. `None` signals arithmetic that cannot be
-/// represented, which is malformed.
+/// Stop only when the next boundary is unknown. Invalid payloads and
+/// padding reject the record but later descriptors still need owners.
 #[expect(
     unsafe_code,
     reason = "this kernel interface has no safe form; the SAFETY comment states why the call is sound"
 )]
-fn parse_one(control: &[u8], offset: usize, messages: &mut Vec<ControlMessage>) -> Option<Step> {
+fn parse_one(control: &[u8], offset: usize, result: &mut ControlMessages) -> Option<usize> {
     let header_end = offset.checked_add(CMSG_HEADER_LEN)?;
-    if header_end > control.len() {
-        // A partial header is malformed whether or not its bytes are zero.
-        return Some(Step::Malformed);
-    }
     let cmsg_len = read_usize(control, offset.checked_add(LEN_OFFSET)?)?;
     let level = read_int(control, offset.checked_add(LEVEL_OFFSET)?)?;
     let kind = read_int(control, offset.checked_add(TYPE_OFFSET)?)?;
-    if cmsg_len < CMSG_HEADER_LEN {
-        return Some(Step::Malformed);
-    }
     let message_end = offset.checked_add(cmsg_len)?;
-    if message_end > control.len() {
-        return Some(Step::Malformed);
-    }
     let aligned_end = offset.checked_add(align_up(cmsg_len)?)?;
     let payload = control.get(header_end..message_end)?;
 
-    let mut step_malformed = false;
     let carries_fds =
         level == abi::SOL_SOCKET && (kind == abi::SCM_PIDFD || kind == abi::SCM_RIGHTS);
     if carries_fds {
-        if payload.len() % size_of::<c_int>() != 0 {
-            step_malformed = true;
-        }
-        let mut fds = Vec::with_capacity(payload.len() / size_of::<c_int>());
-        for chunk in payload.chunks_exact(size_of::<c_int>()) {
-            let raw = c_int::from_ne_bytes(<[u8; size_of::<c_int>()]>::try_from(chunk).ok()?);
+        let (chunks, remainder) = payload.as_chunks::<{ size_of::<c_int>() }>();
+        result.malformed |= !remainder.is_empty();
+        let mut fds = Vec::with_capacity(chunks.len());
+        for &chunk in chunks {
+            let raw = c_int::from_ne_bytes(chunk);
             if raw < 0 {
-                step_malformed = true;
+                result.malformed = true;
                 continue;
             }
             // SAFETY: guaranteed by `adopt`'s contract: the kernel
@@ -175,30 +150,27 @@ fn parse_one(control: &[u8], offset: usize, messages: &mut Vec<ControlMessage>) 
             fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
         }
         if kind == abi::SCM_PIDFD {
-            messages.push(ControlMessage::Pidfd { cmsg_len, fds });
+            result
+                .messages
+                .push(ControlMessage::Pidfd { cmsg_len, fds });
         } else {
-            messages.push(ControlMessage::Rights { fds });
+            result.messages.push(ControlMessage::Rights { fds });
         }
     } else {
-        messages.push(ControlMessage::Other { level, kind });
-    }
-    if step_malformed {
-        return Some(Step::Malformed);
+        result.messages.push(ControlMessage::Other { level, kind });
     }
 
     if aligned_end <= control.len() {
         // Alignment padding must be zero.
         let padding = control.get(message_end..aligned_end)?;
-        if padding.iter().any(|byte| *byte != 0) {
-            return Some(Step::Malformed);
-        }
-        Some(Step::Continue(aligned_end))
+        result.malformed |= padding.iter().any(|byte| *byte != 0);
+        Some(aligned_end)
     } else if message_end == control.len() {
         // Final message whose padding the buffer end cut (`put_cmsg`
         // clamps to the remaining buffer).
-        Some(Step::Continue(message_end))
+        Some(message_end)
     } else {
-        Some(Step::Malformed)
+        None
     }
 }
 
@@ -438,11 +410,18 @@ pub(super) mod tests {
         if let Some(last) = bytes.last_mut() {
             *last = 0xAA;
         }
+        let later = leaked_fd();
+        bytes.extend(message(
+            abi::SOL_SOCKET,
+            abi::SCM_RIGHTS,
+            &pidfd_payload(later),
+        ));
         assert_eq!(
             parse(&bytes).into_single_pidfd().unwrap_err(),
             ControlError::Malformed
         );
         assert!(!is_open(raw));
+        assert!(!is_open(later));
     }
 
     #[test]
@@ -532,13 +511,24 @@ pub(super) mod tests {
 
     #[test]
     fn pidfd_length_must_be_exact() {
-        for payload_len in [3_usize, 5] {
-            let bytes = message(abi::SOL_SOCKET, abi::SCM_PIDFD, &vec![0; payload_len]);
+        let first = leaked_fd();
+        let mut partial = pidfd_payload(first).to_vec();
+        partial.push(0);
+        for payload in [&[0; 3][..], &partial] {
+            let mut bytes = message(abi::SOL_SOCKET, abi::SCM_PIDFD, payload);
+            let last = leaked_fd();
+            bytes.extend(message(
+                abi::SOL_SOCKET,
+                abi::SCM_RIGHTS,
+                &pidfd_payload(last),
+            ));
             assert_eq!(
                 parse(&bytes).into_single_pidfd().unwrap_err(),
                 ControlError::Malformed
             );
+            assert!(!is_open(last));
         }
+        assert!(!is_open(first));
     }
 
     #[test]

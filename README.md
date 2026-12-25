@@ -9,55 +9,62 @@ An Alt+Tab replacement, application launcher, and secret manager for Linux.
 [![CI](https://github.com/ScopeCreep-zip/open-sesame/actions/workflows/test.yml/badge.svg)](https://github.com/ScopeCreep-zip/open-sesame/actions/workflows/test.yml)
 [![SLSA 3](https://slsa.dev/images/gh-badge-level3.svg)](https://slsa.dev)
 
-[Quick Start](#quick-start) · [Features](#features) · [How It Works](#how-it-works) · [Usage](#usage) ·
-[Configuration](#configuration) · [Architecture](#architecture)
+[Quick Start](#quick-start) · [Features](#features) · [How It Works](#how-it-works) ·
+[Usage](#usage) · [Configuration](#configuration) · [Architecture](#architecture)
 
 </div>
 
 ![Open Sesame Screenshot](docs/src/open-sesame-screenshot.png)
 
-Open Sesame replaces your Alt+Tab with a window switcher that shows letter hints on every window. Tap `Alt+Tab` to
-quick-switch to your previous window, or hold it to see all your windows and type a letter to jump directly.
-`Alt+Shift+Tab` cycles backward. `Alt+Space` opens the full launcher overlay where you can also fuzzy-search and launch
-applications. All key combos are configurable.
+Open Sesame replaces your Alt+Tab with a window switcher that shows letter hints on every window.
+Tap `Alt+Tab` to quick-switch to your previous window, or hold it to see all your windows and type a
+letter to jump directly. `Alt+Shift+Tab` cycles backward. `Alt+Space` opens the full launcher
+overlay where you can also fuzzy-search and launch applications. All key combos are configurable.
 
-Each window can be bound to a letter in your config. If the app is already open, that letter focuses it. If it's not
-running, it launches it. Every window of an app shares its letter: typing it narrows the switcher to that app's
-windows, most recent first, and Alt+Tab keeps cycling within them. You configure which apps map to which letters, what
-command to run if the app isn't open, and optionally which secrets and environment variables to inject at launch time.
+Each window can be bound to a letter in your config. If the app is already open, that letter focuses
+it. If it's not running, it launches it. Every window of an app shares its letter: typing it narrows
+the switcher to that app's windows, most recent first, and Alt+Tab keeps cycling within them. You
+configure which apps map to which letters, what command to run if the app isn't open, and optionally
+which secrets and environment variables to inject at launch time.
 
-Beyond window switching, Open Sesame manages encrypted secret vaults with per-profile trust boundaries, per-profile
-clipboard history, and per-profile text snippets. Secrets can be injected into any command as environment variables
-(`sesame env -p work -- aws s3 ls`) or exported in shell, dotenv, or JSON format. Vault unlock supports passwords, SSH
-agent keys, or both with configurable auth policies.
+Beyond window switching, Open Sesame manages encrypted secret vaults with per-profile trust
+boundaries, per-profile clipboard history, and per-profile text snippets. Secrets can be injected
+into any command as environment variables (`sesame env -p work -- aws s3 ls`) or exported in shell,
+dotenv, or JSON format. Vault unlock supports passwords, SSH agent keys, or both with configurable
+auth policies.
 
-Everything is scoped to trust profiles. A "work" profile has its own vault, its own secrets, its own clipboard history,
-its own frecency ranking, and its own launch configurations -- completely separate from "personal" or "default".
-Profiles activate based on context (WiFi network, connected hardware) or manually.
+Everything is scoped to trust profiles. A "work" profile has its own vault, its own secrets, its own
+clipboard history, its own frecency ranking, and its own launch configurations -- completely
+separate from "personal" or "default". Profiles activate based on context (WiFi network, connected
+hardware) or manually.
 
-The system runs as seven cooperating daemons under systemd, each in a Noise-encrypted session with one hub (the profile
-daemon), and, where it is installed, a privileged storage helper that holds the audit log's custody and the managed
-workspace storage, asking polkit for every right. Each daemon is sandboxed with Landlock filesystem restrictions and
-seccomp syscall filtering.
-All key material lives in page-aligned secure memory with guard pages and canary verification -- on Linux 5.14+, secret
-pages use `memfd_secret(2)` and are removed from the kernel direct map entirely. The whole thing is controlled through
-one CLI: `sesame`.
+The system runs as seven cooperating daemons under systemd, each in a Noise-encrypted session with
+one hub (the profile daemon), and, where it is installed, a privileged storage helper that holds the
+audit log's custody and the managed workspace storage, asking polkit for every right. Each daemon is
+sandboxed with Landlock filesystem restrictions and seccomp syscall filtering. All key material
+lives in page-aligned secure memory with guard pages and canary verification -- on Linux 5.14+,
+secret pages use `memfd_secret(2)` and are removed from the kernel direct map entirely. The whole
+thing is controlled through one CLI: `sesame`.
 
 ## Two packages
 
 **`open-sesame`** -- headless core
-> `sesame` CLI, sesame-daemon-profile, sesame-daemon-secrets, sesame-daemon-launcher, sesame-daemon-snippets, and the
-> sesame-storage-helper system service (socket-activated, authorized through polkit)
+
+> `sesame` CLI, sesame-daemon-profile, sesame-daemon-secrets, sesame-daemon-launcher,
+> sesame-daemon-snippets, and the sesame-storage-helper system service (socket-activated, authorized
+> through polkit)
 >
 > Runs anywhere with systemd: desktops, servers, containers, VMs.
 
 **`open-sesame-desktop`** -- GUI layer (depends on `open-sesame`)
+
 > sesame-daemon-wm, sesame-daemon-clipboard, sesame-daemon-input
 >
 > Requires a COSMIC or Wayland desktop.
 
-Install `open-sesame-desktop` and it pulls in `open-sesame` automatically. On a server or in a container, install just
-`open-sesame` for encrypted secrets and application launching without any GUI dependencies.
+Install `open-sesame-desktop` and it pulls in `open-sesame` automatically. On a server or in a
+container, install just `open-sesame` for encrypted secrets and application launching without any
+GUI dependencies.
 
 ---
 
@@ -89,25 +96,27 @@ sudo dnf install -y open-sesame open-sesame-desktop
 
 For headless servers, containers, and VMs, install `open-sesame` without `open-sesame-desktop`.
 
-The packages enable and start the storage helper's socket. Run `sesame init` to create your configuration, record the
-installation's identity, enroll the signed audit log in the storage helper's custody (polkit asks for an
-administrator), start the daemons, and set a master password for your first vault:
+The packages enable and start the storage helper's socket. Run `sesame init` to create your
+configuration, record the installation's identity, enroll the signed audit log in the storage
+helper's custody (polkit asks for an administrator), start the daemons, and set a master password
+for your first vault:
 
 ```bash
 sesame init
 ```
 
-An install without the storage helper (Home Manager, `cargo install`, a development build) runs the same way: the
-account keeps its own audit checkpoints, each also sent to the system journal where the journal keeps persistent
-storage, and `sesame status --doctor audit` says so. `[global.audit] custody` states what is accepted (`prefer`,
-`witnessed`, `require`); see [Audit Chain](docs/src/observability/audit-chain.md).
+An install without the storage helper (Home Manager, `cargo install`, a development build) runs the
+same way: the account keeps its own audit checkpoints, each also sent to the system journal where
+the journal keeps persistent storage, and `sesame status --doctor audit` says so.
+`[global.audit] custody` states what is accepted (`prefer`, `witnessed`, `require`); see
+[Audit Chain](docs/src/observability/audit-chain.md).
 
 ```bash
 sesame status
 ```
 
-Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overlay. Configure your key bindings in
-`~/.config/pds/config.toml` (see [Configuration](#configuration) below).
+Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overlay. Configure your
+key bindings in `~/.config/pds/config.toml` (see [Configuration](#configuration) below).
 
 ---
 
@@ -125,10 +134,10 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Focus-or-launch: type a letter to focus or start an app
 - Arrow key navigation as an alternative to letters
 - App families: a letter narrows to that app's windows, Alt+Tab cycles within them
-- `/` searches open windows and installed apps by name in one ranking, an open app reached as
-  its window, the top match completed in the input line; Enter commits, Ctrl+Enter launches
-  the app again (a new window where the app opens one), and an app chosen for a query ranks
-  first for it next time
+- `/` searches open windows and installed apps by name in one ranking, an open app reached as its
+  window, the top match completed in the input line; Enter commits, Ctrl+Enter launches the app
+  again (a new window where the app opens one), and an app chosen for a query ranks first for it
+  next time
 - `?` shows every assigned key, open or not; `??` the help, each command with its CLI twin
 - Configurable key combos, delays, colors, and theming
 - Native Wayland layer-shell overlay with COSMIC theming
@@ -141,9 +150,11 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 - Auth policies: `any` (either factor), `all` (every factor required), or threshold
 - Secrets injected as environment variables at launch time
 - Export as shell eval, dotenv, or JSON
-- Page-aligned secure memory with guard pages, canary, and `memfd_secret(2)` -- keys invisible to `/proc/pid/mem` and ptrace
+- Page-aligned secure memory with guard pages, canary, and `memfd_secret(2)` -- keys invisible to
+  `/proc/pid/mem` and ptrace
 - Rate-limited unlock attempts to prevent brute-force
-- Signed, hash-chained audit log (BLAKE3 or SHA-256) whose checkpoints a custodian apart from its writer holds
+- Signed, hash-chained audit log (BLAKE3 or SHA-256) whose checkpoints a custodian apart from its
+  writer holds
 
 </td>
 <td width="50%" valign="top">
@@ -161,16 +172,17 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 ### Also Included
 
 - **Clipboard** -- Per-profile history with sensitivity labels, served over the bus (desktop)
-- **Input** -- The owner of input layers, hotkeys, macros, and remapping; none is configurable yet, so it opens no
-  input device and reads no keystroke (desktop)
+- **Input** -- The owner of input layers, hotkeys, macros, and remapping; none is configurable yet,
+  so it opens no input device and reads no keystroke (desktop)
 - **Snippets** -- Text expansion triggers scoped to trust profiles
-- **Workspaces** -- Canonical lowercase paths (`/workspace/<user>/<server>/<org>/<repo>`), git-aware cloning,
-  profile linking, shell injection
-- **Audit** -- Signed hash chain whose checkpoints the storage helper keeps under its own key, or the account keeps
-  with the system journal as witness where no helper is installed; `sesame audit verify` detects modifications,
-  deletions, reorderings, and truncation, and states what the custody in use does not detect
-- **Profiles** -- Trust boundaries that scope everything above -- secrets, clipboard, frecency, snippets, audit, launch
-  configs
+- **Workspaces** -- Canonical lowercase paths (`/workspace/<user>/<server>/<org>/<repo>`), git-aware
+  cloning, profile linking, shell injection
+- **Audit** -- Signed hash chain whose checkpoints the storage helper keeps under its own key, or
+  the account keeps with the system journal as witness where no helper is installed;
+  `sesame audit verify` detects modifications, deletions, reorderings, and truncation, and states
+  what the custody in use does not detect
+- **Profiles** -- Trust boundaries that scope everything above -- secrets, clipboard, frecency,
+  snippets, audit, launch configs
 
 ### Platform
 
@@ -198,12 +210,12 @@ Press `Alt+Tab` to switch windows. Press `Alt+Space` to open the launcher overla
 
 Works like traditional Alt+Tab but with letter hints visible for instant selection.
 
-**Tap** -- instantly switch to your previous window. If you release Alt within 250ms (configurable), the overlay never
-appears and the switch is committed.
+**Tap** -- instantly switch to your previous window. If you release Alt within 250ms (configurable),
+the overlay never appears and the switch is committed.
 
-**Hold** -- the overlay fades in after 150ms (configurable) showing all windows with hints. Type a letter to narrow to
-that app's windows, then keep pressing Tab (or the letter, or the arrows) to cycle within them. Release Alt to commit
-the selection.
+**Hold** -- the overlay fades in after 150ms (configurable) showing all windows with hints. Type a
+letter to narrow to that app's windows, then keep pressing Tab (or the letter, or the arrows) to
+cycle within them. Release Alt to commit the selection.
 
 **Alt+Shift+Tab** -- cycle backward through the MRU stack.
 
@@ -212,17 +224,18 @@ the selection.
 
 ### Alt+Space (Launcher Mode)
 
-Alt+Tab with an input line naming its commands: the same dwell, quick-switch, and release. Held, type a letter to
-narrow to that app's windows; Space, Tab, or the letter again cycles within them; release commits. `/` (search) or
-`?` (every assigned key, `??` the help) pressed while held disarm the release commit: let go, and the card persists, a
-letter then going straight to its app: focused when open, launched when not, with your configured secrets, env vars,
-and optionally inside a Nix devshell.
+Alt+Tab with an input line naming its commands: the same dwell, quick-switch, and release. Held,
+type a letter to narrow to that app's windows; Space, Tab, or the letter again cycles within them;
+release commits. `/` (search) or `?` (every assigned key, `??` the help) pressed while held disarm
+the release commit: let go, and the card persists, a letter then going straight to its app: focused
+when open, launched when not, with your configured secrets, env vars, and optionally inside a Nix
+devshell.
 
-Each desktop role has a key following your default application (`t` terminal, `w` web browser, `n` files, `x` text
-editor, ...), other apps take the first free letter of their name in the order they open, and `config.toml` can rebind
-any key. Every window's badge shows every key that selects it (see [Hint Assignment](docs/src/desktop/hints.md)). If the
-app isn't running, the key launches it. Tags compose environment from multiple launch profiles, even across trust
-profile boundaries.
+Each desktop role has a key following your default application (`t` terminal, `w` web browser, `n`
+files, `x` text editor, ...), other apps take the first free letter of their name in the order they
+open, and `config.toml` can rebind any key. Every window's badge shows every key that selects it
+(see [Hint Assignment](docs/src/desktop/hints.md)). If the app isn't running, the key launches it.
+Tags compose environment from multiple launch profiles, even across trust profile boundaries.
 
 </td>
 </tr>
@@ -231,7 +244,7 @@ profile boundaries.
 ### Overlay Keyboard Shortcuts
 
 | Key | Action |
-| --- | --- |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | Letter key | Narrow to that app's windows at the most recent one, or stage its launch when none is open; with the launcher released, go straight to the app |
 | Ctrl+letter | Go straight to that app, from a search too |
 | Same letter, Tab, Space, Down | Next window (within the narrowed app) |
@@ -285,10 +298,10 @@ Initialize:
 sesame init
 ```
 
-The `open-sesame` package installs 5 binaries and systemd user services under `open-sesame-headless.target`. The
-`open-sesame-desktop` package adds 3 GUI daemons under `open-sesame-desktop.target` with
-`BindsTo=graphical-session.target`. Package postinst scripts handle `systemctl --global enable` and per-user service
-activation automatically.
+The `open-sesame` package installs 5 binaries and systemd user services under
+`open-sesame-headless.target`. The `open-sesame-desktop` package adds 3 GUI daemons under
+`open-sesame-desktop.target` with `BindsTo=graphical-session.target`. Package postinst scripts
+handle `systemctl --global enable` and per-user service activation automatically.
 
 </details>
 
@@ -334,10 +347,10 @@ Initialize:
 sesame init
 ```
 
-The `open-sesame` package installs 5 binaries and systemd user services under `open-sesame-headless.target`. The
-`open-sesame-desktop` package adds 3 GUI daemons under `open-sesame-desktop.target` (BindsTo
-`graphical-session.target`). Scriptlets call `systemd-update-helper` for preset-based enablement and per-user service
-activation automatically.
+The `open-sesame` package installs 5 binaries and systemd user services under
+`open-sesame-headless.target`. The `open-sesame-desktop` package adds 3 GUI daemons under
+`open-sesame-desktop.target` (BindsTo `graphical-session.target`). Scriptlets call
+`systemd-update-helper` for preset-based enablement and per-user service activation automatically.
 
 </details>
 
@@ -377,8 +390,9 @@ Initialize:
 sesame init
 ```
 
-The `-bin` packages install pre-built binaries from release tarballs. Systemd user presets declare default enablement.
-Run `systemctl --user enable --now open-sesame-headless.target` to start services.
+The `-bin` packages install pre-built binaries from release tarballs. Systemd user presets declare
+default enablement. Run `systemctl --user enable --now open-sesame-headless.target` to start
+services.
 
 </details>
 
@@ -419,9 +433,9 @@ sesame init
 <summary><b>🔹 Nix Flake (NixOS / home-manager)</b></summary>
 
 Pre-built binaries for `x86_64-linux` and `aarch64-linux` are served from
-[scopecreep-zip.cachix.org](https://app.cachix.org/cache/scopecreep-zip). The flake includes `nixConfig` that
-configures the substituter automatically -- pass `--accept-flake-config` on first use (or add the cache to your
-`nix.conf`):
+[scopecreep-zip.cachix.org](https://app.cachix.org/cache/scopecreep-zip). The flake includes
+`nixConfig` that configures the substituter automatically -- pass `--accept-flake-config` on first
+use (or add the cache to your `nix.conf`):
 
 ```nix
 # Add to your nix.conf or configuration.nix if you prefer not to use --accept-flake-config
@@ -487,15 +501,15 @@ Enable the home-manager module:
 }
 ```
 
-The module generates `~/.config/pds/config.toml`, installs and enables the packages' own systemd user
-units (`open-sesame-headless.target` always, `open-sesame-desktop.target` when `headless = false`), the
-same units the distribution packages ship, configures `SSH_AUTH_SOCK` for SSH agent forwarding, and
-sets up tmpfiles.d rules for the directories the units grant.
+The module generates `~/.config/pds/config.toml`, installs and enables the packages' own systemd
+user units (`open-sesame-headless.target` always, `open-sesame-desktop.target` when
+`headless = false`), the same units the distribution packages ship, configures `SSH_AUTH_SOCK` for
+SSH agent forwarding, and sets up tmpfiles.d rules for the directories the units grant.
 
 Available Nix packages:
 
 | Package | Description |
-| --- | --- |
+| ------------------------------ | --------------------------------------------------------------------------- |
 | `packages.open-sesame` | Headless: 5 binaries, no GUI deps (`openssl` + `libseccomp` only) |
 | `packages.open-sesame-desktop` | Desktop: 3 GUI daemons + CLI with keybinding commands (propagates headless) |
 | `packages.default` | Desktop (alias) |
@@ -529,12 +543,13 @@ sudo apt-get install -y build-essential pkg-config libssl-dev libseccomp-dev lib
 cargo check --workspace
 ```
 
-Minimum Rust toolchain: see `rust-toolchain.toml`.
+Development, CI and Nix packages use the Rust channel pinned in
+[`rust-toolchain.toml`](rust-toolchain.toml).
 
 ### What each system package provides
 
 | apt package | Crate(s) | Purpose |
-| --- | --- | --- |
+| -------------------- | ------------------------------------------ | ------------------------------------------ |
 | `libssl-dev` | `rusqlite` (bundled-sqlcipher) | OpenSSL for SQLCipher encryption |
 | `libseccomp-dev` | `libseccomp` | seccomp-bpf syscall filtering |
 | `libwayland-dev` | `wayland-client`, `smithay-client-toolkit` | Wayland protocol for overlay and clipboard |
@@ -607,7 +622,8 @@ sesame ssh list
 sesame ssh revoke -p work
 ```
 
-After enrollment, unlock and the window switcher overlay attempt SSH agent unlock automatically before falling back to password.
+After enrollment, unlock and the window switcher overlay attempt SSH agent unlock automatically
+before falling back to password.
 
 ### Secret Management
 
@@ -717,12 +733,13 @@ sesame workspace normalize           # dry run: list lowercase renames
 sesame workspace normalize --apply   # rename, then rewrite stored paths
 ```
 
-Workspace directories are lowercase by construction: `NixOS/NixPkgs` and `nixos/nixpkgs` clone to the same
-`github.com/nixos/nixpkgs` directory, while clone URLs keep the spelling given. An existing repository is adopted only
-when its `origin` is exactly the requested remote; a different remote at the same directory is a placement conflict.
-`list` exits 1 when a layout entry cannot be placed. `normalize` renames directories created with other casing, rewrites
-profile links, launch-profile paths, and linked-worktree links through the renames, and reports collisions for manual
-resolution. See [Workspace Conventions](docs/src/architecture/workspace-conventions.md).
+Workspace directories are lowercase by construction: `NixOS/NixPkgs` and `nixos/nixpkgs` clone to
+the same `github.com/nixos/nixpkgs` directory, while clone URLs keep the spelling given. An existing
+repository is adopted only when its `origin` is exactly the requested remote; a different remote at
+the same directory is a placement conflict. `list` exits 1 when a layout entry cannot be placed.
+`normalize` renames directories created with other casing, rewrites profile links, launch-profile
+paths, and linked-worktree links through the renames, and reports collisions for manual resolution.
+See [Workspace Conventions](docs/src/architecture/workspace-conventions.md).
 
 ### Clipboard, Input, Snippets, Audit
 
@@ -761,8 +778,8 @@ sesame remove-keybinding
 
 ## Configuration
 
-Every setting has a compiled default. Configuration layers stack over them, each later layer overriding the earlier
-ones key by key at every depth:
+Every setting has a compiled default. Configuration layers stack over them, each later layer
+overriding the earlier ones key by key at every depth:
 
 ```text
 ~/.config/pds/config.toml                  # User config
@@ -771,8 +788,9 @@ ones key by key at every depth:
 /etc/pds/policy.toml                       # System policy: root's 0644 file, which no user layer overrides
 ```
 
-The floors (`[global.sandbox] require`, `require_unit` and `require_process`, `[global.audit] custody`,
-`[global.memory] require_locked`) only tighten: each holds the strictest value any layer sets.
+The floors (`[global.sandbox] require`, `require_unit` and `require_process`,
+`[global.audit] custody`, `[global.memory] require_locked`) only tighten: each holds the strictest
+value any layer sets.
 
 Alongside them:
 
@@ -781,9 +799,10 @@ Alongside them:
 ~/.config/pds/installation.toml   # Installation identity (generated by sesame init)
 ```
 
-Start from [`config.example.toml`](config.example.toml) (the .deb, .rpm, and Arch packages install it as
-`/usr/share/doc/open-sesame/config.example.toml`, the Nix package under its `share/doc/open-sesame`): every section,
-with the window manager settings and key bindings written out at their compiled defaults, ready to edit:
+Start from [`config.example.toml`](config.example.toml) (the .deb, .rpm, and Arch packages install
+it as `/usr/share/doc/open-sesame/config.example.toml`, the Nix package under its
+`share/doc/open-sesame`): every section, with the window manager settings and key bindings written
+out at their compiled defaults, ready to edit:
 
 ```bash
 cp /usr/share/doc/open-sesame/config.example.toml ~/.config/pds/config.toml
@@ -804,8 +823,8 @@ $XDG_RUNTIME_DIR/pds/keys/        # One directory per principal (each daemon, th
 <details>
 <summary><b>🔗 Advanced: launch profiles with cross-profile tags</b></summary>
 
-Launch profiles let you compose environment variables, secrets, and Nix devshells from multiple trust boundaries at
-launch time:
+Launch profiles let you compose environment variables, secrets, and Nix devshells from multiple
+trust boundaries at launch time:
 
 ```toml
 # Tag a key binding with launch profiles from multiple trust boundaries
@@ -881,11 +900,12 @@ Run the built-in system health check:
 sesame status --doctor
 ```
 
-This checks all 7 daemons (running, memory, restarts, uptime), memory protection (memfd_secret, core dumps, swap),
-sandbox (each daemon's announced confinement against the one it declares, seccomp, NoNewPrivs), and platform (kernel
-version and Landlock coverage, architecture, ptrace scope, Wayland session). Run specific categories with
-`sesame status --doctor=daemon` or `sesame status --doctor=memory,sandbox`. `sesame status` lists each daemon's
-confinement (Landlock enforcement, unenforced protections, seccomp allowlist size, capabilities), and
+This checks all 7 daemons (running, memory, restarts, uptime), memory protection (memfd_secret, core
+dumps, swap), sandbox (each daemon's announced confinement against the one it declares, seccomp,
+NoNewPrivs), and platform (kernel version and Landlock coverage, architecture, ptrace scope, Wayland
+session). Run specific categories with `sesame status --doctor=daemon` or
+`sesame status --doctor=memory,sandbox`. `sesame status` lists each daemon's confinement (Landlock
+enforcement, unenforced protections, seccomp allowlist size, capabilities), and
 `sesame status --output json` gives every field, the complete allowlist included.
 
 **When filing a bug report**, include the full doctor output:
@@ -926,7 +946,8 @@ journalctl --user -u open-sesame-secrets -f
 sesame wm list
 ```
 
-Requires COSMIC or a Wayland compositor with `ext-foreign-toplevel` protocol support. X11 is not supported.
+Requires COSMIC or a Wayland compositor with `ext-foreign-toplevel` protocol support. X11 is not
+supported.
 
 </details>
 
@@ -977,8 +998,8 @@ sesame unlock -p default
 sesame ssh enroll -p default
 ```
 
-For SSH agent forwarding on remote VMs, ensure `SSH_AUTH_SOCK` is available to systemd user services. The
-home-manager module handles this via `~/.ssh/agent.sock` stable symlink.
+For SSH agent forwarding on remote VMs, ensure `SSH_AUTH_SOCK` is available to systemd user
+services. The home-manager module handles this via `~/.ssh/agent.sock` stable symlink.
 
 </details>
 
@@ -1016,9 +1037,9 @@ RUST_LOG=debug sesame-daemon-wm
 <details>
 <summary><b>The locked-memory limit has no room</b></summary>
 
-Key material is held in `memfd_secret` pages, which the kernel holds to `RLIMIT_MEMLOCK`: a key holds one page. An
-allocation the limit has no room for is an error the request reports, naming what was needed, what is held and the
-limit:
+Key material is held in `memfd_secret` pages, which the kernel holds to `RLIMIT_MEMLOCK`: a key
+holds one page. An allocation the limit has no room for is an error the request reports, naming what
+was needed, what is held and the limit:
 
 ```text
 the locked-memory limit has no room for a secure allocation of 4096 bytes: secure allocations hold 0 bytes and
@@ -1031,10 +1052,10 @@ Each daemon's limit, against what the configuration asks for:
 sesame status --doctor memory
 ```
 
-The daemon units set `LimitMEMLOCK=64M`, which `[global.memory] locked` states and `require_locked` makes a floor. A
-user unit holds no more than its user manager's own hard limit, which systemd sets from `DefaultLimitMEMLOCK` (8M):
-the `LimitMEMLOCK=` of the system's `user@.service` raises it (the NixOS module sets it). A daemon run by hand holds
-its shell's limit:
+The daemon units set `LimitMEMLOCK=64M`, which `[global.memory] locked` states and `require_locked`
+makes a floor. A user unit holds no more than its user manager's own hard limit, which systemd sets
+from `DefaultLimitMEMLOCK` (8M): the `LimitMEMLOCK=` of the system's `user@.service` raises it (the
+NixOS module sets it). A daemon run by hand holds its shell's limit:
 
 ```bash
 ulimit -l 65536 && sesame-daemon-secrets
@@ -1047,17 +1068,17 @@ See [Memory Protection](docs/src/architecture/memory-protection.md).
 <details>
 <summary><b>memfd_secret not available (ERROR in daemon logs)</b></summary>
 
-If daemon startup logs show `memfd_secret unavailable`, the fallback to `mmap(MAP_ANONYMOUS)` is active. Secrets are
-functional but remain on the kernel direct map.
+If daemon startup logs show `memfd_secret unavailable`, the fallback to `mmap(MAP_ANONYMOUS)` is
+active. Secrets are functional but remain on the kernel direct map.
 
 ```bash
 # Check kernel support
 grep SECRETMEM /boot/config-$(uname -r)
 ```
 
-Expected: `CONFIG_SECRETMEM=y`. If `CONFIG_SECRETMEM` is not set or equals `n`, your kernel was built without it. This
-is common on older distributions and some cloud provider kernels. Upgrade to a kernel with `CONFIG_SECRETMEM=y` for
-full security posture.
+Expected: `CONFIG_SECRETMEM=y`. If `CONFIG_SECRETMEM` is not set or equals `n`, your kernel was
+built without it. This is common on older distributions and some cloud provider kernels. Upgrade to
+a kernel with `CONFIG_SECRETMEM=y` for full security posture.
 
 </details>
 
@@ -1077,8 +1098,9 @@ dwell_ms = 150  # Alt+Tab and Alt+Space draw the card sooner; a faster release s
 
 ## Architecture
 
-Open Sesame is a workspace of Rust crates under `crates/`: seven daemons, the command line, the privileged storage helper
-and its engine, the bus, and the libraries, platform layers and tooling beneath them.
+Open Sesame is a workspace of Rust crates under `crates/`: seven daemons, the command line, the
+privileged storage helper and its engine, the bus, and the libraries, platform layers and tooling
+beneath them.
 
 ```mermaid
 graph TB
@@ -1138,36 +1160,83 @@ graph TB
 
 ### The Bus
 
-Every daemon and the `sesame` CLI has one session, with the hub that `sesame-daemon-profile` holds, on
-`$XDG_RUNTIME_DIR/pds/bus.sock` (`sesame-bus`, over `rekindle-transport-ipc`). Each end has an X25519 static keypair
-the hub issued it, one directory per principal; the hub admits each daemon and the user under its own key and no other.
-Sessions are Noise-encrypted under the configured suite (`[crypto]`). A request is held to who may ask it and carried to
-the one daemon that serves it, with the asker stated as the hub admitted it; an event is held to who may publish it and
-given to every session subscribed to its topic. Each session carries a clearance, and nothing above it: a request sent
-above it is refused unsent, and an event above it is withheld.
+Every daemon and the `sesame` CLI has one session, with the hub that `sesame-daemon-profile` holds,
+on `$XDG_RUNTIME_DIR/pds/bus.sock` (`sesame-bus`, over `rekindle-transport-ipc`). Each end has an
+X25519 static keypair the hub issued it, one directory per principal; the hub admits each daemon and
+the user under its own key and no other. Sessions are Noise-encrypted under the configured suite
+(`[crypto]`). A request is held to who may ask it and carried to the one daemon that serves it, with
+the asker stated as the hub admitted it; an event is held to who may publish it and given to every
+session subscribed to its topic. Each session carries a clearance, and nothing above it: a request
+sent above it is refused unsent, and an event above it is withheld.
+
+### Application startup
+
+The launcher starts a transient systemd user service. Its helper receives the command and
+environment over a separate Unix socket. The launcher checks the connecting user's identity and
+verifies that the first helper belongs to the new unit. The helper borrows arguments and variables
+from a wipe-guarded frame and passes them to Linux in buffers that are wiped if execution fails. The
+application inherits the signal mask and reads standard input from `/dev/null`. An execution error
+names the resolved executable and omits arguments and values.
+
+The bus and launcher each require exactly one value per payload. The launcher accepts a spec of up
+to 16 MiB including its version byte and a failure report of up to 64 KiB. An empty report socket
+can mean the helper executed the program or died first, so the launcher also checks the process
+state. A malformed report leaves startup unconfirmed and the launcher requests that systemd stop the
+unit.
 
 ### The Storage Helper
 
-`sesame-storage-helper` is a root system service, socket-activated on an `AF_UNIX` `SOCK_SEQPACKET` socket. Each
-connection is authenticated by kernel credentials captured at `connect()` (`SO_PEERCRED`, `SO_PEERPIDFD`), and every
-record must carry the same process's pidfd. Every right it acts under is polkit's decision about that process. It
-holds the audit log's checkpoints under a custody key the writer never sees, and it plans, applies and recovers the
-managed workspace storage (`sesame workspace init`, `sesame workspace storage`). Where it is not installed, the account
-keeps the checkpoints itself and `sesame audit adopt-helper` hands them over once it is.
+`sesame-storage-helper` is a root system service, socket-activated on an `AF_UNIX` `SOCK_SEQPACKET`
+socket. Each connection is authenticated by kernel credentials captured at `connect()`
+(`SO_PEERCRED`, `SO_PEERPIDFD`), and every record must carry the same process's pidfd. Every right
+it acts under is polkit's decision about that process. It holds the audit log's checkpoints under a
+custody key the writer never sees, and it plans, applies and recovers the managed workspace storage
+(`sesame workspace init`, `sesame workspace storage`). Where it is not installed, the account keeps
+the checkpoints itself and `sesame audit adopt-helper` hands them over once it is.
+
+The Linux helper reserves its receive buffer before admitting a connection. The client reserves
+space for a reply before sending. If a reply times out, the client closes the connection. The
+operation may have taken effect, so a timeout does not authorize a retry.
+
+Before applying a plan, the helper checks the caller and authorization, then inspects storage again.
+The storage engine compares both the native observations and their digests with the prepared plan. A
+conflict or changed observation cancels the plan before the helper writes an intent or changes
+storage. A plan that both configures and destroys storage lists both permissions. Recovery follows
+the journaled action order. The journal accepts an authorization pause only for the next unfinished
+action and only if its recovery policy requires fresh authorization. If the helper restarts before
+that action finishes, it asks for authorization again.
+
+On Linux, the helper records consumption of the attach token before starting a workload scope. If it
+cannot confirm membership, the lease stays suspended even after the original holder exits. Only an
+empty scope matching the recorded boot and cgroup handle can end that membership. The keeper retries
+failed observations seven times, doubling the delay from half a second to 32 seconds. If observation
+still fails, the helper records the suspension reason and retains the mount. Listing shows the
+suspension across restarts once recorded. If the write fails before publication, custody remembers
+the failed observation in memory and retries persistence when it reads the lease again. A missing
+record does not block other leases. Unknown write durability stops custody decisions until reopen.
+If recording an established scope fails, the helper logs its boot and handle locally and retries an
+unpublished file write once. If both replacements fail, custody writes a separate, create-only scope
+record beside the lease before returning the failure. Recovery checks the issuance, session and
+boot, then records the suspension before removing that evidence. If neither file can be published,
+only the running helper retains the scope. A crash before either publication leaves membership
+unresolved and the token consumed. The helper never repeats native establishment. A stopped keeper
+refuses issuance and attachment with `RecoveryRequired`. Listing and recovery remain available.
+Startup reopens watches and finishes interrupted hold removal.
 
 ### Systemd Targets
 
 The two targets compose cleanly:
 
 | Target | WantedBy | Daemons |
-| --- | --- | --- |
+| ----------------------------- | -------------------------- | ------------------------------------ |
 | `open-sesame-headless.target` | `default.target` | profile, secrets, launcher, snippets |
 | `open-sesame-desktop.target` | `graphical-session.target` | wm, clipboard, input |
 
-The desktop target `Requires` the headless target and `BindsTo` the graphical session. Starting desktop starts
-headless first. Stopping desktop leaves headless running. If the compositor exits unexpectedly, `BindsTo` tears down the
-desktop services. Every daemon notifies systemd of its readiness (`Type=notify`; the profile daemon
-`Type=notify-reload`, ready once its audit log is opened) and pings its watchdog (`WatchdogSec=3min`).
+The desktop target `Requires` the headless target and `BindsTo` the graphical session. Starting
+desktop starts headless first. Stopping desktop leaves headless running. If the compositor exits
+unexpectedly, `BindsTo` tears down the desktop services. Every daemon notifies systemd of its
+readiness (`Type=notify`; the profile daemon `Type=notify-reload`, ready once its audit log is
+opened) and pings its watchdog (`WatchdogSec=3min`).
 
 ### Key Hierarchy
 
@@ -1192,8 +1261,8 @@ All-mode (both factors required):
 <summary><b>📚 Core libraries and platform crates</b></summary>
 
 | Crate | Purpose |
-| --- | --- |
-| `sesame-memory` | Page-aligned secure allocator backed by `memfd_secret(2)`: `ProtectedAlloc` with guard pages, canary, volatile zeroize. All secret-carrying types are backed by this |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `sesame-memory` | Page-aligned secure allocator backed by `memfd_secret(2)`: `ProtectedAlloc` with guard pages, canary and volatile zeroization |
 | `sesame-bus` | The bus's sessions on `rekindle-transport-ipc`: clearance levels, topics, payloads, the dialler and the hub, key issue and rotation |
 | `sesame-types` | Shared types, error types, and the message schema of the bus |
 | `sesame-crypto` | AES-256-GCM, Argon2id and PBKDF2, BLAKE3 and HKDF key derivation, `SecureBytes` and `SecureVec` |
@@ -1222,64 +1291,82 @@ All-mode (both factors required):
 <details>
 <summary><b>🛡️ Security model</b></summary>
 
-- **Noise-encrypted bus** -- Every session with the hub is authenticated under a static key the hub issued its
-  principal, and encrypted with forward secrecy; the hub carries each request to the one daemon that serves it
-- **SQLCipher encrypted vaults** -- AES-256-CBC with HMAC-SHA512 per page, Argon2id key derivation (19 MiB memory, 2 iterations)
-- **SSH agent unlock** -- Master key wrapped under KEK derived from deterministic SSH signatures (Ed25519/RSA PKCS#1 v1.5)
-- **Page-aligned secure memory (`sesame-memory`)** -- All secret-carrying types (`SecureBytes`, `SecureVec`,
-  `SensitiveBytes`) backed by `ProtectedAlloc`: guard pages (PROT_NONE) on both sides of every allocation, 16-byte
-  random canary with constant-time verification on drop, user data right-aligned so overflows hit the trailing guard
-  page (SIGSEGV), volatile zeroize before munmap. On Linux 5.14+ with `CONFIG_SECRETMEM=y`, allocations use
-  `memfd_secret(2)` -- pages are removed from the kernel direct map and are not read through `/proc/pid/mem`,
-  `process_vm_readv` or a ptrace peek, by root either. Older kernels fall back to `mmap(MAP_ANONYMOUS)` with
-  `mlock(2)` + `MADV_DONTDUMP`,
-  logged at ERROR with compliance impact statement
-- **Zero-copy secret lifecycle** -- Derived keys go directly from stack arrays into ProtectedAlloc via `from_slice()`.
-  SecureBytes transfers to SensitiveBytes via `into_protected_alloc()` with zero heap intermediaries. Custom serde
-  `Visitor` deserializes directly from postcard's borrowed input buffer into ProtectedAlloc. Secret bytes never touch
-  the unprotected heap during normal operation
-- **Landlock filesystem sandboxing** -- Per-daemon path-based access control. Daemons can only access their specific
-  runtime directories. A daemon runs under every protection its kernel enforces; one the kernel does not enforce is a
-  warning the daemon logs and `sesame status --doctor` reports, and a protection named in `[global.sandbox] require`
-  is a floor: on a kernel that does not enforce it the daemon refuses to start
-- **seccomp-bpf syscall filtering** -- Per-daemon allowlists, loaded on every thread. A call outside the allowlist
-  ends the process (`SECCOMP_RET_KILL_PROCESS`)
-- **Hash-chained audit log** -- A signed BLAKE3 or SHA-256 hash chain held to a checkpoint its custodian retains.
-  `sesame audit verify` detects modifications, deletions, reorderings, and truncation, and holds the history to the
-  system journal's witness where the account keeps its own checkpoints
-- **Rate limiting** -- Vault unlock attempts throttled via governor token bucket
-- **No attach by the user's other processes** -- Each daemon is not dumpable and runs in the initial user namespace,
-  where the kernel refuses a ptrace attach by another process of the user. The shipped units state no mount or
-  network namespace setting: a user's service manager applies one in a user namespace the user owns, where the
-  attach is allowed. Each daemon reads which protections it runs with, and `sesame status` prints the ones that are
-  off. `[global.sandbox] require_process`, `require_unit` and `require_helper` make them floors: a daemon with a
-  listed protection off fails its start
-- **Namespaces from the system's service manager** -- Where the storage helper is installed, it has the system's
-  service manager run each daemon under its user with a read-only root and home, no session bus socket and, for
-  the secrets daemon, no network, in the initial user namespace. A request names a daemon and nothing else, and
-  polkit is asked on every run
-- **systemd settings** -- `NoNewPrivileges`, `RestrictAddressFamilies=AF_UNIX`, `SystemCallArchitectures=native`,
-  `LimitCORE=0`, memory limits
-- **Environment injection denylist** -- Blocks `LD_PRELOAD`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONSTARTUP`,
-  `JAVA_TOOL_OPTIONS`, and 30+ other injection vectors across all major runtimes
-- **Explicit security posture** -- A control that fails to apply is fatal. What the host does not offer is stated,
-  never silent: a kernel without `memfd_secret` falls back to `mmap` with an ERROR-level audit log naming the
-  compliance frameworks not met (IL5/IL6, STIG, PCI-DSS) and the exact remediation command. Every protection that is
-  off is reported in one form by the daemon's journal and `sesame status --doctor`: the fact measured on the host,
-  what the protection requires, what it does when on, and the change that turns it on. It is a warning, or a failed
-  start where the configuration makes it a floor
+- **Noise-encrypted bus** -- Every session with the hub is authenticated under a static key the hub
+  issued its principal, and encrypted with forward secrecy; the hub carries each request to the one
+  daemon that serves it
+- **SQLCipher encrypted vaults** -- AES-256-CBC with HMAC-SHA512 per page, Argon2id key derivation
+  (19 MiB memory, 2 iterations)
+- **SSH agent unlock** -- Master key wrapped under KEK derived from deterministic SSH signatures
+  (Ed25519/RSA PKCS#1 v1.5)
+- **Page-aligned secure memory (`sesame-memory`)** -- Vault and bus secret types (`SecureBytes`,
+  `SecureVec`, `SensitiveBytes`) backed by `ProtectedAlloc`: guard pages (PROT_NONE) on both sides
+  of every allocation, 16-byte random canary with constant-time verification on drop, user data
+  right-aligned so overflows hit the trailing guard page (SIGSEGV), volatile zeroize before munmap.
+  On Linux 5.14+ with `CONFIG_SECRETMEM=y`, allocations use `memfd_secret(2)` -- pages are removed
+  from the kernel direct map and are not read through `/proc/pid/mem`, `process_vm_readv` or a
+  ptrace peek, by root either. Older kernels fall back to `mmap(MAP_ANONYMOUS)` with `mlock(2)` +
+  `MADV_DONTDUMP`, logged at ERROR with compliance impact statement
+- **Secret transfer** -- Derived keys go directly from stack arrays into ProtectedAlloc via
+  `from_slice()`. SecureBytes transfers to SensitiveBytes via `into_protected_alloc()` with zero
+  heap intermediaries. Custom serde `Visitor` deserializes directly from postcard's borrowed input
+  buffer into ProtectedAlloc. The bus uses the same variant declarations for redaction and buffer
+  custody. Secret values, unlock factors and clipboard contents use wipe-on-drop buffers, including
+  when the hub forwards a request. Public messages serialize once into ordinary buffers. Launcher
+  specifications use wipe-on-drop buffers. After execution, the application controls the lifetime of
+  its environment
+- **Landlock filesystem sandboxing** -- Per-daemon path-based access control. Daemons can only
+  access their specific runtime directories. A daemon runs under every protection its kernel
+  enforces; one the kernel does not enforce is a warning the daemon logs and
+  `sesame status --doctor` reports, and a protection named in `[global.sandbox] require` is a floor:
+  on a kernel that does not enforce it the daemon refuses to start
+- **seccomp-bpf syscall filtering** -- Per-daemon allowlists, loaded on every thread. A call outside
+  the allowlist ends the process (`SECCOMP_RET_KILL_PROCESS`)
+- **Hash-chained audit log** -- A signed BLAKE3 or SHA-256 hash chain held to a checkpoint its
+  custodian retains. `sesame audit verify` detects modifications, deletions, reorderings, and
+  truncation, and holds the history to the system journal's witness where the account keeps its own
+  checkpoints
+- **Unlock attempts** -- Five failed key checks by one requester on one profile within two minutes
+  block that pair for five minutes. The secrets daemon persists the counts across restarts. If it
+  cannot publish the complete table within 1 MiB or clear previous failures, it refuses all further
+  factors until the table is reopened. A local database access failure does not consume an attempt.
+- **No attach by the user's other processes** -- Each daemon is not dumpable and runs in the initial
+  user namespace, where the kernel refuses a ptrace attach by another process of the user. The
+  shipped units state no mount or network namespace setting: a user's service manager applies one in
+  a user namespace the user owns, where the attach is allowed. Each daemon reads which protections
+  it runs with, and `sesame status` prints the ones that are off.
+  `[global.sandbox] require_process`, `require_unit` and `require_helper` make them floors: a daemon
+  with a listed protection off fails its start
+- **Namespaces from the system's service manager** -- Where the storage helper is installed, it has
+  the system's service manager run each daemon under its user with a read-only root and home, no
+  session bus socket and, for the secrets daemon, no network, in the initial user namespace. A
+  request names a daemon and nothing else, and polkit is asked on every run
+- **systemd settings** -- `NoNewPrivileges`, `RestrictAddressFamilies=AF_UNIX`,
+  `SystemCallArchitectures=native`, `LimitCORE=0`, memory limits
+- **Environment injection denylist** -- Blocks `LD_PRELOAD`, `BASH_ENV`, `NODE_OPTIONS`,
+  `PYTHONSTARTUP`, `JAVA_TOOL_OPTIONS`, and 30+ other injection vectors across all major runtimes
+- **Explicit security posture** -- A control that fails to apply is fatal. What the host does not
+  offer is stated, never silent: a kernel without `memfd_secret` falls back to `mmap` with an
+  ERROR-level audit log naming the compliance frameworks not met (IL5/IL6, STIG, PCI-DSS) and the
+  exact remediation command. Every protection that is off is reported in one form by the daemon's
+  journal and `sesame status --doctor`: the fact measured on the host, what the protection requires,
+  what it does when on, and the change that turns it on. It is a warning, or a failed start where
+  the configuration makes it a floor
 
 </details>
 
 <details>
 <summary><b>🧭 Design principles</b></summary>
 
-- **Multi-daemon isolation** -- Each concern in its own process with minimal privileges and tailored sandbox
-- **Profile-scoped everything** -- Secrets, clipboard, frecency, snippets, audit all scoped to trust profiles
+- **Multi-daemon isolation** -- Each concern in its own process with minimal privileges and tailored
+  sandbox
+- **Profile-scoped everything** -- Secrets, clipboard, frecency, snippets, audit all scoped to trust
+  profiles
 - **Fast activation** -- Sub-200ms window switching with staged commit model
 - **Headless-first** -- Every CLI command works from explicit primitives without interactive prompts
-- **Composable configuration** -- User config → drop-ins → profile overrides → system policy, floors only tightening
-- **Deterministic security** -- No race conditions in lock/unlock. No "should never happen" code paths
+- **Composable configuration** -- User config → drop-ins → profile overrides → system policy, floors
+  only tightening
+- **Deterministic security** -- No race conditions in lock/unlock. No "should never happen" code
+  paths
 
 </details>
 
@@ -1295,8 +1382,8 @@ All-mode (both factors required):
 
 - Linux with systemd (255+)
 - libc6, libseccomp2
-- Linux 5.14+ with `CONFIG_SECRETMEM=y` for full security posture (`memfd_secret`). Older kernels fall back to `mmap`
-  with `mlock` -- functional but secrets remain on the kernel direct map. Check:
+- Linux 5.14+ with `CONFIG_SECRETMEM=y` for full security posture (`memfd_secret`). Older kernels
+  fall back to `mmap` with `mlock` -- functional but secrets remain on the kernel direct map. Check:
   `grep SECRETMEM /boot/config-$(uname -r)`
 
 </td>
@@ -1311,15 +1398,15 @@ All-mode (both factors required):
 </tr>
 </table>
 
-**For development:** `nix develop` (recommended) or system packages listed in [Building from Source](#installation).
-Task runner: `mise` with 100+ tasks in `.mise.toml`.
+**For development:** `nix develop` (recommended) or system packages listed in
+[Building from Source](#installation). Task runner: `mise` with 100+ tasks in `.mise.toml`.
 
 ---
 
 ## Contributing
 
-Contributions are welcome. The test suite allocates `memfd_secret` pages which count against `RLIMIT_MEMLOCK`. Raise
-the limit before running tests:
+Contributions are welcome. The test suite allocates `memfd_secret` pages which count against
+`RLIMIT_MEMLOCK`. Raise the limit before running tests:
 
 ```bash
 sudo prlimit --pid $$ --memlock=268435456:268435456
@@ -1331,8 +1418,8 @@ Or use the Nix devshell which handles this automatically:
 nix develop
 ```
 
-Run the quality gates before submitting. These are the commands lefthook runs on pre-commit and pre-push
-(`lefthook.yml`):
+Run the quality gates before submitting. These are the commands lefthook runs on pre-commit and
+pre-push (`lefthook.yml`):
 
 ```bash
 cargo fmt --check
@@ -1379,15 +1466,18 @@ the Free Software Foundation, either version 3 of the License, or
 
 ## Acknowledgments
 
-Built with [Rust](https://www.rust-lang.org/), [smithay-client-toolkit](https://github.com/Smithay/client-toolkit),
-[COSMIC Protocols](https://github.com/pop-os/cosmic-protocols), [snow](https://github.com/mcginty/snow),
-[SQLCipher](https://www.zetetic.net/sqlcipher/), [tiny-skia](https://github.com/linebender/tiny-skia),
+Built with [Rust](https://www.rust-lang.org/),
+[smithay-client-toolkit](https://github.com/Smithay/client-toolkit),
+[COSMIC Protocols](https://github.com/pop-os/cosmic-protocols),
+[snow](https://github.com/mcginty/snow), [SQLCipher](https://www.zetetic.net/sqlcipher/),
+[tiny-skia](https://github.com/linebender/tiny-skia),
 [cosmic-text](https://github.com/pop-os/cosmic-text), [frizbee](https://github.com/saghen/frizbee),
 [argon2](https://crates.io/crates/argon2), [blake3](https://github.com/BLAKE3-team/BLAKE3), and
 [aes-gcm](https://crates.io/crates/aes-gcm).
 
-Inspired by [Vimium](https://github.com/philc/vimium) -- the browser extension that proves keyboard navigation is superior.
+Inspired by [Vimium](https://github.com/philc/vimium) -- the browser extension that proves keyboard
+navigation is superior.
 
 DNF/RPM packaging uses patterns from [@sirredbeard](https://github.com/sirredbeard)'s
-[github-pages-rpm-repo](https://github.com/sirredbeard/github-pages-rpm-repo) template for hosting RPM repositories on
-GitHub Pages.
+[github-pages-rpm-repo](https://github.com/sirredbeard/github-pages-rpm-repo) template for hosting
+RPM repositories on GitHub Pages.

@@ -15,13 +15,15 @@ use std::time::Duration;
 
 use sesame_bus::v1::hub::Hub;
 use sesame_profile::v1::AuditAction;
+use sesame_profile::v1::audit::provisioned::{AuditIo, ExchangeClock};
 use sesame_profile::v1::audit::writer::{
     AuditRecordSink, AuthenticatedAuditWriter, CheckpointCustody,
 };
 use sesame_profile::v1::transition::TransitionRecord;
 use sesame_types::v1::{
-    Daemon, Event, ProfileAvailability, REPLY_TIMEOUT, Reply, SecretsRequest, SecurityLevel,
-    TransitionFailure, TransitionIntent, TransitionOutcome, TransitionStatus,
+    Daemon, Event, ProfileAvailability, ProfileFailure, REPLY_TIMEOUT, Reply, SecretsRequest,
+    SecurityLevel, TransitionFailure, TransitionIntent, TransitionOutcome, TransitionResult,
+    TransitionStatus, TransitionUncertainty,
 };
 use tokio::time::Instant;
 
@@ -71,6 +73,25 @@ pub(crate) async fn ask_by(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    Refused(TransitionFailure),
+    Uncertain(TransitionUncertainty),
+    Storage(std::collections::TryReserveError),
+}
+
+impl From<TransitionFailure> for Outcome {
+    fn from(value: TransitionFailure) -> Self {
+        Self::Refused(value)
+    }
+}
+
+impl From<std::collections::TryReserveError> for Outcome {
+    fn from(error: std::collections::TryReserveError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 /// Execute `intent` in the secrets daemon and record it: the intent before
 /// anything is asked, then the execution the secrets daemon retains, or
 /// that the outcome is unresolved.
@@ -79,97 +100,111 @@ pub(crate) async fn ask_by(
 ///
 /// `InvalidIntent` for an intent that does not validate;
 /// `PersistenceUnavailable` when a record is not committed (nothing is
-/// asked of the secrets daemon after an intent that is not recorded) or
-/// the outcome is not known; what the secrets daemon answers otherwise.
-pub(crate) async fn execute<W: AuditRecordSink, C: CheckpointCustody>(
-    intent: TransitionIntent,
+/// asked of the secrets daemon after an intent that is not recorded).
+/// An unanswered exchange leaves uncertainty, distinct from a refused write.
+pub(crate) async fn execute<I: ExchangeClock, W: AuditRecordSink, C: CheckpointCustody<I>>(
+    io: &I,
+    intent: &TransitionIntent,
     hub: &Hub,
     audit: &mut AuthenticatedAuditWriter<W, C>,
-) -> Result<TransitionStatus, TransitionFailure> {
+) -> Result<TransitionStatus, Outcome> {
     intent
         .validate()
         .map_err(|_| TransitionFailure::InvalidIntent)?;
-    record(audit, TransitionRecord::Intent(intent.clone()))?;
-    let response = match execute_or_lookup(hub, &intent).await {
-        Ok(response) => response,
-        Err(reason) => {
-            record(
-                audit,
-                TransitionRecord::Unresolved {
-                    operation_id: intent.operation_id,
-                    reason,
-                },
-            )?;
-            return Err(TransitionFailure::PersistenceUnavailable);
-        }
-    };
-    let status = intent.status_in(&response)?;
-    match &status {
-        TransitionStatus::Executed(execution) => {
-            committed(
-                audit,
-                AuditAction::ProfileTransitionExecuted {
-                    execution: execution.clone(),
-                },
-            )?;
-        }
-        TransitionStatus::Unknown | TransitionStatus::Interrupted { .. } => {
-            record(
-                audit,
-                TransitionRecord::Unresolved {
-                    operation_id: intent.operation_id,
-                    reason: format!("the secrets daemon's status of the operation: {status:?}"),
-                },
-            )?;
-        }
+    let retained = TransitionIntent::try_from(intent)?;
+    record(io, audit, TransitionRecord::Intent(retained)).await?;
+    let result = execute_or_lookup(intent, io.expires(), async |request, deadline| {
+        ask_by(hub, request, deadline).await
+    })
+    .await;
+    if let Some(action) = evidence(intent.operation_id, &result)? {
+        committed(io, audit, action).await?;
     }
-    Ok(status)
+    result
+}
+
+fn evidence(
+    operation_id: uuid::Uuid,
+    result: &Result<TransitionStatus, Outcome>,
+) -> Result<Option<AuditAction>, std::collections::TryReserveError> {
+    let reason = match result {
+        Ok(TransitionStatus::Executed(execution)) => {
+            return Ok(Some(AuditAction::ProfileTransitionExecuted {
+                execution: sesame_types::v1::TransitionExecution::try_from(execution)?,
+            }));
+        }
+        Ok(TransitionStatus::Unknown) => TransitionUncertainty::Unknown,
+        Ok(TransitionStatus::Interrupted { .. }) => TransitionUncertainty::Interrupted,
+        Err(Outcome::Uncertain(reason)) => *reason,
+        Err(Outcome::Refused(_) | Outcome::Storage(_)) => return Ok(None),
+    };
+    Ok(Some(AuditAction::ProfileTransition {
+        record: TransitionRecord::Unresolved {
+            operation_id,
+            reason,
+        },
+    }))
 }
 
 /// The secrets daemon's answer to the execution of `intent`, or, when none
 /// is read, to a lookup of it. The lookup is a request of its own carrying
 /// the same operation: an execution answer that arrives late is the
 /// execution request's and cannot answer it.
-async fn execute_or_lookup(hub: &Hub, intent: &TransitionIntent) -> Result<Reply, String> {
-    match ask(
-        hub,
-        SecretsRequest::TransitionExecute {
-            intent: intent.clone(),
-        },
-    )
-    .await
-    {
-        Ok(response) => Ok(response),
-        Err(execution_error) => ask(
-            hub,
-            SecretsRequest::TransitionExecutionLookup {
-                intent: intent.clone(),
-            },
-        )
-        .await
-        .map_err(|lookup_error| {
-            format!(
-                "the execution is not answered ({execution_error}) and neither is its lookup \
-                 ({lookup_error})"
-            )
-        }),
+async fn execute_or_lookup(
+    intent: &TransitionIntent,
+    deadline: Instant,
+    mut exchange: impl AsyncFnMut(SecretsRequest, Instant) -> Result<Reply, String>,
+) -> Result<TransitionStatus, Outcome> {
+    // Reserve the last reply window for retained evidence. A late answer
+    // never authorizes a second execution.
+    let execution = deadline
+        .checked_sub(REPLY_TIMEOUT)
+        .unwrap_or_else(Instant::now);
+    if execution <= Instant::now() {
+        return Err(Outcome::Uncertain(TransitionUncertainty::NoTimeToConfirm));
+    }
+    // Reserve the lookup before the mutation can be sent.
+    let request = SecretsRequest::TransitionExecute {
+        intent: TransitionIntent::try_from(intent)?,
+    };
+    let lookup = SecretsRequest::TransitionExecutionLookup {
+        intent: TransitionIntent::try_from(intent)?,
+    };
+    let response = match exchange(request, execution).await {
+        Ok(response) => Some(response),
+        Err(_) => exchange(lookup, deadline).await.ok(),
+    };
+    lookup_status(intent, response.as_ref())
+}
+
+pub(crate) fn lookup_status(
+    intent: &TransitionIntent,
+    response: Option<&Reply>,
+) -> Result<TransitionStatus, Outcome> {
+    let response = response.ok_or(Outcome::Uncertain(TransitionUncertainty::Unanswered))?;
+    match intent.status_in(response) {
+        TransitionResult::Reported(status) => Ok(TransitionStatus::try_from(status)?),
+        TransitionResult::Refused(failure) => Err(Outcome::Refused(failure)),
+        TransitionResult::Uncertain(reason) => Err(Outcome::Uncertain(reason)),
     }
 }
 
-fn record<W: AuditRecordSink, C: CheckpointCustody>(
+async fn record<I: AuditIo, W: AuditRecordSink, C: CheckpointCustody<I>>(
+    io: &I,
     audit: &mut AuthenticatedAuditWriter<W, C>,
     record: TransitionRecord,
 ) -> Result<(), TransitionFailure> {
-    committed(audit, AuditAction::ProfileTransition { record })
+    committed(io, audit, AuditAction::ProfileTransition { record }).await
 }
 
 /// Commit `action` and reconcile its checkpoint. A record that is not
 /// committed is logged with why and is `PersistenceUnavailable`.
-fn committed<W: AuditRecordSink, C: CheckpointCustody>(
+async fn committed<I: AuditIo, W: AuditRecordSink, C: CheckpointCustody<I>>(
+    io: &I,
     audit: &mut AuthenticatedAuditWriter<W, C>,
     action: AuditAction,
 ) -> Result<(), TransitionFailure> {
-    audit.append_and_reconcile(action).map(drop).map_err(|error| {
+    audit.append_and_reconcile(io, action).await.map(drop).map_err(|error| {
         tracing::error!(%error, "a profile transition record is not committed to the audit log");
         TransitionFailure::PersistenceUnavailable
     })
@@ -193,7 +228,7 @@ pub(crate) fn begun(intent: &TransitionIntent) -> Event {
 /// reason otherwise.
 pub(crate) fn ended(
     intent: &TransitionIntent,
-    result: &Result<TransitionStatus, TransitionFailure>,
+    result: &Result<TransitionStatus, Outcome>,
     elapsed: Duration,
 ) -> Event {
     let target = intent.target;
@@ -213,16 +248,14 @@ pub(crate) fn ended(
                 },
             };
         }
-        Ok(TransitionStatus::Executed(_)) => {
-            "the secrets daemon rejected the transition".to_owned()
-        }
+        Ok(TransitionStatus::Executed(_)) => ProfileFailure::Rejected,
         Ok(TransitionStatus::Interrupted { .. }) => {
-            "the transition was interrupted in the secrets daemon".to_owned()
+            ProfileFailure::Uncertain(TransitionUncertainty::Interrupted)
         }
-        Ok(TransitionStatus::Unknown) => {
-            "the secrets daemon holds no record of the transition".to_owned()
-        }
-        Err(failure) => failure.to_string(),
+        Ok(TransitionStatus::Unknown) => ProfileFailure::Uncertain(TransitionUncertainty::Unknown),
+        Err(Outcome::Uncertain(reason)) => ProfileFailure::Uncertain(*reason),
+        Err(Outcome::Storage(_)) => ProfileFailure::Storage,
+        Err(Outcome::Refused(failure)) => ProfileFailure::Refused(failure.clone()),
     };
     match intent.desired {
         ProfileAvailability::Active => Event::ProfileActivationFailed { target, reason },
@@ -288,17 +321,22 @@ mod tests {
     fn every_other_end_is_announced_failed_in_its_own_direction_with_its_reason() {
         let activate = intent(ProfileAvailability::Active);
         let deactivate = intent(ProfileAvailability::Inactive);
-        let ends: [Result<TransitionStatus, TransitionFailure>; 7] = [
+        let ends = [
             Ok(executed(&activate, TransitionOutcome::Rejected)),
             Ok(TransitionStatus::Interrupted {
                 intent: activate.clone(),
                 executor: DaemonId::from_uuid(uuid::Uuid::from_u128(3)),
             }),
             Ok(TransitionStatus::Unknown),
-            Err(TransitionFailure::Conflict),
-            Err(TransitionFailure::Unauthorized),
-            Err(TransitionFailure::InvalidIntent),
-            Err(TransitionFailure::PersistenceUnavailable),
+            Err(TransitionFailure::Conflict.into()),
+            Err(TransitionFailure::Unauthorized.into()),
+            Err(TransitionFailure::InvalidIntent.into()),
+            Err(TransitionFailure::PersistenceUnavailable.into()),
+            Err(Outcome::Uncertain(TransitionUncertainty::Unanswered)),
+            Err(Outcome::Uncertain(TransitionUncertainty::NoTimeToConfirm)),
+            Err(Outcome::Storage(
+                Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err(),
+            )),
         ];
         let mut reasons = std::collections::HashSet::new();
         for end in &ends {
@@ -336,5 +374,57 @@ mod tests {
     fn durations_saturate() {
         assert_eq!(millis(Duration::from_millis(42)), 42);
         assert_eq!(millis(Duration::from_secs(u64::MAX)), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn lost_execution_reserves_a_lookup_window_without_replaying() {
+        let request = intent(ProfileAvailability::Active);
+        let end = Instant::now() + sesame_types::v1::TRANSITION_REPLY_TIMEOUT;
+        let mut calls = 0;
+        let result = execute_or_lookup(&request, end, async |message, expires| {
+            calls += 1;
+            match (calls, message) {
+                (1, SecretsRequest::TransitionExecute { intent }) => {
+                    assert_eq!(intent, request);
+                    assert_eq!(expires + REPLY_TIMEOUT, end);
+                    Err("lost".into())
+                }
+                (2, SecretsRequest::TransitionExecutionLookup { intent }) => {
+                    assert_eq!(intent, request);
+                    assert_eq!(expires, end);
+                    Ok(intent.answer(Ok(TransitionStatus::Unknown)))
+                }
+                _ => panic!("unexpected execution or lookup"),
+            }
+        })
+        .await;
+        assert!(matches!(result, Ok(TransitionStatus::Unknown)));
+        assert_eq!(calls, 2);
+        let expired = execute_or_lookup(&request, Instant::now(), async |_, _| {
+            panic!("expired caller submitted an execution")
+        })
+        .await;
+        let lost = execute_or_lookup(&request, end, async |_, _| {
+            calls += 1;
+            Err("lost".into())
+        })
+        .await;
+        assert_eq!(calls, 4);
+        let interrupted = Ok(TransitionStatus::Interrupted {
+            intent: request.clone(),
+            executor: DaemonId::new(),
+        });
+        for (observed, expected) in [
+            (expired, TransitionUncertainty::NoTimeToConfirm),
+            (lost, TransitionUncertainty::Unanswered),
+            (result, TransitionUncertainty::Unknown),
+            (interrupted, TransitionUncertainty::Interrupted),
+        ] {
+            assert!(matches!(evidence(request.operation_id, &observed).unwrap(),
+                Some(AuditAction::ProfileTransition {
+                    record: TransitionRecord::Unresolved { operation_id, reason },
+                }) if operation_id == request.operation_id && reason == expected
+            ));
+        }
     }
 }

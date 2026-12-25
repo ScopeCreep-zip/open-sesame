@@ -14,6 +14,7 @@
 
 pub mod cli;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod audit;
 mod child;
 mod clipboard;
@@ -45,17 +46,20 @@ use std::process::ExitCode;
 use crate::v1::style::Paint as _;
 use clap::Parser;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::driver::Governance;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use cli::AuditCmd;
 use cli::{
-    AuditCmd, Cli, ClipboardCmd, Command, InputCmd, KeyringCmd, LaunchCmd, ProfileCmd, SecretCmd,
-    SnippetCmd, SshCmd, WmCmd, WorkspaceCmd,
+    Cli, ClipboardCmd, Command, InputCmd, KeyringCmd, LaunchCmd, ProfileCmd, SecretCmd, SnippetCmd,
+    SshCmd, WmCmd, WorkspaceCmd,
 };
 use ipc::Bus;
 
 /// The `sesame` executable: parse the command line, run the command on a
 /// single-threaded runtime, and end with its status.
 #[must_use]
-pub fn main() -> ExitCode {
+pub fn main(owner: Governance) -> ExitCode {
     restore_default_sigpipe();
     style::decide();
     let cli = Cli::parse();
@@ -68,13 +72,18 @@ pub fn main() -> ExitCode {
             .map_err(anyhow::Error::from)
     });
     let result = match result {
-        Ok(runtime) => runtime.block_on(run_once(Layout::from_process(), cli)),
+        Ok(runtime) => runtime.block_on(run_once(Layout::from_process(), cli, owner)),
         Err(error) => Err(error),
     };
     result.unwrap_or_else(|error| {
-        eprintln!("{}: {error:#}", "error".red().bold());
+        eprintln!("{}: {}", "error".red().bold(), diagnostic(&error));
         failure_code(&error)
     })
+}
+
+/// A library marks the start of its private source chain.
+fn diagnostic(error: &anyhow::Error) -> String {
+    sesame_types::v1::Diagnostic(error.as_ref()).to_string()
 }
 
 /// Output to a pipe whose reader has gone ends the process quietly, as a
@@ -100,7 +109,7 @@ fn restore_default_sigpipe() {}
 /// The exit status of a failed command: 2 when a request was not answered
 /// in time, else 1.
 fn failure_code(error: &anyhow::Error) -> ExitCode {
-    let timed_out = error.chain().any(|cause| {
+    let timed_out = sesame_types::v1::diagnostic_chain(error.as_ref()).any(|cause| {
         matches!(
             cause.downcast_ref::<sesame_types::v1::Error>(),
             Some(sesame_types::v1::Error::Timeout { .. })
@@ -111,8 +120,8 @@ fn failure_code(error: &anyhow::Error) -> ExitCode {
 
 /// Run `cli` with one session at most, left once the command ends,
 /// whether it succeeded or not.
-async fn run_once(layout: Layout, cli: Cli) -> anyhow::Result<ExitCode> {
-    let mut bus = Bus::new(&layout);
+async fn run_once(layout: Layout, cli: Cli, owner: Governance) -> anyhow::Result<ExitCode> {
+    let mut bus = Bus::new(owner, layout);
     let result = run(&mut bus, cli).await;
     bus.leave().await;
     result
@@ -129,7 +138,7 @@ async fn run(bus: &mut Bus, cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Init {
             wipe_reset_destroy_all_data: true,
             ..
-        } => done(init::cmd_wipe(layout)),
+        } => done(init::cmd_wipe(bus.owner(), layout).await),
         Command::Init {
             no_keybinding,
             wipe_reset_destroy_all_data: false,
@@ -166,15 +175,15 @@ async fn run(bus: &mut Bus, cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Unlock { profile } => done(unlock::cmd_unlock(bus, &profile).await),
         Command::Lock { profile } => done(unlock::cmd_lock(bus, profile).await),
         Command::Profile(sub) => done(run_profile(bus, sub).await),
-        Command::Ssh(sub) => done(run_ssh(layout, sub).await),
-        Command::Keyring(sub) => done(run_keyring(layout, sub).await),
+        Command::Ssh(sub) => done(run_ssh(bus, sub).await),
+        Command::Keyring(sub) => done(run_keyring(bus, sub).await),
         Command::Secret(sub) => done(run_secret(bus, sub).await),
-        Command::Audit(sub) => done(run_audit(layout, sub).await),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::Audit(sub) => done(run_audit(bus, sub).await),
         Command::Wm(sub) => done(run_wm(bus, sub).await),
         Command::Launch(sub) => done(run_launch(bus, sub).await),
         Command::Clipboard(sub) => done(run_clipboard(bus, sub).await),
-        Command::Input(InputCmd::Layers) => done(input::cmd_input_layers(bus).await),
-        Command::Input(InputCmd::Status) => done(input::cmd_input_status(bus).await),
+        Command::Input(sub) => done(run_input(bus, sub).await),
         Command::Snippet(sub) => done(run_snippet(bus, sub).await),
         #[cfg(all(target_os = "linux", feature = "desktop"))]
         Command::SetupKeybinding { launcher_key } => {
@@ -225,6 +234,13 @@ async fn run(bus: &mut Bus, cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
+async fn run_input(bus: &mut Bus, sub: InputCmd) -> anyhow::Result<()> {
+    match sub {
+        InputCmd::Layers => input::cmd_input_layers(bus).await,
+        InputCmd::Status => input::cmd_input_status(bus).await,
+    }
+}
+
 async fn run_profile(bus: &mut Bus, sub: ProfileCmd) -> anyhow::Result<()> {
     match sub {
         ProfileCmd::List => profile::cmd_profile_list(bus).await,
@@ -235,23 +251,23 @@ async fn run_profile(bus: &mut Bus, sub: ProfileCmd) -> anyhow::Result<()> {
     }
 }
 
-async fn run_ssh(layout: &Layout, sub: SshCmd) -> anyhow::Result<()> {
+async fn run_ssh(bus: &Bus, sub: SshCmd) -> anyhow::Result<()> {
     match sub {
         SshCmd::Enroll { profile, ssh_key } => {
-            ssh::cmd_ssh_enroll(layout, &profile, ssh_key.as_deref()).await
+            ssh::cmd_ssh_enroll(bus, &profile, ssh_key.as_deref()).await
         }
-        SshCmd::List { profile } => ssh::cmd_ssh_list(layout, &profile).await,
-        SshCmd::Revoke { profile } => ssh::cmd_ssh_revoke(layout, &profile).await,
+        SshCmd::List { profile } => ssh::cmd_ssh_list(bus.layout(), &profile).await,
+        SshCmd::Revoke { profile } => ssh::cmd_ssh_revoke(bus, &profile).await,
     }
 }
 
-async fn run_keyring(layout: &Layout, sub: KeyringCmd) -> anyhow::Result<()> {
+async fn run_keyring(bus: &Bus, sub: KeyringCmd) -> anyhow::Result<()> {
     match sub {
-        KeyringCmd::Enroll { profile } => keyring::cmd_keyring_enroll(layout, &profile).await,
+        KeyringCmd::Enroll { profile } => keyring::cmd_keyring_enroll(bus, &profile).await,
         KeyringCmd::Status { profile, json } => {
-            keyring::cmd_keyring_status(layout, &profile, json).await
+            keyring::cmd_keyring_status(bus, &profile, json).await
         }
-        KeyringCmd::Revoke { profile } => keyring::cmd_keyring_revoke(layout, &profile).await,
+        KeyringCmd::Revoke { profile } => keyring::cmd_keyring_revoke(bus, &profile).await,
     }
 }
 
@@ -266,12 +282,18 @@ async fn run_secret(bus: &mut Bus, sub: SecretCmd) -> anyhow::Result<()> {
     }
 }
 
-async fn run_audit(layout: &Layout, sub: AuditCmd) -> anyhow::Result<()> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn run_audit(bus: &Bus, sub: AuditCmd) -> anyhow::Result<()> {
+    let layout = bus.layout();
     match sub {
-        AuditCmd::Verify => audit::cmd_audit_verify(layout),
-        AuditCmd::Recover => audit::cmd_audit_recover(layout),
-        AuditCmd::AdoptHelper { ask } => audit::cmd_audit_adopt_helper(layout, ask.interaction()),
-        AuditCmd::Tail { count, follow } => audit::cmd_audit_tail(layout, count, follow).await,
+        AuditCmd::Verify => audit::cmd_audit_verify(bus.owner(), layout).await,
+        AuditCmd::Recover => audit::cmd_audit_recover(bus.owner(), layout).await,
+        AuditCmd::AdoptHelper { ask } => {
+            audit::cmd_audit_adopt_helper(bus.owner(), layout, ask.interaction()).await
+        }
+        AuditCmd::Tail { count, follow } => {
+            audit::cmd_audit_tail(bus.owner(), layout, count, follow).await
+        }
     }
 }
 
@@ -353,6 +375,75 @@ async fn run_snippet(bus: &mut Bus, sub: SnippetCmd) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_diagnostics_preserve_context_and_stop_at_the_public_error() {
+        use sesame_types::v1::{CredentialError, PrivateCause};
+        let native = CredentialError::Platform(PrivateCause::new("private"));
+        let error =
+            anyhow::Error::new(sesame_auth::v1::AuthError::from(native)).context("enrollment");
+        assert!(error.root_cause().is::<PrivateCause>());
+        assert!(!format!("{error:#} {error:?}").contains("private"));
+        assert_eq!(
+            diagnostic(&error),
+            "enrollment: platform keyring: credential store failure"
+        );
+        let locked = CredentialError::Locked(PrivateCause::new("private"));
+        assert_eq!(diagnostic(&locked.into()), "credential store is locked");
+        let ordinary = anyhow::anyhow!("offline").context("bus");
+        assert_eq!(diagnostic(&ordinary), "bus: offline");
+        assert_eq!(
+            diagnostic(&ordinary.context("retry: bus")),
+            "retry: bus: bus: offline"
+        );
+        let buffer = sesame_auth::v1::AuthError::from(sesame_types::v1::OutputError::TooLarge);
+        assert_eq!(buffer.to_string(), "vault metadata buffer unavailable");
+        assert_eq!(
+            diagnostic(&buffer.into()),
+            "vault metadata buffer unavailable: output exceeds its byte limit"
+        );
+        for cause in [
+            CredentialError::Unavailable(PrivateCause::new("private")),
+            CredentialError::Locked(PrivateCause::new("private")),
+            CredentialError::Platform(PrivateCause::new("private")),
+        ] {
+            let expected = format!("lookup: {cause}");
+            let error = anyhow::Error::new(cause).context("lookup");
+            assert_eq!(diagnostic(&error), expected);
+            assert!(error.root_cause().is::<PrivateCause>());
+            assert!(!format!("{error:#} {error:?}").contains("private"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_diagnostic_stops_before_the_decoder() {
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let layout = Layout::under(root.path());
+        let profile = sesame_types::v1::TrustProfileName::try_from("work").unwrap();
+        let path = sesame_auth::v1::VaultMetadata::path(&layout, &profile).unwrap();
+        sesame_layout::v1::file::write(
+            &path,
+            br#"{"version":3,"enrolled_factors":[],"auth_policy":"Any","created_at":0,
+                "policy_changed_at":0,"kdf":"Argon2id","hkdf":"Blake3","private-field":true}"#,
+            sesame_layout::v1::file::Mode::OwnerOnly,
+        )
+        .unwrap();
+        let cause =
+            sesame_auth::v1::VaultMetadata::load(&Governance::start().scope(), &layout, &profile)
+                .unwrap_err();
+        let error = anyhow::Error::new(cause).context("unlock");
+        let (class, line, column) =
+            sesame_types::v1::PrivateCause::decoder_position(error.as_ref()).unwrap();
+        assert_eq!(class, sesame_types::v1::archive::Class::Data);
+        assert_eq!(line, 2);
+        assert!(column > 0);
+        assert!(!format!("{error:#} {error:?}").contains("private-field"));
+        assert_eq!(
+            diagnostic(&error),
+            format!("unlock: corrupt vault metadata {}", path.display())
+        );
+    }
 
     #[test]
     fn timeouts_exit_2_and_other_failures_exit_1() {

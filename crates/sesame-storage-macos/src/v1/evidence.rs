@@ -25,7 +25,7 @@ use sesame_storage_backend::v1::BackendError;
 use sesame_storage_backend::v1::enrollment::EnrolledVolume;
 use sesame_storage_backend::v1::specification::OwnerAccount;
 use sesame_storage_types::v1::diagnostic::{DiagnosticSeverity, StorageDiagnostic};
-use sesame_storage_types::v1::identity::StorageIdentity;
+use sesame_storage_types::v1::identity::{NilResourceUuid, ResourceUuid, StorageIdentity};
 use sesame_storage_types::v1::policy::{ConflictResolution, WorkspaceStorageSpec};
 use sesame_storage_types::v1::state::{
     BootIntegrationState, EncryptionState, MountState, OwnershipState, StorageAvailability,
@@ -230,6 +230,10 @@ pub struct MacOsEvidence {
     pub mount_name: String,
 }
 
+impl sesame_types::v1::exact::Payload for MacOsEvidence {
+    type Storage = Vec<u8>;
+}
+
 impl MacOsEvidence {
     /// The volume this plan targets, if positively identified.
     #[must_use]
@@ -248,12 +252,7 @@ impl MacOsEvidence {
     pub fn identity(&self) -> Result<Option<StorageIdentity>, BackendError> {
         self.target_volume()
             .map(|volume| {
-                StorageIdentity::apfs(volume.container, volume.volume).map_err(|source| {
-                    BackendError::Inaccessible {
-                        subject: "target APFS identity".into(),
-                        source: Box::new(source),
-                    }
-                })
+                StorageIdentity::apfs(volume.container, volume.volume).map_err(malformed_identity)
             })
             .transpose()
     }
@@ -316,7 +315,7 @@ pub(super) fn resolve_target(
             },
         };
     }
-    let named = apfs::volumes_named(listing, &spec.volume_name);
+    let named = apfs::volumes_named(listing, spec.volume_name.as_str());
     match named.as_slice() {
         [] => TargetResolution::Absent,
         [one] => match located(one) {
@@ -330,14 +329,14 @@ pub(super) fn resolve_target(
                 ConflictResolution::AdoptIfValid => TargetResolution::Adoptable(volume),
                 ConflictResolution::Reject | ConflictResolution::PurgeAndRecreate => {
                     TargetResolution::Conflict(TargetConflict::UnenrolledLabel {
-                        name: spec.volume_name.clone(),
+                        name: spec.volume_name.as_str().to_owned(),
                         volume: volume.volume,
                     })
                 }
             },
         },
         many => TargetResolution::Conflict(TargetConflict::DuplicateLabel {
-            name: spec.volume_name.clone(),
+            name: spec.volume_name.as_str().to_owned(),
             volumes: many
                 .iter()
                 .filter_map(|located| located.volume.volume_uuid.map(|uuid| uuid.0))
@@ -441,18 +440,13 @@ pub(super) fn inspect_automount(
     native: &impl Native,
     volume: &VolumeEvidence,
 ) -> Result<Option<PathBuf>, BackendError> {
-    let Some(name) = volume.name.as_deref() else {
-        return Ok(None);
-    };
-    let path = Path::new("/Volumes").join(name);
-    match native.mounted_at(&path) {
-        Ok(MountedAt::Volume { volume_uuid, .. }) if volume_uuid == volume.volume => Ok(Some(path)),
-        Ok(MountedAt::Volume { .. } | MountedAt::Nothing | MountedAt::Unidentified) => Ok(None),
-        Err(error) => Err(BackendError::Inaccessible {
-            subject: format!("mount at {}", path.display()),
-            source: Box::new(error),
-        }),
-    }
+    super::mount::automount(volume.name.as_deref(), volume.volume, |path| {
+        native.mounted_at(path)
+    })
+    .map_err(|error| BackendError::Inaccessible {
+        subject: "APFS automount".into(),
+        source: Box::new(error),
+    })
 }
 
 /// The file name of the mounter's plist inside the `LaunchDaemons`
@@ -518,33 +512,21 @@ const fn capabilities() -> WorkspaceStorageCapabilities {
     }
 }
 
-/// The diagnostic code and summary of a target conflict.
-const fn conflict_diagnostic(conflict: &TargetConflict) -> (&'static str, &'static str) {
+fn malformed_identity(_: NilResourceUuid) -> BackendError {
+    BackendError::MalformedEvidence {
+        tool: "diskutil",
+        detail: "nil APFS container or volume UUID".into(),
+    }
+}
+
+const fn conflict_diagnostic(conflict: &TargetConflict) -> StorageDiagnostic {
     match conflict {
-        TargetConflict::EnrolledVolumeMissing { .. } => (
-            "macos.apfs.enrolled_volume_missing",
-            "the enrolled workspace volume is not present",
-        ),
-        TargetConflict::EnrolledVolumeMoved { .. } => (
-            "macos.apfs.enrolled_volume_moved",
-            "the enrolled workspace volume is in a different container",
-        ),
-        TargetConflict::DuplicateLabel { .. } => (
-            "macos.apfs.duplicate_label",
-            "multiple APFS volumes carry the workspace label",
-        ),
-        TargetConflict::UnenrolledLabel { .. } => (
-            "macos.apfs.unenrolled_label",
-            "a volume carries the workspace label but is not enrolled",
-        ),
-        TargetConflict::MalformedIdentity { .. } => (
-            "macos.apfs.malformed_identity",
-            "diskutil reported a volume without a UUID pair",
-        ),
-        TargetConflict::EnrollmentNotApfs => (
-            "macos.apfs.enrollment_not_apfs",
-            "the enrollment names storage that is not an APFS volume",
-        ),
+        TargetConflict::EnrolledVolumeMissing { .. } => StorageDiagnostic::EnrolledVolumeMissing,
+        TargetConflict::EnrolledVolumeMoved { .. } => StorageDiagnostic::EnrolledVolumeMoved,
+        TargetConflict::DuplicateLabel { .. } => StorageDiagnostic::DuplicateLabel,
+        TargetConflict::UnenrolledLabel { .. } => StorageDiagnostic::UnenrolledLabel,
+        TargetConflict::MalformedIdentity { .. } => StorageDiagnostic::MalformedIdentity,
+        TargetConflict::EnrollmentNotApfs => StorageDiagnostic::EnrollmentNotApfs,
     }
 }
 
@@ -553,33 +535,24 @@ const fn conflict_diagnostic(conflict: &TargetConflict) -> (&'static str, &'stat
 fn project_target(
     evidence: &MacOsEvidence,
     diagnostics: &mut Vec<StorageDiagnostic>,
-) -> (StorageAvailability, StorageIdentityState) {
-    match &evidence.target {
+) -> Result<(StorageAvailability, StorageIdentityState), BackendError> {
+    Ok(match &evidence.target {
         TargetResolution::Absent => (StorageAvailability::Absent, StorageIdentityState::None),
         TargetResolution::Enrolled(volume) => (
             StorageAvailability::Available,
             StorageIdentityState::Known {
-                display: format!("{}:{}", volume.container, volume.volume),
+                identity: StorageIdentity::apfs(volume.container, volume.volume)
+                    .map_err(malformed_identity)?,
             },
         ),
         TargetResolution::Adoptable(volume) => {
-            diagnostics.push(
-                StorageDiagnostic::new(
-                    "macos.apfs.unenrolled_volume",
-                    DiagnosticSeverity::Warning,
-                    "an existing volume carries the workspace label and will be adopted",
-                )
-                .with_str("volume", volume.volume.to_string()),
-            );
+            diagnostics.push(StorageDiagnostic::UnenrolledVolume {
+                volume: ResourceUuid::new(volume.volume).map_err(malformed_identity)?,
+            });
             (StorageAvailability::Degraded, StorageIdentityState::Unknown)
         }
         TargetResolution::Conflict(conflict) => {
-            let (code, summary) = conflict_diagnostic(conflict);
-            diagnostics.push(StorageDiagnostic::new(
-                code,
-                DiagnosticSeverity::Error,
-                summary,
-            ));
+            diagnostics.push(conflict_diagnostic(conflict));
             let identity = match (conflict, &evidence.enrollment) {
                 (
                     TargetConflict::EnrolledVolumeMoved {
@@ -587,53 +560,52 @@ fn project_target(
                         volume,
                         ..
                     },
-                    Some(expected),
+                    Some(StorageIdentity::Apfs {
+                        container_uuid,
+                        volume_uuid,
+                    }),
                 ) => StorageIdentityState::Mismatched {
-                    expected: format!("{expected:?}"),
-                    observed: format!("{actual_container}:{volume}"),
+                    expected: StorageIdentity::Apfs {
+                        container_uuid: *container_uuid,
+                        volume_uuid: *volume_uuid,
+                    },
+                    observed: StorageIdentity::apfs(*actual_container, *volume)
+                        .map_err(malformed_identity)?,
                 },
                 _ => StorageIdentityState::Unknown,
             };
             (StorageAvailability::Conflicting, identity)
         }
-    }
+    })
 }
 
 /// What is mounted at `mount_point`, its diagnostics appended to
 /// `diagnostics`.
 fn project_mount(
     evidence: &MacOsEvidence,
-    mount_point: &Path,
+    mount_point: &sesame_storage_types::v1::policy::WorkspaceMountPoint,
     diagnostics: &mut Vec<StorageDiagnostic>,
-) -> MountState {
-    match (&evidence.mount, evidence.target_volume()) {
+) -> Result<MountState, BackendError> {
+    Ok(match (&evidence.mount, evidence.target_volume()) {
         (MountEvidence::MountPointAbsent, _) => MountState::MountPointAbsent,
         (MountEvidence::Nothing, _) => MountState::Unmounted,
         (MountEvidence::Volume { volume, .. }, Some(target)) if *volume == target.volume => {
             MountState::Mounted {
-                path: mount_point.to_path_buf(),
+                path: mount_point.try_into().map_err(BackendError::Reservation)?,
             }
         }
         (MountEvidence::Volume { volume, .. }, _) => {
-            diagnostics.push(
-                StorageDiagnostic::new(
-                    "macos.mount.foreign_volume",
-                    DiagnosticSeverity::Error,
-                    "a different volume is mounted at the workspace mount point",
-                )
-                .with_str("volume", volume.to_string()),
-            );
+            diagnostics.push(match ResourceUuid::new(*volume) {
+                Ok(volume) => StorageDiagnostic::ForeignVolume { volume },
+                Err(_) => StorageDiagnostic::UnidentifiedMount,
+            });
             MountState::OccupiedByOther
         }
         (MountEvidence::Unidentified, _) => {
-            diagnostics.push(StorageDiagnostic::new(
-                "macos.mount.unidentified",
-                DiagnosticSeverity::Error,
-                "a filesystem without a volume UUID is mounted at the workspace mount point",
-            ));
+            diagnostics.push(StorageDiagnostic::UnidentifiedMount);
             MountState::OccupiedByOther
         }
-    }
+    })
 }
 
 /// The boot integration, its diagnostics appended to `diagnostics`.
@@ -657,21 +629,21 @@ fn project_boot(
         _ => BootIntegrationState::Degraded,
     };
     if evidence.boot_service.plist == PlistEvidence::Differs {
-        diagnostics.push(StorageDiagnostic::new(
-            "macos.boot.stale_plist",
-            DiagnosticSeverity::Warning,
-            "the installed boot mounter plist is not the one this version installs",
-        ));
+        diagnostics.push(StorageDiagnostic::StalePlist);
     }
     boot
 }
 
 /// Project native evidence to portable state.
-#[must_use]
-pub fn project(evidence: &MacOsEvidence, spec: &WorkspaceStorageSpec) -> WorkspaceStorageState {
+/// # Errors
+/// Rejects malformed native identifiers and directory mode bits.
+pub fn project(
+    evidence: &MacOsEvidence,
+    spec: &WorkspaceStorageSpec,
+) -> Result<WorkspaceStorageState, BackendError> {
     let mut diagnostics = Vec::new();
-    let (availability, identity) = project_target(evidence, &mut diagnostics);
-    let mount = project_mount(evidence, spec.mount_point.as_path(), &mut diagnostics);
+    let (availability, identity) = project_target(evidence, &mut diagnostics)?;
+    let mount = project_mount(evidence, &spec.mount_point, &mut diagnostics)?;
 
     let encryption = match evidence.target_volume().map(|volume| volume.encryption) {
         Some(VolumeEncryptionEvidence::Encrypted) => EncryptionState::Encrypted,
@@ -683,58 +655,27 @@ pub fn project(evidence: &MacOsEvidence, spec: &WorkspaceStorageSpec) -> Workspa
     };
 
     let ownership = match (&evidence.root, &mount) {
-        (RootNode::Directory { uid, gid, mode }, MountState::Mounted { .. }) => {
-            if *uid == evidence.owner.uid
-                && *gid == evidence.owner.gid
-                && *mode == evidence.requested_mode
-            {
-                OwnershipState::Correct
-            } else {
-                OwnershipState::Incorrect {
-                    expected_owner: format!(
-                        "{}:{} mode {:o}",
-                        evidence.owner.uid, evidence.owner.gid, evidence.requested_mode
-                    ),
-                    actual_owner: format!("{uid}:{gid} mode {mode:o}"),
-                }
-            }
-        }
+        (RootNode::Directory { uid, gid, mode }, MountState::Mounted { .. }) => evidence
+            .owner
+            .ownership(spec.root_mode, *uid, *gid, *mode)?,
         _ => OwnershipState::Unknown,
     };
 
     let boot = project_boot(evidence, &mut diagnostics);
 
-    if let SyntheticEvidence::Conflicting { line } = &evidence.synthetic {
-        diagnostics.push(
-            StorageDiagnostic::new(
-                "macos.synthetic.conflicting_entry",
-                DiagnosticSeverity::Error,
-                "synthetic.conf has a conflicting entry for the workspace mount",
-            )
-            .with_str("line", line.clone()),
-        );
+    if matches!(evidence.synthetic, SyntheticEvidence::Conflicting { .. }) {
+        diagnostics.push(StorageDiagnostic::SyntheticConflict);
     }
-    if let FstabEvidence::Conflicting { line } = &evidence.fstab {
-        diagnostics.push(
-            StorageDiagnostic::new(
-                "macos.fstab.conflicting_entry",
-                DiagnosticSeverity::Error,
-                "fstab has a conflicting entry for the workspace mount point",
-            )
-            .with_str("line", line.clone()),
-        );
+    if matches!(evidence.fstab, FstabEvidence::Conflicting { .. }) {
+        diagnostics.push(StorageDiagnostic::FstabConflict);
     }
     if encryption == EncryptionState::EncryptedCredentialUnavailable {
-        diagnostics.push(StorageDiagnostic::new(
-            "macos.encryption.locked",
-            DiagnosticSeverity::Error,
-            "the workspace volume is encrypted and locked; no credential is available",
-        ));
+        diagnostics.push(StorageDiagnostic::LockedVolume);
     }
 
     let has_error = diagnostics
         .iter()
-        .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
+        .any(|diagnostic| diagnostic.severity() == DiagnosticSeverity::Error);
     let health = match (availability, &mount, &ownership) {
         (StorageAvailability::Conflicting, _, _) => StorageHealth::Error,
         _ if has_error => StorageHealth::Error,
@@ -751,7 +692,7 @@ pub fn project(evidence: &MacOsEvidence, spec: &WorkspaceStorageSpec) -> Workspa
         (availability, _) => availability,
     };
 
-    WorkspaceStorageState {
+    Ok(WorkspaceStorageState {
         availability,
         identity,
         mount,
@@ -761,7 +702,7 @@ pub fn project(evidence: &MacOsEvidence, spec: &WorkspaceStorageSpec) -> Workspa
         health,
         capabilities: capabilities(),
         diagnostics,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -805,8 +746,11 @@ mod tests {
         let mut enrolled = enrollment(STARTUP_CONTAINER, WORKSPACE_VOLUME);
         enrolled.identity = StorageIdentity::LinuxDedicated {
             backing: sesame_storage_types::v1::identity::BackingIdentity::Device {
-                persistent_id: "wwn-0x5000c500a1b2c3d4".into(),
-                size_bytes: 1 << 30,
+                persistent_id: sesame_storage_types::v1::identity::DeviceIdentifier::new(
+                    "wwn-0x5000c500a1b2c3d4",
+                )
+                .unwrap(),
+                size_bytes: std::num::NonZeroU64::new(1 << 30).unwrap(),
             },
             luks_uuid: None,
             filesystem_uuid: sesame_storage_types::v1::identity::ResourceUuid::new(uuid(
@@ -957,11 +901,60 @@ mod tests {
                 },
             ),
             &spec(ConflictResolution::Reject),
-        );
+        )
+        .unwrap();
         assert_eq!(state.health, StorageHealth::Healthy);
+        assert_eq!(
+            state.identity,
+            StorageIdentityState::Known {
+                identity: enrollment(STARTUP_CONTAINER, WORKSPACE_VOLUME).identity
+            }
+        );
         assert_eq!(state.availability, StorageAvailability::Available);
         assert_eq!(state.boot, BootIntegrationState::Installed);
         assert_eq!(state.ownership, OwnershipState::Correct);
+    }
+
+    #[test]
+    fn projection_retains_both_apfs_identities_without_configuration_contents() {
+        let enrolled = enrollment(STARTUP_CONTAINER, WORKSPACE_VOLUME);
+        let mut observed = evidence(
+            TargetResolution::Conflict(TargetConflict::EnrolledVolumeMoved {
+                expected_container: uuid(STARTUP_CONTAINER),
+                actual_container: Uuid::from_u128(9),
+                volume: uuid(WORKSPACE_VOLUME),
+            }),
+            MountEvidence::Volume {
+                volume: Uuid::nil(),
+                container: None,
+            },
+        );
+        observed.enrollment = Some(enrolled.identity.clone());
+        observed.synthetic = SyntheticEvidence::Conflicting {
+            line: "private".into(),
+        };
+        observed.fstab = FstabEvidence::Conflicting {
+            line: "private".into(),
+        };
+        let state = project(&observed, &spec(ConflictResolution::Reject)).unwrap();
+        assert_eq!(
+            state.identity,
+            StorageIdentityState::Mismatched {
+                expected: enrolled.identity,
+                observed: StorageIdentity::apfs(Uuid::from_u128(9), uuid(WORKSPACE_VOLUME))
+                    .unwrap(),
+            }
+        );
+        assert_eq!(
+            state.diagnostics,
+            [
+                StorageDiagnostic::EnrolledVolumeMoved,
+                StorageDiagnostic::UnidentifiedMount,
+                StorageDiagnostic::SyntheticConflict,
+                StorageDiagnostic::FstabConflict,
+            ]
+        );
+        assert!(!serde_json::to_string(&state).unwrap().contains("private"));
     }
 
     #[test]
@@ -970,19 +963,20 @@ mod tests {
             &evidence(
                 TargetResolution::Enrolled(workspace_volume()),
                 MountEvidence::Volume {
-                    volume: Uuid::nil(),
+                    volume: Uuid::from_u128(1),
                     container: None,
                 },
             ),
             &spec(ConflictResolution::Reject),
-        );
+        )
+        .unwrap();
         assert_eq!(state.mount, MountState::OccupiedByOther);
         assert_eq!(state.health, StorageHealth::Error);
         assert!(
             state
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "macos.mount.foreign_volume")
+                .any(|d| d.code() == "macos.mount.foreign_volume")
         );
     }
 
@@ -997,14 +991,15 @@ mod tests {
                 MountEvidence::Nothing,
             ),
             &spec(ConflictResolution::Reject),
-        );
+        )
+        .unwrap();
         assert_eq!(state.availability, StorageAvailability::Conflicting);
         assert_eq!(state.health, StorageHealth::Error);
         assert!(
             state
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "macos.apfs.duplicate_label")
+                .any(|d| d.code() == "macos.apfs.duplicate_label")
         );
     }
 
@@ -1015,7 +1010,8 @@ mod tests {
         let state = project(
             &evidence(TargetResolution::Enrolled(volume), MountEvidence::Nothing),
             &spec(ConflictResolution::Reject),
-        );
+        )
+        .unwrap();
         assert_eq!(
             state.encryption,
             EncryptionState::EncryptedCredentialUnavailable
@@ -1031,7 +1027,8 @@ mod tests {
                 MountEvidence::MountPointAbsent,
             ),
             &spec(ConflictResolution::Reject),
-        );
+        )
+        .unwrap();
         assert_eq!(state.boot, BootIntegrationState::RebootRequired);
         assert_eq!(state.mount, MountState::MountPointAbsent);
     }

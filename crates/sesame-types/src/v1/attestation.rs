@@ -25,6 +25,153 @@ const CUSTODY_DOMAIN: &[u8] = b"sesame.audit.custody-acknowledgement.v1\0";
 
 mod signature;
 
+/// The only schema admitted for both signed origins and individual audit frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct AuditSchema;
+
+impl AuditSchema {
+    const VERSION: u32 = 2;
+}
+
+impl From<AuditSchema> for u32 {
+    fn from(_: AuditSchema) -> Self {
+        AuditSchema::VERSION
+    }
+}
+
+impl TryFrom<u32> for AuditSchema {
+    type Error = &'static str;
+
+    fn try_from(version: u32) -> std::result::Result<Self, Self::Error> {
+        (version == Self::VERSION)
+            .then_some(Self)
+            .ok_or("unsupported audit schema")
+    }
+}
+
+/// Original audit bytes, including the delimiter. The payload is opaque to
+/// the bus: only the profile history interprets it and checks its commitment.
+#[derive(Debug)]
+pub struct AuditFrame(super::log_frame::Frame);
+
+impl super::exact::driver::Contract for AuditFrame {
+    const BYTES: usize = 64 * 1024;
+}
+
+impl AuditFrame {
+    pub const LIMIT: u64 = super::exact::driver::Scope::<Self>::FILE_BYTES + 1;
+
+    #[must_use]
+    pub fn frame(&self) -> &super::log_frame::Frame {
+        &self.0
+    }
+}
+
+impl TryFrom<super::log_frame::Frame> for AuditFrame {
+    type Error = super::log_frame::Invalid;
+
+    fn try_from(frame: super::log_frame::Frame) -> std::result::Result<Self, Self::Error> {
+        super::log_frame::end_position(0, frame.stored().len(), Self::LIMIT)
+            .ok_or(super::log_frame::Invalid)?;
+        std::str::from_utf8(frame.stored()).map_err(|_| super::log_frame::Invalid)?;
+        Ok(Self(frame))
+    }
+}
+
+impl TryFrom<String> for AuditFrame {
+    type Error = super::log_frame::Invalid;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        super::log_frame::Frame::parse(text.into_bytes(), Self::LIMIT).map(Self)
+    }
+}
+
+impl Serialize for AuditFrame {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let bytes = self.0.stored();
+        if serializer.is_human_readable() {
+            serializer.serialize_str(std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?)
+        } else {
+            serializer.serialize_bytes(bytes)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AuditFrame {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        let framed = super::exact::Text {
+            description: "a complete bounded audit frame",
+            admit: |text| {
+                super::log_frame::end_position(0, text.len(), Self::LIMIT)
+                    .map(|_| ())
+                    .ok_or("audit frame exceeds limit")
+            },
+            construct: Self::try_from,
+        };
+        if decoder.is_human_readable() {
+            decoder.deserialize_str(framed)
+        } else {
+            decoder.deserialize_bytes(super::exact::Utf8(framed))
+        }
+    }
+}
+
+/// Historical evidence only. Independent trust and verification are required.
+/// Wire keys: 0 `record` (opaque framed bytes), 1 `acknowledgement`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditReceipt {
+    pub record: AuditFrame,
+    pub acknowledgement: CustodyAcknowledgement,
+}
+
+impl TryFrom<&AuditReceipt> for AuditReceipt {
+    type Error = std::collections::TryReserveError;
+
+    fn try_from(receipt: &AuditReceipt) -> std::result::Result<Self, Self::Error> {
+        Ok(Self {
+            record: AuditFrame(super::log_frame::Frame::try_from(receipt.record.frame())?),
+            acknowledgement: receipt.acknowledgement.clone(),
+        })
+    }
+}
+
+// Custody requests carry signed records. Changes to their private fields
+// require review alongside the public helper request schema.
+#[cfg(test)]
+mod custody_schema {
+    use super::*;
+
+    const _: fn(AuditDigest) = |AuditDigest { hash, bytes }| {
+        let _: (AuditHash, [u8; 32]) = (hash, bytes);
+    };
+    const _: fn(AuditGenesis) = |genesis| {
+        let AuditGenesis {
+            schema_version: AuditSchema,
+            hash,
+            log_id,
+            installation_id,
+            authority,
+            signature,
+        } = genesis;
+        let _: (AuditHash, Uuid, Uuid, [u8; 32], [u8; 64]) =
+            (hash, log_id, installation_id, authority, signature);
+    };
+    const _: fn(AuditCheckpoint) = |checkpoint| {
+        let AuditCheckpoint {
+            origin,
+            sequence,
+            head,
+            signature,
+        } = checkpoint;
+        let _: (AuditDigest, u64, AuditDigest, [u8; 64]) = (origin, sequence, head, signature);
+    };
+}
+
 /// An Ed25519 authority that attests records: the audit writer's, or the
 /// custodian's. Its holder keeps the private material; a record carries
 /// the signature alone.
@@ -37,6 +184,7 @@ pub trait AuditSigner {
 }
 
 /// Independent attestation that custody durably retained this exact checkpoint.
+/// Wire keys: 0 `checkpoint`, 1 `signature` (64 bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustodyAcknowledgement {
@@ -83,10 +231,12 @@ impl CustodyAcknowledgement {
 
 /// A 32-byte digest of a history and the algorithm it was computed under.
 /// Digests under different algorithms are unequal whatever their bytes.
+/// Wire keys: 0 `hash`, 1 `bytes` (32 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditDigest {
     hash: AuditHash,
+    #[serde(deserialize_with = "crate::v1::exact::fixed::tuple")]
     bytes: [u8; 32],
 }
 
@@ -155,15 +305,27 @@ impl Digester {
 
 /// A unique audit history bound to one installation, one signing authority
 /// and one hash algorithm.
+/// Wire keys: 0 `schema_version`, 1 `hash`, 2 `log_id`, 3 `installation_id`,
+/// 4 `authority` (32 bytes), 5 `signature` (64 bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditGenesis {
+    schema_version: AuditSchema,
     pub hash: AuditHash,
     pub log_id: Uuid,
     pub installation_id: Uuid,
+    #[serde(deserialize_with = "crate::v1::exact::fixed::tuple")]
     pub authority: [u8; 32],
     #[serde(with = "signature")]
     signature: [u8; 64],
+}
+
+impl super::exact::Payload for AuditGenesis {
+    type Storage = Vec<u8>;
+}
+
+impl super::exact::driver::Contract for AuditGenesis {
+    const BYTES: usize = 4096;
 }
 
 impl AuditGenesis {
@@ -179,6 +341,7 @@ impl AuditGenesis {
     ) -> Result<Self> {
         validate_ids(log_id, installation_id)?;
         let mut origin = Self {
+            schema_version: AuditSchema,
             hash,
             log_id,
             installation_id,
@@ -220,6 +383,7 @@ impl AuditGenesis {
     pub fn digest(&self) -> AuditDigest {
         let mut digester = Digester::new(self.hash);
         digester.update(GENESIS_DOMAIN);
+        digester.update(&u32::from(self.schema_version).to_be_bytes());
         digester.update(self.log_id.as_bytes());
         digester.update(self.installation_id.as_bytes());
         digester.update(&self.authority);
@@ -228,6 +392,7 @@ impl AuditGenesis {
 }
 
 /// Signed committed head. Freshness requires an independently retained latest checkpoint.
+/// Wire keys: 0 `origin`, 1 `sequence`, 2 `head`, 3 `signature` (64 bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditCheckpoint {
@@ -236,6 +401,14 @@ pub struct AuditCheckpoint {
     pub head: AuditDigest,
     #[serde(with = "signature")]
     signature: [u8; 64],
+}
+
+impl super::exact::Payload for AuditCheckpoint {
+    type Storage = Vec<u8>;
+}
+
+impl super::exact::driver::Contract for AuditCheckpoint {
+    const BYTES: usize = 4096;
 }
 
 impl AuditCheckpoint {
@@ -320,11 +493,11 @@ fn validate_ids(log: Uuid, installation: Uuid) -> Result<()> {
 }
 
 fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8]) -> Result<()> {
-    let public = VerifyingKey::from_bytes(key)
-        .map_err(|e| Error::Other(format!("invalid audit authority: {e}")))?;
+    let public =
+        VerifyingKey::from_bytes(key).map_err(Error::audit_custody("invalid audit authority"))?;
     let signature = Signature::from_slice(signature)
-        .map_err(|e| Error::Other(format!("invalid audit signature: {e}")))?;
+        .map_err(Error::audit_custody("invalid audit signature"))?;
     public
         .verify_strict(message, &signature)
-        .map_err(|e| Error::Other(format!("audit attestation rejected: {e}")))
+        .map_err(Error::audit_custody("audit attestation rejected"))
 }

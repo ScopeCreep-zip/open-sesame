@@ -1,6 +1,6 @@
 use std::fmt;
 
-use super::{BoxFuture, SensitiveBytes};
+use super::{BoxFuture, PrivateCause, SensitiveBytes};
 
 /// One credential in a [`CredentialStore`]: the application `service` and
 /// the `account` within it. On the Secret Service these are the `service`
@@ -34,16 +34,16 @@ pub enum CredentialPersistence {
 /// Why a [`CredentialStore`] operation failed. A credential that does not
 /// exist is not an error: [`CredentialStore::get`] answers `None` and
 /// [`CredentialStore::delete`] answers `false`.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum CredentialError {
     /// No store is reachable (no session bus, no keyring service, no
     /// portal).
-    #[error("credential store unavailable: {0}")]
-    Unavailable(String),
+    #[error("credential store unavailable")]
+    Unavailable(#[source] PrivateCause),
     /// The store, or the collection holding the credential, is locked and
     /// was not unlocked.
-    #[error("credential store is locked: {0}")]
-    Locked(String),
+    #[error("credential store is locked")]
+    Locked(#[source] PrivateCause),
     /// The user dismissed the store's unlock or access prompt.
     #[error("the credential store's prompt was dismissed")]
     Dismissed,
@@ -52,8 +52,33 @@ pub enum CredentialError {
     #[error("{count} credentials match {id}; expected at most one")]
     Ambiguous { id: CredentialId, count: usize },
     /// The store failed the operation.
-    #[error("credential store failure: {0}")]
-    Platform(String),
+    #[error("credential store failure")]
+    Platform(#[source] PrivateCause),
+    /// The store answered, but the local process could not retain the value.
+    #[error("protected credential storage unavailable")]
+    Storage(#[from] super::ProtectedAllocError),
+}
+
+impl CredentialError {
+    /// Public result of looking up the platform keyring factor.
+    #[must_use]
+    pub const fn keyring_failure(&self) -> super::KeyringFailure {
+        use super::KeyringFailure;
+        match self {
+            Self::Storage(_) => KeyringFailure::StorageUnavailable,
+            Self::Unavailable(_) | Self::Platform(_) => KeyringFailure::StoreUnreachable,
+            Self::Locked(_) | Self::Dismissed => KeyringFailure::FactorRefused,
+            Self::Ambiguous { .. } => {
+                KeyringFailure::Enrollment(super::EnrollmentFailure::Unreadable)
+            }
+        }
+    }
+}
+
+impl fmt::Debug for CredentialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 /// The operating system's store of per-user secrets: the freedesktop

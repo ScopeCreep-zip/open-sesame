@@ -14,21 +14,25 @@ use super::state::WorkspaceStorageState;
 
 /// Portable result classification. Numeric process exit codes belong to the
 /// application; this vocabulary preserves distinctions across interfaces.
+/// Wire variants: 0 converged, 1 changed, 2 deferred, 3 busy, 4 denied,
+/// 5 stale, 6 failed, 7 indeterminate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum StorageOutcomeKind {
-    Converged,
-    Changed,
-    Deferred,
-    Busy,
-    Denied,
-    Stale,
-    Failed,
-    Indeterminate,
+    Converged = 0,
+    Changed = 1,
+    Deferred = 2,
+    Busy = 3,
+    Denied = 4,
+    Stale = 5,
+    Failed = 6,
+    Indeterminate = 7,
 }
 
 /// Result of applying or recovering a workspace storage operation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Wire keys: 0 operation, 1 state, 2 completed, 3 already satisfied, 4 deferred, 5 warnings.
+#[derive(Debug, Clone)]
+#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct WorkspaceStorageOutcome {
     operation_id: OperationId,
     state: WorkspaceStorageState,
@@ -103,22 +107,34 @@ impl WorkspaceStorageOutcome {
     }
 }
 
-/// A storage action the helper performed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// How the helper established the postcondition after an attempt.
+/// Wire variants: 0 executed, 1 converged despite command failure, 2 verified on recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Completion {
+    Executed = 0,
+    ConvergedAfterError = 1,
+    VerifiedOnRecovery = 2,
+}
+
+/// Wire keys: 0 effect, 1 completion evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompletedAction {
     pub effect: StorageEffect,
-    /// Human-readable description of what happened.
-    pub detail: String,
+    pub completion: Completion,
 }
 
 /// Why an action takes effect only later.
+/// Wire variants: 0 reboot, 1 approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum DeferralReason {
     /// A reboot activates the change (for example `synthetic.conf`).
-    RebootRequired,
+    RebootRequired = 0,
     /// A background item awaits user approval
     /// (`SMAppService` `RequiresApproval`).
-    ApprovalRequired,
+    ApprovalRequired = 1,
 }
 
 impl DeferralReason {
@@ -130,26 +146,15 @@ impl DeferralReason {
             Self::ApprovalRequired => InterruptionRequirement::Approval,
         }
     }
-
-    /// What the user must do.
-    #[must_use]
-    pub const fn user_action(self) -> &'static str {
-        match self {
-            Self::RebootRequired => "Restart the computer",
-            Self::ApprovalRequired => {
-                "Approve Open Sesame in System Settings > General > Login Items"
-            }
-        }
-    }
 }
 
 /// An action that takes effect only after user or system action.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Wire keys: 0 effect, 1 reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeferredAction {
     pub effect: StorageEffect,
     pub reason: DeferralReason,
-    /// Human-readable detail of what was staged.
-    pub detail: String,
 }
 
 #[cfg(test)]
@@ -195,7 +200,6 @@ mod tests {
         DeferredAction {
             effect: StorageEffect::ConfigureMountPoint,
             reason,
-            detail: "staged".into(),
         }
     }
 
@@ -228,10 +232,41 @@ mod tests {
     }
 
     #[test]
-    fn every_reason_has_distinct_user_action() {
-        assert_ne!(
-            DeferralReason::RebootRequired.user_action(),
-            DeferralReason::ApprovalRequired.user_action()
+    fn outcomes_admit_only_the_effect_and_its_typed_evidence() {
+        use sesame_types::v1::{archive, exact};
+        for (code, completion) in [
+            (0, Completion::Executed),
+            (1, Completion::ConvergedAfterError),
+            (2, Completion::VerifiedOnRecovery),
+        ] {
+            assert_eq!(
+                exact::decode::<CompletedAction>(&[4, code]).unwrap(),
+                CompletedAction {
+                    effect: StorageEffect::Mount,
+                    completion
+                }
+            );
+        }
+        assert_eq!(
+            exact::decode::<DeferredAction>(&[1, 1]).unwrap(),
+            deferred(DeferralReason::ApprovalRequired)
+        );
+        for bytes in [&[14, 0][..], &[1], &[1, 3], &[1, 0, 0]] {
+            assert!(exact::decode::<CompletedAction>(bytes).is_err());
+            assert!(exact::decode::<DeferredAction>(bytes).is_err());
+        }
+        assert!(exact::decode::<DeferredAction>(&[1, 2]).is_err());
+        assert!(
+            archive::decode::<CompletedAction>(
+                br#"{"effect":"Mount","completion":"Executed","detail":"private"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            archive::decode::<DeferredAction>(
+                br#"{"effect":"Mount","reason":"RebootRequired","detail":"private"}"#
+            )
+            .is_err()
         );
     }
 }

@@ -7,6 +7,7 @@ use sesame_auth::v1::VaultAuthBackend as _;
 use sesame_bus::v1::dialler::Dialler;
 use sesame_bus::v1::transition;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
     AuditHash, AuthCombineMode, AuthFactorId, AuthorizationInteraction, HubRequest,
     ProfileAvailability, Reply, SecurityLevel, TrustProfileName, VaultsObserved,
@@ -185,16 +186,18 @@ pub(crate) async fn cmd_init(
         .context("Failed to parse [crypto] configuration")?;
 
     step_header(2, total_steps, "Installation Identity");
-    let (installation_id, unpublished) = init_installation(layout, org)?;
+    let (installation_id, unpublished) = init_installation(bus.owner(), layout, org).await?;
 
     step_header(3, total_steps, "Audit Log");
     init_audit(
+        bus.owner(),
         layout,
         installation_id,
         crypto.audit_hash,
         &config.global.audit.custody,
         interaction,
-    )?;
+    )
+    .await?;
     // The identity is published last of what it names. A profile daemon
     // already running opens the audit log when the installation file
     // appears, and ends when the trust that file's installation needs is
@@ -261,15 +264,24 @@ fn init_config(layout: &Layout) -> anyhow::Result<()> {
 /// The installation id an interrupted `sesame init` left: the one its
 /// audit genesis names, made before the installation file was published.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn interrupted_identity(layout: &Layout) -> anyhow::Result<Option<uuid::Uuid>> {
+async fn interrupted_identity(
+    owner: &Governance,
+    layout: &Layout,
+) -> anyhow::Result<Option<uuid::Uuid>> {
     use sesame_profile::v1::audit::provisioned;
-    let directory = provisioned::directory(layout)?;
-    Ok(provisioned::genesis(&directory)?.map(|genesis| genesis.installation_id))
+    let directory = std::sync::Arc::new(provisioned::directory(layout)?);
+    Ok(super::audit::files(owner, &directory)
+        .load_genesis()
+        .await?
+        .map(|genesis| genesis.installation_id))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn interrupted_identity(_layout: &Layout) -> anyhow::Result<Option<uuid::Uuid>> {
-    Ok(None)
+fn interrupted_identity(
+    _owner: &Governance,
+    _layout: &Layout,
+) -> std::future::Ready<anyhow::Result<Option<uuid::Uuid>>> {
+    std::future::ready(Ok(None))
 }
 
 /// The installation's identity and its id: the recorded one, or one made
@@ -278,7 +290,8 @@ fn interrupted_identity(_layout: &Layout) -> anyhow::Result<Option<uuid::Uuid>> 
 /// interrupted before it published is made again under the same id, the
 /// one its audit genesis names, so the run that completes it continues
 /// that installation's history.
-fn init_installation(
+async fn init_installation(
+    owner: &Governance,
     layout: &Layout,
     org: Option<&str>,
 ) -> anyhow::Result<(uuid::Uuid, Option<sesame_config::v1::InstallationConfig>)> {
@@ -288,9 +301,11 @@ fn init_installation(
     }
 
     let machine_id = sesame_config::v1::read_machine_id(layout)?;
-    let id = interrupted_identity(layout)?.unwrap_or_else(uuid::Uuid::new_v4);
+    let id = interrupted_identity(owner, layout)
+        .await?
+        .unwrap_or_else(uuid::Uuid::new_v4);
     let install = sesame_config::v1::InstallationConfig::new(id, org, machine_id.as_deref());
-    let identity = install.identity()?;
+    let identity = sesame_types::v1::InstallationId::from(&install);
 
     println!("        Installation ID: {}", identity.id);
     println!("        Namespace:       {}", identity.namespace);
@@ -329,7 +344,8 @@ fn init_installation(
 /// holds the checkpoints is recorded in the trust and stated here. The
 /// profile daemon opens no audit log without the trust.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn init_audit(
+async fn init_audit(
+    owner: &std::sync::Arc<Governance>,
     layout: &Layout,
     installation_id: uuid::Uuid,
     hash: AuditHash,
@@ -341,8 +357,18 @@ fn init_audit(
     use sesame_profile::v1::audit::remote::{RemoteCustody, helper_installed};
     use sesame_types::v1::{AuditCustody, CustodyHolder};
 
-    let directory = provisioned::directory(layout)?;
-    let witnessed = JournalWitness::available(layout)?;
+    use crate::v1::audit::{READ, files};
+    use provisioned::{AuditIo as _, Steps as _};
+    let directory = READ.step().directory(layout).await?;
+    let host = layout.clone();
+    let witnessed = READ
+        .step()
+        .blocking(move || JournalWitness::available(&host))
+        .await?;
+    let installed = async || {
+        let host = layout.clone();
+        READ.step().blocking(move || helper_installed(&host)).await
+    };
     // The custody by `holder` on this host, held to the floor and stated
     // where it leaves something undetected.
     let standing = |holder: CustodyHolder| -> anyhow::Result<AuditCustody> {
@@ -352,12 +378,7 @@ fn init_audit(
             .map_err(|below| anyhow::anyhow!(below))?;
         Ok(standing)
     };
-    let state = |standing: AuditCustody| {
-        if let Some(undetected) = standing.undetected() {
-            step_warn(&format!("{} {undetected}", standing.held()));
-        }
-    };
-    if let Some(trust) = provisioned::trust(&directory)? {
+    if let Some(trust) = files(owner, &directory).load_trust().await? {
         anyhow::ensure!(
             trust.installation_id == installation_id,
             "Audit trust is recorded for installation {}. This installation is {installation_id}.",
@@ -365,8 +386,8 @@ fn init_audit(
         );
         let standing = standing(trust.custodian)?;
         step_skip("Audit trust recorded");
-        state(standing);
-        if trust.custodian == CustodyHolder::Account && helper_installed(layout)? {
+        audit_warning(standing);
+        if trust.custodian == CustodyHolder::Account && installed().await? {
             println!(
                 "        The storage helper is installed. Run `sesame audit adopt-helper` to \
                  move the checkpoints to it."
@@ -374,60 +395,81 @@ fn init_audit(
         }
         return Ok(());
     }
-    if !helper_installed(layout)? {
-        let standing = standing(CustodyHolder::Account)?;
-        let enrollment = provisioned::provision(&directory, hash, installation_id)?;
-        step_done("Audit signing key and genesis provisioned");
-        let trust = enroll_account(&directory, &enrollment)?;
-        provisioned::record_trust(&directory, &enrollment, trust)?;
+    let account = (!installed().await?)
+        .then(|| standing(CustodyHolder::Account))
+        .transpose()?;
+    let enrollment = files(owner, &directory)
+        .provision(hash, installation_id)
+        .await?;
+    step_done("Audit signing key and genesis provisioned");
+    if let Some(standing) = account {
+        let trust = enroll_account(owner, &READ, &directory, &enrollment).await?;
+        files(owner, &directory)
+            .record_trust(&enrollment, trust)
+            .await?;
         step_done("Audit trust recorded. The account holds the checkpoints");
-        state(standing);
+        audit_warning(standing);
         return Ok(());
     }
-    let enrollment = provisioned::provision(&directory, hash, installation_id)?;
-    step_done("Audit signing key and genesis provisioned");
     let custody = RemoteCustody::enrolled_by(
+        owner,
+        &READ,
         layout,
         installation_id,
         enrollment.genesis.authority,
-        || {
+        async || {
             crate::v1::audit::enroll_at_helper(
+                owner,
+                &READ.step(),
                 layout,
                 interaction,
                 &enrollment.genesis,
                 &enrollment.initial,
-            )?;
+            )
+            .await?;
             step_done("Audit history enrolled with the storage helper");
             Ok(())
         },
-    )?;
+    )
+    .await?;
     anyhow::ensure!(
         *custody.genesis() == enrollment.genesis,
         "Storage helper holds a different audit genesis for installation {installation_id}."
     );
-    provisioned::record_trust(
-        &directory,
-        &enrollment,
-        InstallationTrust {
-            log_id: enrollment.genesis.log_id,
-            installation_id,
-            custodian: CustodyHolder::Helper,
-            custody_authority: custody.authority(),
-        },
-    )?;
+    files(owner, &directory)
+        .record_trust(
+            &enrollment,
+            InstallationTrust {
+                log_id: enrollment.genesis.log_id,
+                installation_id,
+                custodian: CustodyHolder::Helper,
+                custody_authority: custody.authority(),
+            },
+        )
+        .await?;
     step_done("Audit trust recorded. The storage helper holds the checkpoints");
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn audit_warning(standing: sesame_types::v1::AuditCustody) {
+    if let Some(undetected) = standing.undetected() {
+        step_warn(&format!("{} {undetected}", standing.held()));
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn init_audit(
+    _owner: &std::sync::Arc<Governance>,
     _layout: &Layout,
     _installation_id: uuid::Uuid,
     _hash: AuditHash,
     _floor: &sesame_types::v1::Minimum<sesame_types::v1::AuditCustodyFloor>,
     _interaction: AuthorizationInteraction,
-) -> anyhow::Result<()> {
-    anyhow::bail!("Audit custody requires Linux or macOS.")
+) -> std::future::Ready<anyhow::Result<()>> {
+    std::future::ready(Err(anyhow::anyhow!(
+        "Audit custody requires Linux or macOS."
+    )))
 }
 
 // ── Step 4: Services ────────────────────────────────────────────────────────
@@ -567,6 +609,7 @@ fn vault_factors(
 /// wrapped under every enrolled factor, and the factors submitted to
 /// the secrets daemon, which creates the vault database under the key.
 async fn create_vault(
+    owner: &sesame_types::v1::exact::driver::Governance,
     client: &Dialler,
     layout: &Layout,
     profile: &TrustProfileName,
@@ -586,6 +629,7 @@ async fn create_vault(
         AuthCombineMode::Policy(_) => "policy",
     };
     let meta = sesame_auth::v1::VaultMetadata::new(enrolled, factors.policy, crypto)?;
+    let publication = super::enrollment::prepare(owner, layout, profile, &meta).await?;
     let keying = meta.keying(sesame_auth::v1::salt::create(layout, profile)?);
 
     let key_bytes = zeroize::Zeroizing::new(
@@ -616,7 +660,7 @@ async fn create_vault(
     }
     drop(master_key);
 
-    meta.save(layout, profile)?;
+    super::enrollment::publish(publication).await?;
     step_done(&format!(
         "Vault metadata written, auth policy {policy_label}"
     ));
@@ -652,6 +696,7 @@ async fn init_vault(
 ) -> anyhow::Result<()> {
     let layout = &bus.layout().clone();
     let profile = TrustProfileName::try_from(sesame_types::v1::DEFAULT_PROFILE_NAME)?;
+    let owner = std::sync::Arc::clone(bus.owner());
     let client = bus.joined().await?;
 
     let response = rpc(client, HubRequest::Status, SecurityLevel::Internal).await?;
@@ -663,7 +708,7 @@ async fn init_vault(
     // salt decides between unlocking and creating.
     let unlocked = matches!(
         &vaults,
-        VaultsObserved::Observed { lock_state: Ok(state), .. } if state.get(&profile) == Some(&false)
+        VaultsObserved::Observed { lock_state: sesame_types::v1::VaultInventory::Known(state), .. } if state.get(&profile) == Some(&false)
     );
     if unlocked {
         step_skip("Vault already unlocked");
@@ -671,29 +716,32 @@ async fn init_vault(
         // An initialized vault keeps its key: it is unlocked, never
         // re-created.
         step_skip("Vault exists");
-        crate::v1::unlock::unlock_profile(client, layout, &profile).await?;
+        crate::v1::unlock::unlock_profile(&owner, client, layout, &profile).await?;
         step_done("Secrets vault unlocked");
     } else {
         let factors = vault_factors(ssh_fingerprint, password, auth_policy)?;
-        create_vault(client, layout, &profile, factors, crypto).await?;
+        create_vault(&owner, client, layout, &profile, factors, crypto).await?;
         step_done("Secrets vault created and unlocked");
     }
 
     let intent = transition::intent(client, profile.clone(), ProfileAvailability::Active).await?;
-    transition::execute(client, &intent)
-        .await
-        .with_context(|| {
-            format!(
-                "Profile '{profile}' did not activate. {}",
-                journals(
-                    layout,
-                    &[
-                        sesame_types::v1::Daemon::Profile,
-                        sesame_types::v1::Daemon::Secrets
-                    ]
-                )
-            )
-        })?;
+    if let Err(error) = transition::execute(client, &intent).await {
+        let outcome = if error.is_unconfirmed() {
+            "was not confirmed"
+        } else {
+            "failed"
+        };
+        let logs = journals(
+            layout,
+            &[
+                sesame_types::v1::Daemon::Profile,
+                sesame_types::v1::Daemon::Secrets,
+            ],
+        );
+        return Err(error).context(format!(
+            "Activation of profile '{profile}' {outcome}. {logs}"
+        ));
+    }
     step_done("Default profile activated");
     Ok(())
 }
@@ -744,15 +792,20 @@ fn files_in(dir: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
 ///
 /// The recorded trust is not read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn helper_held_history(layout: &Layout) -> anyhow::Result<Option<std::path::PathBuf>> {
+async fn helper_held_history(
+    owner: &Governance,
+    layout: &Layout,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     use sesame_profile::v1::audit::provisioned;
     use sesame_types::v1::CustodyHolder;
     #[cfg(target_os = "linux")]
     let state = sesame_types::v1::LINUX_HELPER_STATE_DIR;
     #[cfg(target_os = "macos")]
     let state = sesame_types::v1::MACOS_HELPER_STATE_DIR;
-    let directory = provisioned::directory(layout)?;
-    Ok(provisioned::trust(&directory)?
+    let directory = std::sync::Arc::new(provisioned::directory(layout)?);
+    Ok(super::audit::files(owner, &directory)
+        .load_trust()
+        .await?
         .filter(|trust| trust.custodian == CustodyHolder::Helper)
         .map(|trust| {
             sesame_types::v1::helper_audit_history(
@@ -764,14 +817,17 @@ fn helper_held_history(layout: &Layout) -> anyhow::Result<Option<std::path::Path
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn helper_held_history(_layout: &Layout) -> anyhow::Result<Option<std::path::PathBuf>> {
-    Ok(None)
+fn helper_held_history(
+    _owner: &Governance,
+    _layout: &Layout,
+) -> std::future::Ready<anyhow::Result<Option<std::path::PathBuf>>> {
+    std::future::ready(Ok(None))
 }
 
-pub(crate) fn cmd_wipe(layout: &Layout) -> anyhow::Result<()> {
+pub(crate) async fn cmd_wipe(owner: &Governance, layout: &Layout) -> anyhow::Result<()> {
     let config_dir = layout.config_dir()?;
     // Read before the trust that names it is removed.
-    let helper_held = helper_held_history(layout);
+    let helper_held = helper_held_history(owner, layout).await;
     let audit_path = layout.audit_file(sesame_layout::v1::AuditFile::Log)?;
     let vaults_dir = layout.vaults_dir()?;
     // No session runtime directory means no runtime state to wipe.
@@ -914,28 +970,33 @@ mod tests {
     /// after its audit genesis was made is made again under that genesis's
     /// id, and a recorded identity is returned as it is.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn an_identity_is_made_unpublished_and_an_interrupted_one_keeps_its_id() {
+    #[tokio::test]
+    async fn an_identity_is_made_unpublished_and_an_interrupted_one_keeps_its_id() {
         use sesame_profile::v1::audit::provisioned;
 
         let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
         let layout = Layout::under(root.path());
         layout.bootstrap().unwrap();
 
-        let (first, unpublished) = init_installation(&layout, None).unwrap();
+        let owner = Governance::start();
+        let (first, unpublished) = init_installation(&owner, &layout, None).await.unwrap();
         let unpublished = unpublished.expect("a new identity is returned to be published");
         assert_eq!(unpublished.id, first);
         assert!(!layout.installation_file().unwrap().exists());
 
         let interrupted = uuid::Uuid::new_v4();
-        let directory = provisioned::directory(&layout).unwrap();
-        provisioned::provision(&directory, AuditHash::Blake3, interrupted).unwrap();
-        let (again, unpublished) = init_installation(&layout, None).unwrap();
+        let directory = std::sync::Arc::new(provisioned::directory(&layout).unwrap());
+        crate::v1::audit::files(&owner, &directory)
+            .provision(AuditHash::Blake3, interrupted)
+            .await
+            .unwrap();
+        let (again, unpublished) = init_installation(&owner, &layout, None).await.unwrap();
+        assert_eq!(owner.active(), 0);
         assert_eq!(again, interrupted);
         assert!(!layout.installation_file().unwrap().exists());
 
         sesame_config::v1::write_installation(&layout, &unpublished.unwrap()).unwrap();
-        let (recorded, unpublished) = init_installation(&layout, None).unwrap();
+        let (recorded, unpublished) = init_installation(&owner, &layout, None).await.unwrap();
         assert_eq!(recorded, interrupted);
         assert!(unpublished.is_none());
     }

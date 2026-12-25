@@ -127,6 +127,85 @@ skip-tree = [
   { crate = "windows-sys@0.59.0", reason = "rustix 0.38, through atomicwrites" },
 ]
 
+# Runtime selection: Cargo checks all direct parents, including dependencies
+# outside the workspace. The synchronous binaries have a separate reachability
+# check because a wrapper alone cannot constrain its callers.
+[[bans.deny]]
+crate = "tokio"
+reason = "Runtime selection: restrict the executor to reviewed async clients"
+wrappers = [
+  "ashpd",
+  "oo7",
+  "oo7-daemon",
+  "rekindle-transport-buff",
+  "rekindle-transport-ipc",
+  "sesame-auth",
+  "sesame-bus",
+  "sesame-cli",
+  "sesame-daemon",
+  "sesame-daemon-clipboard",
+  "sesame-daemon-input",
+  "sesame-daemon-launcher",
+  "sesame-daemon-profile",
+  "sesame-daemon-secrets",
+  "sesame-daemon-snippets",
+  "sesame-daemon-wm",
+  "sesame-platform-linux-bus",
+  "sesame-profile",
+  "sesame-secrets",
+  "sesame-storage-helper",
+  "sesame-storage-tokio",
+  "tokio-stream",
+  "tokio-util",
+  "wasm-bindgen-futures",
+  "zbus",
+]
+
+[[bans.deny]]
+crate = "zbus"
+reason = "Runtime selection: D-Bus connections belong to the Linux adapter and its clients"
+wrappers = [
+  "ashpd",
+  "oo7",
+  "oo7-daemon",
+  "sesame-platform-linux-bus",
+  # Linux authorizer test fixtures only.
+  "sesame-storage-helper",
+]
+
+[[bans.deny]]
+crate = "ashpd"
+reason = "Runtime selection: portal clients belong to the Linux adapter"
+wrappers = ["oo7", "oo7-daemon", "sesame-platform-linux-bus"]
+
+[[bans.deny]]
+crate = "oo7"
+reason = "Runtime selection: Secret Service belongs to the Linux adapter"
+wrappers = ["oo7-daemon", "sesame-platform-linux-bus"]
+
+[[bans.deny]]
+crate = "futures-util"
+reason = "Runtime selection: keep async stream utilities out of platform primitives"
+wrappers = [
+  "ashpd",
+  "futures",
+  "futures-executor",
+  "governor",
+  "js-sys",
+  "oo7",
+  "sesame-platform-linux-bus",
+]
+
+[[bans.features]]
+crate = "zbus"
+deny = ["default-rt"]
+reason = "Runtime selection: D-Bus uses the caller's Tokio runtime"
+
+[[bans.features]]
+crate = "zruntime"
+deny = ["runtime"]
+reason = "Runtime selection: zbus comms requires synchronization primitives only"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

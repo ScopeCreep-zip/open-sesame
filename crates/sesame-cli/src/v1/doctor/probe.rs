@@ -1,9 +1,15 @@
 //! The system probes every check category shares: the daemon table,
 //! systemd unit properties, and `/proc` reads.
 
+use crate::v1::child::Probe;
 use anyhow::Context;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::{BoundedOutput, Daemon};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
+use tokio::time::{Instant, sleep_until};
 
 /// Property `prop` of user unit `unit` (`systemctl --user show`); `None`
 /// when systemd reports it empty or `[not set]`.
@@ -44,29 +50,111 @@ pub(super) fn main_pid(unit: &str) -> anyhow::Result<Option<u32>> {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct UnitListing(Vec<UnitState>);
+
+const UNIT_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Contract for UnitListing {
+    const BYTES: usize = 1024 * 1024;
+}
+
+pub(super) type Expected<'a> = Result<&'a [Daemon], &'a anyhow::Error>;
+
+/// Categories share one applicability decision, including a failed probe.
+pub(super) struct Units<'a> {
+    owner: &'a Governance,
+    observed: tokio::sync::OnceCell<anyhow::Result<Vec<Daemon>>>,
+}
+
+impl<'a> Units<'a> {
+    pub(super) fn new(owner: &'a Governance) -> Self {
+        Self {
+            owner,
+            observed: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub(super) async fn expected(&self) -> Expected<'_> {
+        self.observe(|| {
+            let mut command = tokio::process::Command::new("systemctl");
+            command.args([
+                "--user",
+                "list-units",
+                "--all",
+                "--output=json",
+                "open-sesame-*",
+            ]);
+            command
+        })
+        .await
+    }
+
+    async fn observe(&self, command: impl FnOnce() -> tokio::process::Command) -> Expected<'_> {
+        self.observed
+            .get_or_init(|| expected_daemons(self.owner, command()))
+            .await
+            .as_deref()
+    }
+}
+
 /// Core daemons are always expected. Desktop daemons are expected while
 /// their target is active, or individually when started or failed.
 /// An unavailable service manager is a probe error, never evidence of headless mode.
-pub(super) fn expected_daemons() -> anyhow::Result<Vec<sesame_types::v1::Daemon>> {
-    let output = std::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "list-units",
-            "--all",
-            "--output=json",
-            "open-sesame-*",
-        ])
-        .output()
+async fn expected_daemons(
+    owner: &Governance,
+    mut command: tokio::process::Command,
+) -> anyhow::Result<Vec<Daemon>> {
+    let scope = owner.scope::<UnitListing>();
+    let deadline = Instant::now() + UNIT_LIST_TIMEOUT;
+    let mut child = Probe::start(&mut command, "systemctl list-units")
         .context("failed to list daemon units")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "systemctl list-units failed ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let units: Vec<UnitState> = serde_json::from_slice(&output.stdout)
-        .context("systemctl list-units returned invalid JSON")?;
-    Ok(expected_from_units(&units))
+    let bytes = list_units(&scope, &mut child, deadline).await?;
+    decode_units(&scope, &bytes, sleep_until(deadline)).await
+}
+
+async fn list_units(
+    scope: &Scope<'_, UnitListing>,
+    child: &mut Probe,
+    deadline: Instant,
+) -> anyhow::Result<Vec<u8>> {
+    child
+        .collect(deadline, async |stdout| read_units(scope, stdout).await)
+        .await
+}
+
+async fn read_units(
+    scope: &Scope<'_, UnitListing>,
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
+) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = BoundedOutput::stream(scope);
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let count = stdout.read(&mut chunk).await?;
+        if count == 0 || bytes.write_all(&chunk[..count]).is_err() {
+            break;
+        }
+    }
+    bytes.into_bytes().context("systemctl listing unavailable")
+}
+
+async fn decode_units(
+    scope: &Scope<'_, UnitListing>,
+    bytes: &[u8],
+    deadline: impl Future<Output = ()>,
+) -> anyhow::Result<Vec<Daemon>> {
+    scope
+        .run(deadline, |turn| {
+            let input = turn
+                .admit(bytes)
+                .context("systemctl listing exceeds its byte limit")?;
+            let units: UnitListing = sesame_types::v1::archive::decode(input)
+                .context("systemctl list-units returned invalid JSON")?;
+            expected_from_units(&units.0)
+        })
+        .await
+        .context("systemctl listing decoder stopped")?
 }
 
 #[derive(serde::Deserialize)]
@@ -75,17 +163,21 @@ struct UnitState {
     active: String,
 }
 
-fn expected_from_units(units: &[UnitState]) -> Vec<sesame_types::v1::Daemon> {
+fn expected_from_units(units: &[UnitState]) -> anyhow::Result<Vec<Daemon>> {
     let required = |name: &str| {
         units
             .iter()
             .any(|unit| unit.unit == name && unit.active != "inactive")
     };
     let desktop = required("open-sesame-desktop.target");
-    sesame_types::v1::Daemon::ALL
-        .into_iter()
-        .filter(|daemon| !daemon.desktop() || desktop || required(&daemon.unit()))
-        .collect()
+    let mut expected = Vec::new();
+    expected.try_reserve_exact(Daemon::ALL.len())?;
+    expected.extend(
+        Daemon::ALL
+            .into_iter()
+            .filter(|daemon| !daemon.desktop() || desktop || required(&daemon.unit())),
+    );
+    Ok(expected)
 }
 
 /// The main PIDs of every running daemon.
@@ -93,9 +185,9 @@ fn expected_from_units(units: &[UnitState]) -> Vec<sesame_types::v1::Daemon> {
 /// # Errors
 ///
 /// The [`main_pid`] errors of any daemon.
-pub(super) fn running_daemon_pids() -> anyhow::Result<Vec<(&'static str, u32)>> {
+fn running_daemon_pids(daemons: &[Daemon]) -> anyhow::Result<Vec<(&'static str, u32)>> {
     let mut pids = Vec::new();
-    for daemon in expected_daemons()? {
+    for daemon in daemons {
         if let Some(pid) = main_pid(&daemon.unit())? {
             pids.push((daemon.short_name(), pid));
         }
@@ -157,10 +249,12 @@ pub(super) fn proc_file(layout: &Layout, relative: &str) -> anyhow::Result<Optio
 /// The running daemons, or the failed check `id` of `category` when none
 /// can be inspected: an error listing them, or no daemon running.
 pub(super) fn inspectable_daemons(
+    expected: Expected<'_>,
     id: &str,
     category: &'static str,
 ) -> Result<Vec<(&'static str, u32)>, super::Check> {
-    match running_daemon_pids() {
+    let daemons = expected.map_err(|error| super::Check::probe_failed(id, category, error))?;
+    match running_daemon_pids(daemons) {
         Err(e) => Err(super::Check::probe_failed(id, category, &e)),
         Ok(pids) if pids.is_empty() => Err(super::Check::new(
             id,
@@ -217,19 +311,126 @@ pub(super) fn kib(value: &str) -> anyhow::Result<u64> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn listing(script: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn categories_share_one_success_or_failure() {
+        let owner = Governance::start();
+        for success in [true, false] {
+            let units = Units::new(&owner);
+            let count = std::cell::Cell::new(0);
+            let command = || {
+                count.set(count.get() + 1);
+                if success {
+                    listing("printf '[]'")
+                } else {
+                    listing("printf '[]'; printf private-marker >&2; exit 7")
+                }
+            };
+            let (first, second) = tokio::join!(units.observe(command), units.observe(command));
+            let third = units.expected().await;
+            for result in [first, second, third] {
+                if success {
+                    assert_eq!(result.unwrap(), expected_from_units(&[]).unwrap());
+                } else {
+                    let message = format!("{:#}", result.unwrap_err());
+                    assert!(message.contains("exit status: 7"));
+                    assert!(!message.contains("private-marker"));
+                }
+            }
+            assert_eq!(count.get(), 1);
+            assert_eq!(owner.active(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refused_and_timed_out_producers_are_reaped() {
+        let owner = Governance::start();
+        for overflow in [true, false] {
+            let mut command = if overflow {
+                listing("exec yes x")
+            } else {
+                listing("exec sleep 60")
+            };
+            let mut child = Probe::start(&mut command, "systemctl list-units").unwrap();
+            let mut deadline = Instant::now();
+            if overflow {
+                deadline += std::time::Duration::from_secs(10);
+            }
+            let error = list_units(&owner.scope(), &mut child, deadline)
+                .await
+                .unwrap_err();
+            if overflow {
+                assert!(matches!(
+                    error.downcast_ref::<sesame_types::v1::OutputError>(),
+                    Some(sesame_types::v1::OutputError::TooLarge)
+                ));
+            } else {
+                assert_eq!(error.to_string(), "systemctl list-units timed out");
+            }
+            assert!(!child.reaped().success());
+        }
+    }
+
+    #[tokio::test]
+    async fn unit_listing_never_treats_refusal_as_headless() {
+        let owner = Governance::start();
+        let scope = owner.scope::<UnitListing>();
+        let mut input = br#"[{"unit":"open-sesame-desktop.target","active":"active"}]"#.to_vec();
+        input.resize(scope.bytes(), b' ');
+        assert_eq!(read_units(&scope, input.as_slice()).await.unwrap(), input);
+        assert_eq!(
+            decode_units(&scope, &input, std::future::pending())
+                .await
+                .unwrap(),
+            sesame_types::v1::Daemon::ALL
+        );
+        input.push(b' ');
+        let excess = read_units(&scope, input.as_slice()).await.unwrap_err();
+        assert!(matches!(
+            excess.downcast_ref::<sesame_types::v1::OutputError>(),
+            Some(sesame_types::v1::OutputError::TooLarge)
+        ));
+        for invalid in [
+            input.as_slice(),
+            b"[]{}",
+            br#"[{"unit":"private","unit":"x","active":"active"}]"#,
+        ] {
+            let error = decode_units(&scope, invalid, std::future::pending())
+                .await
+                .unwrap_err();
+            assert!(!format!("{error:#}").contains("private"));
+        }
+        let stopped = decode_units(&scope, b"[]", std::future::ready(()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stopped.downcast_ref::<sesame_types::v1::exact::driver::Stopped>(),
+            Some(&sesame_types::v1::exact::driver::Stopped::Deadline)
+        );
+        assert_eq!(owner.active(), 0);
+    }
+
     #[test]
     fn inactive_desktop_units_are_optional_but_failures_are_not() {
-        use sesame_types::v1::Daemon;
         let headless: Vec<_> = Daemon::ALL
             .into_iter()
             .filter(|daemon| !daemon.desktop())
             .collect();
-        assert_eq!(expected_from_units(&[]), headless);
+        assert_eq!(expected_from_units(&[]).unwrap(), headless);
         assert_eq!(
             expected_from_units(&[UnitState {
                 unit: Daemon::Wm.unit(),
                 active: "inactive".into(),
-            }]),
+            }])
+            .unwrap(),
             headless
         );
         for state in [
@@ -244,6 +445,7 @@ mod tests {
                     unit: Daemon::Wm.unit(),
                     active: state.into(),
                 }])
+                .unwrap()
                 .contains(&Daemon::Wm),
                 "{state}"
             );
@@ -251,7 +453,8 @@ mod tests {
                 expected_from_units(&[UnitState {
                     unit: "open-sesame-desktop.target".into(),
                     active: state.into(),
-                }]),
+                }])
+                .unwrap(),
                 Daemon::ALL,
                 "{state}"
             );

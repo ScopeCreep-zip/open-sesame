@@ -289,7 +289,7 @@ mod tests {
         for debug_form in ["Message {", "Custom {", "Caused by", "\n"] {
             assert!(!message.contains(debug_form), "{debug_form:?} in {message}");
         }
-        assert!(!message.is_empty());
+        assert_ne!(message.trim().len(), 0, "missing clone failure diagnostic");
     }
 
     #[test]

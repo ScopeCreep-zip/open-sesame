@@ -7,9 +7,7 @@
 //! [`DiskUtilError::Timeout`]. Convergence belongs to the caller.
 //!
 //! Identity fields are parsed as [`uuid::Uuid`] at this boundary. A
-//! volume or container whose identity is absent or malformed is
-//! represented as `None`, never as an empty string; the backend treats
-//! that as malformed evidence.
+//! missing identity is `None`; a malformed identity rejects the document.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -36,16 +34,16 @@ const MAX_STDERR_BYTES: usize = 4096;
 const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Error from a `diskutil` invocation.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum DiskUtilError {
-    #[error("diskutil could not be executed: {0}")]
+    #[error("diskutil could not be executed")]
     Exec(#[source] std::io::Error),
-    #[error("diskutil {subcommand} did not exit within {timeout:?}")]
+    #[error("diskutil {subcommand} did not exit within {}ms", .timeout.as_millis())]
     Timeout {
         subcommand: &'static str,
         timeout: Duration,
     },
-    #[error("diskutil {subcommand} exited with status {status:?}: {stderr}")]
+    #[error("diskutil {subcommand} failed (exit {})", .status.map_or_else(|| "signal".to_owned(), |code| code.to_string()))]
     NonZero {
         subcommand: &'static str,
         /// `None` when terminated by a signal.
@@ -55,10 +53,16 @@ pub enum DiskUtilError {
     },
     #[error("diskutil output exceeds {MAX_STDOUT_BYTES} bytes")]
     OutputTooLarge,
-    #[error("failed to parse diskutil plist output: {0}")]
+    #[error("failed to parse diskutil plist output")]
     Parse(#[from] plist::Error),
     #[error("argument is not UTF-8")]
     NonUtf8Argument,
+}
+
+impl std::fmt::Debug for DiskUtilError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Everything a bounded run produced.
@@ -160,9 +164,7 @@ fn run_bounded(
         }
     };
     let stdout = collect(stdout)?;
-    if !u64::try_from(stdout.len()).is_ok_and(|len| len <= MAX_STDOUT_BYTES) {
-        return Err(DiskUtilError::OutputTooLarge);
-    }
+    check_output(&stdout)?;
     Ok(Completed {
         status: status.code(),
         success: status.success(),
@@ -183,15 +185,37 @@ fn require_success(subcommand: &'static str, completed: &Completed) -> Result<()
     }
 }
 
-/// Run a query and parse its plist output.
-fn query<T: for<'de> Deserialize<'de>>(
-    subcommand: &'static str,
-    args: &[&str],
-) -> Result<T, DiskUtilError> {
-    let completed = run_bounded(subcommand, args, QUERY_TIMEOUT)?;
-    require_success(subcommand, &completed)?;
-    plist::from_reader_xml(std::io::Cursor::new(&completed.stdout)).map_err(DiskUtilError::Parse)
+fn check_output(bytes: &[u8]) -> Result<(), DiskUtilError> {
+    if u64::try_from(bytes.len()).map_err(|_| DiskUtilError::OutputTooLarge)? > MAX_STDOUT_BYTES {
+        return Err(DiskUtilError::OutputTooLarge);
+    }
+    Ok(())
 }
+
+// Only the three Apple response schemas can be selected by a query.
+// The internal message codec has no role in interpreting these plists.
+trait PlistOutput: Sized {
+    fn parse_output(bytes: &[u8]) -> Result<Self, DiskUtilError>;
+
+    fn read_query(subcommand: &'static str, args: &[&str]) -> Result<Self, DiskUtilError> {
+        let completed = run_bounded(subcommand, args, QUERY_TIMEOUT)?;
+        require_success(subcommand, &completed)?;
+        Self::parse_output(&completed.stdout)
+    }
+}
+
+macro_rules! plist_outputs {
+    ($($output:ty),+ $(,)?) => {$(
+        impl PlistOutput for $output {
+            fn parse_output(bytes: &[u8]) -> Result<Self, DiskUtilError> {
+                check_output(bytes)?;
+                plist::from_reader_xml(std::io::Cursor::new(bytes)).map_err(DiskUtilError::Parse)
+            }
+        }
+    )+};
+}
+
+plist_outputs!(DiskUtilInfo, DiskUtilApfsList, DiskUtilList);
 
 /// Run a mutation for its exit status only.
 ///
@@ -227,7 +251,7 @@ impl<'de> Deserialize<'de> for DiskUuid {
         let text = String::deserialize(deserializer)?;
         Uuid::parse_str(&text)
             .map(Self)
-            .map_err(|error| serde::de::Error::custom(format!("{text:?} is not a UUID: {error}")))
+            .map_err(|_| serde::de::Error::custom("invalid disk UUID"))
     }
 }
 
@@ -277,7 +301,7 @@ impl DiskUtilInfo {
     ///
     /// Execution failure, timeout, non-zero exit, or malformed output.
     pub fn for_volume(volume: &str) -> Result<Self, DiskUtilError> {
-        query("info", &["info", "-plist", volume])
+        Self::read_query("info", &["info", "-plist", volume])
     }
 
     /// Query info for the volume mounted at `path`.
@@ -287,7 +311,7 @@ impl DiskUtilInfo {
     /// As [`Self::for_volume`]; `diskutil` exits non-zero when nothing is
     /// mounted at `path`.
     pub fn for_path(path: &Path) -> Result<Self, DiskUtilError> {
-        query("info", &["info", "-plist", path_argument(path)?])
+        Self::for_volume(path_argument(path)?)
     }
 
     /// Parse from bytes (fixtures and tests).
@@ -296,7 +320,7 @@ impl DiskUtilInfo {
     ///
     /// Malformed plist.
     pub fn parse(bytes: &[u8]) -> Result<Self, DiskUtilError> {
-        plist::from_reader_xml(std::io::Cursor::new(bytes)).map_err(DiskUtilError::Parse)
+        Self::parse_output(bytes)
     }
 
     /// Whether this volume is currently mounted.
@@ -327,7 +351,7 @@ impl DiskUtilApfsList {
     ///
     /// Execution failure, timeout, non-zero exit, or malformed output.
     pub fn query() -> Result<Self, DiskUtilError> {
-        query("apfs list", &["apfs", "list", "-plist"])
+        Self::read_query("apfs list", &["apfs", "list", "-plist"])
     }
 
     /// Parse a listing from bytes (fixtures and tests).
@@ -336,7 +360,7 @@ impl DiskUtilApfsList {
     ///
     /// Malformed plist.
     pub fn parse(bytes: &[u8]) -> Result<Self, DiskUtilError> {
-        plist::from_reader_xml(std::io::Cursor::new(bytes)).map_err(DiskUtilError::Parse)
+        Self::parse_output(bytes)
     }
 
     /// Every `(container, volume)` pair in listing order.
@@ -406,7 +430,7 @@ impl DiskUtilList {
     ///
     /// Execution failure, timeout, non-zero exit, or malformed output.
     pub fn query() -> Result<Self, DiskUtilError> {
-        query("list", &["list", "-plist"])
+        Self::read_query("list", &["list", "-plist"])
     }
 }
 
@@ -502,6 +526,31 @@ mod tests {
     }
 
     #[test]
+    fn oversized_plists_are_refused_before_parsing() {
+        let bytes = vec![0; usize::try_from(MAX_STDOUT_BYTES).unwrap() + 1];
+        assert!(matches!(
+            DiskUtilInfo::parse(&bytes),
+            Err(DiskUtilError::OutputTooLarge)
+        ));
+        assert!(matches!(
+            DiskUtilApfsList::parse(&bytes),
+            Err(DiskUtilError::OutputTooLarge)
+        ));
+        assert!(matches!(
+            DiskUtilList::parse_output(&bytes),
+            Err(DiskUtilError::OutputTooLarge)
+        ));
+    }
+
+    #[test]
+    fn disk_listing_admits_an_exact_fit_xml_document() {
+        let mut bytes = br#"<plist version="1.0"><dict><key>AllDisksAndPartitions</key><array/></dict></plist>"#.to_vec();
+        bytes.resize(usize::try_from(MAX_STDOUT_BYTES).unwrap(), b' ');
+        let disks = DiskUtilList::parse_output(&bytes).unwrap();
+        assert_eq!(disks.all_disks_and_partitions.len(), 0);
+    }
+
+    #[test]
     fn malformed_uuid_is_a_parse_error_not_a_default() {
         let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>Containers</key><array><dict>
@@ -576,6 +625,27 @@ mod tests {
         assert!(!parsed.is_mounted());
         assert!(parsed.volume_uuid.is_none());
         assert!(parsed.apfs_container_uuid.is_none());
+    }
+
+    #[test]
+    fn failed_commands_keep_stderr_out_of_the_diagnostic() {
+        for (status, label) in [(None, "signal"), (Some(1), "1")] {
+            let completed = Completed {
+                status,
+                success: false,
+                stdout: Vec::new(),
+                stderr: b"private-marker".to_vec(),
+            };
+            let error = require_success("info", &completed).unwrap_err();
+            assert_eq!(format!("{error:?}"), error.to_string());
+            assert_eq!(
+                error.to_string(),
+                format!("diskutil info failed (exit {label})")
+            );
+            assert!(
+                matches!(error, DiskUtilError::NonZero { stderr, .. } if stderr == "private-marker")
+            );
+        }
     }
 
     #[test]

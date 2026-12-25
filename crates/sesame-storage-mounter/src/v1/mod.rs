@@ -54,9 +54,9 @@ fn mount_enrolled() -> Result<(), MounterError> {
     let outcome = mount::ensure_mounted(&enrollment)?;
     verify::verify_mount(&enrollment)?;
     tracing::info!(
-        mount_point = %enrollment.mount_point.display(),
-        volume = %enrollment.volume_uuid.as_uuid(),
-        container = %enrollment.container_uuid.as_uuid(),
+        mount_point = %enrollment.mount_point().display(),
+        volume = %enrollment.volume_uuid().as_uuid(),
+        container = %enrollment.container_uuid().as_uuid(),
         ?outcome,
         "workspace volume mounted and verified"
     );

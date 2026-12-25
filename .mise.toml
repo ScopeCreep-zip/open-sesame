@@ -560,7 +560,7 @@ run = """
 set -euo pipefail
 bash tests/protocol_validation.sh --check-session
 cargo test -p sesame-daemon-launcher --test v1_service_start -- --ignored
-cargo test -p sesame-platform-linux --lib v1::application::tests -- --ignored
+cargo test -p sesame-platform-linux-bus --lib v1::application::tests -- --ignored
 compositor=$(bash tests/protocol_validation.sh --print-compositor)
 if [ -n "$compositor" ]; then
   mise run test:wm

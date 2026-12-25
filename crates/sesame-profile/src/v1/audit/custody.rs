@@ -5,16 +5,60 @@
 //! separation; the daemon should receive checkpoint acknowledgements instead.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use super::attestation::CustodyAuthority;
-use super::history::byte_count;
+use super::history::{HistoricalReader, invalid_history, read_frame};
+#[cfg(test)]
+use super::provisioned::RuntimeIo;
+use super::provisioned::{AuditIo, Steps};
 use super::writer::{CheckpointCustody, HistoricalCheckpointCustody};
+use sesame_types::v1::exact::driver::{Governance, Scope};
+#[cfg(test)]
+use sesame_types::v1::log_frame::Writer;
+use sesame_types::v1::log_frame::{Replay, Step};
 use sesame_types::v1::{
     AuditCheckpoint, AuditDigest, AuditSigner, CustodyAcknowledgement, Error, Result,
 };
+use std::sync::Arc;
 
-const MAX_CHECKPOINT_BYTES: u64 = 4096;
+// The system journal carries the bare value. File custody adds exactly one LF.
+const CHECKPOINT_FRAME_BYTES: u64 = Scope::<AuditCheckpoint>::FILE_BYTES + 1;
+
+/// A journal supplies its next position independently. A witness may arrive
+/// out of order; its signed position is compared with custody during `hold`.
+pub(super) struct CheckpointWire<'a> {
+    pub(super) checkpoint: &'a AuditCheckpoint,
+    pub(super) origin: AuditDigest,
+    pub(super) authority: &'a [u8; 32],
+    pub(super) sequence: u64,
+}
+
+impl TryFrom<&CheckpointWire<'_>> for AuditCheckpoint {
+    type Error = Error;
+
+    fn try_from(wire: &CheckpointWire<'_>) -> Result<Self> {
+        let checkpoint = wire.checkpoint;
+        if checkpoint.sequence != wire.sequence {
+            return Err(Error::InvalidHistory(format!(
+                "checkpoint journal sequence mismatch: expected {}, found {}",
+                wire.sequence, checkpoint.sequence
+            )));
+        }
+        checkpoint
+            .verify(wire.origin, wire.authority, wire.sequence, checkpoint.head)
+            .map_err(|error| {
+                Error::InvalidHistory(format!(
+                    "checkpoint {} does not authenticate: {}",
+                    wire.sequence,
+                    sesame_types::v1::Diagnostic(&error)
+                ))
+            })?;
+        // The custody schema assertion pins both digests, the sequence and
+        // the complete signature to inline fields.
+        Ok(checkpoint.clone())
+    }
+}
 
 /// The names of a custody's two files in the directory that keeps it: the
 /// custodian's signing seed and its checkpoint journal.
@@ -30,7 +74,7 @@ pub struct CustodyFiles {
 #[derive(Debug, thiserror::Error)]
 pub enum DirectoryCustodyError {
     /// A file failed the directory's custody or its I/O.
-    #[error("{0}")]
+    #[error("checkpoint file custody failed")]
     Files(#[from] sesame_platform_unix::v1::custody::CustodyError),
     /// The custodian's seed is not in the directory.
     #[error("the custody seed is absent")]
@@ -42,13 +86,14 @@ pub enum DirectoryCustodyError {
     #[error("entropy for the custody seed is unavailable")]
     Entropy,
     /// The journal does not enroll, replay, or verify.
-    #[error("{0}")]
+    #[error("checkpoint journal failed")]
     Custody(#[from] Error),
 }
 
 /// Checkpoints are append-only, signature-verified, and exclusively locked.
 pub struct FileCheckpointCustody {
-    file: File,
+    file: Arc<File>,
+    owner: Arc<Governance>,
     current: AuditCheckpoint,
     previous: Option<AuditCheckpoint>,
     authority: [u8; 32],
@@ -62,24 +107,39 @@ impl FileCheckpointCustody {
     /// administrator recovery; they never silently enroll a new origin.
     /// # Errors
     /// Returns exclusive-lock, journal authentication, replay, or durability failures.
-    pub fn open(
+    pub async fn open(
+        owner: &Arc<Governance>,
+        io: &impl Steps,
         mut file: File,
         origin: AuditDigest,
         authority: [u8; 32],
         signer: CustodyAuthority,
     ) -> Result<Self> {
         validate_separation(&authority, &signer)?;
-        file.try_lock()
-            .map_err(|e| Error::Other(format!("checkpoint custody lock: {e}")))?;
-        file.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-        let (current, previous, _) = replay(&mut file, origin, &authority, None)?;
+        let file = io
+            .step()
+            .blocking(move || {
+                file.try_lock()
+                    .map_err(Error::audit_custody("checkpoint custody lock failed"))?;
+                file.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+                Ok(Arc::new(file))
+            })
+            .await?;
+        let (current, previous, _) = replay(owner, io, &file, origin, &authority, None).await?;
         // A previous process can die after writing a complete checkpoint but
         // before syncing it. Replay establishes validity, not durability; make
         // that recovered position durable before issuing any acknowledgement.
-        file.sync_all().map_err(Error::Io)?;
-        file.seek(SeekFrom::End(0)).map_err(Error::Io)?;
+        let file = io
+            .step()
+            .blocking(move || {
+                file.sync_all().map_err(Error::Io)?;
+                (&*file).seek(SeekFrom::End(0)).map_err(Error::Io)?;
+                Ok(file)
+            })
+            .await?;
         Ok(Self {
             file,
+            owner: Arc::clone(owner),
             current,
             previous,
             authority,
@@ -94,25 +154,39 @@ impl FileCheckpointCustody {
     /// # Errors
     /// Rejects shared authorities, nonempty journals, invalid genesis checkpoints,
     /// or lock/write/synchronization failures.
-    pub fn enroll(
+    pub async fn enroll(
+        owner: &Arc<Governance>,
+        io: &impl AuditIo,
         mut file: File,
         initial: AuditCheckpoint,
         authority: [u8; 32],
         signer: CustodyAuthority,
     ) -> Result<Self> {
         validate_separation(&authority, &signer)?;
-        file.try_lock()
-            .map_err(|e| Error::Other(format!("checkpoint custody lock: {e}")))?;
-        if file.metadata().map_err(Error::Io)?.len() != 0 || initial.sequence != 0 {
+        if initial.sequence != 0 {
             return Err(Error::Other(
                 "checkpoint enrollment requires an empty journal and genesis".into(),
             ));
         }
         initial.verify(initial.origin, &authority, 0, initial.origin)?;
-        file.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-        append(&mut file, &initial)?;
+        let frame = encode(owner, io, &initial).await?;
+        let file = io
+            .blocking(move || {
+                file.try_lock()
+                    .map_err(Error::audit_custody("checkpoint custody lock failed"))?;
+                if file.metadata().map_err(Error::Io)?.len() != 0 {
+                    return Err(Error::Other(
+                        "checkpoint enrollment requires an empty journal".into(),
+                    ));
+                }
+                file.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+                append(&file, &frame)?;
+                Ok(Arc::new(file))
+            })
+            .await?;
         Ok(Self {
             file,
+            owner: Arc::clone(owner),
             origin: initial.origin,
             current: initial,
             previous: None,
@@ -144,22 +218,30 @@ impl FileCheckpointCustody {
     /// [`DirectoryCustodyError`]: a file exists or fails the directory's
     /// custody, entropy is unavailable, or the [`Self::enroll`] errors.
     #[cfg(unix)]
-    pub fn enroll_in(
-        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+    pub async fn enroll_in(
+        owner: &Arc<Governance>,
+        io: &impl AuditIo,
+        directory: &Arc<sesame_platform_unix::v1::custody::TrustedDirectory>,
         files: CustodyFiles,
         initial: AuditCheckpoint,
         authority: [u8; 32],
     ) -> std::result::Result<Self, DirectoryCustodyError> {
-        let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| DirectoryCustodyError::Entropy)?;
-        directory.create_file(files.seed, seed.as_ref())?;
-        let custody = Self::enroll(
-            directory.open_append(files.journal)?.into_file(),
-            initial,
-            authority,
-            CustodyAuthority::from_seed(seed),
-        )?;
-        directory.sync()?;
+        let held = Arc::clone(directory);
+        let (journal, signer) = io
+            .blocking(move || {
+                let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
+                if getrandom::fill(seed.as_mut()).is_err() {
+                    return Ok(Err(DirectoryCustodyError::Entropy));
+                }
+                Ok(held
+                    .create_file(files.seed, seed.as_ref())
+                    .and_then(|()| held.open_append(files.journal))
+                    .map(|journal| (journal.into_file(), CustodyAuthority::from_seed(seed)))
+                    .map_err(DirectoryCustodyError::from))
+            })
+            .await??;
+        let custody = Self::enroll(owner, io, journal, initial, authority, signer).await?;
+        sync_directory(io, directory).await?;
         Ok(custody)
     }
 
@@ -172,18 +254,29 @@ impl FileCheckpointCustody {
     /// [`DirectoryCustodyError`]: the seed is absent or not a seed, a file
     /// fails the directory's custody, or the [`Self::open`] errors.
     #[cfg(unix)]
-    pub fn open_in(
-        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+    pub async fn open_in(
+        owner: &Arc<Governance>,
+        io: &impl Steps,
+        directory: &Arc<sesame_platform_unix::v1::custody::TrustedDirectory>,
         files: CustodyFiles,
         origin: AuditDigest,
         authority: [u8; 32],
     ) -> std::result::Result<Self, DirectoryCustodyError> {
-        Ok(Self::open(
-            directory.open_append(files.journal)?.into_file(),
-            origin,
-            authority,
-            Self::signer_in(directory, files)?,
-        )?)
+        let directory = Arc::clone(directory);
+        let (journal, signer) = io
+            .step()
+            .blocking(move || Ok(Self::existing(&directory, files)))
+            .await??;
+        Ok(Self::open(owner, io, journal, origin, authority, signer).await?)
+    }
+
+    #[cfg(unix)]
+    fn existing(
+        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+        files: CustodyFiles,
+    ) -> std::result::Result<(File, CustodyAuthority), DirectoryCustodyError> {
+        let signer = Self::signer_in(directory, files)?;
+        Ok((directory.open_append(files.journal)?.into_file(), signer))
     }
 
     /// The custody of `initial`'s history in `directory`, enrolled there
@@ -197,28 +290,40 @@ impl FileCheckpointCustody {
     ///
     /// The [`Self::enroll_in`] and [`Self::open_in`] errors.
     #[cfg(unix)]
-    pub fn enroll_or_continue_in(
-        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+    pub async fn enroll_or_continue_in(
+        owner: &Arc<Governance>,
+        io: &impl Steps,
+        directory: &Arc<sesame_platform_unix::v1::custody::TrustedDirectory>,
         files: CustodyFiles,
         initial: AuditCheckpoint,
         authority: [u8; 32],
     ) -> std::result::Result<Self, DirectoryCustodyError> {
-        if !directory.exists(files.seed)? {
-            return Self::enroll_in(directory, files, initial, authority);
-        }
-        let journal = directory.open_append(files.journal)?;
-        if journal.is_empty()? {
-            let custody = Self::enroll(
-                journal.into_file(),
-                initial,
-                authority,
-                Self::signer_in(directory, files)?,
-            )?;
-            directory.sync()?;
-            return Ok(custody);
-        }
-        drop(journal);
-        Self::open_in(directory, files, initial.origin, authority)
+        let held = Arc::clone(directory);
+        let existing = io
+            .step()
+            .blocking(move || Ok(Self::existing(&held, files)))
+            .await?;
+        let (journal, signer) = match existing {
+            Err(DirectoryCustodyError::SeedAbsent) => {
+                return Self::enroll_in(owner, &io.step(), directory, files, initial, authority)
+                    .await;
+            }
+            other => other?,
+        };
+        let (journal, empty) = io
+            .step()
+            .blocking(move || {
+                let empty = journal.metadata().map_err(Error::Io)?.len() == 0;
+                Ok((journal, empty))
+            })
+            .await?;
+        let custody = if empty {
+            Self::enroll(owner, &io.step(), journal, initial, authority, signer).await?
+        } else {
+            Self::open(owner, io, journal, initial.origin, authority, signer).await?
+        };
+        sync_directory(&io.step(), directory).await?;
+        Ok(custody)
     }
 
     /// The custodian's signing authority, from `files.seed` in `directory`.
@@ -227,16 +332,9 @@ impl FileCheckpointCustody {
         directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
         files: CustodyFiles,
     ) -> std::result::Result<CustodyAuthority, DirectoryCustodyError> {
-        let bytes = zeroize::Zeroizing::new(
-            directory
-                .read_file(files.seed, 32)?
-                .ok_or(DirectoryCustodyError::SeedAbsent)?,
-        );
-        let seed: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| DirectoryCustodyError::SeedLength)?;
-        Ok(CustodyAuthority::from_seed(zeroize::Zeroizing::new(seed)))
+        read_seed(directory, files.seed)?
+            .map(CustodyAuthority::from_seed)
+            .ok_or(DirectoryCustodyError::SeedAbsent)
     }
 
     /// Reissue the deterministic acknowledgement only for an exact checkpoint
@@ -244,7 +342,11 @@ impl FileCheckpointCustody {
     /// # Errors
     /// Rejects poisoned custody, invalid or absent checkpoints, external journal
     /// changes, or journal read/seek failures.
-    pub fn acknowledge(&mut self, checkpoint: &AuditCheckpoint) -> Result<CustodyAcknowledgement> {
+    pub async fn acknowledge(
+        &mut self,
+        io: &impl Steps,
+        checkpoint: &AuditCheckpoint,
+    ) -> Result<CustodyAcknowledgement> {
         if self.failed {
             return Err(Error::Other("checkpoint custody requires recovery".into()));
         }
@@ -254,7 +356,7 @@ impl FileCheckpointCustody {
             checkpoint.sequence,
             checkpoint.head,
         )?;
-        let acknowledgement = self.acknowledge_sequence(checkpoint.sequence)?;
+        let acknowledgement = self.acknowledge_sequence(io, checkpoint.sequence).await?;
         if &acknowledgement.checkpoint != checkpoint {
             return Err(Error::Other(
                 "checkpoint was not retained by custody".into(),
@@ -269,45 +371,56 @@ impl FileCheckpointCustody {
     /// # Errors
     /// Rejects absent positions, poisoned custody, changed journals, or invalid
     /// retained signatures, including corruption after the requested position.
-    pub fn acknowledge_sequence(&mut self, sequence: u64) -> Result<CustodyAcknowledgement> {
+    pub async fn acknowledge_sequence(
+        &mut self,
+        io: &impl Steps,
+        sequence: u64,
+    ) -> Result<CustodyAcknowledgement> {
         if self.failed {
             return Err(Error::Other("checkpoint custody requires recovery".into()));
         }
-        self.failed = true;
-        self.file.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-        let result = replay(&mut self.file, self.origin, &self.authority, Some(sequence));
-        self.file.seek(SeekFrom::End(0)).map_err(Error::Io)?;
-        let (current, previous, found) = result?;
+        let (current, previous, found) = replay(
+            &self.owner,
+            io,
+            &self.file,
+            self.origin,
+            &self.authority,
+            Some(sequence),
+        )
+        .await
+        .inspect_err(|error| self.failed = invalid_history(error))?;
         if current != self.current || previous != self.previous {
-            return Err(Error::Other(
+            self.failed = true;
+            return Err(Error::InvalidHistory(
                 "checkpoint journal changed outside custody".into(),
             ));
         }
-        self.failed = false;
         let checkpoint =
             found.ok_or_else(|| Error::Other("checkpoint was not retained by custody".into()))?;
         Ok(CustodyAcknowledgement::retained(checkpoint, &self.signer))
     }
 }
 
-impl HistoricalCheckpointCustody for FileCheckpointCustody {
-    fn historical(&mut self, sequence: u64) -> Result<CustodyAcknowledgement> {
-        self.acknowledge_sequence(sequence)
+impl<I: AuditIo> HistoricalCheckpointCustody<I> for FileCheckpointCustody {
+    async fn historical(&mut self, io: &I, sequence: u64) -> Result<CustodyAcknowledgement> {
+        self.acknowledge_sequence(io, sequence).await
     }
 }
 
-impl CheckpointCustody for FileCheckpointCustody {
-    fn retained(&mut self) -> Result<AuditCheckpoint> {
-        if self.failed {
-            return Err(Error::Other(
+impl<I: AuditIo> CheckpointCustody<I> for FileCheckpointCustody {
+    fn retained(&mut self, _io: &I) -> impl Future<Output = Result<AuditCheckpoint>> {
+        std::future::ready(if self.failed {
+            Err(Error::Other(
                 "checkpoint custody durability is unresolved".into(),
-            ));
-        }
-        Ok(self.current.clone())
+            ))
+        } else {
+            Ok(self.current.clone())
+        })
     }
 
-    fn commit(
+    async fn commit(
         &mut self,
+        io: &I,
         expected: &AuditCheckpoint,
         next: &AuditCheckpoint,
     ) -> Result<CustodyAcknowledgement> {
@@ -329,14 +442,40 @@ impl CheckpointCustody for FileCheckpointCustody {
             ));
         }
         next.verify(self.origin, &self.authority, next.sequence, next.head)?;
+        let frame = encode(&self.owner, io, next).await?;
         self.failed = true;
-        append(&mut self.file, next)?;
+        let file = Arc::clone(&self.file);
+        io.blocking(move || append(&file, &frame)).await?;
         self.previous = Some(std::mem::replace(&mut self.current, next.clone()));
         self.failed = false;
         Ok(CustodyAcknowledgement::retained(
             self.current.clone(),
             &self.signer,
         ))
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn read_seed(
+    directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+    name: &str,
+) -> std::result::Result<Option<zeroize::Zeroizing<[u8; 32]>>, DirectoryCustodyError> {
+    let Some(mut reader) = directory.open_reader(name, 32)? else {
+        return Ok(None);
+    };
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    if let Err(error) = reader.read_exact(seed.as_mut()) {
+        return Err(if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            DirectoryCustodyError::SeedLength
+        } else {
+            Error::Io(error).into()
+        });
+    }
+    let mut extra = zeroize::Zeroizing::new([0; 1]);
+    match reader.read_exact(extra.as_mut()) {
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Some(seed)),
+        Err(error) => Err(Error::Io(error).into()),
+        Ok(()) => Err(DirectoryCustodyError::SeedLength),
     }
 }
 
@@ -349,16 +488,33 @@ fn validate_separation(log_authority: &[u8; 32], signer: &CustodyAuthority) -> R
     Ok(())
 }
 
-fn append(file: &mut File, checkpoint: &AuditCheckpoint) -> Result<()> {
-    let bytes = serde_json::to_vec(checkpoint)
-        .map_err(|e| Error::Other(format!("checkpoint encoding: {e}")))?;
-    if byte_count(bytes.len())? >= MAX_CHECKPOINT_BYTES {
-        return Err(Error::Other(
-            "checkpoint encoding exceeds journal bound".into(),
-        ));
-    }
-    file.write_all(&bytes).map_err(Error::Io)?;
-    file.write_all(b"\n").map_err(Error::Io)?;
+#[cfg(unix)]
+async fn sync_directory(
+    io: &impl AuditIo,
+    directory: &Arc<sesame_platform_unix::v1::custody::TrustedDirectory>,
+) -> std::result::Result<(), DirectoryCustodyError> {
+    let directory = Arc::clone(directory);
+    io.blocking(move || Ok(directory.sync())).await??;
+    Ok(())
+}
+
+async fn encode(
+    owner: &Governance,
+    io: &impl AuditIo,
+    checkpoint: &AuditCheckpoint,
+) -> Result<sesame_types::v1::log_frame::Frame> {
+    owner
+        .scope::<AuditCheckpoint>()
+        .run(io.deadline(), |turn| {
+            sesame_types::v1::archive::frame(turn, checkpoint)
+                .map_err(Error::audit_custody("checkpoint encoding refused"))
+        })
+        .await
+        .map_err(Error::audit_custody("checkpoint encoding stopped"))?
+}
+
+fn append(mut file: &File, frame: &sesame_types::v1::log_frame::Frame) -> Result<()> {
+    file.write_all(frame.stored()).map_err(Error::Io)?;
     file.sync_all().map_err(Error::Io)
 }
 
@@ -371,7 +527,7 @@ enum Unterminated {
     /// The record the custodian is writing now: a verifier reads the
     /// journal while the custodian holds it, and the history ends at the
     /// record before.
-    BeingWritten,
+    BeingWritten { journal_bound: u64 },
 }
 
 /// A custody's checkpoints as a verifier reads them: every checkpoint of
@@ -394,26 +550,44 @@ impl CheckpointHistory {
     /// fails the directory's custody, the journal is not enrolled, or a
     /// record does not verify or is out of sequence.
     #[cfg(unix)]
-    pub fn read_in(
-        directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+    pub async fn read_in(
+        owner: &Governance,
+        io: &impl Steps,
+        directory: &Arc<sesame_platform_unix::v1::custody::TrustedDirectory>,
         files: CustodyFiles,
         journal_bound: u64,
         origin: AuditDigest,
         authority: [u8; 32],
     ) -> std::result::Result<Self, DirectoryCustodyError> {
-        let signer = FileCheckpointCustody::signer_in(directory, files)?;
+        let held = Arc::clone(directory);
+        let signer = io
+            .step()
+            .blocking(move || Ok(FileCheckpointCustody::signer_in(&held, files)))
+            .await??;
         validate_separation(&authority, &signer)?;
-        let journal = directory
-            .read_file(files.journal, journal_bound)?
+        let directory = Arc::clone(directory);
+        let journal = io
+            .step()
+            .blocking(move || Ok(directory.open_reader(files.journal, journal_bound)))
+            .await??
             .ok_or_else(|| Error::Other("checkpoint journal is not enrolled".into()))?;
         let mut checkpoints = Vec::new();
         scan(
-            &mut journal.as_slice(),
+            owner,
+            io,
+            journal,
             origin,
             &authority,
-            Unterminated::BeingWritten,
-            |checkpoint| checkpoints.push(checkpoint.clone()),
-        )?;
+            Unterminated::BeingWritten { journal_bound },
+            |checkpoint| {
+                checkpoints.try_reserve(1).map_err(Error::audit_storage(
+                    "checkpoint history storage unavailable",
+                ))?;
+                checkpoints.push(checkpoint.clone());
+                Ok(())
+            },
+        )
+        .await?;
         Ok(Self {
             checkpoints,
             authority: signer.public_key(),
@@ -451,8 +625,10 @@ impl CheckpointHistory {
     }
 }
 
-fn replay(
-    file: &mut File,
+async fn replay(
+    owner: &Governance,
+    io: &impl Steps,
+    file: &Arc<File>,
     origin: AuditDigest,
     authority: &[u8; 32],
     requested: Option<u64>,
@@ -462,66 +638,255 @@ fn replay(
     Option<AuditCheckpoint>,
 )> {
     let mut found = None;
-    let (current, previous) = scan(file, origin, authority, Unterminated::Refused, |next| {
-        if requested == Some(next.sequence) {
-            found = Some(next.clone());
-        }
-    })?;
+    let held = Arc::clone(file);
+    let reader = io
+        .step()
+        .blocking(move || HistoricalReader::new(&held))
+        .await?;
+    let (current, previous) = scan(
+        owner,
+        io,
+        reader,
+        origin,
+        authority,
+        Unterminated::Refused,
+        |next| {
+            if requested == Some(next.sequence) {
+                found = Some(next.clone());
+            }
+            Ok(())
+        },
+    )
+    .await?;
     Ok((current, previous, found))
 }
 
 /// Read a journal from its start: each record a checkpoint signed by
 /// `authority` for `origin`, in sequence from 0, handed to `each` once
 /// verified. The last checkpoint and the one before it are returned.
-fn scan(
-    journal: &mut impl Read,
+async fn scan(
+    owner: &Governance,
+    io: &impl Steps,
+    journal: impl Read + Send + 'static,
     origin: AuditDigest,
     authority: &[u8; 32],
     unterminated: Unterminated,
-    mut each: impl FnMut(&AuditCheckpoint),
+    mut each: impl FnMut(&AuditCheckpoint) -> Result<()>,
 ) -> Result<(AuditCheckpoint, Option<AuditCheckpoint>)> {
-    let mut reader = BufReader::new(journal);
-    let mut line = Vec::with_capacity(1024);
+    let bound = match unterminated {
+        Unterminated::Refused => u64::MAX,
+        Unterminated::BeingWritten { journal_bound } => journal_bound,
+    };
+    let mut log = Replay::new(BufReader::new(journal), bound);
     let mut current: Option<AuditCheckpoint> = None;
     let mut previous = None;
     loop {
-        line.clear();
-        let read = Read::by_ref(&mut reader)
-            .take(MAX_CHECKPOINT_BYTES)
-            .read_until(b'\n', &mut line)
-            .map_err(Error::Io)?;
-        if read == 0 {
-            break;
-        }
-        let terminated = line.last() == Some(&b'\n');
-        if !terminated
-            && unterminated == Unterminated::BeingWritten
-            && byte_count(read)? < MAX_CHECKPOINT_BYTES
-        {
-            break;
-        }
-        if !terminated || byte_count(read)? >= MAX_CHECKPOINT_BYTES {
-            return Err(Error::Other(
-                "checkpoint journal has an incomplete or oversized record".into(),
-            ));
-        }
-        let next: AuditCheckpoint = serde_json::from_slice(&line)
-            .map_err(|e| Error::Other(format!("checkpoint decoding: {e}")))?;
+        let budget = io.step();
+        let (reader, step) = read_frame(&budget, log, CHECKPOINT_FRAME_BYTES).await?;
+        log = reader;
+        let frame = match step {
+            Step::End => break,
+            Step::Incomplete(_) => match unterminated {
+                Unterminated::BeingWritten { .. } => break,
+                Unterminated::Refused => {
+                    return Err(Error::InvalidHistory("incomplete checkpoint record".into()));
+                }
+            },
+            Step::Complete(frame) => frame,
+        };
         let expected = match &current {
             None => 0,
             Some(previous) => previous
                 .sequence
                 .checked_add(1)
-                .ok_or_else(|| Error::Other("checkpoint sequence exhausted".into()))?,
+                .ok_or_else(|| Error::InvalidHistory("checkpoint sequence exhausted".into()))?,
         };
-        if next.sequence != expected {
-            return Err(Error::Other("checkpoint journal sequence mismatch".into()));
-        }
-        next.verify(origin, authority, expected, next.head)?;
-        each(&next);
+        let next = owner
+            .scope::<AuditCheckpoint>()
+            .run(budget.deadline(), |turn| {
+                let checkpoint = sesame_types::v1::archive::decode_local::<AuditCheckpoint>(
+                    turn,
+                    frame.payload(),
+                )
+                .map_err(|error| Error::InvalidRecord {
+                    detail: "invalid checkpoint record",
+                    cause: error.into(),
+                })?;
+                AuditCheckpoint::try_from(&CheckpointWire {
+                    checkpoint: &checkpoint,
+                    origin,
+                    authority,
+                    sequence: expected,
+                })
+            })
+            .await
+            .map_err(Error::audit_custody("checkpoint decoding stopped"))??;
+        each(&next)?;
         previous = current.replace(next);
     }
     current
         .map(|current| (current, previous))
-        .ok_or_else(|| Error::Other("checkpoint journal is not enrolled".into()))
+        .ok_or_else(|| Error::InvalidHistory("checkpoint journal is not enrolled".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::audit::attestation::AuditAuthority;
+    use sesame_types::v1::{AuditGenesis, AuditHash};
+    use uuid::Uuid;
+
+    #[test]
+    fn checkpoint_evidence_names_the_position_and_public_verification_failure() {
+        let signer = AuditAuthority::from_seed(zeroize::Zeroizing::new([7; 32]));
+        let genesis =
+            AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer)
+                .unwrap();
+        let origin = genesis.digest();
+        let mut checkpoint = AuditCheckpoint::create(&genesis, 17, origin, &signer).unwrap();
+        let authority = signer.public_key();
+        let refusal = |checkpoint: &AuditCheckpoint, sequence| {
+            let error = AuditCheckpoint::try_from(&CheckpointWire {
+                checkpoint,
+                origin,
+                authority: &authority,
+                sequence,
+            })
+            .unwrap_err();
+            assert!(invalid_history(&error));
+            let Error::InvalidHistory(detail) = error else {
+                panic!("missing checkpoint evidence")
+            };
+            detail
+        };
+        assert_eq!(
+            refusal(&checkpoint, 16),
+            "checkpoint journal sequence mismatch: expected 16, found 17"
+        );
+        let mut changed = *origin.as_bytes();
+        changed[0] ^= 1;
+        checkpoint.head = AuditDigest::from_bytes(origin.hash(), changed);
+        assert_eq!(
+            refusal(&checkpoint, 17),
+            "checkpoint 17 does not authenticate: audit attestation rejected"
+        );
+        checkpoint.origin = checkpoint.head;
+        assert_eq!(
+            refusal(&checkpoint, 17),
+            "checkpoint 17 does not authenticate: audit checkpoint rollback or history mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn custody_reserves_the_delimiter_outside_the_checkpoint_grant() {
+        let owner = sesame_types::v1::exact::driver::Governance::start();
+        let scope = owner.scope::<AuditCheckpoint>();
+        let signer = AuditAuthority::from_seed(zeroize::Zeroizing::new([7; 32]));
+        let genesis =
+            AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer)
+                .unwrap();
+        let origin = genesis.digest();
+        let initial = AuditCheckpoint::create(&genesis, 0, origin, &signer).unwrap();
+        let mut bytes = sesame_types::v1::archive::encode_public(&scope, &initial).unwrap();
+        let exact = scope.within_transport(bytes.len());
+        let encoded = sesame_types::v1::archive::frame(&exact, &initial).unwrap();
+        assert_eq!(encoded.payload(), bytes);
+        assert_eq!(encoded.stored().len(), bytes.len() + 1);
+        assert!(
+            sesame_types::v1::archive::frame(&exact.within_transport(bytes.len() - 1), &initial)
+                .is_err()
+        );
+        bytes.resize(scope.bytes(), b' ');
+        assert_eq!(
+            sesame_types::v1::archive::decode_local::<AuditCheckpoint>(&scope, &bytes).unwrap(),
+            initial
+        );
+        let mut writer = Writer::new(CHECKPOINT_FRAME_BYTES);
+        writer.write_all(&bytes).unwrap();
+        let frame = writer.finish().unwrap();
+        assert_eq!(frame.payload(), bytes);
+        let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
+        let read = async |input: &[u8]| {
+            scan(
+                &owner,
+                &io,
+                std::io::Cursor::new(input.to_vec()),
+                origin,
+                &signer.public_key(),
+                Unterminated::Refused,
+                |_| Ok(()),
+            )
+            .await
+        };
+        assert_eq!(read(frame.stored()).await.unwrap(), (initial, None));
+        bytes.push(b' ');
+        assert!(scope.admit(&bytes).is_none());
+        let mut writer = Writer::new(CHECKPOINT_FRAME_BYTES);
+        assert!(writer.write_all(&bytes).is_err());
+        bytes.push(b'\n');
+        assert!(read(&bytes).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn history_refusal_stops_before_the_next_observation_and_allows_fresh_replay() {
+        let owner = Governance::start();
+        let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
+        let signer = AuditAuthority::from_seed(zeroize::Zeroizing::new([7; 32]));
+        let genesis =
+            AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer)
+                .unwrap();
+        let origin = genesis.digest();
+        let authority = signer.public_key();
+        let mut bytes = Vec::new();
+        for sequence in 0..3 {
+            let checkpoint = AuditCheckpoint::create(&genesis, sequence, origin, &signer).unwrap();
+            bytes.extend(serde_json::to_vec(&checkpoint).unwrap());
+            bytes.push(b'\n');
+        }
+        let mut seen = Vec::new();
+        let refused = scan(
+            &owner,
+            &io,
+            std::io::Cursor::new(bytes.clone()),
+            origin,
+            &authority,
+            Unterminated::Refused,
+            |item| {
+                seen.push(item.sequence);
+                if item.sequence == 1 {
+                    seen.try_reserve(usize::MAX)
+                        .map_err(Error::audit_storage("history full"))?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+        assert!(refused.unwrap_err().is_memory_refusal());
+        assert_eq!(seen, [0, 1]);
+        let (head, prior) = scan(
+            &owner,
+            &io,
+            std::io::Cursor::new(bytes),
+            origin,
+            &authority,
+            Unterminated::Refused,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        head.verify(origin, &authority, 2, origin).unwrap();
+        prior
+            .unwrap()
+            .verify(origin, &authority, 1, origin)
+            .unwrap();
+        assert!(
+            AuditCheckpoint::try_from(&CheckpointWire {
+                checkpoint: &head,
+                origin,
+                authority: &authority,
+                sequence: 1,
+            })
+            .is_err()
+        );
+    }
 }

@@ -40,7 +40,7 @@ pub struct Account {
 pub enum AccountError {
     #[error("account name contains a NUL byte")]
     InvalidName,
-    #[error("name-service lookup failed: {0}")]
+    #[error("name-service lookup failed")]
     Lookup(#[source] io::Error),
     #[error("account entry exceeds {MAX_BUFFER} bytes")]
     TooLarge,
@@ -191,7 +191,7 @@ pub fn resolve(name: &str) -> Result<Option<Account>, AccountError> {
     }))
 }
 
-/// The account name for `uid`; `None` when the name service has no
+/// The account entry for `uid`; `None` when the name service has no
 /// account of it.
 ///
 /// # Errors
@@ -202,8 +202,8 @@ pub fn resolve(name: &str) -> Result<Option<Account>, AccountError> {
     unsafe_code,
     reason = "getpwuid_r(3) is the name service's reentrant lookup by uid"
 )]
-pub fn name_for_uid(uid: u32) -> Result<Option<String>, AccountError> {
-    let found = lookup(
+fn by_uid(uid: u32) -> Result<Option<Found>, AccountError> {
+    lookup(
         |entry: &mut passwd, buffer: &mut [u8], result: &mut *mut passwd| {
             // SAFETY: `entry`, `buffer` (of `buffer.len()` bytes), and
             // `result` are live and exclusively borrowed for the call.
@@ -217,8 +217,15 @@ pub fn name_for_uid(uid: u32) -> Result<Option<String>, AccountError> {
                 )
             }
         },
-    )?;
-    Ok(found.map(|found| found.name))
+    )
+}
+
+/// The account name for `uid`, if registered.
+///
+/// # Errors
+/// Refuses unavailable name service, malformed or oversized records and non-UTF-8 names.
+pub fn name_for_uid(uid: u32) -> Result<Option<String>, AccountError> {
+    Ok(by_uid(uid)?.map(|found| found.name))
 }
 
 /// The home directory the account database records for `uid`; `None` when
@@ -229,27 +236,8 @@ pub fn name_for_uid(uid: u32) -> Result<Option<String>, AccountError> {
 ///
 /// Name-service failure, an oversized or malformed entry, or a non-UTF-8
 /// account name.
-#[expect(
-    unsafe_code,
-    reason = "getpwuid_r(3) is the name service's reentrant lookup by uid"
-)]
 pub fn home_for_uid(uid: u32) -> Result<Option<PathBuf>, AccountError> {
-    let found = lookup(
-        |entry: &mut passwd, buffer: &mut [u8], result: &mut *mut passwd| {
-            // SAFETY: `entry`, `buffer` (of `buffer.len()` bytes), and
-            // `result` are live and exclusively borrowed for the call.
-            unsafe {
-                libc::getpwuid_r(
-                    uid,
-                    entry,
-                    buffer.as_mut_ptr().cast::<c_char>(),
-                    buffer.len(),
-                    result,
-                )
-            }
-        },
-    )?;
-    Ok(found.and_then(|found| found.home))
+    Ok(by_uid(uid)?.and_then(|found| found.home))
 }
 
 #[cfg(test)]

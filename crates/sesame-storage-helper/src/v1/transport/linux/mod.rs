@@ -42,21 +42,23 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 use sesame_platform_linux::v1::boot;
 use sesame_platform_linux::v1::peer::PeerError;
 use sesame_platform_linux::v1::peer::credentials::{self, PeerIdentity};
 use sesame_platform_linux::v1::peer::listener::{self, ListenerError};
 use sesame_platform_linux::v1::peer::record::{self, Received, RecordError};
+use sesame_platform_linux::v1::seqpacket;
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
 use sesame_storage_backend::v1::BackendError;
 
 use super::SystemAccounts;
-use sesame_storage_protocol::v1::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
+use sesame_storage_protocol::v1::MAX_MESSAGE_SIZE;
+use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
-    HelperMeasured, HelperProtection, JOURNAL_FILENAME, LINUX_HELPER_FD_NAME,
-    LINUX_HELPER_RUNTIME_DIR, LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, ListenerMeasured,
-    PRODUCT_DOMAIN,
+    HelperMeasured, HelperProtection, LINUX_HELPER_FD_NAME, LINUX_HELPER_RUNTIME_DIR,
+    LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, ListenerMeasured,
 };
 
 use super::frame::AuthenticatedFrame;
@@ -65,25 +67,23 @@ use crate::v1::authentication::OperationAuthorizer;
 use crate::v1::authentication::context::{
     AdmissionEvidenceError, AuthenticatedClient, PidfsProcessIdentity,
 };
-use crate::v1::authentication::engine::EngineAuthorizer;
 use crate::v1::authentication::linux::{LinuxOperationAuthorizer, SystemAuthority};
 use crate::v1::leases::keeper::{Keeper, KeeperError};
 use crate::v1::leases::{LeaseCustody, LeaseCustodyError};
 use attachment::{LinuxAttachment, Units};
 use sesame_platform_linux::v1::membership::{self, MembershipError};
-use sesame_platform_linux::v1::systemd::{SystemManager, UnitError};
+use sesame_platform_linux_bus::v1::systemd::{SystemManager, UnitError};
 
 mod attachment;
 mod services;
 use crate::v1::session::{Session, WorkspaceHelperService};
 use services::LinuxServices;
 use sesame_layout::v1::Layout;
-use sesame_platform_linux::v1::{dbus, polkit};
-use sesame_storage_engine::v1::coordinator::{Coordinator, CoordinatorError};
-use sesame_storage_engine::v1::journal::{FileJournal, JournalIdentity, JournalOpenError};
-use sesame_storage_engine::v1::recovery::StartupResult;
+use sesame_platform_linux_bus::v1::{dbus, polkit};
+use sesame_storage_engine::v1::coordinator::CoordinatorError;
+use sesame_storage_engine::v1::journal::JournalOpenError;
 use sesame_storage_engine::v1::traits::{OsEntropy, SystemClock};
-use sesame_storage_linux::v1::backend::{LinuxAction, LinuxBackend, LinuxCondition};
+use sesame_storage_linux::v1::backend::LinuxBackend;
 use sesame_storage_types::v1::authorization::principal::{GroupId, UserId};
 use sesame_storage_types::v1::ids::BootId;
 
@@ -182,39 +182,39 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Fatal service failure; systemd restarts the unit.
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
-    #[error("audit custody startup: {0}")]
+    #[error("audit custody startup failed")]
     AuditCustody(#[from] CustodyServiceError),
-    #[error("socket activation: {0}")]
+    #[error("socket activation failed")]
     Listener(#[from] ListenerError),
-    #[error("authorization runtime: {0}")]
+    #[error("authorization runtime startup failed")]
     Runtime(#[source] io::Error),
-    #[error("system bus location: {0}")]
+    #[error("system bus location unavailable")]
     SystemBusLocation(#[from] sesame_layout::v1::Error),
-    #[error("system bus: {0}")]
+    #[error("system bus connection failed")]
     SystemBus(#[source] sesame_types::v1::Error),
-    #[error("polkit: {0}")]
+    #[error("polkit authority unavailable")]
     Polkit(#[from] polkit::AuthorityError),
-    #[error("storage backend: {0}")]
+    #[error("storage backend startup failed")]
     Backend(#[from] BackendError),
-    #[error("journal: {0}")]
+    #[error("journal open failed")]
     Journal(#[from] JournalOpenError),
-    #[error("startup recovery: {0}")]
+    #[error("startup recovery failed")]
     Recovery(#[from] CoordinatorError),
-    #[error("accept: {0}")]
+    #[error("connection acceptance failed")]
     Accept(#[source] io::Error),
-    #[error("boot identity: {0}")]
+    #[error("boot identity unavailable")]
     Boot(#[from] boot::BootIdError),
     #[error("the kernel's boot identity is the nil UUID")]
     NilBoot,
-    #[error("lease custody's directories: {0}")]
+    #[error("lease directories unavailable")]
     LeaseDirectories(#[source] CustodyError),
-    #[error("lease custody: {0}")]
+    #[error("lease custody startup failed")]
     LeaseCustody(#[from] LeaseCustodyError),
-    #[error("lease keeper: {0}")]
+    #[error("lease keeper startup failed")]
     Keeper(#[from] KeeperError),
-    #[error("the system's service manager: {0}")]
+    #[error("system service manager unavailable")]
     Units(#[from] UnitError),
-    #[error("the cgroup filesystem: {0}")]
+    #[error("cgroup filesystem unavailable")]
     Cgroupfs(#[source] MembershipError),
 }
 
@@ -225,19 +225,23 @@ const LEASE_DIRECTORY: &str = "leases";
 /// Why a connection was closed before or during service.
 #[derive(Debug, thiserror::Error)]
 enum ConnectionError {
-    #[error("connection not held to the listener's options: {0}")]
+    #[error("cannot reserve a request buffer before admission")]
+    ReceiveCapacity,
+    #[error("connection not held to the listener's options")]
     Options(#[from] ListenerError),
-    #[error("admission rejected: {0}")]
+    #[error("admission rejected")]
     Admission(#[from] PeerError),
-    #[error("admission evidence rejected: {0}")]
+    #[error("admission evidence rejected")]
     Evidence(#[from] AdmissionEvidenceError),
-    #[error("setting socket timeout: {0}")]
+    #[error("setting socket timeout failed")]
     Timeout(#[source] io::Error),
-    #[error("sizing reply send buffer: {0}")]
-    SendBuffer(#[source] io::Error),
+    #[error("sizing reply send buffer failed")]
+    SendBuffer(#[from] seqpacket::SendBufferError),
     #[error("reply send buffer of {granted} bytes carries no reply (bounded by net.core.wmem_max)")]
     ReplyCapacity { granted: usize },
-    #[error("record rejected: {0}")]
+    #[error(transparent)]
+    ReplyUnavailable(#[from] crate::v1::session::ReplyUnavailable),
+    #[error("record rejected")]
     Record(#[from] RecordError),
 }
 
@@ -274,7 +278,7 @@ pub unsafe fn activate() -> Result<Activation, ServiceError> {
 /// # Errors
 ///
 /// Custody, journal, recovery, or accept failures.
-pub fn run(activation: Activation) -> Result<(), ServiceError> {
+pub fn run(activation: Activation, owner: Governance) -> Result<(), ServiceError> {
     let Activation { listener } = activation;
     let held = listener::validate(listener.as_fd(), Path::new(LINUX_HELPER_SOCKET_PATH))?;
 
@@ -306,27 +310,24 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
     let authorizer: Arc<dyn OperationAuthorizer> = Arc::new(LinuxOperationAuthorizer::new(
         SystemAuthority::new(authority, runtime.handle().clone()),
     ));
-    let coordinator = Arc::new(compose(Arc::clone(&authorizer))?);
-    for (operation_id, result) in coordinator.recover_on_startup()? {
-        match result {
-            StartupResult::Completed(_) => {
-                tracing::info!(%operation_id, "recovered operation completed");
-            }
-            StartupResult::AwaitingAuthorization => {
-                tracing::info!(%operation_id, "recovered operation awaits authorization");
-            }
-            StartupResult::Failed(error) => {
-                tracing::error!(%operation_id, %error, "recovery failed");
-            }
-        }
-    }
-    let service: Arc<dyn WorkspaceHelperService> = coordinator;
-    let audit = Arc::new(AuditCustodian::installed(Arc::clone(&authorizer))?);
+    let owner = Arc::new(owner);
     let boot =
         BootId::new(uuid::Uuid::from_bytes(boot::boot_id()?)).map_err(|_| ServiceError::NilBoot)?;
+    let leases = Arc::new(open_leases(Arc::clone(&owner), boot)?);
+    let service: Arc<dyn WorkspaceHelperService> = super::recover(
+        &owner,
+        &authorizer,
+        super::journal()?,
+        LinuxBackend::canonical(SystemAccounts)?,
+    )?;
+    let audit = Arc::new(AuditCustodian::installed(
+        Arc::clone(&owner),
+        Arc::clone(&authorizer),
+    )?);
     let cgroupfs = membership::open_cgroupfs().map_err(ServiceError::Cgroupfs)?;
-    let keeper = Keeper::start(Arc::new(open_leases(boot)?), cgroupfs.as_fd())?;
+    let keeper = Keeper::start(leases, cgroupfs.as_fd())?;
     let native = Native {
+        owner,
         keeper,
         units: Arc::new(Units {
             manager,
@@ -353,7 +354,7 @@ pub fn run(activation: Activation) -> Result<(), ServiceError> {
 /// helper started again finds the options its last run set, under a
 /// manager that set none.
 fn unenforced_of(held: &listener::HeldOptions, manager: u32) -> Vec<HelperProtection> {
-    use sesame_platform_linux::v1::systemd::SOCKET_PEER_OPTIONS_VERSION;
+    use sesame_platform_linux_bus::v1::systemd::SOCKET_PEER_OPTIONS_VERSION;
     let mut unenforced = Vec::new();
     if manager < SOCKET_PEER_OPTIONS_VERSION || !held.set.is_empty() {
         unenforced.push(HelperProtection::ListenerOptions);
@@ -370,6 +371,7 @@ fn unenforced_of(held: &listener::HeldOptions, manager: u32) -> Vec<HelperProtec
 /// listener's count, which every hello states.
 #[derive(Clone)]
 struct Native {
+    owner: Arc<Governance>,
     keeper: Arc<Keeper>,
     units: Arc<Units>,
     authorizer: Arc<dyn OperationAuthorizer>,
@@ -380,7 +382,7 @@ struct Native {
 /// Lease custody: records under the helper's state, holds under its
 /// runtime directory (a reboot empties it), on this boot, with the
 /// system's clock and entropy.
-fn open_leases(boot: BootId) -> Result<LeaseCustody, ServiceError> {
+fn open_leases(owner: Arc<Governance>, boot: BootId) -> Result<LeaseCustody, ServiceError> {
     let records = TrustedDirectory::open(
         Path::new(LINUX_HELPER_STATE_DIR),
         CustodyPolicy::ROOT_PRIVATE,
@@ -396,37 +398,13 @@ fn open_leases(boot: BootId) -> Result<LeaseCustody, ServiceError> {
     .and_then(|runtime| runtime.create_directory(LEASE_DIRECTORY, CustodyPolicy::ROOT_PRIVATE))
     .map_err(ServiceError::LeaseDirectories)?;
     Ok(LeaseCustody::open(
+        owner,
         records,
         holds,
         boot,
         Arc::new(SystemClock),
         Arc::new(OsEntropy),
     )?)
-}
-
-/// Production composition: canonical backend over the system's accounts,
-/// root-custody journal, the helper's authority (polkit's), this build's
-/// protocol.
-fn compose(
-    authorizer: Arc<dyn OperationAuthorizer>,
-) -> Result<Coordinator<LinuxBackend<SystemAccounts>>, ServiceError> {
-    let journal = FileJournal::<LinuxAction, LinuxCondition>::open(
-        Path::new(LINUX_HELPER_STATE_DIR),
-        CustodyPolicy::ROOT_PRIVATE,
-        JOURNAL_FILENAME,
-        &JournalIdentity {
-            product_domain: PRODUCT_DOMAIN.to_owned(),
-            helper_version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    )?;
-    Ok(Coordinator::new(
-        Arc::new(LinuxBackend::canonical(SystemAccounts)?),
-        Arc::new(SystemClock),
-        Box::new(OsEntropy),
-        Arc::new(journal),
-        Arc::new(EngineAuthorizer(authorizer)),
-        PROTOCOL_VERSION,
-    ))
 }
 
 /// Accept connections forever, one thread per admitted connection.
@@ -480,7 +458,14 @@ fn serve(
             .name("workspace-connection".to_owned())
             .spawn(move || {
                 let _slot = slot;
-                match serve_connection(&stream, service, Some(audit), Some(native), IDLE_TIMEOUT) {
+                match serve_connection(
+                    &stream,
+                    Arc::clone(&native.owner),
+                    service,
+                    Some(audit),
+                    Some(native),
+                    IDLE_TIMEOUT,
+                ) {
                     Ok(Ended::ByPeer) => {}
                     Ok(Ended::Idle) => {
                         tracing::info!(idle = ?IDLE_TIMEOUT, "idle connection closed");
@@ -500,31 +485,14 @@ fn serve(
 /// reply over the capacity.
 const MIN_REPLY_CAPACITY: usize = 4096;
 
-/// Size the accepted socket's send buffer for the protocol's largest
-/// record and return the largest reply the kernel then carries on it.
-///
-/// The buffer is asked for with `SO_SNDBUF`, which takes no privilege and
-/// which the kernel clamps to `net.core.wmem_max`: the helper's unit
-/// grants no `CAP_NET_ADMIN`, so nothing is forced. The capacity is the
-/// granted buffer less a record's overhead (`unix_dgram_sendmsg` rejects
-/// `len > sk_sndbuf - 32`, `net/unix/af_unix.c`), and never more than
-/// the protocol's largest record. A request is bounded the same way at
-/// the connecting end (`seqpacket::connect`).
-///
-/// # Errors
-///
-/// The socket option fails, or the granted buffer carries less than
-/// [`MIN_REPLY_CAPACITY`].
+/// Refuse admission unless the connection can carry a negotiation reply.
 fn reply_capacity(stream: &OwnedFd) -> Result<usize, ConnectionError> {
-    rustix::net::sockopt::set_socket_send_buffer_size(stream, MAX_MESSAGE_SIZE)
-        .map_err(|errno| ConnectionError::SendBuffer(errno.into()))?;
-    let granted = rustix::net::sockopt::socket_send_buffer_size(stream)
-        .map_err(|errno| ConnectionError::SendBuffer(errno.into()))?;
-    let capacity = granted
-        .saturating_sub(sesame_platform_linux::v1::seqpacket::RECORD_OVERHEAD)
-        .min(MAX_MESSAGE_SIZE);
+    let send = seqpacket::SendBuffer::configure(stream, MAX_MESSAGE_SIZE)?;
+    let capacity = send.capacity();
     if capacity < MIN_REPLY_CAPACITY {
-        return Err(ConnectionError::ReplyCapacity { granted });
+        return Err(ConnectionError::ReplyCapacity {
+            granted: send.granted(),
+        });
     }
     Ok(capacity)
 }
@@ -533,6 +501,7 @@ fn reply_capacity(stream: &OwnedFd) -> Result<usize, ConnectionError> {
 /// sends nothing for `idle`.
 fn serve_connection(
     stream: &OwnedFd,
+    owner: Arc<Governance>,
     service: Arc<dyn WorkspaceHelperService>,
     audit: Option<Arc<AuditCustodian>>,
     native: Option<Native>,
@@ -561,7 +530,8 @@ fn serve_connection(
         account.admitted += 1;
         account.serving += 1;
     });
-    let ended = serve_admitted(stream, service, audit, native, &identity, client, idle);
+    let session = Session::new(owner, service, client);
+    let ended = serve_admitted(stream, session, audit, native, &identity, idle);
     count(|account| account.serving = account.serving.saturating_sub(1));
     match &ended {
         Ok(Ended::ByPeer) => {}
@@ -572,14 +542,13 @@ fn serve_connection(
 }
 
 /// Serve the records of an admitted connection, whose peer is `identity`
-/// and `client`, until its peer closes it or sends nothing for `idle`.
+/// and whose session holds its principal, until close or idle timeout.
 fn serve_admitted(
     stream: &OwnedFd,
-    service: Arc<dyn WorkspaceHelperService>,
+    session: Session,
     audit: Option<Arc<AuditCustodian>>,
     native: Option<Native>,
     identity: &PeerIdentity,
-    client: AuthenticatedClient,
     idle: Duration,
 ) -> Result<Ended, ConnectionError> {
     rustix::net::sockopt::set_socket_timeout(
@@ -596,11 +565,12 @@ fn serve_admitted(
     .map_err(|errno| ConnectionError::Timeout(errno.into()))?;
     let capacity = reply_capacity(stream)?;
 
-    let mut session = Session::new(service, client).with_reply_capacity(capacity);
+    let mut session = session.with_reply_capacity(capacity);
     if let Some(audit) = audit {
         session = session.with_audit_custody(audit);
     }
     if let Some(Native {
+        owner,
         keeper,
         units,
         authorizer,
@@ -618,35 +588,38 @@ fn serve_admitted(
             }));
         let attachment =
             LinuxAttachment::new(identity.clone(), Arc::clone(&keeper), Arc::clone(&units));
-        let services = LinuxServices::new(identity.clone(), units, authorizer, unenforced);
+        let services = LinuxServices::new(identity.clone(), units, authorizer, unenforced, owner);
         session = session
             .with_leases(keeper)
             .with_attachment(Arc::new(attachment))
             .with_services(Arc::new(services));
     }
+    // Reserve the entire receive frame before advertising admission.
+    let mut buffer = seqpacket::receive_buffer(MAX_MESSAGE_SIZE)
+        .map_err(|_| ConnectionError::ReceiveCapacity)?;
     // The connection is held and its peer known: admit it. A record its
     // peer sent before this one was sent to a socket that was not held,
     // carries no pidfd where the peer sent it after the accept, and is
     // refused below.
-    record::send(
-        stream.as_fd(),
-        sesame_platform_linux::v1::seqpacket::ADMITTED,
-    )?;
-    let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
+    record::send(stream.as_fd(), seqpacket::ADMITTED)?;
     loop {
         let frame = match record::receive(stream.as_fd(), &mut buffer, identity)? {
             Received::Closed => return Ok(Ended::ByPeer),
             Received::Idle => return Ok(Ended::Idle),
-            Received::Record(record) => {
-                AuthenticatedFrame::from_authenticated(record.as_bytes().to_vec())
-            }
+            Received::Record(record) => AuthenticatedFrame::from_authenticated(record.as_bytes()),
         };
-        let reply = session.handle(&frame);
+        let received = frame.len();
+        let reply = session.handle(&frame)?;
+        // Clear this record before send can block or the connection goes idle.
+        buffer
+            .get_mut(..received)
+            .ok_or(RecordError::Truncated(received))?
+            .zeroize();
         match &reply.hold {
             Some(hold) => {
-                record::send_with_descriptor(stream.as_fd(), &reply.record, hold.as_fd())?;
+                record::send_with_descriptor(stream.as_fd(), reply.record.as_ref(), hold.as_fd())?;
             }
-            None => record::send(stream.as_fd(), &reply.record)?,
+            None => record::send(stream.as_fd(), reply.record.as_ref())?,
         }
     }
 }
@@ -676,7 +649,7 @@ impl ConnectionSlot {
     fn acquire(listener: &Arc<Listener>) -> Option<Self> {
         listener
             .serving
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_CONNECTIONS).then_some(current + 1)
             })
             .ok()
@@ -694,85 +667,15 @@ impl Drop for ConnectionSlot {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use sesame_storage_protocol::v1::{
-        ApplyRequest, ApplyResponse, AuthorizeRecoveryRequest, CancelRequest, CancelResponse,
-        ClientHello, HelperOperation, HelperRequest, HelperResponse, HelperResult, InspectRequest,
-        InspectResponse, PROTOCOL_VERSION, PrepareRequest, PrepareResponse,
-        RecoveryAuthorizedResponse, StatusRequest, StatusResponse, VerifyRequest, VerifyResponse,
+        ClientHello, HelperErrorCode, HelperOperation, HelperRequest, HelperResponse, HelperResult,
+        InspectRequest, PROTOCOL_VERSION, StatusRequest,
     };
     use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
-    use sesame_storage_types::v1::state::StorageAvailability;
 
     use super::*;
     use crate::v1::authentication::context::PlatformPrincipal;
-    use crate::v1::testing::state;
-
-    struct RecordingService {
-        principals: Mutex<Vec<AuthenticatedClient>>,
-    }
-
-    impl RecordingService {
-        fn seen(&self, client: &AuthenticatedClient) {
-            self.principals.lock().unwrap().push(client.clone());
-        }
-    }
-
-    impl WorkspaceHelperService for RecordingService {
-        fn inspect(
-            &self,
-            client: &AuthenticatedClient,
-            _: InspectRequest,
-        ) -> Result<InspectResponse, CoordinatorError> {
-            self.seen(client);
-            Ok(InspectResponse {
-                state: state(StorageAvailability::Available),
-            })
-        }
-        fn prepare(
-            &self,
-            _: &AuthenticatedClient,
-            _: PrepareRequest,
-        ) -> Result<PrepareResponse, CoordinatorError> {
-            Err(CoordinatorError::MutationBusy)
-        }
-        fn apply(
-            &self,
-            _: &AuthenticatedClient,
-            _: ApplyRequest,
-        ) -> Result<ApplyResponse, CoordinatorError> {
-            Err(CoordinatorError::MutationBusy)
-        }
-        fn status(
-            &self,
-            _: &AuthenticatedClient,
-            _: StatusRequest,
-        ) -> Result<StatusResponse, CoordinatorError> {
-            Err(CoordinatorError::UnknownOperation)
-        }
-        fn verify(
-            &self,
-            _: &AuthenticatedClient,
-            _: VerifyRequest,
-        ) -> Result<VerifyResponse, CoordinatorError> {
-            Err(CoordinatorError::UnknownOperation)
-        }
-        fn cancel(
-            &self,
-            _: &AuthenticatedClient,
-            _: CancelRequest,
-        ) -> Result<CancelResponse, CoordinatorError> {
-            Err(CoordinatorError::UnknownOperation)
-        }
-        fn authorize_recovery(
-            &self,
-            _: &AuthenticatedClient,
-            _: AuthorizeRecoveryRequest,
-        ) -> Result<RecoveryAuthorizedResponse, CoordinatorError> {
-            Err(CoordinatorError::UnknownOperation)
-        }
-    }
+    use crate::v1::testing::RecordingService;
 
     /// A connected pair with the kernel's default options, as a
     /// connection queued before the listener was held has them.
@@ -803,47 +706,61 @@ mod tests {
     }
 
     /// The next record the helper sent `client`; empty when it closed.
-    fn received(client: &OwnedFd) -> Vec<u8> {
-        let mut buffer = vec![0_u8; MAX_MESSAGE_SIZE];
-        let received =
-            rustix::net::recv(client, &mut buffer, rustix::net::RecvFlags::empty()).unwrap();
+    fn received(client: &OwnedFd) -> sesame_types::v1::GuardedRecord {
+        let mut buffer = seqpacket::receive_buffer(MAX_MESSAGE_SIZE).unwrap();
+        let received = rustix::net::recv(
+            client,
+            buffer.as_mut_slice(),
+            rustix::net::RecvFlags::empty(),
+        )
+        .unwrap();
         buffer.truncate(received.0);
-        buffer
+        buffer.into()
     }
 
     /// Read the helper's admission, as the connecting end does before it
     /// sends anything.
     fn admitted(client: &OwnedFd) {
         assert_eq!(
-            received(client),
-            sesame_platform_linux::v1::seqpacket::ADMITTED
+            received(client).as_ref(),
+            seqpacket::ADMITTED,
+            "missing admission"
         );
     }
 
     fn exchange(client: &OwnedFd, operation: HelperOperation) -> HelperResponse {
         record::send(client.as_fd(), &request(operation)).unwrap();
-        serde_json::from_slice(&received(client)).unwrap()
+        let response: HelperResponse =
+            sesame_types::v1::archive::decode(received(client).as_ref()).unwrap();
+        assert_eq!(response.request_id, "r");
+        response
+    }
+
+    fn hello() -> HelperOperation {
+        HelperOperation::Negotiate(ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: "test".into(),
+        })
     }
 
     #[test]
     fn admitted_connection_negotiates_and_dispatches_with_kernel_identity() {
         let (server, client) = connected_pair();
-        let service = Arc::new(RecordingService {
-            principals: Mutex::new(Vec::new()),
-        });
-        let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
+        let service = Arc::new(RecordingService::default());
+        let dyn_service: Arc<dyn WorkspaceHelperService> = service.clone();
         let handle = std::thread::spawn(move || {
-            serve_connection(&server, dyn_service, None, None, IDLE_TIMEOUT)
+            serve_connection(
+                &server,
+                Arc::new(Governance::start()),
+                dyn_service,
+                None,
+                None,
+                IDLE_TIMEOUT,
+            )
         });
 
         admitted(&client);
-        let negotiated = exchange(
-            &client,
-            HelperOperation::Negotiate(ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: "test".into(),
-            }),
-        );
+        let negotiated = exchange(&client, hello());
         assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
         let inspected = exchange(
             &client,
@@ -854,11 +771,23 @@ mod tests {
             }),
         );
         assert!(matches!(inspected.result, HelperResult::Inspected(_)));
+        let repeated = exchange(&client, hello());
+        assert!(matches!(repeated.result, HelperResult::Error(error)
+            if error.code == HelperErrorCode::InvalidRequest));
+        let status = exchange(
+            &client,
+            HelperOperation::Status(StatusRequest {
+                operation_id: sesame_storage_types::v1::plan::OperationId::generate(),
+            }),
+        );
+        assert!(matches!(status.result, HelperResult::Error(error)
+            if error.code == HelperErrorCode::UnknownOperation));
         drop(client);
         assert_eq!(handle.join().unwrap().unwrap(), Ended::ByPeer);
 
         let principals = service.principals.lock().unwrap();
-        assert_eq!(principals.len(), 1);
+        assert_eq!(principals.len(), 2);
+        assert_eq!(principals[0], principals[1]);
         assert_eq!(
             principals[0].effective_uid(),
             UserId::new(sesame_platform_unix::v1::process::effective_uid())
@@ -876,21 +805,20 @@ mod tests {
     #[test]
     fn a_connection_with_the_kernels_options_is_held_admitted_and_served() {
         let (server, client) = default_pair();
-        let service = Arc::new(RecordingService {
-            principals: Mutex::new(Vec::new()),
-        });
-        let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
+        let service = Arc::new(RecordingService::default());
+        let dyn_service: Arc<dyn WorkspaceHelperService> = service;
         let handle = std::thread::spawn(move || {
-            serve_connection(&server, dyn_service, None, None, IDLE_TIMEOUT)
+            serve_connection(
+                &server,
+                Arc::new(Governance::start()),
+                dyn_service,
+                None,
+                None,
+                IDLE_TIMEOUT,
+            )
         });
         admitted(&client);
-        let negotiated = exchange(
-            &client,
-            HelperOperation::Negotiate(ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: "test".into(),
-            }),
-        );
+        let negotiated = exchange(&client, hello());
         assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
         drop(client);
         assert_eq!(handle.join().unwrap().unwrap(), Ended::ByPeer);
@@ -903,32 +831,26 @@ mod tests {
     #[test]
     fn a_connection_idle_for_the_bound_is_closed_and_its_peers_next_send_is_refused() {
         let (server, client) = connected_pair();
-        let service = Arc::new(RecordingService {
-            principals: Mutex::new(Vec::new()),
-        });
-        let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
+        let service = Arc::new(RecordingService::default());
+        let dyn_service: Arc<dyn WorkspaceHelperService> = service;
         let idle = Duration::from_millis(100);
-        let handle =
-            std::thread::spawn(move || serve_connection(&server, dyn_service, None, None, idle));
+        let handle = std::thread::spawn(move || {
+            serve_connection(
+                &server,
+                Arc::new(Governance::start()),
+                dyn_service,
+                None,
+                None,
+                idle,
+            )
+        });
         admitted(&client);
-        let negotiated = exchange(
-            &client,
-            HelperOperation::Negotiate(ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: "test".into(),
-            }),
-        );
+        let negotiated = exchange(&client, hello());
         assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
         // The serving thread owns the helper's end and closes it as it
         // ends.
         assert_eq!(handle.join().unwrap().unwrap(), Ended::Idle);
-        let refused = record::send(
-            client.as_fd(),
-            &request(HelperOperation::Negotiate(ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_version: "test".into(),
-            })),
-        );
+        let refused = record::send(client.as_fd(), &request(hello()));
         assert!(
             matches!(
                 &refused,
@@ -954,11 +876,16 @@ mod tests {
             })),
         )
         .unwrap();
-        let service = Arc::new(RecordingService {
-            principals: Mutex::new(Vec::new()),
-        });
-        let dyn_service: Arc<dyn WorkspaceHelperService> = Arc::clone(&service) as Arc<_>;
-        let outcome = serve_connection(&server, dyn_service, None, None, IDLE_TIMEOUT);
+        let service = Arc::new(RecordingService::default());
+        let dyn_service: Arc<dyn WorkspaceHelperService> = service.clone();
+        let outcome = serve_connection(
+            &server,
+            Arc::new(Governance::start()),
+            dyn_service,
+            None,
+            None,
+            IDLE_TIMEOUT,
+        );
         assert!(
             matches!(
                 outcome,
@@ -968,8 +895,8 @@ mod tests {
         );
         drop(server);
         admitted(&client);
-        assert!(received(&client).is_empty(), "the helper closed");
-        assert!(service.principals.lock().unwrap().is_empty());
+        assert_eq!(received(&client).as_ref().len(), 0, "the helper closed");
+        assert_eq!(service.principals.lock().unwrap().len(), 0);
     }
 
     /// The reply capacity takes no privilege, is what the granted send
@@ -977,12 +904,10 @@ mod tests {
     /// is carried whole, and one byte more is refused by the kernel.
     #[test]
     fn a_replys_bound_is_what_the_send_buffer_admits_without_privilege() {
-        use sesame_platform_linux::v1::seqpacket::RECORD_OVERHEAD;
-
         let (server, client) = connected_pair();
         let capacity = reply_capacity(&server).unwrap();
         let granted = rustix::net::sockopt::socket_send_buffer_size(&server).unwrap();
-        assert_eq!(capacity, (granted - RECORD_OVERHEAD).min(MAX_MESSAGE_SIZE));
+        assert_eq!(capacity, (granted - 32).min(MAX_MESSAGE_SIZE));
         assert!(capacity >= MIN_REPLY_CAPACITY);
 
         record::send(server.as_fd(), &vec![7_u8; capacity]).unwrap();
@@ -1005,12 +930,12 @@ mod tests {
     #[test]
     fn the_helper_states_what_its_listener_and_manager_show_is_not_in_effect() {
         use HelperProtection::{DescriptorRefusal, ListenerOptions};
-        use sesame_platform_linux::v1::systemd::SOCKET_PEER_OPTIONS_VERSION as STATES;
+        use sesame_platform_linux_bus::v1::systemd::SOCKET_PEER_OPTIONS_VERSION as STATES;
         let held = |set: &[&'static str], unsupported: &[&'static str]| listener::HeldOptions {
             set: set.to_vec(),
             unsupported: unsupported.to_vec(),
         };
-        assert!(unenforced_of(&held(&[], &[]), STATES).is_empty());
+        assert_eq!(unenforced_of(&held(&[], &[]), STATES), []);
         assert_eq!(unenforced_of(&held(&[], &[]), 255), [ListenerOptions]);
         assert_eq!(
             unenforced_of(&held(&["SO_PASSPIDFD"], &[]), 255),

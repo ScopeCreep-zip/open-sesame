@@ -3,7 +3,7 @@
 //! Every access starts from `/` and descends one component at a time
 //! with `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, verifying each
 //! opened descriptor. A directory passed through is opened as a path
-//! handle where the platform has one (`O_PATH`), so custody needs to
+//! handle (`O_PATH`) or for search only (`O_SEARCH` on macOS), so custody needs to
 //! read only the directory it keeps: a process confined to its own
 //! directories can open its custody after it has confined itself. After
 //! [`TrustedDirectory::open`] returns, every operation is relative to the
@@ -54,7 +54,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -75,8 +75,6 @@ use super::publication::{self, Existing, PublishError};
 const STICKY_BIT: u32 = 0o1000;
 /// Group- or other-writable permission bits.
 const GROUP_OTHER_WRITE: u32 = 0o022;
-/// Permission bits compared for exact-mode checks.
-const PERMISSION_BITS: u32 = 0o7777;
 
 /// How a directory on the way to the one kept is opened: a handle to
 /// verify it by (`fstat`) and to open the next component under, and
@@ -84,10 +82,14 @@ const PERMISSION_BITS: u32 = 0o7777;
 /// needs no read permission on the directory, and it is not an open that
 /// a process confined to its own directories (Landlock) has to be
 /// granted, so custody asks for access to the directory it keeps and to
-/// none above it. Elsewhere the directory is opened for reading.
+/// none above it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const TRAVERSED: OFlags = OFlags::PATH;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+// Darwin checks directory search permission for O_SEARCH. rustix exposes
+// no named flag for it; retain the SDK bits alongside DIRECTORY and NOFOLLOW.
+#[cfg(target_os = "macos")]
+const TRAVERSED: OFlags = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 const TRAVERSED: OFlags = OFlags::RDONLY;
 
 /// How the directory kept is opened: it is locked, synchronized, and
@@ -346,10 +348,9 @@ pub enum CustodyError {
     /// A hold is not a FIFO.
     #[error("not a FIFO: {path}")]
     NotFifo { path: PathBuf },
-    /// The FIFO opened for writing is not the one opened for reading: the
-    /// entry was replaced between the two opens.
-    #[error("hold replaced while it was opened: {path}")]
-    HoldReplaced { path: PathBuf },
+    /// A second open no longer identifies the held inode.
+    #[error("entry replaced while held: {path}")]
+    Replaced { path: PathBuf },
     /// An ancestor or the target has an untrusted owner.
     #[error("untrusted owner uid {uid}: {path}")]
     UntrustedOwner { path: PathBuf, uid: u32 },
@@ -374,14 +375,14 @@ pub enum CustodyError {
     TemporaryNameExhausted { path: PathBuf },
     /// The new contents are at `path`, but the directory could not be
     /// synchronized: after a crash `path` may hold either version.
-    #[error("published {path}; the directory could not be synchronized: {source}")]
+    #[error("published {path}; the directory could not be synchronized")]
     PublishedNotDurable {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
     /// An operating-system call failed.
-    #[error("{operation} failed for {path}: {source}")]
+    #[error("{operation} failed for {path}")]
     Io {
         operation: &'static str,
         path: PathBuf,
@@ -411,6 +412,13 @@ pub struct TrustedDirectory {
     fd: OwnedFd,
     path: PathBuf,
     policy: CustodyPolicy,
+}
+
+/// The evidence owner observes every copied byte and accepts the complete
+/// stream before the temporary file can be published.
+pub enum Evidence<'a> {
+    Chunk(&'a [u8]),
+    End,
 }
 
 impl AsFd for TrustedDirectory {
@@ -521,13 +529,47 @@ impl TrustedDirectory {
         self.policy
     }
 
-    /// Read `name` in full, or `None` if it does not exist.
+    /// Read a non-secret record in full, or `None` if it does not exist.
+    /// For private bytes use [`Self::open_reader`] and a guarded destination.
     ///
     /// # Errors
     ///
     /// Rejects links, non-regular files, wrong owner or mode, multiple
     /// hard links, and files larger than `max_len`.
     pub fn read_file(&self, name: &str, max_len: u64) -> Result<Option<Vec<u8>>, CustodyError> {
+        let Some(mut file) = self.open_reader(name, max_len)? else {
+            return Ok(None);
+        };
+        let path = self.path.join(name);
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)
+            .map_err(|source| CustodyError::io("read", &path, source))?;
+        check_length(&contents, max_len, &path)?;
+        Ok(Some(contents))
+    }
+
+    /// Open a verified file for streaming. The reader exposes one extra
+    /// byte so a bounded consumer can detect growth after the size check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_file`]. A missing entry returns `None`.
+    pub fn open_reader(
+        &self,
+        name: &str,
+        max_len: u64,
+    ) -> Result<Option<impl Read + use<>>, CustodyError> {
+        Ok(self
+            .open_readonly(name, max_len)?
+            .map(|file| file.take(max_len.saturating_add(1))))
+    }
+
+    /// Open a seekable, read-only file under custody without creating it.
+    /// The size check applies at open. Readers must bound subsequent growth.
+    ///
+    /// # Errors
+    /// As [`Self::read_file`]. A missing entry returns `None`.
+    pub fn open_readonly(&self, name: &str, max_len: u64) -> Result<Option<File>, CustodyError> {
         validate_name(name)?;
         let path = self.path.join(name);
         let fd = match openat(
@@ -554,14 +596,7 @@ impl TrustedDirectory {
                 limit: max_len,
             });
         }
-        let file = File::from(fd);
-        let mut contents = Vec::new();
-        // Read one byte past the limit to detect growth after fstat.
-        Read::take(&file, max_len.saturating_add(1))
-            .read_to_end(&mut contents)
-            .map_err(|source| CustodyError::io("read", &path, source))?;
-        check_length(&contents, max_len, &path)?;
-        Ok(Some(contents))
+        Ok(Some(File::from(fd)))
     }
 
     /// Atomically replace `name` with `contents`.
@@ -584,22 +619,15 @@ impl TrustedDirectory {
     /// [`replace_file`](Self::replace_file) for a caller that already
     /// holds this directory's lock.
     fn replace_file_locked(&self, name: &str, contents: &[u8]) -> Result<(), CustodyError> {
-        validate_name(name)?;
+        drop(self.open_readonly(name, u64::MAX)?);
         let path = self.path.join(name);
-        match openat(
-            &self.fd,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(existing) => {
-                verify_file(&existing, &path, self.policy)?;
-            }
-            Err(Errno::NOENT) => {}
-            Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
-        }
 
-        self.publish(name, &path, contents, Existing::Replace)
+        self.publish(
+            name,
+            &path,
+            |file| file.write_all(contents),
+            Existing::Replace,
+        )
     }
 
     /// Publish `contents` as `name` through [`publication`], with the
@@ -609,16 +637,17 @@ impl TrustedDirectory {
         &self,
         name: &str,
         path: &Path,
-        contents: &[u8],
+        write: impl FnOnce(&mut File) -> io::Result<()>,
         existing: Existing,
     ) -> Result<(), CustodyError> {
-        publication::publish(
+        publication::publish_using(
             self.fd.as_fd(),
             OsStr::new(name),
-            contents,
+            write,
             self.policy.file_mode,
             existing,
             |temporary| verify_file(temporary, path, self.policy).map(|_| ()),
+            |dir| rustix::fs::fsync(dir).map_err(io::Error::from),
         )
         .map_err(|error| match error {
             PublishError::InvalidName => CustodyError::InvalidName,
@@ -651,12 +680,27 @@ impl TrustedDirectory {
     /// [`CustodyError::AlreadyExists`] if `name` exists; otherwise the
     /// failed step. The temporary file is removed on every failure.
     pub fn create_file(&self, name: &str, contents: &[u8]) -> Result<(), CustodyError> {
+        self.create_with(name, |file| file.write_all(contents))
+    }
+
+    /// Publish a stream without exposing the temporary descriptor to the caller.
+    /// The writer must return success only after verifying its complete input.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_file`]. A failed writer publishes nothing.
+    pub fn create_with(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), CustodyError> {
         let _lock = self.lock_exclusive()?;
         validate_name(name)?;
         let path = self.path.join(name);
-        self.publish(name, &path, contents, Existing::Refuse)
+        self.publish(name, &path, |file| write(file), Existing::Refuse)
     }
 
+    /// For non-secret records only: both buffers use ordinary heap storage.
     /// Read `name` (or `None` if absent), let `decide` compute its
     /// replacement, and replace it — all under one exclusive advisory
     /// lock on this directory's descriptor. Every mutating operation on
@@ -729,15 +773,16 @@ impl TrustedDirectory {
         let _lock = self.lock_exclusive()?;
         validate_name(name)?;
         let path = self.path.join(name);
-        let created = match mkdirat(&self.fd, name, Mode::from_raw_mode(policy.directory_mode)) {
+        let mode = publication::permissions(policy.directory_mode)
+            .map_err(|error| CustodyError::io("mkdirat", &path, error))?;
+        let created = match mkdirat(&self.fd, name, mode) {
             Ok(()) => true,
             Err(Errno::EXIST) => false,
             Err(errno) => return Err(CustodyError::io("mkdirat", &path, errno)),
         };
         let fd = open_directory(&self.fd, Path::new(name), &path, KEPT)?;
         if created {
-            fchmod(&fd, Mode::from_raw_mode(policy.directory_mode))
-                .map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
+            fchmod(&fd, mode).map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
             self.sync()?;
         }
         verify_target_directory(&fd, &path, policy)?;
@@ -772,16 +817,9 @@ impl TrustedDirectory {
     ///
     /// The file is absent, or fails the policy.
     pub fn verify_file(&self, name: &str) -> Result<(), CustodyError> {
-        validate_name(name)?;
-        let path = self.path.join(name);
-        let fd = openat(
-            &self.fd,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(|errno| self.classify_open_failure(name, &path, errno))?;
-        verify_file(&fd, &path, self.policy).map(|_| ())
+        self.open_readonly(name, u64::MAX)?
+            .map(drop)
+            .ok_or_else(|| CustodyError::io("openat", &self.path.join(name), Errno::NOENT))
     }
 
     /// The names in this directory that start with `prefix` and end with
@@ -803,7 +841,8 @@ impl TrustedDirectory {
             let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
-            if name.len() > prefix.len() + suffix.len()
+            if publication::is_file_name(OsStr::new(name))
+                && name.len() > prefix.len() + suffix.len()
                 && name.starts_with(prefix)
                 && name.ends_with(suffix)
             {
@@ -838,43 +877,72 @@ impl TrustedDirectory {
     /// Custody violations on the existing entry, or the failed unlink.
     pub fn remove_file(&self, name: &str) -> Result<bool, CustodyError> {
         let _lock = self.lock_exclusive()?;
-        validate_name(name)?;
+        if self.open_readonly(name, u64::MAX)?.is_none() {
+            return Ok(false);
+        }
         let path = self.path.join(name);
-        let fd = match openat(
-            &self.fd,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(false),
-            Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
-        };
-        verify_file(&fd, &path, self.policy)?;
-        drop(fd);
         unlinkat(&self.fd, name, AtFlags::empty())
             .map_err(|errno| CustodyError::io("unlinkat", &path, errno))?;
         self.sync()?;
         Ok(true)
     }
 
-    /// Copy `name` byte-for-byte to a new no-clobber `evidence_name`
-    /// (repair evidence; the source is not modified).
+    /// Preserve the held source from offset zero without reopening its name.
+    /// The caller retains its writer lock and checks the stream against replay.
     ///
     /// # Errors
     ///
-    /// Custody violations on the source, `TooLarge`, or
-    /// `AlreadyExists` for the evidence name.
+    /// Refuses oversized or changed sources, failed verification and existing
+    /// evidence. The caller must not repair on any publication error.
     pub fn preserve_copy(
         &self,
-        name: &str,
+        source: &mut CustodyFile,
         evidence_name: &str,
         max_len: u64,
+        verify: impl FnMut(Evidence<'_>) -> io::Result<()>,
     ) -> Result<(), CustodyError> {
-        let contents = self
-            .read_file(name, max_len)?
-            .ok_or_else(|| CustodyError::io("open", &self.path.join(name), Errno::NOENT))?;
-        self.create_file(evidence_name, &contents)
+        verify_file(&source.file, source.path(), self.policy)?;
+        let length = source.len()?;
+        if length > max_len {
+            return Err(CustodyError::TooLarge {
+                path: source.path().to_owned(),
+                limit: max_len,
+            });
+        }
+        let reader = source.reader()?;
+        self.create_with(evidence_name, |output| {
+            Self::stream_evidence(reader, length, output, verify)
+        })
+    }
+
+    fn stream_evidence(
+        mut reader: impl Read,
+        mut remaining: u64,
+        output: &mut dyn Write,
+        mut verify: impl FnMut(Evidence<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut buffer = [0; 8192];
+        loop {
+            let count = match reader.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(u64::try_from(count).map_err(io::Error::other)?)
+                .ok_or_else(|| io::Error::other("evidence source grew"))?;
+            let chunk = buffer
+                .get(..count)
+                .ok_or_else(|| io::Error::other("invalid evidence read length"))?;
+            verify(Evidence::Chunk(chunk))?;
+            output.write_all(chunk)?;
+        }
+        if remaining != 0 {
+            return Err(io::Error::other("evidence source shrank"));
+        }
+        verify(Evidence::End)
     }
 
     /// Open `name` for appending, creating it with the policy file mode
@@ -887,24 +955,21 @@ impl TrustedDirectory {
     pub fn open_append(&self, name: &str) -> Result<CustodyFile, CustodyError> {
         validate_name(name)?;
         let path = self.path.join(name);
+        let mode = publication::permissions(self.policy.file_mode)
+            .map_err(|error| CustodyError::io("openat", &path, error))?;
         let flags = OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let (fd, created) = match openat(
-            &self.fd,
-            name,
-            flags | OFlags::CREATE | OFlags::EXCL,
-            Mode::from_raw_mode(self.policy.file_mode),
-        ) {
-            Ok(fd) => (fd, true),
-            Err(Errno::EXIST) => match openat(&self.fd, name, flags, Mode::empty()) {
-                Ok(fd) => (fd, false),
+        let (fd, created) =
+            match openat(&self.fd, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
+                Ok(fd) => (fd, true),
+                Err(Errno::EXIST) => match openat(&self.fd, name, flags, Mode::empty()) {
+                    Ok(fd) => (fd, false),
+                    Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
+                },
                 Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
-            },
-            Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
-        };
+            };
         if created {
             // The creation mode is filtered by the umask.
-            fchmod(&fd, Mode::from_raw_mode(self.policy.file_mode))
-                .map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
+            fchmod(&fd, mode).map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
         }
         verify_file(&fd, &path, self.policy)?;
         let file = CustodyFile {
@@ -929,21 +994,22 @@ impl TrustedDirectory {
     ///
     /// [`CustodyError::AlreadyExists`] when `name` exists; a FIFO that
     /// fails the policy or was replaced between the two opens
-    /// ([`CustodyError::HoldReplaced`]); the failed call.
+    /// ([`CustodyError::Replaced`]); the failed call.
     #[cfg(target_os = "linux")]
     pub fn create_hold(&self, name: &str) -> Result<(OwnedFd, OwnedFd), CustodyError> {
         let _lock = self.lock_exclusive()?;
         validate_name(name)?;
         let path = self.path.join(name);
-        match mkfifoat(&self.fd, name, Mode::from_raw_mode(self.policy.file_mode)) {
+        let mode = publication::permissions(self.policy.file_mode)
+            .map_err(|error| CustodyError::io("mkfifoat", &path, error))?;
+        match mkfifoat(&self.fd, name, mode) {
             Ok(()) => {}
             Err(Errno::EXIST) => return Err(CustodyError::AlreadyExists { path }),
             Err(errno) => return Err(CustodyError::io("mkfifoat", &path, errno)),
         }
         let reader = self.open_hold_end(name, &path, OFlags::RDONLY)?;
         // The creation mode is filtered by the umask.
-        fchmod(&reader, Mode::from_raw_mode(self.policy.file_mode))
-            .map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
+        fchmod(&reader, mode).map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
         verify_entry(&reader, &path, self.policy, FileType::Fifo)?;
         let writer = self.open_hold_end(name, &path, OFlags::WRONLY)?;
         same_file(&reader, &writer, &path)?;
@@ -1031,27 +1097,31 @@ impl TrustedDirectory {
     }
 }
 
-/// Whether any write end of the hold whose non-blocking read end is
-/// `watch` is still open. The pipe is drained: a read of an empty pipe
-/// with no writer is end of file, and with one `EAGAIN`
-/// (`fs/pipe.c:370-378`). Bytes a holder wrote mean nothing and are
-/// discarded. A read end opened while no writer is open reports no hangup
-/// until one opens (`fs/pipe.c:1170-1174`), so a hold's state is read,
-/// never inferred from an event that did not come.
+/// One observation of a nonblocking lease FIFO.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Open,
+    Closed,
+    /// The holder violated the no-data contract. Recheck on a timer:
+    /// neither the bytes nor readiness establish whether a writer remains.
+    Data,
+}
+
+/// Make one read. An empty FIFO yields EOF without writers and `EAGAIN`
+/// with one (`fs/pipe.c:370-378`). Even a single byte requires backoff:
+/// a writer can keep the descriptor readable with arbitrarily small writes.
 ///
 /// # Errors
 ///
 /// The read failed otherwise.
 #[cfg(target_os = "linux")]
-pub fn held(watch: impl AsFd) -> io::Result<bool> {
-    let mut discarded = [0_u8; 64];
-    loop {
-        match rustix::io::read(watch.as_fd(), &mut discarded) {
-            Ok(0) => return Ok(false),
-            Ok(_) | Err(Errno::INTR) => {}
-            Err(Errno::AGAIN) => return Ok(true),
-            Err(errno) => return Err(errno.into()),
-        }
+pub fn held(watch: impl AsFd) -> io::Result<Hold> {
+    match rustix::io::read(watch.as_fd(), &mut [0_u8; 4096]) {
+        Ok(0) => Ok(Hold::Closed),
+        Ok(_) => Ok(Hold::Data),
+        Err(Errno::AGAIN) => Ok(Hold::Open),
+        Err(errno) => Err(errno.into()),
     }
 }
 
@@ -1062,7 +1132,7 @@ pub enum ReconcileError<E> {
     #[error(transparent)]
     Custody(CustodyError),
     /// The caller's decision function failed; nothing was written.
-    #[error("reconciliation decision failed: {0}")]
+    #[error("reconciliation decision failed")]
     Decide(#[source] E),
 }
 
@@ -1149,20 +1219,30 @@ impl CustodyFile {
         }
     }
 
+    /// Borrow a reader at offset zero without reopening the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a failed seek.
+    pub fn reader(&mut self) -> Result<impl Read + '_, CustodyError> {
+        self.file
+            .rewind()
+            .map_err(|source| CustodyError::io("seek", &self.path, source))?;
+        Ok(&self.file)
+    }
+
     /// Read the whole file from the start.
     ///
     /// # Errors
     ///
     /// Returns the failed seek or read, or `TooLarge`.
     pub fn read_all(&mut self, max_len: u64) -> Result<Vec<u8>, CustodyError> {
-        self.file
-            .seek(SeekFrom::Start(0))
-            .map_err(|source| CustodyError::io("seek", &self.path, source))?;
         let mut contents = Vec::new();
-        (&self.file)
+        let read = self
+            .reader()?
             .take(max_len.saturating_add(1))
-            .read_to_end(&mut contents)
-            .map_err(|source| CustodyError::io("read", &self.path, source))?;
+            .read_to_end(&mut contents);
+        read.map_err(|source| CustodyError::io("read", &self.path, source))?;
         check_length(&contents, max_len, &self.path)?;
         Ok(contents)
     }
@@ -1253,7 +1333,7 @@ fn descriptor_stat(fd: impl AsFd, path: &Path) -> Result<DescriptorStat, Custody
     Ok(DescriptorStat {
         kind: FileType::from_raw_mode(stat.st_mode),
         uid: stat.st_uid,
-        mode: widened::<_, u32>(stat.st_mode) & PERMISSION_BITS,
+        mode: widened::<_, u32>(stat.st_mode) & publication::PERMISSION_BITS,
         links: widened(stat.st_nlink),
         size: widened(stat.st_size),
     })
@@ -1449,7 +1529,7 @@ fn same_file(first: impl AsFd, second: impl AsFd, path: &Path) -> Result<(), Cus
     if first.st_dev == second.st_dev && first.st_ino == second.st_ino {
         Ok(())
     } else {
-        Err(CustodyError::HoldReplaced {
+        Err(CustodyError::Replaced {
             path: path.to_path_buf(),
         })
     }
@@ -1542,6 +1622,30 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("state.toml")]);
+    }
+
+    #[test]
+    fn seekable_reader_pins_the_checked_file_and_cannot_write() {
+        let root = CustodyRoot::new();
+        let directory = root.held();
+        assert!(directory.open_readonly("log", 4).unwrap().is_none());
+        assert!(
+            matches!(directory.verify_file("log"), Err(CustodyError::Io { source, .. })
+            if source.kind() == io::ErrorKind::NotFound)
+        );
+        directory.create_file("log", b"data").unwrap();
+        directory.verify_file("log").unwrap();
+        let mut reader = directory.open_readonly("log", 4).unwrap().unwrap();
+        directory.replace_file("log", b"other").unwrap();
+        assert!(reader.write_all(b"x").is_err());
+        reader.seek(io::SeekFrom::Start(2)).unwrap();
+        let mut suffix = [0; 2];
+        reader.read_exact(&mut suffix).unwrap();
+        assert_eq!(&suffix, b"ta");
+        assert!(matches!(
+            directory.open_readonly("log", 4),
+            Err(CustodyError::TooLarge { .. })
+        ));
     }
 
     #[test]
@@ -1806,6 +1910,22 @@ mod tests {
     }
 
     #[test]
+    fn invalid_permissions_refuse_creation_before_mutation() {
+        let root = CustodyRoot::new();
+        let mut dir = root.held();
+        dir.policy.file_mode = 0o100_600;
+        let policy = CustodyPolicy {
+            directory_mode: 0x1_01c0,
+            ..CustodyPolicy::user_private()
+        };
+        assert!(dir.create_directory("child", policy).is_err());
+        assert!(dir.open_append("log").is_err());
+        #[cfg(target_os = "linux")]
+        assert!(dir.create_hold("hold").is_err());
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn create_file_never_clobbers() {
         let root = CustodyRoot::new();
         let path = root.path().to_path_buf();
@@ -1846,12 +1966,43 @@ mod tests {
     }
 
     #[test]
+    fn evidence_stream_uses_the_held_file_and_never_publishes_a_failed_prefix() {
+        let root = CustodyRoot::new();
+        let dir = root.held();
+        let mut file = dir.open_append("source").unwrap();
+        file.append(b"original").unwrap();
+        dir.replace_file("source", b"replacement").unwrap();
+        let mut source = file.reader().unwrap();
+        let result = dir.create_with("copy", |out| {
+            io::copy(&mut source, out)?;
+            Err(io::Error::other("incomplete"))
+        });
+        assert!(matches!(result, Err(CustodyError::Io { .. })));
+        assert_eq!(dir.file_names("", "").unwrap(), ["source"]);
+        drop(source);
+        let mut source = file.reader().unwrap();
+        dir.create_with("copy", |out| io::copy(&mut source, out).map(|_| ()))
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("copy")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
     fn preserve_copy_keeps_source_and_writes_evidence() {
         let root = CustodyRoot::new();
         let path = root.path().to_path_buf();
         let dir = TrustedDirectory::open(&path, CustodyPolicy::user_private()).unwrap();
         dir.create_file("journal", b"abc").unwrap();
-        dir.preserve_copy("journal", "journal.broken.3", 64)
+        let mut source = dir.open_append("journal").unwrap();
+        source.try_lock_exclusive_until_close().unwrap();
+        assert!(matches!(
+            dir.preserve_copy(&mut source, "journal.broken.3", 2, |_| Ok(())),
+            Err(CustodyError::TooLarge { .. })
+        ));
+        assert!(!dir.exists("journal.broken.3").unwrap());
+        dir.preserve_copy(&mut source, "journal.broken.3", 3, |_| Ok(()))
             .unwrap();
         assert_eq!(std::fs::read(path.join("journal")).unwrap(), b"abc");
         assert_eq!(
@@ -1859,9 +2010,70 @@ mod tests {
             b"abc"
         );
         assert!(matches!(
-            dir.preserve_copy("journal", "journal.broken.3", 64),
+            dir.preserve_copy(&mut source, "journal.broken.3", 64, |_| Ok(())),
             Err(CustodyError::AlreadyExists { .. })
         ));
+    }
+
+    #[test]
+    fn preservation_requires_verification_of_the_entire_held_file() {
+        let root = CustodyRoot::new();
+        let dir = root.held();
+        let bytes = vec![9; 20_000];
+        let mut source = dir.open_append("journal").unwrap();
+        source.try_lock_exclusive_until_close().unwrap();
+        source.append(&bytes).unwrap();
+        let mut seen = 0;
+        let mut ended = false;
+        let result = dir.preserve_copy(&mut source, "evidence", 20_000, |event| {
+            assert!(!ended);
+            match event {
+                Evidence::Chunk(chunk) => {
+                    assert_eq!(chunk, &bytes[seen..seen + chunk.len()]);
+                    seen += chunk.len();
+                }
+                Evidence::End => {
+                    assert_eq!(seen, bytes.len());
+                    ended = true;
+                    return Err(io::Error::other("verification failed"));
+                }
+            }
+            Ok(())
+        });
+        assert!(ended);
+        assert!(matches!(result, Err(CustodyError::Io { .. })));
+        assert_eq!(dir.file_names("", "").unwrap(), ["journal"]);
+        assert_eq!(source.read_all(20_000).unwrap(), bytes);
+    }
+
+    #[test]
+    fn evidence_follows_the_locked_inode_and_refuses_length_changes() {
+        let root = CustodyRoot::new();
+        let directory = root.held();
+        let mut source = directory.open_append("source").unwrap();
+        source.try_lock_exclusive_until_close().unwrap();
+        let original = vec![7; 20_000];
+        source.append(&original).unwrap();
+        let moved = root.path().join("moved");
+        std::fs::rename(root.path().join("source"), &moved).unwrap();
+        directory.create_file("source", b"replacement").unwrap();
+        directory
+            .preserve_copy(&mut source, "copy", 20_000, |_| Ok(()))
+            .unwrap();
+        assert_eq!(std::fs::read(root.path().join("copy")).unwrap(), original);
+        for length in [20_001, 0] {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&moved)
+                .unwrap();
+            let result =
+                directory.preserve_copy(&mut source, "changed", 30_000, |event| match event {
+                    Evidence::Chunk(_) => file.set_len(length),
+                    Evidence::End => panic!("changed input reached verification"),
+                });
+            assert!(matches!(result, Err(CustodyError::Io { .. })));
+            assert!(!directory.exists("changed").unwrap());
+        }
     }
 
     #[test]
@@ -2104,7 +2316,10 @@ mod tests {
             directory.file_names("lease.", ".json").unwrap(),
             ["lease.a.json", "lease.b.json"]
         );
-        assert!(directory.file_names("absent.", ".json").unwrap().is_empty());
+        assert_eq!(
+            directory.file_names("absent.", ".json").unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     /// `owner`'s policy bounded at `home`.
@@ -2201,15 +2416,63 @@ mod tests {
         }
 
         #[test]
+        fn continuous_input_cannot_monopolize_a_hold_observation() {
+            let (_temporary, directory) = custody();
+            let (reader, writer) = directory.create_hold("lease.ref").unwrap();
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let (ready, started) = std::sync::mpsc::channel();
+            let producer = std::thread::spawn(move || {
+                rustix::io::write(&writer, &[1; 4096]).unwrap();
+                ready.send(()).unwrap();
+                while matches!(
+                    stopped.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ) {
+                    match rustix::io::write(&writer, &[1; 4096]) {
+                        Ok(_) | Err(Errno::AGAIN | Errno::INTR) => {}
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            });
+            started.recv().unwrap();
+            let (send, result) = std::sync::mpsc::channel();
+            let consumer = std::thread::spawn(move || {
+                send.send(held(&reader)).unwrap();
+                reader
+            });
+            let observed = result.recv_timeout(std::time::Duration::from_secs(2));
+            stop.send(()).unwrap();
+            producer.join().unwrap();
+            let reader = consumer.join().unwrap();
+            assert_eq!(observed.unwrap().unwrap(), Hold::Data);
+            assert!((0..32).any(|_| held(&reader).unwrap() == Hold::Closed));
+        }
+
+        #[test]
+        fn a_replaced_fifo_cannot_supply_the_other_end_of_a_hold() {
+            let (temporary, directory) = custody();
+            let (reader, writer) = directory.create_hold("lease.ref").unwrap();
+            let path = temporary.path().join("lease.ref");
+            same_file(&reader, &writer, &path).unwrap();
+            assert!(directory.remove_hold("lease.ref").unwrap());
+            let (_replacement_reader, replacement_writer) =
+                directory.create_hold("lease.ref").unwrap();
+            assert!(matches!(
+                same_file(&reader, &replacement_writer, &path),
+                Err(CustodyError::Replaced { .. })
+            ));
+        }
+
+        #[test]
         fn a_hold_ends_when_its_last_writer_closes() {
             let (_temporary, directory) = custody();
             let (reader, writer) = directory.create_hold("lease.ref").unwrap();
             let second = rustix::io::dup(&writer).unwrap();
-            assert!(held(&reader).unwrap());
+            assert_eq!(held(&reader).unwrap(), Hold::Open);
             drop(writer);
-            assert!(held(&reader).unwrap(), "a writer is still open");
+            assert_eq!(held(&reader).unwrap(), Hold::Open);
             drop(second);
-            assert!(!held(&reader).unwrap());
+            assert_eq!(held(&reader).unwrap(), Hold::Closed);
         }
 
         /// Bytes a holder writes into its hold neither end it nor keep it.
@@ -2218,10 +2481,12 @@ mod tests {
             let (_temporary, directory) = custody();
             let (reader, writer) = directory.create_hold("lease.ref").unwrap();
             rustix::io::write(&writer, b"noise").unwrap();
-            assert!(held(&reader).unwrap());
+            assert_eq!(held(&reader).unwrap(), Hold::Data);
+            assert_eq!(held(&reader).unwrap(), Hold::Open);
             rustix::io::write(&writer, b"noise").unwrap();
             drop(writer);
-            assert!(!held(&reader).unwrap());
+            assert_eq!(held(&reader).unwrap(), Hold::Data);
+            assert_eq!(held(&reader).unwrap(), Hold::Closed);
         }
 
         #[test]
@@ -2245,9 +2510,9 @@ mod tests {
             let (reader, writer) = directory.create_hold("lease.ref").unwrap();
             drop(reader);
             let reopened = directory.reopen_hold("lease.ref").unwrap().unwrap();
-            assert!(held(&reopened).unwrap());
+            assert_eq!(held(&reopened).unwrap(), Hold::Open);
             drop(writer);
-            assert!(!held(&reopened).unwrap());
+            assert_eq!(held(&reopened).unwrap(), Hold::Closed);
             assert!(directory.reopen_hold("absent.ref").unwrap().is_none());
         }
 
@@ -2281,7 +2546,7 @@ mod tests {
             assert!(directory.remove_hold("lease.ref").unwrap());
             assert!(directory.reopen_hold("lease.ref").unwrap().is_none());
             drop(writer);
-            assert!(!held(&reader).unwrap());
+            assert_eq!(held(&reader).unwrap(), Hold::Closed);
             assert!(!directory.remove_hold("lease.ref").unwrap());
         }
     }

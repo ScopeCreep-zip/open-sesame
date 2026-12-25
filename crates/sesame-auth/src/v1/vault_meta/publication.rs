@@ -12,10 +12,10 @@
 use crate::v1::AuthError;
 use std::path::Path;
 
-/// The largest metadata file read or written.
-pub(super) const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+type MetadataScope<'a> = sesame_types::v1::exact::driver::Scope<'a, super::VaultMetadata>;
 
 /// The directory holding `path` and the file's name in it.
+#[cfg(unix)]
 fn split(path: &Path) -> Result<(&Path, &str), AuthError> {
     match (
         path.parent(),
@@ -29,18 +29,6 @@ fn split(path: &Path) -> Result<(&Path, &str), AuthError> {
     }
 }
 
-/// Refuse metadata larger than [`MAX_METADATA_BYTES`].
-fn check_size(path: &Path, len: usize) -> Result<(), AuthError> {
-    if u64::try_from(len).is_ok_and(|len| len <= MAX_METADATA_BYTES) {
-        Ok(())
-    } else {
-        Err(AuthError::InvalidVaultFile(format!(
-            "vault metadata {} exceeds {MAX_METADATA_BYTES} bytes",
-            path.display()
-        )))
-    }
-}
-
 /// The metadata file is absent.
 fn absent(path: &Path) -> AuthError {
     AuthError::Io(std::io::Error::new(
@@ -51,7 +39,7 @@ fn absent(path: &Path) -> AuthError {
 
 #[cfg(unix)]
 mod custody {
-    use super::{AuthError, MAX_METADATA_BYTES, Path, absent, split};
+    use super::{AuthError, MetadataScope, Path, absent, split};
     use sesame_layout::v1::file::WriteError;
     use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
 
@@ -81,18 +69,24 @@ mod custody {
     }
 
     pub(in super::super) fn read_in(
+        scope: &MetadataScope<'_>,
         directory: &TrustedDirectory,
         name: &str,
     ) -> Result<Vec<u8>, AuthError> {
-        directory
-            .read_file(name, MAX_METADATA_BYTES)
+        let limit = scope.file_bytes();
+        let reader = directory
+            .open_reader(name, limit)
             .map_err(failed)?
-            .ok_or_else(|| absent(&directory.path().join(name)))
+            .ok_or_else(|| absent(&directory.path().join(name)))?;
+        sesame_types::v1::BoundedOutput::read(reader, limit)
     }
 
-    pub(in super::super) fn read(path: &Path) -> Result<Vec<u8>, AuthError> {
+    pub(in super::super) fn read(
+        scope: &MetadataScope<'_>,
+        path: &Path,
+    ) -> Result<Vec<u8>, AuthError> {
         let (directory, name) = split(path)?;
-        read_in(&open(directory)?, name)
+        read_in(scope, &open(directory)?, name)
     }
 
     pub(in super::super) fn write(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
@@ -107,53 +101,27 @@ mod custody {
 }
 
 #[cfg(unix)]
-pub(super) use custody::{open, read_in};
-
-/// The bytes of the metadata file at `path`.
-///
-/// # Errors
-///
-/// `AuthError::Io` of kind `NotFound` when the directory or the file does
-/// not exist, and the custody refusals described in the module
-/// documentation.
-#[cfg(unix)]
-pub(super) fn read(path: &Path) -> Result<Vec<u8>, AuthError> {
-    custody::read(path)
-}
-
-/// Replace the metadata file at `path` with `bytes`, atomically.
-///
-/// # Errors
-///
-/// `AuthError::InvalidVaultFile` for metadata over the size bound,
-/// `AuthError::Write` with the publication state of a failed write, and
-/// the custody refusals described in the module documentation.
-#[cfg(unix)]
-pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
-    check_size(path, bytes.len())?;
-    custody::write(path, bytes)
-}
+pub(super) use custody::{open, read, read_in, write};
 
 /// The bytes of the metadata file at `path`.
 ///
 /// # Errors
 ///
 /// `AuthError::Io` naming the file when it cannot be read, and
-/// `AuthError::InvalidVaultFile` for one over the size bound.
+/// `AuthError::MetadataBuffer` for one over the size bound.
 #[cfg(not(unix))]
-pub(super) fn read(path: &Path) -> Result<Vec<u8>, AuthError> {
-    let bytes = std::fs::read(path).map_err(|e| {
+pub(super) fn read(scope: &MetadataScope<'_>, path: &Path) -> Result<Vec<u8>, AuthError> {
+    let file = std::fs::File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             absent(path)
         } else {
             AuthError::Io(std::io::Error::new(
                 e.kind(),
-                format!("failed to read vault metadata {}: {e}", path.display()),
+                format!("failed to open vault metadata {}: {e}", path.display()),
             ))
         }
     })?;
-    check_size(path, bytes.len())?;
-    Ok(bytes)
+    sesame_types::v1::BoundedOutput::read(file, scope.file_bytes())
 }
 
 /// Replace the metadata file at `path` with `bytes`, atomically and
@@ -161,11 +129,9 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>, AuthError> {
 ///
 /// # Errors
 ///
-/// `AuthError::InvalidVaultFile` for metadata over the size bound, and the
-/// `sesame_layout::v1::file::write` errors.
+/// The `sesame_layout::v1::file::write` errors.
 #[cfg(not(unix))]
 pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
-    check_size(path, bytes.len())?;
     sesame_layout::v1::file::write(path, bytes, sesame_layout::v1::file::Mode::OwnerOnly)?;
     Ok(())
 }

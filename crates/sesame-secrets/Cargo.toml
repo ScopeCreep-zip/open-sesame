@@ -19,10 +19,10 @@ zeroize = { workspace = true }
 tokio = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 # hooks: the tests install an authorizer to hold a statement at a boundary
 # and to refuse one.
 rusqlite = { workspace = true, features = ["hooks"] }
