@@ -1,0 +1,38 @@
+name: macOS (advisory)
+
+# Release waits for Test. Keep native failures visible in a separate workflow
+# until macOS supports full deployments, including installation and startup.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: Native macOS child readiness, XPC and storage (advisory)
+    # XPC team identity and received-message checks require macOS 26.
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Exercise native process and custody APIs
+        run: |
+          cargo test --locked -p sesame-platform-unix -p sesame-platform-macos -p sesame-storage-macos
+          cargo test --locked -p sesame-cli --lib v1::child::tests
+      - name: Exercise journal admission and helper startup
+        run: |
+          cargo test --locked -p sesame-storage-engine --lib v1::journal::
+          cargo test --locked -p sesame-storage-helper --lib v1::entry::tests::
