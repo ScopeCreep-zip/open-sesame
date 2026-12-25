@@ -4,4 +4,8 @@
 channel = "1.99"
 profile = "minimal"
 components = ["rustfmt", "clippy", "rust-src"]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+]

@@ -29,7 +29,7 @@ use std::sync::mpsc;
 
 use super::worker::{
     self, COMMAND_GRACE_TIMEOUT, CONNECT_TIMEOUT, EXCHANGE_TIMEOUT, QueueSubmitter,
-    SHUTDOWN_GRACE_TIMEOUT, ShutdownOutcome, SubmitError, WorkerCommand,
+    SHUTDOWN_GRACE_TIMEOUT, WorkerCommand,
 };
 
 pub use super::worker::{WorkerError, WorkerFailureKind};

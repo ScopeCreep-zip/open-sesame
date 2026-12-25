@@ -897,7 +897,7 @@ pub(crate) fn validate_message_code(
             .and_then(|value| u32::try_from(value).ok()),
         certificate_count: info
             .find(&certificates_key)
-            .and_then(|value| value.downcast::<CFArray<CFType>>())
+            .and_then(|value| value.downcast::<CFArray>())
             .map_or(0, |chain| usize::try_from(chain.len()).unwrap_or(0)),
     })
 }

@@ -393,7 +393,9 @@ impl<R: AccountResolver> LinuxBackend<R> {
         owner: OwnerAccount,
         mode: u32,
     ) -> Result<(), BackendError> {
-        match rustix::fs::mkdirat(parent, staging, Mode::from_raw_mode(STAGING_MODE)) {
+        let mode = workspace_mode(mode)?;
+        let staging_mode = workspace_mode(STAGING_MODE)?;
+        match rustix::fs::mkdirat(parent, staging, staging_mode) {
             Ok(()) => {}
             // The name is this operation's: a directory already under it is
             // what an attempt of the same operation left when it stopped.
@@ -410,7 +412,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                         ),
                     }
                 })?;
-                rustix::fs::mkdirat(parent, staging, Mode::from_raw_mode(STAGING_MODE))
+                rustix::fs::mkdirat(parent, staging, staging_mode)
                     .map_err(|errno| io_error("mkdirat workspace staging directory", errno))?;
             }
             Err(errno) => return Err(io_error("mkdirat workspace staging directory", errno)),
@@ -438,7 +440,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
         parent: &OwnedFd,
         staging: &str,
         owner: OwnerAccount,
-        mode: u32,
+        mode: Mode,
     ) -> Result<(), BackendError> {
         // The handle is to the directory just made: not a symlink put in
         // its place, and not another filesystem mounted over it.
@@ -458,7 +460,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
         .map_err(|errno| io_error("fchown workspace staging directory", errno))?;
         // After the owner: a change of owner clears set-ID bits, and the
         // mode set here is the one the directory is published with.
-        rustix::fs::fchmod(directory.as_fd(), Mode::from_raw_mode(mode))
+        rustix::fs::fchmod(directory.as_fd(), mode)
             .map_err(|errno| io_error("fchmod workspace staging directory", errno))?;
         rustix::fs::renameat_with(
             parent,
@@ -878,7 +880,7 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
                 if actual == *mode {
                     // Already the mode asked for: a repeated action.
                 } else if actual == *found_mode {
-                    rustix::fs::fchmod(entry.as_fd(), Mode::from_raw_mode(*mode))
+                    rustix::fs::fchmod(entry.as_fd(), workspace_mode(*mode)?)
                         .map_err(|errno| io_error("fchmod workspace entry", errno))?;
                 } else {
                     return Err(BackendError::Inconsistent {
@@ -951,6 +953,14 @@ fn native_action(
         postcondition,
         recovery: RecoveryPolicy::RetryIfPreconditionsUnchanged,
         convergence: ConvergencePolicy::IMMEDIATE,
+    })
+}
+
+fn workspace_mode(bits: u32) -> Result<Mode, BackendError> {
+    sesame_platform_unix::v1::publication::permissions(bits).map_err(|_| {
+        BackendError::Inconsistent {
+            detail: format!("invalid workspace mode {bits:o}"),
+        }
     })
 }
 

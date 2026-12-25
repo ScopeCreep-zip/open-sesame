@@ -830,8 +830,8 @@ mod tests {
 
     fn prepared_child() -> Prepared {
         prepare(
-            OsStr::new("/bin/true"),
-            &[] as &[&str],
+            OsStr::new("/bin/sh"),
+            &["-c", "exit 0"],
             None,
             std::iter::empty(),
             std::iter::once(("V", &b"private"[..])),

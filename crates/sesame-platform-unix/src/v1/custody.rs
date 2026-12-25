@@ -75,8 +75,6 @@ use super::publication::{self, Existing, PublishError};
 const STICKY_BIT: u32 = 0o1000;
 /// Group- or other-writable permission bits.
 const GROUP_OTHER_WRITE: u32 = 0o022;
-/// Permission bits compared for exact-mode checks.
-const PERMISSION_BITS: u32 = 0o7777;
 
 /// How a directory on the way to the one kept is opened: a handle to
 /// verify it by (`fstat`) and to open the next component under, and
@@ -771,15 +769,16 @@ impl TrustedDirectory {
         let _lock = self.lock_exclusive()?;
         validate_name(name)?;
         let path = self.path.join(name);
-        let created = match mkdirat(&self.fd, name, Mode::from_raw_mode(policy.directory_mode)) {
+        let mode = publication::permissions(policy.directory_mode)
+            .map_err(|error| CustodyError::io("mkdirat", &path, error))?;
+        let created = match mkdirat(&self.fd, name, mode) {
             Ok(()) => true,
             Err(Errno::EXIST) => false,
             Err(errno) => return Err(CustodyError::io("mkdirat", &path, errno)),
         };
         let fd = open_directory(&self.fd, Path::new(name), &path, KEPT)?;
         if created {
-            fchmod(&fd, Mode::from_raw_mode(policy.directory_mode))
-                .map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
+            fchmod(&fd, mode).map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
             self.sync()?;
         }
         verify_target_directory(&fd, &path, policy)?;
@@ -952,24 +951,21 @@ impl TrustedDirectory {
     pub fn open_append(&self, name: &str) -> Result<CustodyFile, CustodyError> {
         validate_name(name)?;
         let path = self.path.join(name);
+        let mode = publication::permissions(self.policy.file_mode)
+            .map_err(|error| CustodyError::io("openat", &path, error))?;
         let flags = OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let (fd, created) = match openat(
-            &self.fd,
-            name,
-            flags | OFlags::CREATE | OFlags::EXCL,
-            Mode::from_raw_mode(self.policy.file_mode),
-        ) {
-            Ok(fd) => (fd, true),
-            Err(Errno::EXIST) => match openat(&self.fd, name, flags, Mode::empty()) {
-                Ok(fd) => (fd, false),
+        let (fd, created) =
+            match openat(&self.fd, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
+                Ok(fd) => (fd, true),
+                Err(Errno::EXIST) => match openat(&self.fd, name, flags, Mode::empty()) {
+                    Ok(fd) => (fd, false),
+                    Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
+                },
                 Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
-            },
-            Err(errno) => return Err(self.classify_open_failure(name, &path, errno)),
-        };
+            };
         if created {
             // The creation mode is filtered by the umask.
-            fchmod(&fd, Mode::from_raw_mode(self.policy.file_mode))
-                .map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
+            fchmod(&fd, mode).map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
         }
         verify_file(&fd, &path, self.policy)?;
         let file = CustodyFile {
@@ -1000,15 +996,16 @@ impl TrustedDirectory {
         let _lock = self.lock_exclusive()?;
         validate_name(name)?;
         let path = self.path.join(name);
-        match mkfifoat(&self.fd, name, Mode::from_raw_mode(self.policy.file_mode)) {
+        let mode = publication::permissions(self.policy.file_mode)
+            .map_err(|error| CustodyError::io("mkfifoat", &path, error))?;
+        match mkfifoat(&self.fd, name, mode) {
             Ok(()) => {}
             Err(Errno::EXIST) => return Err(CustodyError::AlreadyExists { path }),
             Err(errno) => return Err(CustodyError::io("mkfifoat", &path, errno)),
         }
         let reader = self.open_hold_end(name, &path, OFlags::RDONLY)?;
         // The creation mode is filtered by the umask.
-        fchmod(&reader, Mode::from_raw_mode(self.policy.file_mode))
-            .map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
+        fchmod(&reader, mode).map_err(|errno| CustodyError::io("fchmod", &path, errno))?;
         verify_entry(&reader, &path, self.policy, FileType::Fifo)?;
         let writer = self.open_hold_end(name, &path, OFlags::WRONLY)?;
         same_file(&reader, &writer, &path)?;
@@ -1332,7 +1329,7 @@ fn descriptor_stat(fd: impl AsFd, path: &Path) -> Result<DescriptorStat, Custody
     Ok(DescriptorStat {
         kind: FileType::from_raw_mode(stat.st_mode),
         uid: stat.st_uid,
-        mode: widened::<_, u32>(stat.st_mode) & PERMISSION_BITS,
+        mode: widened::<_, u32>(stat.st_mode) & publication::PERMISSION_BITS,
         links: widened(stat.st_nlink),
         size: widened(stat.st_size),
     })
@@ -1906,6 +1903,22 @@ mod tests {
             Err(CustodyError::UntrustedOwner { .. })
         ));
         assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn invalid_permissions_refuse_creation_before_mutation() {
+        let root = CustodyRoot::new();
+        let mut dir = root.held();
+        dir.policy.file_mode = 0o100_600;
+        let policy = CustodyPolicy {
+            directory_mode: 0x1_01c0,
+            ..CustodyPolicy::user_private()
+        };
+        assert!(dir.create_directory("child", policy).is_err());
+        assert!(dir.open_append("log").is_err());
+        #[cfg(target_os = "linux")]
+        assert!(dir.create_hold("hold").is_err());
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 
     #[test]

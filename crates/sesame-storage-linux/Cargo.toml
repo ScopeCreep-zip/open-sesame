@@ -17,6 +17,7 @@ sesame-storage-types = { workspace = true }
 # The contract the adapter meets, what every backend reads from a
 # specification, and the procedure its tests run.
 sesame-storage-backend = { workspace = true }
+sesame-platform-unix = { workspace = true }
 # Descriptor-relative inspection and repair (openat2, fstatat, mkdirat,
 # fchown, fchmod).
 rustix = { workspace = true, features = ["fs"] }

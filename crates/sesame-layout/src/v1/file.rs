@@ -164,8 +164,8 @@ fn restrict_to_owner(dir: &Path) -> std::io::Result<()> {
              contents may not be its owner's; it is not made private"
         )));
     }
-    fchmod(&directory, FileMode::from_raw_mode(OWNER_ONLY_DIR))
-        .map_err(|e| with_path(dir, "restrict", &e.into()))
+    let mode = sesame_platform_unix::v1::publication::permissions(OWNER_ONLY_DIR)?;
+    fchmod(&directory, mode).map_err(|e| with_path(dir, "restrict", &e.into()))
 }
 
 /// Why a [`write()`] failed: before anything was published, or after.

@@ -5793,6 +5793,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sesame-platform-unix",
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
