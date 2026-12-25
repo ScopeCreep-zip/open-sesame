@@ -17,6 +17,8 @@ sesame-storage-types = { workspace = true }
 # The contract the adapter meets, what every backend reads from a
 # specification, and the procedure its tests run.
 sesame-storage-backend = { workspace = true }
+# The one conversion of permission bits to the native mode type, refusing
+# bits outside 0o7777 before anything is created.
 sesame-platform-unix = { workspace = true }
 # Descriptor-relative inspection and repair (openat2, fstatat, mkdirat,
 # fchown, fchmod).

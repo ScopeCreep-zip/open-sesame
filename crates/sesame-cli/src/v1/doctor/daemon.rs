@@ -81,6 +81,7 @@ pub(super) fn checks(layout: &Layout, expected: probe::Expected<'_>) -> Vec<Chec
                 .unwrap_or_else(|e| Check::probe_failed(id("restarts"), CATEGORY, &e))
                 .with_id(id("restarts")),
         );
+        #[cfg(target_os = "linux")]
         results.push(
             uptime_check(layout, pid)
                 .unwrap_or_else(|e| Check::probe_failed(id("uptime"), CATEGORY, &e))
@@ -194,6 +195,7 @@ fn restart_check(unit: &str) -> anyhow::Result<Check> {
 
 /// Clock ticks after boot at which process `pid` started
 /// (`/proc/<pid>/stat` field 22, proc(5)).
+#[cfg(target_os = "linux")]
 fn start_ticks(layout: &Layout, pid: u32) -> anyhow::Result<u64> {
     let stat = probe::proc_file(layout, &format!("{pid}/stat"))?
         .ok_or_else(|| anyhow::anyhow!("process {pid} exited"))?;
@@ -211,6 +213,7 @@ fn start_ticks(layout: &Layout, pid: u32) -> anyhow::Result<u64> {
 
 /// Seconds process `pid` has run: system uptime (`sysinfo(2)`) minus its
 /// start time in seconds after boot.
+#[cfg(target_os = "linux")]
 fn process_uptime_secs(layout: &Layout, pid: u32) -> anyhow::Result<u64> {
     let started = start_ticks(layout, pid)? / rustix::param::clock_ticks_per_second();
     let system = u64::try_from(rustix::system::sysinfo().uptime)
@@ -219,6 +222,7 @@ fn process_uptime_secs(layout: &Layout, pid: u32) -> anyhow::Result<u64> {
 }
 
 /// `secs` as an uptime field: `uptime=3h12m`, `uptime=12m`, `uptime=40s`.
+#[cfg(any(target_os = "linux", test))]
 fn uptime_value(secs: u64) -> String {
     let (hours, minutes) = (secs / 3600, secs % 3600 / 60);
     if hours > 0 {
@@ -232,6 +236,7 @@ fn uptime_value(secs: u64) -> String {
 
 /// The time since the main process started: a measurement, with no
 /// expected state.
+#[cfg(target_os = "linux")]
 fn uptime_check(layout: &Layout, pid: u32) -> anyhow::Result<Check> {
     Ok(Check::new(
         String::new(),

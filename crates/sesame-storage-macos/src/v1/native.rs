@@ -266,9 +266,10 @@ impl Native for System {
         gid: u32,
         mode: u32,
     ) -> Result<(), BackendError> {
-        let mode = sesame_platform_unix::v1::publication::permissions(mode).map_err(|_| {
-            BackendError::Inconsistent {
-                detail: format!("invalid mode {mode:o} for {}", mount_point.display()),
+        let mode = sesame_platform_unix::v1::publication::permissions(mode).map_err(|source| {
+            BackendError::Io {
+                operation: "mode mount root",
+                source,
             }
         })?;
         let root = rustix::fs::openat(

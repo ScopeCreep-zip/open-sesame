@@ -89,7 +89,9 @@ pre-commit:
 
 # Pre-push hook - Heavier validation before pushing
 pre-push:
-  parallel: true
+  # Cargo releases the build lock before the lifecycle runs. A concurrent
+  # cargo test can replace target/debug/sesame with a build lacking test-seams.
+  parallel: false
   commands:
     test-suite:
       run: cargo test

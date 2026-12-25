@@ -393,8 +393,8 @@ impl<R: AccountResolver> LinuxBackend<R> {
         owner: OwnerAccount,
         mode: u32,
     ) -> Result<(), BackendError> {
-        let mode = workspace_mode(mode)?;
-        let staging_mode = workspace_mode(STAGING_MODE)?;
+        let mode = workspace_mode("mode workspace staging directory", mode)?;
+        let staging_mode = workspace_mode("mode workspace staging directory", STAGING_MODE)?;
         match rustix::fs::mkdirat(parent, staging, staging_mode) {
             Ok(()) => {}
             // The name is this operation's: a directory already under it is
@@ -880,7 +880,8 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
                 if actual == *mode {
                     // Already the mode asked for: a repeated action.
                 } else if actual == *found_mode {
-                    rustix::fs::fchmod(entry.as_fd(), workspace_mode(*mode)?)
+                    let mode = workspace_mode("mode workspace entry", *mode)?;
+                    rustix::fs::fchmod(entry.as_fd(), mode)
                         .map_err(|errno| io_error("fchmod workspace entry", errno))?;
                 } else {
                     return Err(BackendError::Inconsistent {
@@ -956,12 +957,11 @@ fn native_action(
     })
 }
 
-fn workspace_mode(bits: u32) -> Result<Mode, BackendError> {
-    sesame_platform_unix::v1::publication::permissions(bits).map_err(|_| {
-        BackendError::Inconsistent {
-            detail: format!("invalid workspace mode {bits:o}"),
-        }
-    })
+/// `bits` as the native mode, refused as the local I/O step `operation`
+/// before anything is created or changed.
+fn workspace_mode(operation: &'static str, bits: u32) -> Result<Mode, BackendError> {
+    sesame_platform_unix::v1::publication::permissions(bits)
+        .map_err(|source| BackendError::Io { operation, source })
 }
 
 fn io_error(operation: &'static str, errno: rustix::io::Errno) -> BackendError {
@@ -1301,6 +1301,28 @@ mod tests {
             );
         }
         assert_eq!(beside(&f), Vec::<String>::new());
+    }
+
+    /// A mode outside the permission bits is refused as the local mode
+    /// step, with the platform's cause, before the staging directory or the
+    /// workspace entry exists.
+    #[test]
+    fn an_invalid_mode_is_refused_before_anything_is_created() {
+        let f = fixture(0o755);
+        for mode in [0o10_755, u32::MAX] {
+            let error = f
+                .backend
+                .apply_action(&creation(".staging", mode), None)
+                .unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Io {
+                    operation: "mode workspace staging directory",
+                    source,
+                } if source.kind() == std::io::ErrorKind::InvalidInput),
+                "{error:?}"
+            );
+            assert_eq!(beside(&f), Vec::<String>::new());
+        }
     }
 
     #[test]

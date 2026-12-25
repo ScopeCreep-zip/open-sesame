@@ -27,7 +27,10 @@ env:
 jobs:
   macos:
     name: Native macOS child readiness, XPC and storage
-    runs-on: macos-15
+    # XPC team identity and received-message checks require macOS 26.
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
