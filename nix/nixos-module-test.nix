@@ -247,7 +247,7 @@ testers.runNixOSTest {
             sole |= {"system", "home"}
         if "pathname-sockets" in open_in_kernel:
             sole.add("session-bus")
-        if "io-uring-operations" in open_in_kernel and daemon["process"]["transport_io"] == "Ring":
+        if "io-uring-operations" in open_in_kernel and daemon["process"]["transport_io"] == "ring":
             sole.add("network")
         return sole & stated
 
@@ -261,7 +261,7 @@ testers.runNixOSTest {
         return "info" if process["helper_unenforced"] else "pass"
 
     defaults = {
-        "transport_io": "Ring",
+        "transport_io": "ring",
         "helper": True,
         # The system's service manager runs each daemon.
         "service": True,
@@ -275,7 +275,9 @@ testers.runNixOSTest {
     expected = {
         baseline: defaults,
         noUserNamespaces: defaults,
-        noIoUring: defaults | {"transport_io": "Blocking"},
+        noIoUring: defaults | {
+            "transport_io": {"blocking": {"cause": "io_uring is forbidden by host policy"}},
+        },
         floored: defaults,
         helperless: defaults | {"helper": False, "service": False},
         keyring: defaults | {
@@ -411,12 +413,10 @@ testers.runNixOSTest {
             for daemon in connected:
                 process = daemon["process"]
                 name = daemon["daemon"]
-                assert process["user_namespace"] == "Initial", f"{name}: {process}"
+                assert process["user_namespace"] == "initial", f"{name}: {process}"
                 assert process["process_unenforced"] == [], f"{name}: {process}"
-                io = process["transport_io"]
-                kind = io if isinstance(io, str) else next(iter(io))
-                assert kind == sets["transport_io"], f"{name}: {process}"
-                assert process["custody_home"] == f"/home/{user}", f"{name}: {process}"
+                assert process["transport_io"] == sets["transport_io"], f"{name}: {process}"
+                assert process["custody_home"] == {"utf8": f"/home/{user}"}, f"{name}: {process}"
                 # The user's session bus is at %t/bus on every machine. No
                 # user unit asks for a namespace; the service the system's
                 # manager runs has those its daemon states.

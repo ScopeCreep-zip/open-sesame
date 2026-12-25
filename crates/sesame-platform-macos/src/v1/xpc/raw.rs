@@ -992,7 +992,9 @@ mod tests {
             let outcome = received.recv_timeout(WAIT).unwrap().unwrap();
             match expected {
                 Some(()) => assert_eq!(outcome, (None, true)),
-                None => assert_eq!(outcome, (Some(XpcErrorEvent::Invalid), false)),
+                // The peer received the request before cancelling. Invalid
+                // would mean the send failed before delivery (connection.h:524–528).
+                None => assert_eq!(outcome, (Some(XpcErrorEvent::Interrupted), false)),
             }
             client.cancel();
             assert_eq!(
