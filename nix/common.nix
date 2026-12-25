@@ -45,10 +45,7 @@ in
   # The same toolchain plus the editor components, for the devshell.
   devToolchain = rust-bin.fromRustupToolchain (
     lib.recursiveUpdate toolchainSpec {
-      components = toolchainSpec.components ++ [
-        "rust-src"
-        "rust-analyzer"
-      ];
+      components = toolchainSpec.components ++ [ "rust-analyzer" ];
     }
   );
 

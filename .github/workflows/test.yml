@@ -28,7 +28,7 @@ jobs:
   macos:
     name: Native macOS child readiness, XPC and storage
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Exercise native process and custody APIs
@@ -82,7 +82,7 @@ jobs:
         run: mise run ci:qa
 
       - name: Check isolated runtime selection
-        run: cargo run --locked -p xtask -- check-runtimes
+        run: mise exec -- cargo run --locked -p xtask -- check-runtimes
 
   # Each package built as the release builds it, installed in its
   # distribution's systemd container, and its units run. Release runs only

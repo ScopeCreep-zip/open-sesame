@@ -1,9 +1,8 @@
 //! Filesystem and syscall sandboxing via Landlock, `io_uring` restrictions
 //! and seccomp-bpf.
 //!
-//! [`apply_sandbox`] applies Landlock, then the `io_uring` restriction, then
-//! seccomp. Order matters: Landlock setup and the restriction's
-//! registration require syscalls the seccomp filter blocks.
+//! [`restrict_io_uring`] precedes transport selection. [`apply_sandbox`]
+//! then applies Landlock before the final seccomp allowlist.
 //!
 //! Landlock: unprivileged filesystem, network, and IPC sandboxing. The
 //! ruleset requests every access right and scope of Landlock ABI 10
@@ -26,16 +25,15 @@
 //! [`restrict_io_uring`] registers the task's restriction
 //! ([`IoUringAllowance`], Linux 7.0), which the kernel copies onto every
 //! ring the process creates afterwards; a kernel without it is the
-//! protection `IoUringOperations` unenforced. A process whose kernel
-//! refuses it every ring has none to restrict, and [`apply_sandbox`]
-//! registers nothing for it.
+//! protection `IoUringOperations` unenforced. A policy refusal of task
+//! registration closes ring access before the transport probes it.
 //! seccomp-bpf: syscall filtering via libseccomp (C library); sockets of
 //! any family but `AF_UNIX` are refused. A refused call kills a daemon
 //! ([`Violation::KillProcess`]); in a capability probe's child it is told
 //! to the parent's [`Supervisor`], which names it ([`Violation::Notify`]).
 //!
 //! Libraries this crate loads with `dlopen(3)` (libwayland-client, desktop
-//! builds) are loaded by [`apply_sandbox`] before either layer applies: a
+//! builds) are loaded by the caller before [`apply_sandbox`]: a
 //! confined process never resolves a library, so no grant names a library
 //! directory.
 
@@ -402,6 +400,14 @@ fn io_uring_restrictable() -> bool {
     }
 }
 
+/// The policy in force before the transport's first setup probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingPolicy {
+    Restricted,
+    Disabled,
+    Unsupported,
+}
+
 /// Restrict every `io_uring` ring this process creates from now on to
 /// `allowance`: the restriction is registered for the calling task, which
 /// the kernel copies to each thread it starts and onto each ring created
@@ -410,14 +416,17 @@ fn io_uring_restrictable() -> bool {
 /// `no_new_privs`, which the kernel requires of an unprivileged task. Call
 /// it while the calling thread is the process's only thread.
 ///
+/// A policy refusal closes all three ring calls before the transport
+/// chooses its backend. Older kernels report the missing restriction to
+/// the configured floor through [`kernel_gaps`].
+///
 /// # Errors
 ///
 /// `sesame_types::v1::Error::Platform` when `allowance` names operations
 /// but no registration (the kernel would leave registrations
-/// unrestricted), `no_new_privs` cannot be set, the kernel takes no task
-/// restriction (Linux before 7.0: [`kernel_gaps`] reports it), or refuses
-/// this one.
-pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Result<()> {
+/// unrestricted), `no_new_privs` cannot be set, registration fails for
+/// another reason or ring access cannot be closed.
+pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Result<RingPolicy> {
     use rustix::io_uring::{
         IoringRestrictionOp, io_uring_restriction, register_or_sqe_op_or_sqe_flags_union as Union,
     };
@@ -482,17 +491,32 @@ pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Resu
                 registrations = ?allowance.registrations,
                 "io_uring: restriction registered"
             );
-            Ok(())
+            Ok(RingPolicy::Restricted)
         }
-        Ok(TaskRestricted::NoIoUring) => {
-            tracing::info!("io_uring: absent from this kernel, none to restrict");
-            Ok(())
+        refusal @ (Ok(TaskRestricted::NoIoUring)
+        | Err(rustix::io::Errno::PERM | rustix::io::Errno::ACCESS)) => {
+            // A container can allow setup but deny task registration. A
+            // permanent errno filter makes Rekindle's first setup probe
+            // select blocking I/O and also covers inherited descriptors.
+            use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+            let errno = refusal.map_or_else(rustix::io::Errno::raw_os_error, |_| libc::ENOSYS);
+            let failed = |e| platform(format!("cannot disable rings: {e}"));
+            let mut filter = ScmpFilterContext::new(ScmpAction::Allow).map_err(failed)?;
+            filter.set_ctl_tsync(true).map_err(failed)?;
+            for name in RING_CALLS {
+                let syscall = ScmpSyscall::from_name(name).map_err(failed)?;
+                filter
+                    .add_rule(ScmpAction::Errno(errno), syscall)
+                    .map_err(failed)?;
+            }
+            filter.load().map_err(failed)?;
+            tracing::warn!(
+                errno,
+                "io_uring: task registration unavailable, ring calls disabled"
+            );
+            Ok(RingPolicy::Disabled)
         }
-        Ok(TaskRestricted::Unsupported) => Err(platform(format!(
-            "{} {}",
-            running_kernel(),
-            describe(&[SandboxProtection::IoUringOperations])
-        ))),
+        Ok(TaskRestricted::Unsupported) => Ok(RingPolicy::Unsupported),
         Err(errno) => Err(platform(format!("refused: {errno}"))),
     }
 }
@@ -1127,14 +1151,11 @@ impl Supervisor {
 /// and is gone, so only a failing listener repeats.
 const RECEIVE_ATTEMPTS: usize = 8;
 
-/// Apply the sandbox after the caller has loaded its shared libraries:
-/// Landlock, then the `io_uring` restriction of
-/// `io_uring`, then seccomp. Returns what the kernel enforces.
-///
-/// `io_uring` is `None` for a process whose kernel refuses its rings, and
-/// no restriction is registered for it. Docker's default seccomp profile
-/// refuses `io_uring_register` with `io_uring_setup`, so a registration
-/// there fails the daemon.
+/// Calls unavailable to a transport running on blocking descriptors.
+pub const RING_CALLS: [&str; 3] = ["io_uring_setup", "io_uring_register", "io_uring_enter"];
+
+/// Apply Landlock and the final seccomp filter after the caller has
+/// restricted ring access, selected its transport and loaded its libraries.
 ///
 /// Landlock and the `io_uring` restriction hold for the calling thread and
 /// the threads it starts later, not threads that already exist: call this
@@ -1152,27 +1173,9 @@ const RECEIVE_ATTEMPTS: usize = 8;
 pub fn apply_sandbox(
     landlock_rules: &[LandlockRule],
     required: &Floor<SandboxProtection>,
-    io_uring: Option<&IoUringAllowance>,
     seccomp_profile: &SeccompProfile,
 ) -> sesame_types::v1::Result<KernelEnforcement> {
     let kernel = apply_landlock(landlock_rules, required)?;
-    match io_uring {
-        None => tracing::info!("io_uring: kernel refuses rings to this process, none to restrict"),
-        Some(_)
-            if kernel
-                .unenforced
-                .contains(&SandboxProtection::IoUringOperations) =>
-        {
-            let off = [SandboxProtection::IoUringOperations];
-            tracing::warn!(
-                kernel = %running_kernel(),
-                unenforced = %sesame_types::v1::names(&off),
-                detail = %describe(&off),
-                "io_uring: operations unrestricted"
-            );
-        }
-        Some(allowance) => restrict_io_uring(allowance)?,
-    }
     apply_seccomp(seccomp_profile)?;
     Ok(kernel)
 }
@@ -1402,6 +1405,41 @@ mod tests {
     }
 
     #[test]
+    fn denied_registration_blocks_ring_creation() {
+        use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+        use rustix::io_uring::{io_uring_params, io_uring_setup};
+
+        if child_input().is_some() {
+            let mut policy = ScmpFilterContext::new(ScmpAction::Allow).unwrap();
+            policy
+                .add_rule(
+                    ScmpAction::Errno(libc::EPERM),
+                    ScmpSyscall::from_name("io_uring_register").unwrap(),
+                )
+                .unwrap();
+            policy.load().unwrap();
+            assert_eq!(
+                restrict_io_uring(&IoUringAllowance::NONE).unwrap(),
+                RingPolicy::Disabled
+            );
+            let mut params = io_uring_params::default();
+            // SAFETY: the output buffer lives through the call.
+            #[expect(unsafe_code, reason = "the kernel fills the supplied parameters")]
+            let created = unsafe { io_uring_setup(4, &mut params) };
+            assert_eq!(created.unwrap_err(), rustix::io::Errno::PERM);
+            std::process::exit(DENIED);
+        }
+        assert_eq!(
+            run_child(
+                "v1::sandbox::tests::denied_registration_blocks_ring_creation",
+                Path::new("denied"),
+            )
+            .code(),
+            Some(DENIED)
+        );
+    }
+
+    #[test]
     fn a_repeated_name_is_refused_before_loading() {
         let error = apply_seccomp(&SeccompProfile {
             daemon_name: "repeat-test".into(),
@@ -1542,8 +1580,13 @@ mod tests {
                     flags: IoringSqeFlags::empty(),
                 }
             };
-            if restrict_io_uring(&allowance).is_err() {
-                std::process::exit(UNRESTRICTED);
+            match restrict_io_uring(&allowance).unwrap() {
+                RingPolicy::Unsupported => std::process::exit(UNRESTRICTED),
+                RingPolicy::Disabled => {
+                    assert!(refused(&created()));
+                    std::process::exit(DENIED);
+                }
+                RingPolicy::Restricted => {}
             }
             let after = ring();
             assert!(

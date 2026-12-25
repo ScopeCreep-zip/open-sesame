@@ -114,6 +114,24 @@ pub fn confine(
     daemon: sesame_types::v1::Daemon,
     build: Build,
 ) -> anyhow::Result<sesame_types::v1::Confinement> {
+    #[cfg(target_os = "linux")]
+    {
+        sandbox::apply(layout, config, daemon, build)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = build;
+        fix_process(layout, config, daemon)?;
+        tracing::warn!(%daemon, "In-process sandbox unsupported on this platform");
+        Ok(sesame_types::v1::Confinement::Unsupported)
+    }
+}
+
+fn fix_process(
+    layout: &Layout,
+    config: &sesame_config::v1::Config,
+    daemon: sesame_types::v1::Daemon,
+) -> anyhow::Result<()> {
     let process = enforcement::fix(layout).context("Failed to read process enforcement")?;
     tracing::info!(%daemon, process = %process.fields(daemon), "process enforcement");
     let sandbox = &config.global.sandbox;
@@ -140,16 +158,7 @@ pub fn confine(
             "process protections not enforced"
         );
     }
-    #[cfg(target_os = "linux")]
-    {
-        sandbox::apply(layout, config, daemon, build)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (layout, build);
-        tracing::warn!(%daemon, "In-process sandbox unsupported on this platform");
-        Ok(sesame_types::v1::Confinement::Unsupported)
-    }
+    Ok(())
 }
 
 /// Hold this process to `nofile` open files and to the locked memory

@@ -1150,11 +1150,9 @@ expect_match "after the malformed files are removed, sesame secret get returns t
 
 # The secrets daemon is stopped, and has exited, before the status is
 # asked. It leaves its session with the hub as it ends. A status asked
-# while it is still ending can find the session held, ask the daemon, and
-# receive no answer. In that case the
-# transport logs the request it could not finish as an ERROR in the
-# profile daemon. That is the status of a daemon caught ending, not of one
-# stopped, which is what this check is of.
+# during shutdown can reach a session that ends before the daemon answers.
+# The transport then logs the unfinished request as an ERROR in the profile
+# daemon. This check requires the session to have ended before the request.
 if alive "$SECRETS_DAEMON"; then
     secrets_pid=$(<"$ROOT/pids/$SECRETS_DAEMON")
     kill -TERM "$secrets_pid"

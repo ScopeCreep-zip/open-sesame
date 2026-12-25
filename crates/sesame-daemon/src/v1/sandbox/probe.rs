@@ -10,7 +10,7 @@
 //! child is the target binary re-run with the probe's name in its
 //! environment; it confines itself as a daemon does
 //! (`apply_capabilities`, the path of [`super::apply`]: one thread, then
-//! Landlock, then the `io_uring` restriction, then seccomp), runs the work,
+//! ring policy, then Landlock and seccomp), runs the work,
 //! and exits [`COMPLETED`].
 //!
 //! The child's filter is the daemon's allowlist with one difference: a
@@ -308,15 +308,13 @@ impl Probe {
         crate::v1::enforcement::state_helper(
             <sesame_types::v1::HelperProtection as sesame_types::v1::Condition>::ALL.to_vec(),
         );
-        crate::v1::enforcement::fix(&layout)
-            .expect("the probe child reads its process enforcement");
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
             allowed.remove(without.to_string_lossy().as_ref());
         }
         let enforcement = apply_capabilities(
             &layout,
-            &sesame_types::v1::Floor::default(),
+            &sesame_config::v1::Config::default(),
             DAEMON,
             self.capabilities,
             allowed,

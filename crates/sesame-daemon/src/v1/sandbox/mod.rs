@@ -404,10 +404,9 @@ fn thread_count(layout: &Layout) -> anyhow::Result<usize> {
         .count())
 }
 
-/// Confine this process as `daemon`: the Landlock rules of `capabilities`
-/// with the floor `required`, then their `io_uring` allowance
-/// ([`io_uring_allowance`]) where the process runs rings
-/// (`sesame_bus::v1::confinement::runs_on_rings`), then the seccomp filter
+/// Confine this process as `daemon`: apply the `io_uring` allowance
+/// before the transport chooses its backend, then the process floors,
+/// Landlock and the seccomp filter
 /// of `allowed` refusing every other call as `violation` says, and the enforcement the kernel
 /// applied. The one confinement path: [`apply`] runs it for a
 /// daemon ([`Violation::KillProcess`]), and a capability probe's child
@@ -426,12 +425,14 @@ fn thread_count(layout: &Layout) -> anyhow::Result<usize> {
 /// `required`, or either layer cannot be applied.
 fn apply_capabilities(
     layout: &Layout,
-    required: &sesame_types::v1::Floor<sesame_types::v1::SandboxProtection>,
+    config: &sesame_config::v1::Config,
     daemon: Daemon,
     capabilities: &[DaemonCapability],
-    allowed: BTreeSet<&str>,
+    mut allowed: BTreeSet<&str>,
     violation: Violation,
 ) -> anyhow::Result<SandboxEnforcement> {
+    use sesame_platform_linux::v1::sandbox::{RING_CALLS, RingPolicy, restrict_io_uring};
+
     let name = daemon.name();
     let threads = thread_count(layout)?;
     anyhow::ensure!(
@@ -439,7 +440,23 @@ fn apply_capabilities(
         "{name} has {threads} threads; the sandbox is applied while it has one, \
          so that no thread runs outside it"
     );
+    let required = &config.global.sandbox.require;
     let rules = landlock_rules(layout, daemon, capabilities)?;
+    let policy = restrict_io_uring(&io_uring_allowance(capabilities))?;
+    super::fix_process(layout, config, daemon)?;
+    if sesame_bus::v1::confinement::runs_on_rings() {
+        anyhow::ensure!(
+            policy != RingPolicy::Disabled,
+            "ring backend selected before confinement"
+        );
+        if policy == RingPolicy::Unsupported {
+            tracing::warn!("io_uring: kernel lacks task restrictions");
+        }
+    } else {
+        for call in RING_CALLS {
+            allowed.remove(call);
+        }
+    }
     let allowed_calls =
         u16::try_from(allowed.len()).context("seccomp call count exceeds the status contract")?;
     let reported =
@@ -450,16 +467,9 @@ fn apply_capabilities(
         allowed_syscalls: allowed.into_iter().map(str::to_owned).collect(),
         violation,
     };
-    // A process whose kernel refuses rings has no ring to restrict.
-    let io_uring = io_uring_allowance(capabilities);
     sesame_platform_linux_bus::v1::preload();
-    let kernel = sesame_platform_linux::v1::sandbox::apply_sandbox(
-        &rules,
-        required,
-        sesame_bus::v1::confinement::runs_on_rings().then_some(&io_uring),
-        &seccomp,
-    )
-    .with_context(|| format!("{name} refuses to start"))?;
+    let kernel = sesame_platform_linux::v1::sandbox::apply_sandbox(&rules, required, &seccomp)
+        .with_context(|| format!("{name} refuses to start"))?;
     Ok(SandboxEnforcement {
         #[cfg(target_arch = "x86_64")]
         architecture: Architecture::X86_64,
@@ -493,13 +503,14 @@ pub fn apply(
     build: Build,
 ) -> anyhow::Result<Confinement> {
     let Some(declared) = declared(daemon) else {
+        super::fix_process(layout, config, daemon)?;
         tracing::info!(%daemon, "no in-process sandbox declared: confined by its unit only");
         return Ok(Confinement::UnitOnly);
     };
     let capabilities = declared.capabilities(build, layout.environment().wayland_display.is_some());
     let enforcement = apply_capabilities(
         layout,
-        &config.global.sandbox.require,
+        config,
         daemon,
         &capabilities,
         allowed_calls(&capabilities),
