@@ -3,7 +3,7 @@
 //! Every access starts from `/` and descends one component at a time
 //! with `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, verifying each
 //! opened descriptor. A directory passed through is opened as a path
-//! handle where the platform has one (`O_PATH`), so custody needs to
+//! handle (`O_PATH`) or for search only (`O_SEARCH` on macOS), so custody needs to
 //! read only the directory it keeps: a process confined to its own
 //! directories can open its custody after it has confined itself. After
 //! [`TrustedDirectory::open`] returns, every operation is relative to the
@@ -82,10 +82,14 @@ const GROUP_OTHER_WRITE: u32 = 0o022;
 /// needs no read permission on the directory, and it is not an open that
 /// a process confined to its own directories (Landlock) has to be
 /// granted, so custody asks for access to the directory it keeps and to
-/// none above it. Elsewhere the directory is opened for reading.
+/// none above it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const TRAVERSED: OFlags = OFlags::PATH;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+// Darwin checks directory search permission for O_SEARCH. rustix exposes
+// no named flag for it; retain the SDK bits alongside DIRECTORY and NOFOLLOW.
+#[cfg(target_os = "macos")]
+const TRAVERSED: OFlags = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 const TRAVERSED: OFlags = OFlags::RDONLY;
 
 /// How the directory kept is opened: it is locked, synchronized, and

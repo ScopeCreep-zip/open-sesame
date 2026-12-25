@@ -409,6 +409,7 @@ fn raise(signal: libc::c_int) {
 mod tests {
     use std::os::fd::AsFd;
 
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
     use super::*;
@@ -436,6 +437,29 @@ mod tests {
     /// The prompt every entry here is read under.
     const PROMPT: &str = "entry: ";
 
+    fn read_until(controller: &OwnedFd, suffix: &[u8], phase: &str) -> Vec<u8> {
+        let mut shown = Vec::new();
+        let limit = Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        while !shown.ends_with(suffix) {
+            assert!(shown.len() < 64, "excess PTY output during {phase}");
+            let mut fds = [PollFd::new(controller, PollFlags::IN)];
+            assert_ne!(
+                retried(|| poll(&mut fds, Some(&limit))).unwrap(),
+                0,
+                "timed out waiting for PTY {phase} after {} bytes",
+                shown.len()
+            );
+            let mut chunk = [0_u8; 64];
+            let count = retried(|| read(controller, &mut chunk[..])).unwrap();
+            assert!(count > 0, "PTY closed during {phase}");
+            shown.extend_from_slice(&chunk[..count]);
+        }
+        shown
+    }
+
     /// `entry` run on a thread of its own, `typed` written at `controller`
     /// once the entry has shown [`PROMPT`]. The entry shows it after its
     /// `TCSETSF` has returned: that request discards the input the line
@@ -443,21 +467,23 @@ mod tests {
     /// before it is lost or taken in canonical mode, and input written
     /// after it is read as the entry reads a keystroke.
     fn typed_after_prompt<T: Send>(
-        controller: &OwnedFd,
+        controller: OwnedFd,
+        observer: &OwnedFd,
         typed: &[u8],
         entry: impl FnOnce() -> T + Send,
-    ) -> T {
-        std::thread::scope(|scope| {
+    ) -> (T, Vec<u8>) {
+        std::thread::scope(move |scope| {
             let reading = scope.spawn(entry);
-            let mut shown = Vec::new();
-            while !shown.ends_with(PROMPT.as_bytes()) {
-                let mut chunk = [0_u8; 64];
-                let count = read(controller, &mut chunk).unwrap();
-                assert!(count > 0, "the terminal closed before the prompt");
-                shown.extend_from_slice(&chunk[..count]);
-            }
-            write(controller, typed).unwrap();
-            reading.join().unwrap()
+            // Keep the controller inside the scope so a failed wait closes
+            // it before the scope joins a reader still waiting for input.
+            read_until(&controller, PROMPT.as_bytes(), "prompt");
+            assert_eq!(write(&controller, typed).unwrap(), typed.len());
+            // Darwin's TCSAFLUSH waits for output to drain. Read the bell
+            // while the entry restores the terminal, then its final newline.
+            let output = read_until(&controller, b"\n", "entry completion");
+            let result = reading.join().unwrap();
+            assert!(echo(observer), "echo is restored");
+            (result, output)
         })
     }
 
@@ -469,7 +495,7 @@ mod tests {
         assert!(echo(&observer));
         let mut typed = String::new();
         let mut echo_while_typed = Vec::new();
-        let ended = typed_after_prompt(&controller, "sé\n".as_bytes(), || {
+        let (ended, _) = typed_after_prompt(controller, &observer, "sé\n".as_bytes(), || {
             read_hidden_on(&entry, PROMPT, &mut |keystroke| {
                 echo_while_typed.push(echo(&observer));
                 if let Keystroke::Char(ch) = keystroke {
@@ -477,28 +503,32 @@ mod tests {
                 }
                 true
             })
-        })
-        .unwrap();
-        assert_eq!(ended, Ended::Line);
+        });
+        assert_eq!(ended.unwrap(), Ended::Line);
         assert_eq!(typed, "sé");
         assert!(echo_while_typed.iter().all(|echo| !echo));
-        assert!(echo(&observer), "echo is restored");
     }
 
     /// The erase and kill characters erase a character and the entry.
     #[test]
     fn the_erase_and_kill_characters_erase() {
-        let (controller, entry, _observer) = pseudo_terminal();
+        let (controller, entry, observer) = pseudo_terminal();
         let found = tcgetattr(&entry).unwrap();
         let erase = found.special_codes[SpecialCodeIndex::VERASE];
         let kill = found.special_codes[SpecialCodeIndex::VKILL];
         let mut keystrokes = Vec::new();
-        typed_after_prompt(&controller, &[b'a', kill, b'b', b'c', erase, b'\n'], || {
-            read_hidden_on(&entry, PROMPT, &mut |keystroke| {
-                keystrokes.push(keystroke);
-                true
-            })
-        })
+        typed_after_prompt(
+            controller,
+            &observer,
+            &[b'a', kill, b'b', b'c', erase, b'\n'],
+            || {
+                read_hidden_on(&entry, PROMPT, &mut |keystroke| {
+                    keystrokes.push(keystroke);
+                    true
+                })
+            },
+        )
+        .0
         .unwrap();
         assert_eq!(
             keystrokes,
@@ -518,23 +548,20 @@ mod tests {
     fn the_end_of_file_character_ends_the_entry_without_a_line() {
         let (controller, entry, observer) = pseudo_terminal();
         let end = tcgetattr(&entry).unwrap().special_codes[SpecialCodeIndex::VEOF];
-        let ended = typed_after_prompt(&controller, &[end], || {
+        let (ended, _) = typed_after_prompt(controller, &observer, &[end], || {
             read_hidden_on(&entry, PROMPT, &mut |_| true)
-        })
-        .unwrap();
-        assert_eq!(ended, Ended::EndOfInput);
-        assert!(echo(&observer));
+        });
+        assert_eq!(ended.unwrap(), Ended::EndOfInput);
     }
 
     /// Bytes that are not UTF-8 are refused, and the terminal restored.
     #[test]
     fn bytes_that_are_not_utf8_are_refused_and_the_terminal_restored() {
         let (controller, entry, observer) = pseudo_terminal();
-        let refused = typed_after_prompt(&controller, &[0xFF, b'\n'], || {
+        let (refused, _) = typed_after_prompt(controller, &observer, &[0xFF, b'\n'], || {
             read_hidden_on(&entry, PROMPT, &mut |_| true)
         });
         assert!(matches!(refused, Err(EntryError::NotUtf8)), "{refused:?}");
-        assert!(echo(&observer));
     }
 
     /// The handlers are those found once the entry is over. The
@@ -560,9 +587,9 @@ mod tests {
 
     #[test]
     fn a_character_not_taken_rings_the_bell_and_the_entry_goes_on() {
-        let (controller, entry, _observer) = pseudo_terminal();
+        let (controller, entry, observer) = pseudo_terminal();
         let mut taken = String::new();
-        typed_after_prompt(&controller, b"ab\n", || {
+        let (result, shown) = typed_after_prompt(controller, &observer, b"ab\n", || {
             read_hidden_on(&entry, PROMPT, &mut |keystroke| match keystroke {
                 Keystroke::Char('a') => false,
                 Keystroke::Char(ch) => {
@@ -571,13 +598,14 @@ mod tests {
                 }
                 _ => true,
             })
-        })
-        .unwrap();
+        });
+        assert_eq!(result.unwrap(), Ended::Line);
         assert_eq!(taken, "b");
         // After the prompt: the bell for `a`, then the line the entry ends
         // with.
-        let mut shown = [0_u8; 8];
-        let count = read(&controller, &mut shown).unwrap();
-        assert_eq!(shown.first(), Some(&0x07), "{:?}", &shown[..count]);
+        assert!(
+            matches!(shown.as_slice(), b"\x07\n" | b"\x07\r\n"),
+            "{shown:?}"
+        );
     }
 }
