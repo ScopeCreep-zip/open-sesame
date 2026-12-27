@@ -13,7 +13,7 @@ use std::path::Path;
 
 use sesame_workspace_types::v1::{
     GitHost, GitTransport, NamespaceDir, NamespacePath, RemoteEndpoint, RemoteIdentity, RepoDir,
-    RepositoryName, ValidationError, WorkspaceCoordinate,
+    RepositoryName, ValidationError, WorkspaceCoordinate, WorkspaceKind, WorktreeDir,
 };
 
 use crate::v1::WorkspaceError;
@@ -179,9 +179,27 @@ pub struct ParsedPath {
     pub host: GitHost,
     pub namespace: NamespaceDir,
     /// The terminal path component, if the path extends beyond the
-    /// namespace level: the repository directory for repository paths,
-    /// or None for namespace-level paths.
+    /// namespace level: the repository directory for repository paths
+    /// (of the repository a worktree belongs to, for worktree paths), or
+    /// None for namespace-level paths.
     pub terminal: Option<RepoDir>,
+    /// The worktree directory, for a path `{repo}.worktrees/{worktree}`.
+    pub worktree: Option<WorktreeDir>,
+}
+
+impl ParsedPath {
+    /// The coordinate of the regular repository at this path, or of the
+    /// one its worktree belongs to; `None` for a namespace-level path.
+    #[must_use]
+    pub fn repository(&self) -> Option<WorkspaceCoordinate> {
+        self.terminal.as_ref().map(|repository| {
+            WorkspaceCoordinate::new(
+                self.host.clone(),
+                self.namespace.clone(),
+                WorkspaceKind::Repository(repository.clone()),
+            )
+        })
+    }
 }
 
 /// Parse a filesystem path under `{root}/{user}` into placement components.
@@ -242,6 +260,25 @@ pub fn parse_path(root: &Path, path: &Path) -> Result<ParsedPath, WorkspaceError
             host,
             namespace,
             terminal: None,
+            worktree: None,
+        });
+    }
+
+    // [user, server, ns..., {repo}.worktrees, worktree]: a linked worktree,
+    // in its repository's namespace.
+    if let [_, _, namespace @ .., worktrees, worktree] = components.as_slice()
+        && !namespace.is_empty()
+        && let Some(repository) = RepoDir::of_worktrees_dir(worktrees)
+        && matches!(
+            crate::v1::git::git_marker(&canonical)?,
+            crate::v1::git::GitMarker::LinkedWorktree { .. }
+        )
+    {
+        return Ok(ParsedPath {
+            host,
+            namespace: NamespaceDir::parse(namespace).map_err(placement)?,
+            terminal: Some(repository),
+            worktree: Some(WorktreeDir::parse(worktree).map_err(placement)?),
         });
     }
 
@@ -255,6 +292,7 @@ pub fn parse_path(root: &Path, path: &Path) -> Result<ParsedPath, WorkspaceError
         host,
         namespace,
         terminal: Some(terminal),
+        worktree: None,
     })
 }
 
@@ -581,7 +619,7 @@ fn split_host_port(input: &str) -> Result<(String, Option<u16>), WorkspaceError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sesame_workspace_types::v1::{WorkspaceKind, WorkspaceUser};
+    use sesame_workspace_types::v1::WorkspaceUser;
     use std::path::PathBuf;
 
     fn repo_identity(url: &str) -> RemoteIdentity {
@@ -1037,6 +1075,26 @@ mod tests {
         assert_eq!(
             parsed.terminal.as_ref().map(RepoDir::as_str),
             Some(".github")
+        );
+    }
+
+    #[test]
+    fn parse_path_of_a_worktree_names_its_repository() {
+        use crate::v1::git::marker::test_repos;
+        let dir = tempfile::tempdir().unwrap();
+        let org = dir.path().join("user/github.com/org");
+        let repo = test_repos::init(&org.join("app"));
+        let worktree = org.join("app.worktrees/fix");
+        test_repos::add_worktree(&repo, "fix", &worktree);
+        let parsed = parse_path(dir.path(), &worktree).unwrap();
+        assert_eq!(parsed.namespace.to_string(), "org");
+        assert_eq!(
+            parsed.worktree.as_ref().map(WorktreeDir::as_str),
+            Some("fix")
+        );
+        assert_eq!(
+            parsed.repository().unwrap().to_string(),
+            "github.com/org/app"
         );
     }
 

@@ -7,11 +7,11 @@
 //! Discovery provides filesystem facts. Inspection provides Git
 //! metadata. This module combines both into field values for display.
 
-use sesame_workspace_types::v1::{NamespaceDir, RepoDir, WorkspaceKind};
+use sesame_workspace_types::v1::{NamespaceDir, RepoDir, WorkspaceKind, WorktreeDir};
 
 use crate::v1::discover::{DiscoveredWorkspace, DiscoveryIssue};
 use crate::v1::inspection::{
-    Field, InspectionRequest, InspectionResult, format_bytes, format_relative_time,
+    Field, InspectionRequest, InspectionResult, RemoteEntry, format_bytes, format_relative_time,
 };
 use crate::v1::layout::Skipped;
 
@@ -32,6 +32,7 @@ pub enum ColumnId {
     Server,
     Org,
     Remote,
+    Remotes,
 }
 
 impl ColumnId {
@@ -157,6 +158,13 @@ pub const ALL_COLUMNS: &[Column] = &[
         min_width: 30,
         fields: &[Field::Remote],
     },
+    Column {
+        id: ColumnId::Remotes,
+        name: "remotes",
+        header: "REMOTES",
+        min_width: 30,
+        fields: &[Field::Remotes],
+    },
 ];
 
 /// Default column set for interactive table output.
@@ -254,10 +262,10 @@ pub fn extract_field(
     }
 
     match column {
-        ColumnId::Name => match ws.coordinate.kind().repository_dir() {
-            Some(r) => FieldValue::Present(r.as_str().to_string()),
-            None => FieldValue::Absent,
-        },
+        ColumnId::Name => ws
+            .names_on_disk()
+            .1
+            .map_or(FieldValue::Absent, FieldValue::Present),
         ColumnId::Branch => state_field(inspection, |i| &i.branch, Clone::clone),
         ColumnId::Commit => state_field(inspection, |i| &i.head_short, Clone::clone),
         ColumnId::Status => state_field(inspection, |i| &i.status, ToString::to_string),
@@ -291,8 +299,19 @@ pub fn extract_field(
             None => FieldValue::Empty,
         },
         ColumnId::Server => FieldValue::Present(ws.coordinate.host().to_string()),
-        ColumnId::Org => FieldValue::Present(ws.coordinate.namespace().to_string()),
+        ColumnId::Org => FieldValue::Present(ws.names_on_disk().0),
         ColumnId::Remote => state_field(inspection, |i| &i.remote_url, Clone::clone),
+        ColumnId::Remotes => state_field(
+            inspection,
+            |i| &i.remotes,
+            |remotes| {
+                remotes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        ),
         ColumnId::AheadBehind => state_field(inspection, |i| &i.ahead_behind, ToString::to_string),
     }
 }
@@ -327,18 +346,23 @@ pub fn parse_columns(spec: &str) -> Result<Vec<ColumnId>, String> {
 
 /// Stable JSON record for a workspace entry.
 ///
-/// This struct defines the machine-readable output schema. Fields use
-/// `Option` to produce JSON `null` for absent values. The schema is
-/// independent of table column selection.
+/// This struct defines the machine-readable output schema. A value that is
+/// absent, could not be read, or was not asked for (`--columns`) is
+/// omitted; what discovery finds (`path` to `profile`) is always given.
 ///
 /// Disk usage fields emit raw bytes as integers for machine
 /// consumption. Table output uses `format_bytes` for human display.
 ///
-/// `kind` is `repository` for a member or standalone repository and
-/// `workspace` for an org-level workspace repository. Discovery places
-/// only those two kinds; an organization has no directory of its own to
-/// discover, so `organization` appears only for coordinates built
-/// outside discovery.
+/// `namespace`, `repo` and `worktree` are lowercase; `path` is the
+/// directory on disk.
+///
+/// `kind` is `repository` for a member or standalone repository,
+/// `worktree` for a linked worktree (in its repository's worktrees
+/// directory, `repo` is that repository and `worktree` its own directory;
+/// elsewhere, `repo` is its own directory) and `workspace` for an org-level
+/// workspace repository. Discovery places only those three kinds; an
+/// organization has no directory of its own to discover, so
+/// `organization` appears only for coordinates built outside discovery.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WorkspaceRecord {
     pub path: String,
@@ -346,11 +370,17 @@ pub struct WorkspaceRecord {
     pub namespace: NamespaceDir,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<RepoDir>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeDir>,
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// Every configured remote; omitted when there is none, or when the
+    /// remotes could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remotes: Option<Vec<RemoteEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,7 +410,9 @@ impl WorkspaceRecord {
     #[must_use]
     pub fn from_workspace(ws: &DiscoveredWorkspace, inspection: Option<&InspectionResult>) -> Self {
         let kind = match ws.coordinate.kind() {
+            _ if ws.linked => "worktree",
             WorkspaceKind::Repository(_) => "repository",
+            WorkspaceKind::Worktree { .. } => "worktree",
             WorkspaceKind::WorkspaceRepository => "workspace",
             WorkspaceKind::Organization => "organization",
         };
@@ -391,9 +423,11 @@ impl WorkspaceRecord {
             server: ws.coordinate.host().to_string(),
             namespace: ws.coordinate.namespace().clone(),
             repo: ws.coordinate.kind().repository_dir().cloned(),
+            worktree: ws.coordinate.kind().worktree_dir().cloned(),
             kind,
             profile: ws.linked_profile.clone(),
             remote: inspection.and_then(|i| i.remote_url.value().cloned()),
+            remotes: inspection.and_then(|i| i.remotes.value().cloned()),
             branch: inspection.and_then(|i| i.branch.value().cloned()),
             commit: inspection.and_then(|i| i.head_short.value().cloned()),
             status: inspection.and_then(|i| i.status.value().map(ToString::to_string)),
@@ -408,7 +442,7 @@ impl WorkspaceRecord {
     }
 }
 
-/// Stable JSON record for a layout entry that discovery could not place.
+/// Stable JSON record for a layout entry that is not where it belongs.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IssueRecord {
     pub path: String,
@@ -542,6 +576,7 @@ mod tests {
         DiscoveredWorkspace {
             path: std::path::PathBuf::from("/workspace/user/github.com/org/repo"),
             coordinate: coordinate(WorkspaceKind::Repository(RepoDir::parse("repo").unwrap())),
+            linked: false,
             linked_profile: Some("work".into()),
         }
     }
@@ -550,6 +585,18 @@ mod tests {
         use crate::v1::inspection::{DiskUsage, FieldState};
         InspectionResult {
             remote_url: FieldState::Available("https://github.com/org/repo".into()),
+            remotes: FieldState::Available(vec![
+                RemoteEntry {
+                    name: "origin".into(),
+                    url: Some("https://github.com/org/repo".into()),
+                    push_url: None,
+                },
+                RemoteEntry {
+                    name: "upstream".into(),
+                    url: Some("https://github.com/up/repo".into()),
+                    push_url: None,
+                },
+            ]),
             branch: FieldState::Available("main".into()),
             head_short: FieldState::Available("abc1234".into()),
             head_summary: FieldState::NotRequested,
@@ -692,10 +739,44 @@ mod tests {
     }
 
     #[test]
+    fn every_remote_is_shown_and_recorded() {
+        let ws = test_workspace();
+        let insp = test_inspection();
+        assert_eq!(
+            field(&ws, Some(&insp), ColumnId::Remotes),
+            p("origin=https://github.com/org/repo, upstream=https://github.com/up/repo")
+        );
+        let json = serde_json::to_value(WorkspaceRecord::from_workspace(&ws, Some(&insp))).unwrap();
+        assert_eq!(json["remotes"][1]["name"], "upstream");
+        assert_eq!(json["remotes"][1]["url"], "https://github.com/up/repo");
+        assert!(json["remotes"][1].get("push_url").is_none());
+    }
+
+    #[test]
+    fn a_worktree_is_named_by_its_repository() {
+        let ws = DiscoveredWorkspace {
+            path: "/workspace/user/github.com/org/repo.worktrees/fix".into(),
+            coordinate: test_workspace()
+                .coordinate
+                .with_worktree(WorktreeDir::parse("fix").unwrap())
+                .unwrap(),
+            linked: true,
+            linked_profile: None,
+        };
+        assert_eq!(field(&ws, None, Name), p("repo@fix"));
+        assert_eq!(field(&ws, None, ColumnId::Org), p("org"));
+        let json = serde_json::to_value(WorkspaceRecord::from_workspace(&ws, None)).unwrap();
+        assert_eq!(json["kind"], "worktree");
+        assert_eq!(json["repo"], "repo");
+        assert_eq!(json["worktree"], "fix");
+    }
+
+    #[test]
     fn extract_workspace_root_name_is_absent() {
         let ws = DiscoveredWorkspace {
             path: std::path::PathBuf::from("/workspace/user/github.com/org"),
             coordinate: coordinate(WorkspaceKind::WorkspaceRepository),
+            linked: false,
             linked_profile: None,
         };
         assert_eq!(field(&ws, None, Name), FieldValue::Absent);
@@ -797,6 +878,7 @@ mod tests {
             let ws = DiscoveredWorkspace {
                 path: std::path::PathBuf::from("/workspace/user/github.com/org"),
                 coordinate: coordinate(kind),
+                linked: false,
                 linked_profile: None,
             };
             let json = serde_json::to_value(WorkspaceRecord::from_workspace(&ws, None)).unwrap();

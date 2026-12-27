@@ -76,7 +76,7 @@ Identity types form two vocabularies with a one-way mapping:
 | Vocabulary | Types | Case |
 | ----------------------------- | -------------------------------------------------------------------------------- | ------------------------- |
 | Remote (forge-facing) | `GitHost`, `NamespacePath`, `RepositoryName`, `RemoteIdentity`, `RemoteEndpoint` | Preserved as given |
-| Placement (filesystem-facing) | `WorkspaceUser`, `NamespaceDir`, `RepoDir`, `WorkspaceCoordinate` | Lowercase by construction |
+| Placement (filesystem-facing) | `WorkspaceUser`, `NamespaceDir`, `RepoDir`, `WorktreeDir`, `WorkspaceCoordinate` | Lowercase by construction |
 
 - Clone URLs render the remote spelling. Explicit URLs are never rewritten; case-sensitive servers
   (`git daemon`, `git-http-backend`, bare repositories over SSH) receive exactly the path supplied.
@@ -115,6 +115,43 @@ Repository names permit a leading `.` because forges host repositories such as `
 repository name whose placement is `.git` (`.git`, `.GIT`, `.git.git`) is rejected as reserved: it
 would resolve to the namespace directory's own git metadata, which is the workspace repository.
 
+## Worktrees
+
+A repository's linked worktrees are placed beside it:
+
+```text
+/workspace/{user}/{server}/{namespace...}/{repo}.worktrees/{name}
+```
+
+`WorkspaceKind::Worktree` in `sesame-workspace-types` is the single owner of that path. It is
+computed from the repository and the name, so adding, listing and removing a repository's worktrees
+reads that repository alone, whatever the number of repositories in the workspace. The directory is
+outside the repository's working tree, so the repository's status and builds do not see it.
+
+`sesame workspace worktree` (`wt`) works on the repository of the current directory, also from one of
+its worktrees, or on the one `--repo` names: `org/repo`, `server/org/repo` or a URL as `clone` takes
+it, or a path, which is absolute or starts with `.`.
+
+| Command | Effect |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| `add <branch>` | Check the local branch out, or create it. The worktree's path alone is on stdout. |
+| `add <rev> --detach` | Check a tag or commit out on no branch. |
+| `list` | Every worktree registered with the repository, wherever it is. |
+| `remove <name>` | Remove the checkout and its registration. The branch is kept. |
+
+A branch that does not exist is created at `origin`'s branch of the same name, which it then tracks,
+or else at `--from`, by default `origin`'s default branch, or HEAD when `origin` states none.
+`--fetch` fetches `origin` first. A failure leaves neither the worktree nor the created branch.
+
+The directory is named after the branch, lowercase with `/` as `-` (`alice/Fix` is `alice-fix`).
+Two branches can give one name; the second is refused and takes `--name`.
+
+`remove` refuses a worktree with changes, untracked files or initialized submodules, and a locked
+one; `--force` discards the former, and given twice removes the latter. The workspace repository of an
+organization has no worktrees: the directory beside it is another organization's.
+
+A worktree has its repository's profile link unless it, or its worktrees directory, has its own.
+
 ## Layout Discovery
 
 ### Repository Detection
@@ -126,7 +163,7 @@ classifies a directory by its `.git` entry through `gix::discover::is_git`:
 | --------------------------------------------- | ---------------- | ------------------------------------------------ |
 | Absent | `Absent` | Namespace directory, if it leads to a repository |
 | Repository git directory | `Repository` | Repository root |
-| Gitfile to `<main>/.git/worktrees/<id>` | `LinkedWorktree` | Repository root, placed like a clone |
+| Gitfile to `<main>/.git/worktrees/<id>` | `LinkedWorktree` | In `{repo}.worktrees`, that repository's worktree; elsewhere, a worktree placed by its own directory |
 | Gitfile into an ancestor's `.git/modules/...` | `Submodule` | Content of the superproject, never layout |
 
 A symlinked `.git` is rejected, and an invalid one is an error.
@@ -152,15 +189,17 @@ normalization both consume. It visits each directory under `{root}/{user}` once:
 - Directory names are held as `OsString`; a non-UTF-8 layout name is reported with its real path.
 
 `discover::discover_workspaces` parses every layout directory name strictly into a
-`DiscoveredWorkspace { path, coordinate, linked_profile }`. Entries it cannot place are
-`DiscoveryIssue { path, error }`: non-canonical names, case variants of the user directory,
-undecodable server directories, repositories with no namespace, and non-UTF-8 names. Skipped entries
-are listed separately.
+`DiscoveredWorkspace { path, coordinate, linked, linked_profile }`; `linked` is whether git records
+it as a linked worktree. Entries that are not where they belong are `DiscoveryIssue { path, error }`:
+non-canonical names, case variants of the user directory, undecodable server directories,
+repositories with no namespace, and non-UTF-8 names. A repository whose path is only not lowercase is
+placed as well, where `normalize` would put it. Skipped entries are listed separately.
 
 ### sesame workspace list
 
 `sesame workspace list` prints the placed entries grouped by server and namespace. Workspace
 repositories are rows of their own namespace group, and the group header is tagged `(workspace)`.
+Names are shown as they are on disk, so directories that differ only in case are separate groups.
 Issues go to stderr as `! <path>: [<kind>] <error>`, followed by the number of skipped entries. Only
 `NonCanonical` and `CaseConflict` issues suggest `sesame workspace normalize`; every other issue
 names its own cause.
@@ -183,14 +222,35 @@ names its own cause.
 }
 ```
 
-`kind` is `repository` or `workspace`. Discovery never places an organization, since an organization
-has no directory of its own to discover.
+`namespace`, `repo` and `worktree` are lowercase; `path` is the directory on disk. With `--columns`,
+a record has the fields of the named columns and of the filters; without it, every field, which walks
+each repository's files for `status` and the sizes.
+
+`kind` is `repository`, `worktree` or `workspace`. For a worktree in `{repo}.worktrees`, `repo` is the
+repository it belongs to and `worktree` its own directory; a worktree elsewhere has no `worktree`, and
+its `repo` is its own directory. Discovery never places an organization, since an organization has no
+directory of its own to discover.
+
+`remotes` lists every configured remote as `{"name", "url", "push_url"}`, `origin` first; `push_url`
+is given when pushes go elsewhere, and credentials in a URL are replaced by `***`. The `remotes`
+column shows the same. `--multi-remote` keeps repositories with more than one remote, and
+`--remote <text>` those with a remote whose name or URL contains the text, so a fork is found
+whether it is `origin` or not. `--no-worktrees` leaves worktrees out, which share their repository's
+remotes.
+
+A status that cannot be read is `!` in the table, omitted in JSON, and explained on stderr. The
+program of a content filter (`filter.<name>` in git's configuration, assigned by `.gitattributes`)
+that is not installed is named once, with every repository that needs it; `git-lfs` is the common
+one. `git::filter` finds such filters before gix runs them, and the listing of every other
+repository is unaffected. Git operations run with `SIGPIPE` ignored
+(`sesame-cli/src/v1/mod.rs`, `with_pipe_errors`), so a filter that ends early is an error of its
+repository, not the end of `sesame`.
 
 `--stale` takes the units the `LAST` column prints: `m` (minutes), `h`, `d`, `w`, `mo` (30 days),
 `y` (365 days).
 
-Exit status: 0 when every layout entry was placed; 1 when any entry could not be placed (the listing
-is still printed) or on any other error.
+Exit status: 0 when every layout entry is where it belongs; 1 when any is not (the listing is still
+printed) or on any other error.
 
 ## Normalization
 
@@ -313,6 +373,10 @@ to a profile name:
 2. **Longest component-wise prefix match**: the link key with the most path components that is a
    prefix of the path wins. Matching is per component, so `/org` never matches `/organic`.
 
+A path in `{repo}.worktrees` is matched as itself and as the repository beside it, and the deepest
+key of either wins: a link on the worktree, then one on its worktrees directory, then the
+repository's, then one above both.
+
 ### .sesame.toml (Local Config)
 
 Workspace-level and repo-level configuration files (`.sesame.toml`) provide per-directory overrides.
@@ -360,9 +424,10 @@ The `ConfigProvenance` struct tracks which layer determined each value (`"user c
 
 ## Git Without a git Binary
 
-Git operations use `gix` for cloning, discovery, and inspection, and `libgit2` (`git2`; bundled in
-Cargo builds, nixpkgs' `libgit2` in the Nix packages) for initializing a repository around existing
-content and fast-forward pulls. No git CLI is executed and nothing is interpolated into a shell:
+Git operations use `gix` for cloning, discovery, inspection, and adding and removing worktrees, and
+the `libgit2` that `git2` bundles for initializing a repository around existing content, fetches,
+fast-forward pulls, and creating a worktree's branch. No git CLI is executed and nothing is
+interpolated into a shell:
 
 - **HTTPS** remotes are served by gix in-process.
 - **SSH** remotes run the system `ssh` client, which runs `git-upload-pack` on the server, as git
@@ -371,6 +436,8 @@ content and fast-forward pulls. No git CLI is executed and nothing is interpolat
   upstream-drift check, because gix's local transport would run `git upload-pack`. A relative local
   `origin` is taken relative to its repository. Clones and workspace remotes are built from
   `RemoteEndpoint`, which is HTTPS or SSH only.
+- **Content filters** (`git-lfs`) are commands of the user's git configuration. gix runs them with
+  `sh`, as git does, for a status check and a checkout.
 
 Clone failures are classified from gix's typed handshake and transport errors: missing, empty, or
 rejected credentials (an HTTP 401 included) are reported as authentication failures with a

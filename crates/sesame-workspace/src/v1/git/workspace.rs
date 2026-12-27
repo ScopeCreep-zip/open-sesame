@@ -34,25 +34,7 @@ pub fn pull_ff_only(repo_dir: &Path) -> Result<(), WorkspaceError> {
         )));
     }
 
-    let mut remote = repo
-        .find_remote("origin")
-        .map_err(|e| WorkspaceError::GitError(format!("{e}")))?;
-
-    let origin_url = remote
-        .url()
-        .map_err(|e| WorkspaceError::GitError(format!("origin URL: {e}")))?
-        .to_owned();
-    // libgit2 does not read proxy env vars from its vendored HTTP transport.
-    // ProxyOptions has no no_proxy field, so NO_PROXY is checked before
-    // deciding whether to set an explicit proxy URL.
-    let mut fetch_opts = proxy_aware_fetch_options(&origin_url)?;
-    remote
-        .fetch(
-            &["refs/heads/*:refs/remotes/origin/*"],
-            Some(&mut fetch_opts),
-            None,
-        )
-        .map_err(|e| WorkspaceError::GitError(format!("{e}")))?;
+    fetch_from_origin(&repo, &["refs/heads/*:refs/remotes/origin/*"])?;
 
     // A detached HEAD has no branch to fast-forward; its shorthand is
     // "HEAD", which would resolve through refs/remotes/origin/HEAD.
@@ -103,6 +85,45 @@ pub fn pull_ff_only(repo_dir: &Path) -> Result<(), WorkspaceError> {
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
         .map_err(|e| WorkspaceError::GitError(format!("{e}")))?;
     Ok(())
+}
+
+/// Fetch every branch of the `origin` of the repository at `repo_dir` into
+/// `refs/remotes/origin/`, with the tags that point into them. A branch the
+/// remote rewrote is updated, as `git fetch` does; no local branch and no
+/// working tree is touched.
+///
+/// # Errors
+///
+/// `WorkspaceError::GitError` when the repository or its `origin` cannot be
+/// read, or the fetch fails.
+pub fn fetch_origin(repo_dir: &Path) -> Result<(), WorkspaceError> {
+    let repo = git2::Repository::open(repo_dir)
+        .map_err(|e| WorkspaceError::GitError(format!("{}: {e}", repo_dir.display())))?;
+    fetch_from_origin(&repo, &["+refs/heads/*:refs/remotes/origin/*"])
+}
+
+/// Fetch `refspecs` from `repo`'s `origin` under the shared proxy policy.
+///
+/// libgit2 does not read proxy variables from its vendored HTTP transport,
+/// and `ProxyOptions` has no `no_proxy` field, so the policy decides before
+/// an explicit proxy URL is set.
+fn fetch_from_origin(repo: &git2::Repository, refspecs: &[&str]) -> Result<(), WorkspaceError> {
+    let mut remote = repo
+        .find_remote("origin")
+        .map_err(|e| WorkspaceError::GitError(format!("{e}")))?;
+    let origin_url = remote
+        .url()
+        .map_err(|e| WorkspaceError::GitError(format!("origin URL: {e}")))?
+        .to_owned();
+    let mut fetch_opts = proxy_aware_fetch_options(&origin_url)?;
+    remote
+        .fetch(refspecs, Some(&mut fetch_opts), None)
+        .map_err(|e| {
+            WorkspaceError::GitError(format!(
+                "fetch from {}: {e}",
+                crate::v1::net::redact_credentials(&origin_url)
+            ))
+        })
 }
 
 /// Initialize a git repo around an existing populated directory, fetch from

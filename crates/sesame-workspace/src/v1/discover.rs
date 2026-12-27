@@ -5,20 +5,24 @@
 //! Git metadata beyond classifying `.git` entries; use the inspection
 //! module for branch, commit, remote, and status.
 //!
-//! Every layout entry that cannot be placed (non-canonical case, non-UTF-8
-//! name, undecodable server directory, unreadable layout directory, a
-//! case variant of the user directory) is a `DiscoveryIssue`. Entries the
-//! walk did not follow are listed in `Discovery::skipped`.
+//! Every layout entry that is not where it belongs is a `DiscoveryIssue`. A
+//! repository whose path is only not lowercase is placed as well, where
+//! `normalize` would put it, so no listing misses it for its spelling. The
+//! others (non-UTF-8 name, undecodable server directory, unreadable layout
+//! directory, a case variant of the user directory) are not placed. Entries
+//! the walk did not follow are listed in `Discovery::skipped`.
 
 use std::path::{Path, PathBuf};
 
 use sesame_config::v1::WorkspaceConfig;
 use sesame_workspace_types::v1::{
     GitHost, NamespaceDir, RepoDir, ValidationError, WorkspaceCoordinate, WorkspaceKind,
+    WorktreeDir,
 };
 
 use crate::v1::WorkspaceError;
 use crate::v1::config::WorkspaceLayout;
+use crate::v1::git::GitMarker;
 use crate::v1::layout::{Node, Role, Skipped};
 
 /// A discovered workspace entry containing only filesystem facts.
@@ -26,18 +30,54 @@ use crate::v1::layout::{Node, Role, Skipped};
 pub struct DiscoveredWorkspace {
     /// Filesystem path to the repository or workspace root.
     pub path: PathBuf,
-    /// Placement parsed from the filesystem path.
+    /// Placement parsed from the filesystem path. Its canonical path is
+    /// `path`, unless a name in `path` is not canonical.
     pub coordinate: WorkspaceCoordinate,
+    /// Whether git records the entry as a linked worktree, in its
+    /// repository's worktrees directory or anywhere else.
+    pub linked: bool,
     /// Linked profile from workspace config link table, if any.
     pub linked_profile: Option<String>,
 }
 
-/// A layout entry that discovery could not place.
+impl DiscoveredWorkspace {
+    /// The namespace and the entry's own name as they are on disk; the
+    /// coordinate holds both in lowercase, where directories that differ
+    /// only in case are alike. A worktree in its repository's worktrees
+    /// directory is `repo@worktree`; a workspace repository has no name.
+    #[must_use]
+    pub fn names_on_disk(&self) -> (String, Option<String>) {
+        let names: Vec<_> = self
+            .path
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect();
+        let own = match self.coordinate.kind() {
+            WorkspaceKind::Repository(_) => 1,
+            WorkspaceKind::Worktree { .. } => 2,
+            WorkspaceKind::WorkspaceRepository | WorkspaceKind::Organization => 0,
+        };
+        let (above, own) = names.split_at(names.len().saturating_sub(own));
+        let depth = self.coordinate.namespace().segments().len();
+        let namespace = above[above.len().saturating_sub(depth)..].join("/");
+        let name = match own {
+            [] => None,
+            [name] => Some(name.to_string()),
+            [directory, worktree, ..] => {
+                let repository = worktrees_repository(directory).unwrap_or(directory);
+                Some(format!("{repository}@{worktree}"))
+            }
+        };
+        (namespace, name)
+    }
+}
+
+/// A layout entry that is not where it belongs.
 #[derive(Debug)]
 pub struct DiscoveryIssue {
     /// The offending path.
     pub path: PathBuf,
-    /// Why it could not be placed. Its message names `path` (or the
+    /// What is wrong with it. Its message names `path` (or the
     /// `.git` entry inside it), so text output prints the error alone.
     pub error: WorkspaceError,
 }
@@ -47,7 +87,7 @@ pub struct DiscoveryIssue {
 pub struct Discovery {
     /// Placed workspace entries, sorted by path.
     pub workspaces: Vec<DiscoveredWorkspace>,
-    /// Layout entries that could not be placed, sorted by path.
+    /// Layout entries that are not where they belong, sorted by path.
     pub issues: Vec<DiscoveryIssue>,
     /// Entries the walk did not follow, sorted by path.
     pub skipped: Vec<Skipped>,
@@ -113,11 +153,20 @@ pub fn discover_workspaces(
         let host = match GitHost::from_dir_name(name) {
             Ok(host) => host,
             Err(source) => {
+                let canonical = match &source {
+                    ValidationError::NonCanonicalCase { canonical, .. } => {
+                        GitHost::from_dir_name(canonical).ok()
+                    }
+                    _ => None,
+                };
                 discovery.issue(
                     &server.path,
                     WorkspaceError::placement(&server.path, source),
                 );
-                continue;
+                let Some(host) = canonical else {
+                    continue;
+                };
+                host
             }
         };
         if server.role != Role::Namespace {
@@ -174,6 +223,51 @@ impl Discovery {
     }
 }
 
+/// The names of an entry's own directories, as they are on disk.
+#[derive(Clone, Copy)]
+enum Own<'a> {
+    /// None: a workspace repository is its namespace directory.
+    Workspace,
+    Repository(&'a str),
+    /// `repository` is the worktrees directory's name without its suffix.
+    Worktree {
+        repository: &'a str,
+        worktree: &'a str,
+    },
+}
+
+/// The placement of an entry in the namespace `segments`, from each name as
+/// `spell` gives it.
+fn parse_names(
+    segments: &[String],
+    own: Own<'_>,
+    spell: impl Fn(&str) -> String,
+) -> Result<(NamespaceDir, WorkspaceKind), ValidationError> {
+    let segments: Vec<String> = segments.iter().map(|segment| spell(segment)).collect();
+    let namespace = NamespaceDir::parse(&segments)?;
+    let kind = match own {
+        Own::Workspace => WorkspaceKind::WorkspaceRepository,
+        Own::Repository(name) => WorkspaceKind::Repository(RepoDir::parse(&spell(name))?),
+        Own::Worktree {
+            repository,
+            worktree,
+        } => WorkspaceKind::Worktree {
+            repository: RepoDir::parse(&spell(repository))?,
+            worktree: WorktreeDir::parse(&spell(worktree))?,
+        },
+    };
+    Ok((namespace, kind))
+}
+
+/// The repository part of `name` when it is a `{repo}.worktrees` directory
+/// name, whatever the case of `{repo}`.
+fn worktrees_repository(name: &str) -> Option<&str> {
+    let repository = RepoDir::of_worktrees_dir(&name.to_ascii_lowercase())?;
+    // Lowercasing ASCII keeps the length.
+    let (repository, suffix) = name.split_at(repository.as_str().len());
+    (!suffix.bytes().any(|byte| byte.is_ascii_uppercase())).then_some(repository)
+}
+
 /// Places the layout nodes below one server directory.
 struct Placer<'a> {
     host: &'a GitHost,
@@ -193,8 +287,27 @@ impl Placer<'_> {
         match node.role {
             Role::Namespace => {
                 let ns = extend(parent_ns, name);
+                // A repository has a namespace above it, so a worktrees
+                // directory directly under the server is a namespace.
+                let repository = worktrees_repository(name).filter(|_| !parent_ns.is_empty());
                 for child in &node.children {
-                    self.place(child, &ns);
+                    match repository {
+                        Some(repository)
+                            if matches!(
+                                child.role,
+                                Role::Repository(GitMarker::LinkedWorktree { .. })
+                            ) =>
+                        {
+                            if let Some(worktree) = self.discovery.utf8_name(child) {
+                                let own = Own::Worktree {
+                                    repository,
+                                    worktree,
+                                };
+                                self.record(child, parent_ns, own);
+                            }
+                        }
+                        _ => self.place(child, &ns),
+                    }
                 }
             }
             Role::Repository(_) => {
@@ -208,12 +321,12 @@ impl Placer<'_> {
                         )),
                     );
                 } else {
-                    self.record(&node.path, parent_ns, Some(name));
+                    self.record(node, parent_ns, Own::Repository(name));
                 }
             }
             Role::WorkspaceRoot(_) => {
                 let ns = extend(parent_ns, name);
-                self.record(&node.path, &ns, None);
+                self.record(node, &ns, Own::Workspace);
                 for child in &node.children {
                     self.place(child, &ns);
                 }
@@ -221,27 +334,25 @@ impl Placer<'_> {
         }
     }
 
-    /// Record a placed entry: the workspace repository when `repo` is
-    /// `None`, otherwise a regular repository named `repo`.
-    fn record(&mut self, path: &Path, ns_segments: &[String], repo: Option<&str>) {
-        let namespace = match NamespaceDir::parse(ns_segments) {
-            Ok(namespace) => namespace,
+    /// Record `node`, an entry in the namespace `ns_segments`. A name that is
+    /// not lowercase is an issue, and the entry is placed by the lowercase
+    /// one. Any other invalid name, or an unreadable profile link, is an
+    /// issue alone.
+    fn record(&mut self, node: &Node, ns_segments: &[String], own: Own<'_>) {
+        let path = node.path.as_path();
+        let mut parsed = parse_names(ns_segments, own, str::to_owned);
+        if let Err(source @ ValidationError::NonCanonicalCase { .. }) = parsed {
+            self.discovery
+                .issue(path, WorkspaceError::placement(path, source));
+            parsed = parse_names(ns_segments, own, str::to_ascii_lowercase);
+        }
+        let (namespace, kind) = match parsed {
+            Ok(parsed) => parsed,
             Err(source) => {
                 self.discovery
                     .issue(path, WorkspaceError::placement(path, source));
                 return;
             }
-        };
-        let kind = match repo {
-            None => WorkspaceKind::WorkspaceRepository,
-            Some(name) => match RepoDir::parse(name) {
-                Ok(dir) => WorkspaceKind::Repository(dir),
-                Err(source) => {
-                    self.discovery
-                        .issue(path, WorkspaceError::placement(path, source));
-                    return;
-                }
-            },
         };
         let linked_profile = match crate::v1::config::resolve_workspace_profile(self.config, path) {
             Ok(profile) => profile,
@@ -253,6 +364,7 @@ impl Placer<'_> {
         self.discovery.workspaces.push(DiscoveredWorkspace {
             path: path.to_path_buf(),
             coordinate: WorkspaceCoordinate::new(self.host.clone(), namespace, kind),
+            linked: matches!(node.marker(), Some(GitMarker::LinkedWorktree { .. })),
             linked_profile,
         });
     }
@@ -375,6 +487,52 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_directory_belongs_to_its_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = git_repo(dir.path(), &["github.com", "org", "app"]);
+        let repo = git2::Repository::open(&main).unwrap();
+        let worktrees = dir.path().join("user/github.com/org/app.worktrees");
+        test_repos::add_worktree(&repo, "fix", &worktrees.join("fix"));
+        // A clone there is not a worktree of `app`: the directory is its
+        // namespace, as any other directory above a clone is.
+        test_repos::init(&worktrees.join("clone"));
+
+        let d = discover(dir.path());
+        assert!(d.issues.is_empty(), "{:?}", d.issues);
+        let placed: Vec<String> = d
+            .workspaces
+            .iter()
+            .map(|w| w.coordinate.to_string())
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                "github.com/org/app",
+                "github.com/org/app.worktrees/clone",
+                "github.com/org/app@fix"
+            ]
+        );
+    }
+
+    #[test]
+    fn non_canonical_worktree_directory_is_an_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = git_repo(dir.path(), &["github.com", "org", "app"]);
+        let repo = git2::Repository::open(&main).unwrap();
+        let fix = dir.path().join("user/github.com/org/app.worktrees/Fix");
+        test_repos::add_worktree(&repo, "fix", &fix);
+        let d = discover(dir.path());
+        assert_eq!(paths(&d), vec![main.as_path(), fix.as_path()]);
+        assert_eq!(
+            d.workspaces[1].coordinate.to_string(),
+            "github.com/org/app@fix"
+        );
+        assert_eq!(d.issues.len(), 1);
+        assert_eq!(d.issues[0].path, fix);
+        assert!(d.issues[0].error.is_normalizable());
+    }
+
+    #[test]
     fn nested_workspace_root_is_discovered() {
         let dir = tempfile::tempdir().unwrap();
         let org = git_repo(dir.path(), &["github.com", "org"]);
@@ -432,7 +590,15 @@ mod tests {
         test_repos::init(&org.join("Vendor").join("lib"));
 
         let d = discover(dir.path());
-        assert_eq!(paths(&d), vec![org.as_path(), org.join("member").as_path()]);
+        assert_eq!(
+            paths(&d),
+            vec![
+                org.as_path(),
+                org.join("Sub/proj").as_path(),
+                org.join("Vendor/lib").as_path(),
+                org.join("member").as_path()
+            ]
+        );
         let issue_paths: Vec<PathBuf> = d.issues.iter().map(|i| i.path.clone()).collect();
         assert_eq!(
             issue_paths,
@@ -461,7 +627,20 @@ mod tests {
         test_repos::init(&bad_host.join("org").join("repo"));
 
         let d = discover(dir.path());
-        assert_eq!(paths(&d), vec![good.as_path()]);
+        // Each is placed as well as reported.
+        assert_eq!(
+            paths(&d),
+            vec![
+                bad_host.join("org/repo").as_path(),
+                bad_ns.as_path(),
+                bad_repo.as_path(),
+                good.as_path()
+            ]
+        );
+        assert_eq!(
+            d.workspaces[1].coordinate.to_string(),
+            "github.com/nixos/nixpkgs"
+        );
         let issue_paths: Vec<&Path> = d.issues.iter().map(|i| i.path.as_path()).collect();
         assert_eq!(
             issue_paths,

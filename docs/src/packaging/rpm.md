@@ -24,7 +24,7 @@ Defined in `crates/sesame-cli/Cargo.toml` under `[package.metadata.generate-rpm]
 | Package name | `open-sesame` |
 | Vendor | `scopecreep.zip` |
 | Requires | `glibc`, `libgcc`, `libseccomp`, `openssl-libs`, `polkit` |
-| Recommends | `openssh-clients` |
+| Recommends | `openssh-clients`, `git-lfs` |
 | Suggests | `open-sesame-desktop` |
 
 **Installed binaries** (to `/usr/bin/`):

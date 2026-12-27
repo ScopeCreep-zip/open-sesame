@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::v1::{GitHost, NamespaceDir, NamespacePath, RemoteIdentity, RepoDir, WorkspaceUser};
+use crate::v1::{
+    GitHost, NamespaceDir, NamespacePath, RemoteIdentity, RepoDir, WorkspaceUser, WorktreeDir,
+};
 
 /// What kind of workspace entity this coordinate identifies.
 ///
@@ -24,6 +26,14 @@ use crate::v1::{GitHost, NamespaceDir, NamespacePath, RemoteIdentity, RepoDir, W
 pub enum WorkspaceKind {
     /// A regular repository, placed in its own directory.
     Repository(RepoDir),
+    /// A linked worktree of a regular repository, placed beside it in
+    /// `{repository}.worktrees/{worktree}`.
+    Worktree {
+        /// The repository the worktree belongs to.
+        repository: RepoDir,
+        /// The worktree's own directory.
+        worktree: WorktreeDir,
+    },
     /// The org-level workspace repository, placed at the namespace
     /// directory itself.
     WorkspaceRepository,
@@ -32,12 +42,22 @@ pub enum WorkspaceKind {
 }
 
 impl WorkspaceKind {
-    /// The repository directory if this is a regular repository.
+    /// The repository directory of a regular repository, or of the
+    /// repository a worktree belongs to.
     #[must_use]
     pub fn repository_dir(&self) -> Option<&RepoDir> {
         match self {
-            Self::Repository(r) => Some(r),
+            Self::Repository(repository) | Self::Worktree { repository, .. } => Some(repository),
             Self::WorkspaceRepository | Self::Organization => None,
+        }
+    }
+
+    /// The worktree directory if this is a linked worktree.
+    #[must_use]
+    pub fn worktree_dir(&self) -> Option<&WorktreeDir> {
+        match self {
+            Self::Worktree { worktree, .. } => Some(worktree),
+            Self::Repository(_) | Self::WorkspaceRepository | Self::Organization => None,
         }
     }
 
@@ -123,21 +143,51 @@ impl WorkspaceCoordinate {
 
     /// The path components below the user directory, in order:
     /// host directory, namespace segments, then the repository
-    /// directory for regular repositories.
+    /// directory for regular repositories, or the repository's worktrees
+    /// directory and the worktree directory for linked worktrees.
     #[must_use]
     pub fn components(&self) -> Vec<String> {
-        let mut parts = Vec::with_capacity(self.namespace.segments().len() + 2);
+        let mut parts = Vec::with_capacity(self.namespace.segments().len() + 3);
         parts.push(self.host.as_dir_name());
         parts.extend(self.namespace.segments().iter().cloned());
-        if let WorkspaceKind::Repository(repo) = &self.kind {
-            parts.push(repo.as_str().to_string());
+        match &self.kind {
+            WorkspaceKind::Repository(repo) => parts.push(repo.as_str().to_string()),
+            WorkspaceKind::Worktree {
+                repository,
+                worktree,
+            } => {
+                parts.push(repository.worktrees_dir_name());
+                parts.push(worktree.as_str().to_string());
+            }
+            WorkspaceKind::WorkspaceRepository | WorkspaceKind::Organization => {}
         }
         parts
     }
 
+    /// The coordinate of `worktree`, a linked worktree of this regular
+    /// repository; `None` for any other kind.
+    #[must_use]
+    pub fn with_worktree(&self, worktree: WorktreeDir) -> Option<Self> {
+        match &self.kind {
+            WorkspaceKind::Repository(repository) => Some(Self::new(
+                self.host.clone(),
+                self.namespace.clone(),
+                WorkspaceKind::Worktree {
+                    repository: repository.clone(),
+                    worktree,
+                },
+            )),
+            WorkspaceKind::Worktree { .. }
+            | WorkspaceKind::WorkspaceRepository
+            | WorkspaceKind::Organization => None,
+        }
+    }
+
     /// Compute the canonical filesystem path for this coordinate.
     ///
-    /// Layout: `{root}/{user}/{host}/{namespace...}[/{repo}]`
+    /// Layout: `{root}/{user}/{host}/{namespace...}[/{repo}]`, and
+    /// `{root}/{user}/{host}/{namespace...}/{repo}.worktrees/{worktree}`
+    /// for a linked worktree.
     ///
     /// Organization and workspace-repository coordinates resolve to the
     /// namespace directory. Regular repositories resolve to a
@@ -154,6 +204,14 @@ impl fmt::Display for WorkspaceCoordinate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             WorkspaceKind::Repository(r) => write!(f, "{}/{}/{}", self.host, self.namespace, r),
+            WorkspaceKind::Worktree {
+                repository,
+                worktree,
+            } => write!(
+                f,
+                "{}/{}/{repository}@{worktree}",
+                self.host, self.namespace
+            ),
             WorkspaceKind::WorkspaceRepository | WorkspaceKind::Organization => {
                 write!(f, "{}/{}", self.host, self.namespace)
             }
@@ -304,6 +362,43 @@ mod tests {
             github_org().components(),
             vec!["github.com", "braincraftio"]
         );
+    }
+
+    #[test]
+    fn worktree_is_placed_beside_its_repository() {
+        let worktree = github_repo()
+            .with_worktree(WorktreeDir::parse("fix-login").unwrap())
+            .unwrap();
+        assert_eq!(
+            worktree.canonical_path(Path::new("/workspace"), &test_user()),
+            PathBuf::from("/workspace/alice/github.com/braincraftio/konductor.worktrees/fix-login")
+        );
+        assert_eq!(
+            worktree.to_string(),
+            "github.com/braincraftio/konductor@fix-login"
+        );
+        assert_eq!(
+            worktree.kind().repository_dir().map(RepoDir::as_str),
+            Some("konductor")
+        );
+        assert_eq!(
+            worktree.kind().worktree_dir().map(WorktreeDir::as_str),
+            Some("fix-login")
+        );
+        assert!(!worktree.kind().is_cloneable());
+        let json = serde_json::to_string(&worktree).unwrap();
+        assert_eq!(
+            sesame_types::v1::archive::decode::<WorkspaceCoordinate>(json.as_bytes()).unwrap(),
+            worktree
+        );
+    }
+
+    #[test]
+    fn only_a_regular_repository_has_worktrees() {
+        let name = || WorktreeDir::parse("fix").unwrap();
+        let worktree = github_repo().with_worktree(name()).unwrap();
+        assert!(worktree.with_worktree(name()).is_none());
+        assert!(github_org().with_worktree(name()).is_none());
     }
 
     #[test]

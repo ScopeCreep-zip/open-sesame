@@ -106,6 +106,46 @@ fn restore_default_sigpipe() {
 #[cfg(not(unix))]
 fn restore_default_sigpipe() {}
 
+/// Run `operation` with `SIGPIPE` ignored, then restore the disposition it
+/// replaced, also when `operation` panics.
+///
+/// Git operations write to programs the user configured (content filters
+/// such as `git-lfs`). One that is not installed, or that ends early,
+/// leaves a pipe without a reader: the write has to fail with `EPIPE`,
+/// which gix reports for the repository, and not end this process as the
+/// disposition [`restore_default_sigpipe`] sets would.
+///
+/// The disposition is the process's, so `operation` writes nothing to
+/// standard output, where a reader that has gone is to end the process.
+/// Programs started meanwhile are unaffected: `std::process` gives a child
+/// the default action.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "signal(2) has no safe binding; the SAFETY comments state why the calls are sound"
+)]
+pub(crate) fn with_pipe_errors<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(libc::sighandler_t);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the value is a disposition signal(2) returned, SIG_DFL
+            // or SIG_IGN in this process, which installs no handler.
+            unsafe {
+                libc::signal(libc::SIGPIPE, self.0);
+            }
+        }
+    }
+    // SAFETY: SIG_IGN installs no handler, so no code of this process runs
+    // on the signal. SIGPIPE is a valid signal, so the call cannot fail.
+    let _restore = Restore(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) });
+    operation()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn with_pipe_errors<T>(operation: impl FnOnce() -> T) -> T {
+    operation()
+}
+
 /// The exit status of a failed command: 2 when a request was not answered
 /// in time, else 1.
 fn failure_code(error: &anyhow::Error) -> ExitCode {

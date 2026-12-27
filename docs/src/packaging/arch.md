@@ -63,6 +63,7 @@ Its packages unpack the tarballs that build produced. makepkg sets `SOURCE_DATE_
 | fontconfig | `fontconfig` |
 | freetype | `freetype2` |
 | SSH client | `openssh` (optional) |
+| git-lfs content filter | `git-lfs` (optional) |
 | DejaVu font | `ttf-dejavu` (optional) |
 
 ## Installation

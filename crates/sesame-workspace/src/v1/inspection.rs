@@ -114,6 +114,9 @@ pub enum InspectionFailureKind {
     HeadRead,
     /// Could not read working tree status.
     StatusRead,
+    /// Could not read working tree status, because the program of a content
+    /// filter (`git-lfs`) is not installed; the message names it.
+    FilterMissing,
     /// Could not read the upstream tracking reference.
     UpstreamRead,
     /// Could not compute disk usage.
@@ -128,6 +131,7 @@ impl fmt::Display for InspectionFailureKind {
             Self::RemoteRead => write!(f, "remote read"),
             Self::HeadRead => write!(f, "head read"),
             Self::StatusRead => write!(f, "status read"),
+            Self::FilterMissing => write!(f, "filter missing"),
             Self::UpstreamRead => write!(f, "upstream read"),
             Self::DiskUsage => write!(f, "disk usage"),
             Self::Cancelled => write!(f, "cancelled"),
@@ -176,6 +180,46 @@ pub struct DiskUsage {
 }
 
 // ============================================================================
+// Remotes
+// ============================================================================
+
+/// One configured remote of a repository. URLs are as git uses them
+/// (`url.<base>.insteadOf` applied), with any userinfo password redacted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RemoteEntry {
+    /// The remote's name (`origin`, `upstream`).
+    pub name: String,
+    /// The fetch URL; `None` for a remote configured without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The push URL, when pushes go elsewhere than fetches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_url: Option<String>,
+}
+
+impl RemoteEntry {
+    /// Whether the remote's name or one of its URLs contains `needle`,
+    /// which is lowercase, ignoring ASCII case.
+    #[must_use]
+    pub fn matches(&self, needle: &str) -> bool {
+        [Some(&self.name), self.url.as_ref(), self.push_url.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|text| text.to_ascii_lowercase().contains(needle))
+    }
+}
+
+impl fmt::Display for RemoteEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.name, self.url.as_deref().unwrap_or("-"))?;
+        match &self.push_url {
+            Some(push_url) => write!(f, " (push {push_url})"),
+            None => Ok(()),
+        }
+    }
+}
+
+// ============================================================================
 // Fields and requests
 // ============================================================================
 
@@ -184,6 +228,8 @@ pub struct DiskUsage {
 pub enum Field {
     /// The `origin` fetch URL.
     Remote,
+    /// Every configured remote.
+    Remotes,
     /// The checked-out branch.
     Branch,
     /// The abbreviated HEAD commit id.
@@ -206,8 +252,9 @@ pub enum Field {
 
 impl Field {
     /// Every field, in inspection order: each after the fields it reads.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Remote,
+        Self::Remotes,
         Self::Branch,
         Self::Head,
         Self::HeadSummary,
@@ -290,6 +337,9 @@ impl Extend<Field> for InspectionRequest {
 #[derive(Debug, Clone)]
 pub struct InspectionResult {
     pub remote_url: FieldState<String>,
+    /// Every configured remote, `origin` first, then by name; absent when
+    /// none is configured.
+    pub remotes: FieldState<Vec<RemoteEntry>>,
     pub branch: FieldState<String>,
     pub head_short: FieldState<String>,
     pub head_summary: FieldState<String>,
@@ -327,6 +377,7 @@ impl InspectionResult {
             InspectionFailure::new(InspectionFailureKind::Cancelled, "inspection cancelled");
         Self {
             remote_url: FieldState::Failed(failure.clone()),
+            remotes: FieldState::Failed(failure.clone()),
             branch: FieldState::Failed(failure.clone()),
             head_short: FieldState::Failed(failure.clone()),
             head_summary: FieldState::Failed(failure.clone()),
@@ -344,6 +395,7 @@ impl Default for InspectionResult {
     fn default() -> Self {
         Self {
             remote_url: FieldState::NotRequested,
+            remotes: FieldState::NotRequested,
             branch: FieldState::NotRequested,
             head_short: FieldState::NotRequested,
             head_summary: FieldState::NotRequested,
@@ -366,6 +418,7 @@ impl Default for InspectionResult {
 fn inspect_field(field: Field, repo: &gix::Repository, path: &Path, result: &mut InspectionResult) {
     match field {
         Field::Remote => result.remote_url = remote_url(repo).into(),
+        Field::Remotes => result.remotes = remotes(repo).into(),
         Field::Branch => {
             result.branch = repo
                 .head_name()
@@ -418,15 +471,51 @@ fn inspect_field(field: Field, repo: &gix::Repository, path: &Path, result: &mut
     }
 }
 
-/// The `origin` fetch URL; `None` without an `origin` remote or URL.
+/// The `origin` fetch URL, as [`shown_url`] gives it; `None` without an
+/// `origin` remote or URL.
 fn remote_url(repo: &gix::Repository) -> Result<Option<String>, InspectionFailure> {
     match repo.try_find_remote("origin") {
         None => Ok(None),
         Some(Err(e)) => Err(InspectionFailure::new(InspectionFailureKind::RemoteRead, e)),
-        Some(Ok(remote)) => Ok(remote
-            .url(gix::remote::Direction::Fetch)
-            .map(|url| url.to_bstring().to_string())),
+        Some(Ok(remote)) => Ok(shown_url(&remote, gix::remote::Direction::Fetch)),
     }
+}
+
+/// `remote`'s URL for `direction`, without its credentials: what
+/// inspection reads is printed.
+fn shown_url(remote: &gix::Remote<'_>, direction: gix::remote::Direction) -> Option<String> {
+    remote
+        .url(direction)
+        .map(|url| crate::v1::net::redact_password(&url.to_bstring().to_string()))
+}
+
+/// Every configured remote, `origin` first, then by name; `None` when none
+/// is configured. One remote that cannot be read fails the field, rather
+/// than being left out of a list that says it holds every remote.
+fn remotes(repo: &gix::Repository) -> Result<Option<Vec<RemoteEntry>>, InspectionFailure> {
+    let mut entries = Vec::new();
+    for name in repo.remote_names() {
+        let name = name.to_string();
+        let Some(remote) = repo.try_find_remote(name.as_str()) else {
+            continue;
+        };
+        let remote = remote.map_err(|e| {
+            InspectionFailure::new(
+                InspectionFailureKind::RemoteRead,
+                format!("{name}: {}", crate::v1::git::causes(&e)),
+            )
+        })?;
+        let fetch = shown_url(&remote, gix::remote::Direction::Fetch);
+        let push = shown_url(&remote, gix::remote::Direction::Push)
+            .filter(|push| Some(push) != fetch.as_ref());
+        entries.push(RemoteEntry {
+            name,
+            url: fetch,
+            push_url: push,
+        });
+    }
+    entries.sort_by(|a, b| (a.name != "origin", &a.name).cmp(&(b.name != "origin", &b.name)));
+    Ok((!entries.is_empty()).then_some(entries))
 }
 
 /// The HEAD commit; `None` when HEAD is unborn.
@@ -666,9 +755,27 @@ fn check_status(repo: &gix::Repository, path: &Path) -> FieldState<RepoStatus> {
 }
 
 /// Whether any change exists: the first status entry decides.
+///
+/// A content filter that cannot run (`git-lfs` not installed) fails the
+/// check: without the filter a tracked file cannot be compared with its
+/// stored form. The failure carries every cause, since the outermost
+/// message names neither the filter program nor what became of it.
 fn status_of(repo: &gix::Repository) -> Result<RepoStatus, InspectionFailure> {
-    let failure =
-        |e: &dyn fmt::Display| InspectionFailure::new(InspectionFailureKind::StatusRead, e);
+    // The replacement of missing filters is this check's alone.
+    let mut repo = repo.clone();
+    let missing = crate::v1::git::filter::replace_missing(&mut repo).map_err(|e| {
+        InspectionFailure::new(
+            InspectionFailureKind::StatusRead,
+            crate::v1::git::causes(&e),
+        )
+    })?;
+    let failure = |e: &(dyn std::error::Error + 'static)| {
+        let causes = crate::v1::git::causes(e);
+        match crate::v1::git::filter::failed(&missing, &causes) {
+            Some(filter) => InspectionFailure::new(InspectionFailureKind::FilterMissing, filter),
+            None => InspectionFailure::new(InspectionFailureKind::StatusRead, causes),
+        }
+    };
     let mut entries = repo
         .status(gix::progress::Discard)
         .map_err(|e| failure(&e))?
@@ -854,6 +961,54 @@ mod tests {
         assert!(matches!(result.head_short, FieldState::NotRequested));
         assert!(matches!(result.status, FieldState::NotRequested));
         assert!(matches!(result.disk_usage, FieldState::NotRequested));
+    }
+
+    #[test]
+    fn every_remote_is_read_origin_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::v1::git::marker::test_repos::init(dir.path());
+        repo.remote("backup", "https://alice:pw@example.invalid/app")
+            .unwrap();
+        repo.remote("origin", "https://github.com/alice/app")
+            .unwrap();
+        repo.remote("upstream", "https://github.com/Org/app")
+            .unwrap();
+        repo.remote_set_pushurl("upstream", Some("no-push"))
+            .unwrap();
+        let result = inspect(dir.path(), &request(&[Field::Remotes])).unwrap();
+        let remotes = result.remotes.value().expect("remotes requested");
+        assert_eq!(
+            remotes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "origin=https://github.com/alice/app",
+                "backup=https://***@example.invalid/app",
+                "upstream=https://github.com/Org/app (push no-push)",
+            ]
+        );
+        assert!(remotes[2].matches("github.com/org/"));
+        assert!(!remotes[0].matches("github.com/org/"));
+        assert!(matches!(result.remote_url, FieldState::NotRequested));
+    }
+
+    #[test]
+    fn a_repository_without_remotes_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::v1::git::marker::test_repos::init(dir.path());
+        let result = inspect(dir.path(), &request(&[Field::Remotes])).unwrap();
+        assert!(matches!(result.remotes, FieldState::Absent));
+    }
+
+    #[test]
+    fn the_origin_url_is_shown_without_its_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::v1::git::marker::test_repos::init(dir.path())
+            .remote("origin", "https://alice:token@example.invalid/app")
+            .unwrap();
+        let result = inspect(dir.path(), &request(&[Field::Remote])).unwrap();
+        assert_eq!(
+            result.remote_url.value().map(String::as_str),
+            Some("https://***@example.invalid/app")
+        );
     }
 
     #[test]

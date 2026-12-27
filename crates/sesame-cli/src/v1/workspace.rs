@@ -20,6 +20,7 @@ use sesame_workspace_types::v1::{
 
 use crate::v1::cli::{
     ProfileSpecs, WorkspaceCmd, WorkspaceConfigCmd, WorkspaceListFormat, WorkspaceStorageCmd,
+    WorkspaceWorktreeCmd, WorktreeRepositoryArg,
 };
 use crate::v1::ipc::{Bus, fetch_multi_profile_secrets};
 
@@ -69,6 +70,9 @@ pub(crate) async fn cmd_workspace(bus: &mut Bus, cmd: WorkspaceCmd) -> anyhow::R
             repo,
             dirty,
             stale,
+            remote,
+            multi_remote,
+            no_worktrees,
             columns,
             format,
         } => done(list(
@@ -78,8 +82,13 @@ pub(crate) async fn cmd_workspace(bus: &mut Bus, cmd: WorkspaceCmd) -> anyhow::R
                 org: org.as_deref(),
                 profile: profile.as_ref(),
                 repo: repo.as_deref(),
+                worktrees: !no_worktrees,
                 dirty,
                 stale: stale.as_deref(),
+                remotes: RemoteFilter {
+                    containing: remote.map(|text| text.to_ascii_lowercase()),
+                    several: multi_remote,
+                },
                 columns: columns.as_deref(),
                 format,
             },
@@ -108,6 +117,7 @@ pub(crate) async fn cmd_workspace(bus: &mut Bus, cmd: WorkspaceCmd) -> anyhow::R
             )
             .await
         }
+        WorkspaceCmd::Worktree(cmd) => done(worktree(layout, cmd)),
         WorkspaceCmd::Config(WorkspaceConfigCmd::Show { path }) => done(config_show(layout, path)),
         WorkspaceCmd::Normalize { apply } => done(normalize(layout, apply)),
         WorkspaceCmd::Storage(cmd) => done(storage_operation(bus.owner(), layout, cmd).await),
@@ -788,7 +798,7 @@ fn setup_org_workspace(
         OrgAction::Skip => {}
         OrgAction::Update => {
             eprintln!("Updating org workspace at {}...", org_dir.display());
-            sesame_workspace::v1::git::pull_ff_only(&org_dir)
+            crate::v1::with_pipe_errors(|| sesame_workspace::v1::git::pull_ff_only(&org_dir))
                 .with_context(|| format!("org workspace pull failed for {}", org_dir.display()))?;
             eprintln!("  Workspace updated.");
         }
@@ -809,11 +819,13 @@ fn setup_org_workspace(
                     } else {
                         eprintln!("Setting up org workspace...");
                     }
-                    let path = sesame_workspace::v1::git::clone_workspace_git(
-                        &endpoint,
-                        &org_dir,
-                        flags.force,
-                    )
+                    let path = crate::v1::with_pipe_errors(|| {
+                        sesame_workspace::v1::git::clone_workspace_git(
+                            &endpoint,
+                            &org_dir,
+                            flags.force,
+                        )
+                    })
                     .with_context(|| format!("workspace.git setup failed for {ws_url}"))?;
                     eprintln!("  Workspace initialized: {}", path.display());
                 }
@@ -955,9 +967,9 @@ fn clone(process_layout: &Layout, req: &CloneRequest<'_>) -> anyhow::Result<()> 
                     target_path.display(),
                     clone_input.display_url
                 ),
-                CloneTarget::Absent => {
-                    sesame_workspace::v1::git::clone_to(endpoint, &target_path, req.depth)?
-                }
+                CloneTarget::Absent => crate::v1::with_pipe_errors(|| {
+                    sesame_workspace::v1::git::clone_to(endpoint, &target_path, req.depth)
+                })?,
             }
         }
         WorkspaceKind::WorkspaceRepository => {
@@ -967,15 +979,17 @@ fn clone(process_layout: &Layout, req: &CloneRequest<'_>) -> anyhow::Result<()> 
             if sesame_workspace::v1::git::git_marker(&target_path)?.is_repository_root() {
                 sesame_workspace::v1::git::inspect_clone_target(&target_path, endpoint.identity())?;
             }
-            let path = sesame_workspace::v1::git::clone_workspace_git(
-                endpoint,
-                &target_path,
-                req.org.force,
-            )?;
+            let path = crate::v1::with_pipe_errors(|| {
+                sesame_workspace::v1::git::clone_workspace_git(
+                    endpoint,
+                    &target_path,
+                    req.org.force,
+                )
+            })?;
             eprintln!("Peer repos will be cloned as siblings inside this directory.");
             path
         }
-        WorkspaceKind::Organization => {
+        WorkspaceKind::Worktree { .. } | WorkspaceKind::Organization => {
             anyhow::bail!("org-only URL requires --project");
         }
     };
@@ -1010,34 +1024,31 @@ fn clone_project(
     let mut cloned = 0usize;
     let mut existing = 0usize;
     let mut failed = 0usize;
-    let project = sesame_workspace::v1::project::clone_project(
-        layout,
-        host,
-        namespace,
-        &options,
-        |result| {
-            use sesame_workspace::v1::project::RepoOutcome;
-            match &result.outcome {
-                RepoOutcome::Cloned(_) => {
-                    cloned += 1;
-                    eprintln!("  {} {}", "Cloned".green(), result.name);
-                }
-                RepoOutcome::Exists(_) => {
-                    existing += 1;
-                    eprintln!("  {} (exists)", result.name.dimmed());
-                }
-                RepoOutcome::Failed(e) => {
-                    failed += 1;
-                    eprintln!(
-                        "  {} {}: {e}{}",
-                        "Failed".red(),
-                        result.name,
-                        clone_failure_hint(e)
-                    );
-                }
+    let report = |result: &sesame_workspace::v1::project::RepoResult| {
+        use sesame_workspace::v1::project::RepoOutcome;
+        match &result.outcome {
+            RepoOutcome::Cloned(_) => {
+                cloned += 1;
+                eprintln!("  {} {}", "Cloned".green(), result.name);
             }
-        },
-    )?;
+            RepoOutcome::Exists(_) => {
+                existing += 1;
+                eprintln!("  {} (exists)", result.name.dimmed());
+            }
+            RepoOutcome::Failed(e) => {
+                failed += 1;
+                eprintln!(
+                    "  {} {}: {e}{}",
+                    "Failed".red(),
+                    result.name,
+                    clone_failure_hint(e)
+                );
+            }
+        }
+    };
+    let project = crate::v1::with_pipe_errors(|| {
+        sesame_workspace::v1::project::clone_project(layout, host, namespace, &options, report)
+    })?;
     eprintln!(
         "\nFound {} repositories in {host}/{namespace}, processed {} \
          (workspace repository excluded): {cloned} cloned, {existing} exist, {failed} failed",
@@ -1059,17 +1070,55 @@ struct ListRequest<'a> {
     org: Option<&'a str>,
     profile: Option<&'a TrustProfileName>,
     repo: Option<&'a str>,
+    /// Whether linked worktrees are listed.
+    worktrees: bool,
     dirty: bool,
     stale: Option<&'a str>,
+    remotes: RemoteFilter,
     columns: Option<&'a str>,
     format: WorkspaceListFormat,
 }
 
+/// Which repositories a listing keeps by their remotes.
+#[derive(Debug, Clone, Default)]
+struct RemoteFilter {
+    /// Lowercase text the name or a URL of some remote contains.
+    containing: Option<String>,
+    /// More than one remote.
+    several: bool,
+}
+
+impl RemoteFilter {
+    fn is_active(&self) -> bool {
+        self.several || self.containing.is_some()
+    }
+
+    fn keeps(&self, remotes: &[sesame_workspace::v1::RemoteEntry]) -> bool {
+        (!self.several || remotes.len() > 1)
+            && self
+                .containing
+                .as_deref()
+                .is_none_or(|text| remotes.iter().any(|remote| remote.matches(text)))
+    }
+}
+
+/// The columns of a listing filtered by remotes, unless --columns states
+/// others: what the filter selected is shown.
+const REMOTE_COLUMNS: &[ColumnId] = &[
+    ColumnId::Name,
+    ColumnId::Branch,
+    ColumnId::Commit,
+    ColumnId::Remotes,
+];
+
 type Inspections = HashMap<PathBuf, InspectionResult>;
 
-/// Apply the server, org, profile, and repository filters. Filter values
-/// are matched against placement, so they are lowercased.
+/// Apply the worktree, server, org, profile, and repository filters.
+/// Filter values are matched against placement, so they are lowercased.
 fn filter_workspaces(workspaces: &mut Vec<DiscoveredWorkspace>, req: &ListRequest<'_>) {
+    if !req.worktrees {
+        workspaces.retain(|w| !w.linked);
+    }
     if let Some(server) = req.server {
         let needle = server.to_ascii_lowercase();
         workspaces.retain(|w| w.coordinate.host().to_string() == needle);
@@ -1094,13 +1143,23 @@ fn filter_workspaces(workspaces: &mut Vec<DiscoveredWorkspace>, req: &ListReques
 
 /// Apply the filters that need inspection: `--dirty` keeps repositories
 /// with uncommitted changes, `--stale` those whose HEAD is older than the
-/// threshold (seconds). An uninspected repository matches neither.
+/// threshold (seconds), `--remote` and `--multi-remote` those whose remotes
+/// match. An uninspected repository matches none.
 fn filter_inspected(
     workspaces: &mut Vec<DiscoveredWorkspace>,
     inspections: &Inspections,
     dirty: bool,
     stale_seconds: Option<u64>,
+    remotes: &RemoteFilter,
 ) -> anyhow::Result<()> {
+    if remotes.is_active() {
+        workspaces.retain(|w| {
+            inspections
+                .get(&w.path)
+                .and_then(|i| i.remotes.value())
+                .is_some_and(|configured| remotes.keeps(configured))
+        });
+    }
     if dirty {
         workspaces.retain(|w| {
             inspections
@@ -1140,12 +1199,16 @@ fn inspect_all(
     let workers = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let progress = sesame_workspace::v1::progress::Progress::new();
-    let results = sesame_workspace::v1::pool::run_inspections(
-        jobs,
-        workers,
-        &cancel,
-        |completed, total, name, elapsed_ms| progress.update(completed, total, name, elapsed_ms),
-    );
+    let results = crate::v1::with_pipe_errors(|| {
+        sesame_workspace::v1::pool::run_inspections(
+            jobs,
+            workers,
+            &cancel,
+            |completed, total, name, elapsed_ms| {
+                progress.update(completed, total, name, elapsed_ms);
+            },
+        )
+    });
     progress.finish(results.len());
 
     let mut inspections = Inspections::new();
@@ -1188,6 +1251,7 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
         Some(spec) => listing::parse_columns(spec)
             .map_err(anyhow::Error::msg)
             .context("invalid --columns")?,
+        None if req.remotes.is_active() => REMOTE_COLUMNS.to_vec(),
         None => listing::DEFAULT_COLUMNS.to_vec(),
     };
 
@@ -1196,17 +1260,21 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
     let mut workspaces = discovery.workspaces;
     filter_workspaces(&mut workspaces, req);
 
-    // JSON uses a full inspection request for a stable schema; the table
-    // inspects what its columns and filters read.
-    let request = match req.format {
-        WorkspaceListFormat::Json => sesame_workspace::v1::InspectionRequest::all(),
-        WorkspaceListFormat::Table => {
+    // What the columns and the filters read, and no more: a status or a size
+    // walks every file of every repository. JSON has no default columns: it
+    // reads every field until some are named.
+    let request = match (req.format, req.columns) {
+        (WorkspaceListFormat::Json, None) => sesame_workspace::v1::InspectionRequest::all(),
+        (WorkspaceListFormat::Json, Some(_)) | (WorkspaceListFormat::Table, _) => {
             let mut request = listing::inspection_request(&active_columns);
             if req.dirty {
                 request.insert(Field::Status);
             }
             if stale_seconds.is_some() {
                 request.insert(Field::HeadDate);
+            }
+            if req.remotes.is_active() {
+                request.insert(Field::Remotes);
             }
             request
         }
@@ -1217,11 +1285,21 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
         inspect_all(&workspaces, &request)
     };
 
-    filter_inspected(&mut workspaces, &inspections, req.dirty, stale_seconds)?;
+    // Before the filters: a repository whose status or remotes could not be
+    // read matches none of them, and would be left out without a word.
+    let unread = UnreadFields::of(&workspaces, &inspections);
+    filter_inspected(
+        &mut workspaces,
+        &inspections,
+        req.dirty,
+        stale_seconds,
+        &req.remotes,
+    )?;
 
     match req.format {
         WorkspaceListFormat::Table => {
             render_table(&workspaces, &inspections, &active_columns, unix_now()?);
+            unread.warn();
             for issue in &discovery.issues {
                 eprintln!("{} [{}] {}", "!".red(), issue.error.kind(), issue.error);
             }
@@ -1254,6 +1332,7 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
                     .collect(),
             };
             println!("{}", serde_json::to_string_pretty(&document)?);
+            unread.warn();
         }
     }
 
@@ -1264,11 +1343,73 @@ fn list(process_layout: &Layout, req: &ListRequest<'_>) -> anyhow::Result<()> {
             ""
         };
         anyhow::bail!(
-            "{} workspace entries could not be placed{hint}",
+            "{} workspace entries are not where they belong{hint}",
             discovery.issues.len()
         );
     }
     Ok(())
+}
+
+/// The repositories whose status or remotes could not be read, by cause:
+/// the table marks them `!` and the filters leave them out, and neither
+/// says why.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UnreadFields {
+    /// By missing content filter program (`git-lfs`), which many
+    /// repositories share: the ones that need it.
+    filters: std::collections::BTreeMap<String, Vec<PathBuf>>,
+    /// Every other failure, one line each.
+    others: Vec<String>,
+}
+
+impl UnreadFields {
+    fn of(workspaces: &[DiscoveredWorkspace], inspections: &Inspections) -> Self {
+        use sesame_workspace::v1::{FieldState, InspectionFailureKind};
+        let mut unread = Self::default();
+        for ws in workspaces {
+            let Some(inspection) = inspections.get(&ws.path) else {
+                continue;
+            };
+            let status = match &inspection.status {
+                FieldState::Failed(failure) => Some(failure),
+                _ => None,
+            };
+            let remotes = match &inspection.remotes {
+                FieldState::Failed(failure) => Some(failure),
+                _ => None,
+            };
+            for failure in status.into_iter().chain(remotes) {
+                if failure.kind == InspectionFailureKind::FilterMissing {
+                    unread
+                        .filters
+                        .entry(failure.message.clone())
+                        .or_default()
+                        .push(ws.path.clone());
+                } else {
+                    unread.others.push(format!(
+                        "{}: {}: {}",
+                        ws.path.display(),
+                        failure.kind,
+                        failure.message
+                    ));
+                }
+            }
+        }
+        unread
+    }
+
+    fn warn(&self) {
+        let warning = "warning".yellow().bold().to_string();
+        for (filter, paths) in &self.filters {
+            eprintln!("{warning}: {filter}; status not read for:");
+            for path in paths {
+                eprintln!("  {}", path.display());
+            }
+        }
+        for other in &self.others {
+            eprintln!("{warning}: {other}");
+        }
+    }
 }
 
 fn unix_now() -> anyhow::Result<u64> {
@@ -1301,10 +1442,7 @@ fn render_table(
     let mut groups: std::collections::BTreeMap<(String, String), Vec<&DiscoveredWorkspace>> =
         std::collections::BTreeMap::new();
     for ws in workspaces {
-        let key = (
-            ws.coordinate.host().to_string(),
-            ws.coordinate.namespace().to_string(),
-        );
+        let key = (ws.coordinate.host().to_string(), ws.names_on_disk().0);
         groups.entry(key).or_default().push(ws);
     }
 
@@ -1316,6 +1454,7 @@ fn render_table(
     };
 
     let mut repo_count = 0usize;
+    let mut worktree_count = 0usize;
     let mut workspace_count = 0usize;
     for ((srv, ns), entries) in &groups {
         let has_ws = entries
@@ -1330,7 +1469,9 @@ fn render_table(
 
         for ws in entries {
             match ws.coordinate.kind() {
+                _ if ws.linked => worktree_count += 1,
                 WorkspaceKind::Repository(_) => repo_count += 1,
+                WorkspaceKind::Worktree { .. } => worktree_count += 1,
                 WorkspaceKind::WorkspaceRepository | WorkspaceKind::Organization => {
                     workspace_count += 1;
                 }
@@ -1377,10 +1518,11 @@ fn render_table(
         "\n{}",
         format!(
             "{server_count} server{}, {org_count} org{}, {repo_count} repo{}, \
-             {workspace_count} workspace repo{}",
+             {worktree_count} worktree{}, {workspace_count} workspace repo{}",
             plural(server_count),
             plural(org_count),
             plural(repo_count),
+            plural(worktree_count),
             plural(workspace_count),
         )
         .dimmed(),
@@ -1398,10 +1540,12 @@ fn status(process_layout: &Layout, path: Option<PathBuf>, verbose: bool) -> anyh
 
     // Use the single-open inspection API for all git metadata.
     let inspection = Some(
-        sesame_workspace::v1::inspection::inspect(
-            &path,
-            &sesame_workspace::v1::InspectionRequest::all(),
-        )
+        crate::v1::with_pipe_errors(|| {
+            sesame_workspace::v1::inspection::inspect(
+                &path,
+                &sesame_workspace::v1::InspectionRequest::all(),
+            )
+        })
         .with_context(|| format!("failed to inspect {}", path.display()))?,
     );
     let effective =
@@ -1409,11 +1553,12 @@ fn status(process_layout: &Layout, path: Option<PathBuf>, verbose: bool) -> anyh
     let in_ws_git = sesame_workspace::v1::convention::is_inside_workspace_git(&path)?;
 
     println!("Workspace:  {}", path.display());
-    let remote_str = inspection
-        .as_ref()
-        .and_then(|i| i.remote_url.value().cloned())
-        .unwrap_or_else(|| "unknown".into());
-    println!("Remote:     {remote_str}");
+    if let Some(inspection) = &inspection {
+        print_remotes(inspection);
+    }
+    if let Some(worktree) = &parsed.worktree {
+        println!("Worktree:   {worktree}");
+    }
     let branch_str = inspection
         .as_ref()
         .and_then(|i| i.branch.value().cloned())
@@ -1448,12 +1593,9 @@ fn status(process_layout: &Layout, path: Option<PathBuf>, verbose: bool) -> anyh
         }
     }
 
-    let status_str = match inspection.as_ref().and_then(|i| i.status.value().copied()) {
-        Some(sesame_workspace::v1::RepoStatus::Clean) => "clean".green().to_string(),
-        Some(sesame_workspace::v1::RepoStatus::Dirty) => "dirty".yellow().to_string(),
-        None => "unknown".red().to_string(),
-    };
-    println!("Status:     {status_str}");
+    if let Some(inspection) = &inspection {
+        print_status(inspection);
+    }
     println!(
         "Profile:    {}",
         effective.profile.as_deref().unwrap_or("(none)")
@@ -1469,10 +1611,13 @@ fn status(process_layout: &Layout, path: Option<PathBuf>, verbose: bool) -> anyh
     );
 
     if verbose {
-        let repo_display = parsed
-            .terminal
-            .as_ref()
-            .map_or_else(|| "(namespace root)".into(), |r| r.as_str().to_string());
+        let repo_display = parsed.terminal.as_ref().map_or_else(
+            || "(namespace root)".into(),
+            |repository| match &parsed.worktree {
+                Some(worktree) => format!("{} / {worktree}", repository.worktrees_dir_name()),
+                None => repository.to_string(),
+            },
+        );
         println!(
             "Convention: {} / {} / {} / {} / {}",
             layout.root.display(),
@@ -1490,6 +1635,159 @@ fn status(process_layout: &Layout, path: Option<PathBuf>, verbose: bool) -> anyh
         }
     }
     Ok(())
+}
+
+/// `origin`'s URL, and every remote when there are several.
+fn print_remotes(inspection: &InspectionResult) {
+    let origin = inspection.remote_url.value().map_or("unknown", |url| url);
+    println!("Remote:     {origin}");
+    if let Some(remotes) = inspection.remotes.value()
+        && remotes.len() > 1
+    {
+        println!("Remotes:");
+        for remote in remotes {
+            println!("  {remote}");
+        }
+    }
+}
+
+/// Whether the working tree is clean, and on stderr why that is unknown.
+fn print_status(inspection: &InspectionResult) {
+    let status = match inspection.status.value() {
+        Some(sesame_workspace::v1::RepoStatus::Clean) => "clean".green().to_string(),
+        Some(sesame_workspace::v1::RepoStatus::Dirty) => "dirty".yellow().to_string(),
+        None => "unknown".red().to_string(),
+    };
+    println!("Status:     {status}");
+    if let sesame_workspace::v1::FieldState::Failed(failure) = &inspection.status {
+        eprintln!(
+            "{}: {}: {}",
+            "warning".yellow().bold(),
+            failure.kind,
+            failure.message
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// worktree
+// ---------------------------------------------------------------------------
+
+fn worktree(process_layout: &Layout, cmd: WorkspaceWorktreeCmd) -> anyhow::Result<()> {
+    use sesame_workspace::v1::worktree::{self, Checkout, RemoveForce, WorktreeRepository};
+
+    let (config, layout) = load_layout(process_layout)?;
+    let repository = |argument: WorktreeRepositoryArg| -> anyhow::Result<WorktreeRepository> {
+        Ok(match argument.repo {
+            Some(repo) => WorktreeRepository::named(&layout, &config, &repo)?,
+            None => WorktreeRepository::containing(&layout, &resolve_workspace_path(None)?)?,
+        })
+    };
+    match cmd {
+        WorkspaceWorktreeCmd::Add {
+            branch,
+            repository: argument,
+            from,
+            detach,
+            fetch,
+            name,
+            profile,
+        } => {
+            let repository = repository(argument)?;
+            if fetch {
+                eprintln!("Fetching origin of {}...", repository.path().display());
+                crate::v1::with_pipe_errors(|| {
+                    sesame_workspace::v1::git::fetch_origin(repository.path())
+                })?;
+            }
+            let checkout = if detach {
+                Checkout::Detached { revision: &branch }
+            } else {
+                Checkout::Branch {
+                    name: &branch,
+                    from: from.as_deref(),
+                }
+            };
+            let added = crate::v1::with_pipe_errors(|| {
+                worktree::add(&layout, &repository, checkout, name)
+            })?;
+            eprintln!("{}", added_head(&added.head));
+            println!("{}", added.path.display());
+            if let Some(profile) = &profile {
+                write_link(process_layout, &added.path, profile)?;
+                eprintln!("Linked -> profile \"{profile}\"");
+            }
+        }
+        WorkspaceWorktreeCmd::List {
+            repository: argument,
+            format,
+        } => {
+            let records = worktree::list(&layout, &repository(argument)?)?;
+            match format {
+                WorkspaceListFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&records)?);
+                }
+                WorkspaceListFormat::Table if records.is_empty() => println!("No worktrees."),
+                WorkspaceListFormat::Table => {
+                    for record in &records {
+                        println!("{}", worktree_line(record));
+                    }
+                }
+            }
+        }
+        WorkspaceWorktreeCmd::Remove {
+            name,
+            repository: argument,
+            force,
+        } => {
+            let force = match force {
+                0 => RemoveForce::Never,
+                1 => RemoveForce::DiscardChanges,
+                _ => RemoveForce::OverrideLock,
+            };
+            let repository = repository(argument)?;
+            let removed = crate::v1::with_pipe_errors(|| {
+                worktree::remove(&layout, &repository, &name, force)
+            })?;
+            println!("Removed {}", removed.display());
+        }
+    }
+    Ok(())
+}
+
+/// What a worktree was added on, as a line of progress.
+fn added_head(head: &sesame_workspace::v1::worktree::AddedHead) -> String {
+    use sesame_workspace::v1::worktree::AddedHead;
+    match head {
+        AddedHead::ExistingBranch { name } => format!("Checked out branch {name}"),
+        AddedHead::NewBranch {
+            name,
+            start,
+            tracks: true,
+        } => format!("Created branch {name}, tracking {start}"),
+        AddedHead::NewBranch { name, start, .. } => format!("Created branch {name} at {start}"),
+        AddedHead::Detached { commit } => format!("Checked out {commit}, on no branch"),
+    }
+}
+
+/// One worktree as `sesame workspace worktree list` prints it: its name, or
+/// its path when it is not in the repository's worktrees directory.
+fn worktree_line(record: &sesame_workspace::v1::worktree::WorktreeRecord) -> String {
+    let name = record
+        .name
+        .as_ref()
+        .map_or_else(|| record.path.clone(), ToString::to_string);
+    format!(
+        "{name:<30} {:<7} {}{}{}",
+        record.commit.as_deref().unwrap_or("-"),
+        record.branch.as_deref().unwrap_or("(detached)"),
+        if record.locked { " [locked]" } else { "" },
+        if record.prunable {
+            " [checkout missing]"
+        } else {
+            ""
+        },
+    )
 }
 
 fn link(layout: &Layout, profile: &TrustProfileName, path: Option<PathBuf>) -> anyhow::Result<()> {
@@ -1918,6 +2216,29 @@ mod tests {
                 "sesame_workspace"
             ]
         );
+    }
+
+    #[test]
+    fn remote_filters_read_every_remote() {
+        let remote = |name: &str, url: &str| sesame_workspace::v1::RemoteEntry {
+            name: name.into(),
+            url: Some(url.into()),
+            push_url: None,
+        };
+        let origin = remote("origin", "https://github.com/Org/app");
+        let fork = remote("fork", "https://github.com/Alice/app");
+        let filter = |containing: Option<&str>, several| RemoteFilter {
+            containing: containing.map(Into::into),
+            several,
+        };
+        let both = [origin.clone(), fork];
+        let one = [origin];
+        assert!(!filter(None, false).is_active());
+        assert!(filter(Some("github.com/alice/"), false).keeps(&both));
+        assert!(!filter(Some("github.com/alice/"), false).keeps(&one));
+        assert!(filter(None, true).keeps(&both));
+        assert!(!filter(None, true).keeps(&one));
+        assert!(!filter(Some("absent"), true).keeps(&both));
     }
 
     #[test]

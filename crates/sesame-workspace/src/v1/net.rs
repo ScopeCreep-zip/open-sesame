@@ -261,6 +261,27 @@ pub(crate) fn redact_credentials(url: &str) -> String {
     }
 }
 
+/// Redact what may be a secret in a stored remote URL, keeping the URL
+/// recognizable: the password of an SSH or SCP-style URL (`git@host:path`
+/// is unchanged, since its user is no secret), and the whole userinfo of
+/// any other URL, where a forge token stands as the user as often as it
+/// does as the password.
+pub(crate) fn redact_password(url: &str) -> String {
+    let ssh = match url.split_once("://") {
+        Some((scheme, _)) => scheme.eq_ignore_ascii_case("ssh"),
+        None => true,
+    };
+    let start = url.find("://").map_or(0, |scheme_end| scheme_end + 3);
+    let authority_end = url[start..].find('/').map_or(url.len(), |end| start + end);
+    let userinfo = url[start..authority_end]
+        .rfind('@')
+        .map(|at| &url[start..start + at]);
+    match userinfo {
+        Some(userinfo) if ssh && !userinfo.contains(':') => url.to_owned(),
+        _ => redact_credentials(url),
+    }
+}
+
 /// Extract the host portion from a URL for `NO_PROXY` matching.
 fn extract_host(url: &str) -> Option<&str> {
     if let Some(rest) = url
@@ -321,6 +342,24 @@ mod tests {
             redact_credentials("git@github.com:org/repo.git"),
             "***@github.com:org/repo.git"
         );
+    }
+
+    #[test]
+    fn stored_remote_urls_keep_an_ssh_user_and_nothing_secret() {
+        for (url, shown) in [
+            ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+            (
+                "ssh://git@host:2222/org/repo",
+                "ssh://git@host:2222/org/repo",
+            ),
+            ("ssh://git:pw@host/org/repo", "ssh://***@host/org/repo"),
+            ("https://token@host/org/repo", "https://***@host/org/repo"),
+            ("https://u:pw@host/org/repo", "https://***@host/org/repo"),
+            ("https://host/org/repo@v1", "https://host/org/repo@v1"),
+            ("../sibling", "../sibling"),
+        ] {
+            assert_eq!(redact_password(url), shown, "{url}");
+        }
     }
 
     #[test]

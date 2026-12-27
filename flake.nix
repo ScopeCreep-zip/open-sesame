@@ -411,7 +411,12 @@
               { xdg.configFile = headlessUnits; }
               (lib.mkIf (!isHeadless) { xdg.configFile = desktopUnits; })
               {
-                home.packages = [ cfg.package ];
+                # git-lfs: the content filter `sesame workspace` runs to
+                # read and check out repositories that store files with it.
+                home.packages = [
+                  cfg.package
+                  pkgs.git-lfs
+                ];
 
                 # Stable SSH_AUTH_SOCK for systemd user services.
                 # On Konductor VMs, /etc/profile.d/konductor-ssh-agent.sh creates
@@ -559,7 +564,12 @@
               ];
             }
             (lib.mkIf cfg.enable {
-              environment.systemPackages = [ cfg.package ];
+              # git-lfs: the content filter `sesame workspace` runs to read
+              # and check out repositories that store files with it.
+              environment.systemPackages = [
+                cfg.package
+                pkgs.git-lfs
+              ];
               systemd.packages = [ cfg.package ];
               environment.etc."pds/policy.toml" = lib.mkIf (cfg.policy != { }) {
                 source = tomlFormat.generate "open-sesame-policy.toml" cfg.policy;
