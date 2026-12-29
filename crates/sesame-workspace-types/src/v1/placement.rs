@@ -191,9 +191,131 @@ impl TryFrom<String> for RepoDir {
     }
 }
 
+/// Suffix of the directory that holds a repository's linked worktrees.
+const WORKTREES_SUFFIX: &str = ".worktrees";
+
+impl RepoDir {
+    /// The directory beside the repository that holds its linked
+    /// worktrees: `{repo}.worktrees`.
+    #[must_use]
+    pub fn worktrees_dir_name(&self) -> String {
+        format!("{}{WORKTREES_SUFFIX}", self.name)
+    }
+
+    /// The repository whose worktrees the directory `name` holds; `None`
+    /// when `name` is not a `{repo}.worktrees` directory of a canonical
+    /// repository directory.
+    #[must_use]
+    pub fn of_worktrees_dir(name: &str) -> Option<Self> {
+        Self::parse(name.strip_suffix(WORKTREES_SUFFIX)?).ok()
+    }
+}
+
+/// Linked worktree directory: `{name}` in `{repo}.worktrees/{name}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WorktreeDir {
+    name: String,
+}
+
+impl WorktreeDir {
+    /// The default directory of a worktree for `revision`, a branch name or
+    /// another revision: lowercase, with each `/` as `-`
+    /// (`alice/Fix-Login` is `alice-fix-login`).
+    ///
+    /// The mapping is not injective (`a/b` and `a-b` share a directory);
+    /// the caller finds the directory taken and asks for another name.
+    ///
+    /// # Errors
+    ///
+    /// Any component validation error of the mapped name.
+    pub fn from_revision(revision: &str) -> Result<Self, ValidationError> {
+        Self::parse(&revision.to_ascii_lowercase().replace('/', "-"))
+    }
+
+    /// Parse a worktree directory name, given by the user or read from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValidationError::NonCanonicalCase` for a name that is not
+    /// lowercase, and any component validation error.
+    pub fn parse(value: &str) -> Result<Self, ValidationError> {
+        parse_canonical("worktree directory", value, LeadingDotPolicy::Reject)
+            .map(|name| Self { name })
+    }
+
+    /// The directory name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for WorktreeDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl From<WorktreeDir> for String {
+    fn from(worktree: WorktreeDir) -> String {
+        worktree.name
+    }
+}
+
+impl TryFrom<String> for WorktreeDir {
+    type Error = ValidationError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktrees_directory_names_round_trip() {
+        let repo = RepoDir::parse("open-sesame").unwrap();
+        assert_eq!(repo.worktrees_dir_name(), "open-sesame.worktrees");
+        assert_eq!(
+            RepoDir::of_worktrees_dir("open-sesame.worktrees"),
+            Some(repo)
+        );
+        for other in ["open-sesame", ".worktrees", "Repo.worktrees", "worktrees"] {
+            assert_eq!(RepoDir::of_worktrees_dir(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn worktree_directory_from_revision() {
+        for (revision, directory) in [
+            ("main", "main"),
+            ("alice/feat/Fix-Login", "alice-feat-fix-login"),
+            ("v1.30.0", "v1.30.0"),
+        ] {
+            assert_eq!(
+                WorktreeDir::from_revision(revision).unwrap().as_str(),
+                directory
+            );
+        }
+        for invalid in ["", "..", ".hidden", "bränch"] {
+            assert!(WorktreeDir::from_revision(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn worktree_directory_names_are_parsed_strictly() {
+        assert!(matches!(
+            WorktreeDir::parse("Fix"),
+            Err(ValidationError::NonCanonicalCase { .. })
+        ));
+        assert!(matches!(
+            WorktreeDir::parse("a/b"),
+            Err(ValidationError::PathSeparator { .. })
+        ));
+    }
 
     #[test]
     fn namespace_from_remote_lowercases() {

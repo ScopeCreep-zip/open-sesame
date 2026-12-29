@@ -4,7 +4,8 @@
 //! - Remote (forge-facing, case-preserving): `GitHost`, `NamespacePath`,
 //!   `RepositoryName`, `RemoteIdentity`, `RemoteEndpoint`.
 //! - Placement (filesystem-facing, lowercase by construction):
-//!   `WorkspaceUser`, `NamespaceDir`, `RepoDir`, `WorkspaceCoordinate`.
+//!   `WorkspaceUser`, `NamespaceDir`, `RepoDir`, `WorktreeDir`,
+//!   `WorkspaceCoordinate`.
 
 mod endpoint;
 mod error;
@@ -21,7 +22,7 @@ pub use endpoint::RemoteEndpoint;
 pub use error::ValidationError;
 pub use host::GitHost;
 pub use namespace::NamespacePath;
-pub use placement::{NamespaceDir, RepoDir};
+pub use placement::{NamespaceDir, RepoDir, WorktreeDir};
 pub use remote::RemoteIdentity;
 pub use repository::RepositoryName;
 pub use transport::GitTransport;

@@ -182,8 +182,12 @@ pub fn physical_path(path: &Path) -> Result<PathBuf, WorkspaceError> {
 /// order:
 /// 1. Exact match in `config.links`
 /// 2. Longest component-wise prefix match in `config.links`
+/// 3. For a path in a `{repo}.worktrees` directory, the match of the
+///    repository beside it, so a worktree has its repository's profile
+///    unless it, or its worktrees directory, is linked itself
 ///
-/// Returns `None` if no link matches.
+/// A link above both (the organization's) is a prefix of both, and gives
+/// way to the repository's. Returns `None` if no link matches.
 ///
 /// # Errors
 ///
@@ -193,12 +197,32 @@ pub fn resolve_workspace_profile(
     path: &Path,
 ) -> Result<Option<String>, WorkspaceError> {
     let path = physical_path(path)?;
+    let repository = repository_of_worktree(&path);
     Ok(config
         .links
         .iter()
-        .filter(|(link_path, _)| path.starts_with(Path::new(link_path.as_str())))
-        .max_by_key(|(link_path, _)| Path::new(link_path.as_str()).components().count())
+        .map(|(link_path, profile)| (Path::new(link_path.as_str()), profile))
+        .filter(|(link, _)| {
+            path.starts_with(link)
+                || repository
+                    .as_deref()
+                    .is_some_and(|repository| repository.starts_with(link))
+        })
+        // The repository and its worktrees directory are siblings, so
+        // equally deep links on both name the worktrees directory first.
+        .max_by_key(|(link, _)| (link.components().count(), path.starts_with(link)))
         .map(|(_, profile)| profile.clone()))
+}
+
+/// The repository whose worktrees directory `path` is or lies in:
+/// `{ns}/{repo}` for `{ns}/{repo}.worktrees[/...]`. The innermost such
+/// directory decides. Pure; does not touch the filesystem.
+fn repository_of_worktree(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|dir| {
+        let name = dir.file_name()?.to_str()?;
+        let repository = sesame_workspace_types::v1::RepoDir::of_worktrees_dir(name)?;
+        Some(dir.with_file_name(repository.as_str()))
+    })
 }
 
 /// Load `.sesame.toml` from a directory, returning `None` if absent.
@@ -383,6 +407,32 @@ mod tests {
         )
         .unwrap();
         assert!(profile.is_none());
+    }
+
+    #[test]
+    fn a_worktree_has_its_repositorys_profile_unless_linked_itself() {
+        let mut config = test_config();
+        let profile = |config: &WorkspaceConfig, path: &str| {
+            resolve_workspace_profile(config, Path::new(path)).unwrap()
+        };
+        let worktree = "/workspace/user/github.com/org/k9.worktrees/fix";
+        assert_eq!(profile(&config, worktree).as_deref(), Some("work"));
+        assert_eq!(
+            profile(
+                &config,
+                "/workspace/user/github.com/org/other.worktrees/fix"
+            )
+            .as_deref(),
+            Some("personal"),
+            "an unlinked repository's worktree has the organization's"
+        );
+        config.links.insert(
+            "/workspace/user/github.com/org/k9.worktrees".into(),
+            "review".into(),
+        );
+        assert_eq!(profile(&config, worktree).as_deref(), Some("review"));
+        config.links.insert(worktree.into(), "own".into());
+        assert_eq!(profile(&config, worktree).as_deref(), Some("own"));
     }
 
     #[test]

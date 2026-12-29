@@ -728,7 +728,14 @@ sesame workspace shell -p work -- make build
 sesame workspace config show
 sesame workspace unlink
 sesame workspace list --format json  # {"workspaces", "issues", "skipped"}
+sesame workspace list --format json -o remotes     # only these fields; fast in a large workspace
 sesame workspace list --stale 30d    # units: m h d w mo y
+sesame workspace list --multi-remote # repositories with several remotes, and every remote
+sesame workspace list --remote github.com/alice/   # by any remote's name or URL
+sesame workspace worktree add --fetch alice/fix    # <repo>.worktrees/alice-fix, path on stdout
+sesame workspace worktree add main -R org/repo     # for any cloned repository
+sesame workspace worktree list
+sesame workspace worktree remove alice-fix         # keeps the branch; refuses changes
 sesame workspace normalize           # dry run: list lowercase renames
 sesame workspace normalize --apply   # rename, then rewrite stored paths
 ```
@@ -736,9 +743,13 @@ sesame workspace normalize --apply   # rename, then rewrite stored paths
 Workspace directories are lowercase by construction: `NixOS/NixPkgs` and `nixos/nixpkgs` clone to
 the same `github.com/nixos/nixpkgs` directory, while clone URLs keep the spelling given. An existing
 repository is adopted only when its `origin` is exactly the requested remote; a different remote at
-the same directory is a placement conflict. `list` exits 1 when a layout entry cannot be placed.
+the same directory is a placement conflict. `list` shows repositories in directories with other
+casing too, reports those directories, and exits 1.
 `normalize` renames directories created with other casing, rewrites profile links, launch-profile
 paths, and linked-worktree links through the renames, and reports collisions for manual resolution.
+A repository's worktrees are placed beside it in `<repo>.worktrees/<name>` and have its profile
+unless linked to another. Repositories that store files with `git-lfs` need it installed: without
+it, `list` marks their status `!`, names them, and lists everything else.
 See [Workspace Conventions](docs/src/architecture/workspace-conventions.md).
 
 ### Clipboard, Input, Snippets, Audit

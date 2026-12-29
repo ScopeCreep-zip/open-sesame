@@ -62,6 +62,7 @@ package_open-sesame-bin() {
     depends=('glibc' 'gcc-libs' 'libseccomp' 'openssl-3' 'polkit')
     optdepends=(
         'openssh: SSH agent authentication'
+        'git-lfs: workspace repositories that store files with it'
         'open-sesame-desktop: window switcher, clipboard'
     )
     provides=("open-sesame=${pkgver}")

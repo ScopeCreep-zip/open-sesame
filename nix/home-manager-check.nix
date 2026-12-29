@@ -9,7 +9,8 @@
 #   - every shipped unit of those packages is linked, and enabled exactly
 #     as its [Install] WantedBy= says: a <target>.wants/<unit> link for each
 #     target it names and no other;
-#   - every service has the logLevel drop-in, setting RUST_LOG.
+#   - every service has the logLevel drop-in, setting RUST_LOG;
+#   - git-lfs is installed beside the package.
 {
   lib,
   pkgs,
@@ -53,6 +54,8 @@ let
     in
     assert lib.assertMsg (generated == [ ])
       "home-manager module (headless = ${lib.boolToString headless}) generates its own units: ${toString generated}";
+    assert lib.assertMsg (lib.elem pkgs.git-lfs config.home.packages)
+      "home-manager module (headless = ${lib.boolToString headless}) installs no git-lfs, the content filter `sesame workspace` runs";
     {
       packages = [ headlessPkg ] ++ lib.optionals (!headless) [ desktopPkg ];
       links = lib.mapAttrsToList (name: file: {

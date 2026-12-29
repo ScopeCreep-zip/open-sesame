@@ -1,6 +1,7 @@
 //! The crate's reader of process environment variables that are not
-//! locations: proxy settings (`net::ProxyPolicy`) and the forge
-//! credential (`forge::github`). Locations, including the workspace root
+//! locations: proxy settings (`net::ProxyPolicy`), the forge credential
+//! (`forge::github`), and the program search path, for content filters
+//! (`git::filter`). Locations, including the workspace root
 //! override, come from `sesame_layout::v1::Layout`.
 
 use crate::v1::WorkspaceError;
@@ -19,6 +20,16 @@ use crate::v1::WorkspaceError;
 )]
 pub(crate) fn first_set(names: &[&str]) -> Result<Option<String>, WorkspaceError> {
     first_set_with(names, |name| std::env::var(name))
+}
+
+/// The directories a program is looked up in (`PATH`), in order; empty
+/// when it is unset. Entries need not be UTF-8.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the single reader of non-location environment variables in this crate"
+)]
+pub(crate) fn program_directories() -> Vec<std::path::PathBuf> {
+    std::env::var_os("PATH").map_or_else(Vec::new, |path| std::env::split_paths(&path).collect())
 }
 
 /// [`first_set`] over an injectable variable lookup.

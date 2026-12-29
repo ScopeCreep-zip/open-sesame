@@ -135,6 +135,8 @@ crate = "tokio"
 reason = "Runtime selection: restrict the executor to reviewed async clients"
 wrappers = [
   "ashpd",
+  # wasm32 only; no target this workspace builds compiles it.
+  "js-sys",
   "oo7",
   "oo7-daemon",
   "rekindle-transport-buff",
@@ -157,7 +159,6 @@ wrappers = [
   "sesame-storage-tokio",
   "tokio-stream",
   "tokio-util",
-  "wasm-bindgen-futures",
   "zbus",
 ]
 

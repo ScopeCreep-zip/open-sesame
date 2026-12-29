@@ -81,6 +81,8 @@ tokio = { workspace = true, features = ["test-util"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile = { workspace = true }
+# The repositories the workspace listing tests read.
+git2 = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # A directory custody accepts, for the tests that keep files through it.
@@ -102,7 +104,9 @@ license-file = ["../../LICENSE", "0"]
 # Ubuntu 24.04 and Debian 13: libcrypto.so.3, which the secrets and launcher
 # daemons' SQLCipher stores link.
 depends = "libc6, libgcc-s1, libseccomp2, libssl3t64 | libssl3, init-system-helpers (>= 1.66~), polkitd"
-recommends = "openssh-client"
+# git-lfs: the content filter `sesame workspace` runs for repositories that
+# store files with it; without it their status is not read.
+recommends = "openssh-client, git-lfs"
 suggests = "open-sesame-desktop"
 section = "utils"
 priority = "optional"
@@ -307,6 +311,7 @@ polkit = "*"
 
 [package.metadata.generate-rpm.recommends]
 openssh-clients = "*"
+git-lfs = "*"
 
 [package.metadata.generate-rpm.suggests]
 open-sesame-desktop = "*"

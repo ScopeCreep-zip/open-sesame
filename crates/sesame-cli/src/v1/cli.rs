@@ -544,13 +544,19 @@ pub enum WorkspaceCmd {
 
     /// List all discovered workspaces.
     ///
-    /// Layout entries that cannot be placed (non-canonical names, case
-    /// variants, unreadable layout directories) are reported on stderr,
-    /// and in the `issues` array of JSON output.
+    /// A linked worktree in its repository's `.worktrees` directory is
+    /// listed as `repo@worktree`, and one elsewhere by its own directory. A
+    /// status that cannot be read is shown as `!`, and its cause on stderr:
+    /// a content filter program that is not installed (`git-lfs`) is named
+    /// once, with the repositories that need it.
     ///
-    /// Exit status: 0 when every layout entry was placed; 1 when any
-    /// entry could not be placed (the listing is still printed) or on
-    /// any other error.
+    /// Layout entries that are not where they belong (non-canonical names,
+    /// case variants, unreadable layout directories) are reported on
+    /// stderr, and in the `issues` array of JSON output. A repository whose
+    /// path is only not lowercase is listed as well.
+    ///
+    /// Exit status: 0 when every layout entry is where it belongs; 1 when
+    /// any is not (the listing is still printed) or on any other error.
     List {
         /// Filter by git server hostname.
         #[arg(long)]
@@ -579,13 +585,33 @@ pub enum WorkspaceCmd {
         #[arg(long)]
         stale: Option<String>,
 
+        /// Show only repositories with a remote whose name or URL contains
+        /// the text, ignoring case. Every remote is searched, not only
+        /// `origin`. Example: --remote github.com/alice/
+        #[arg(long, value_name = "TEXT")]
+        remote: Option<String>,
+
+        /// Show only repositories with more than one remote.
+        #[arg(long)]
+        multi_remote: bool,
+
+        /// Leave out linked worktrees, which share their repository's
+        /// remotes and object store.
+        #[arg(long)]
+        no_worktrees: bool,
+
         /// Columns to display (comma-separated).
         ///
-        /// Default: `name,branch,commit,profile`
+        /// Default: `name,branch,commit,profile`; with --remote or
+        /// --multi-remote, `name,branch,commit,remotes`
+        ///
+        /// JSON output has the fields of the columns named here, or every
+        /// field when none is. `status` and the sizes are slow in a large
+        /// workspace: they walk each repository's files.
         ///
         /// Available: `name`, `branch`, `commit`, `status`, `size`, `git_size`,
-        /// `files`, `last_commit`, `upstream_date`, `profile`, `server`, `org`,
-        /// `remote`
+        /// `files`, `last_commit`, `ahead_behind`, `upstream_date`, `profile`,
+        /// `server`, `org`, `remote` (`origin`), `remotes` (every remote)
         #[arg(short = 'o', long)]
         columns: Option<String>,
 
@@ -655,6 +681,11 @@ pub enum WorkspaceCmd {
         command: Vec<String>,
     },
 
+    /// Work on several branches of a repository at once, each in a linked
+    /// worktree beside it: `<org>/<repo>.worktrees/<name>`.
+    #[command(subcommand, visible_alias = "wt")]
+    Worktree(WorkspaceWorktreeCmd),
+
     /// Show or inspect workspace configuration.
     #[command(subcommand)]
     Config(WorkspaceConfigCmd),
@@ -681,6 +712,97 @@ pub enum WorkspaceCmd {
     /// operation ID `sesame workspace init` prints.
     #[command(subcommand)]
     Storage(WorkspaceStorageCmd),
+}
+
+/// A worktree directory name argument, validated at parse time.
+fn worktree_name(
+    value: &str,
+) -> Result<sesame_workspace_types::v1::WorktreeDir, sesame_workspace_types::v1::ValidationError> {
+    sesame_workspace_types::v1::WorktreeDir::parse(value)
+}
+
+/// The repository a worktree command works on.
+#[derive(Debug, Clone, clap::Args)]
+pub struct WorktreeRepositoryArg {
+    /// The repository: `org/repo`, `server/org/repo` or a URL, as `clone`
+    /// takes it, or a path (absolute, or starting with `.`). Default: the
+    /// repository of the current directory, also from one of its worktrees.
+    #[arg(short = 'R', long, value_name = "REPOSITORY")]
+    pub repo: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum WorkspaceWorktreeCmd {
+    /// Check a branch out in a new worktree, and print the worktree's path.
+    ///
+    /// A local branch of the name is checked out. Otherwise the branch is
+    /// created: at `origin`'s branch of the same name, which it then
+    /// tracks, or else at --from, by default `origin`'s default branch.
+    ///
+    /// The directory is named after the branch, in lowercase with `/` as
+    /// `-`: `alice/fix` is `<repo>.worktrees/alice-fix`. A failure leaves
+    /// neither the worktree nor a branch created for it.
+    ///
+    /// Usage: `cd "$(sesame workspace worktree add --fetch alice/fix)"`
+    Add {
+        /// The branch; with --detach, any revision (a tag, a commit).
+        branch: String,
+
+        #[command(flatten)]
+        repository: WorktreeRepositoryArg,
+
+        /// Where a new branch starts: a branch, tag or commit.
+        #[arg(long, value_name = "REVISION", conflicts_with = "detach")]
+        from: Option<String>,
+
+        /// Check the revision out on no branch.
+        #[arg(long)]
+        detach: bool,
+
+        /// Fetch `origin` first.
+        #[arg(long)]
+        fetch: bool,
+
+        /// The worktree's directory name, instead of the branch's.
+        #[arg(long, value_parser = worktree_name)]
+        name: Option<sesame_workspace_types::v1::WorktreeDir>,
+
+        /// Link the worktree to a profile. Without a link of its own it has
+        /// its repository's.
+        #[arg(short, long, value_parser = profile_name)]
+        profile: Option<TrustProfileName>,
+    },
+
+    /// List a repository's worktrees, wherever they are.
+    ///
+    /// `sesame workspace list` lists those of every repository.
+    List {
+        #[command(flatten)]
+        repository: WorktreeRepositoryArg,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = WorkspaceListFormat::Table)]
+        format: WorkspaceListFormat,
+    },
+
+    /// Remove a worktree. Its branch is kept.
+    ///
+    /// Refused while the worktree has changes, untracked files or
+    /// initialized submodules, or is locked.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// The worktree's directory name, as `list` prints it.
+        #[arg(value_parser = worktree_name)]
+        name: sesame_workspace_types::v1::WorktreeDir,
+
+        #[command(flatten)]
+        repository: WorktreeRepositoryArg,
+
+        /// Discard changes, untracked files and submodules. Given twice,
+        /// remove a locked worktree too.
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        force: u8,
+    },
 }
 
 /// A storage operation ID argument: the UUID `sesame workspace init`
@@ -1324,6 +1446,25 @@ mod tests {
         );
         assert_eq!(parse(&["sesame", "init"]), Allowed);
         assert_eq!(parse(&["sesame", "init", "--no-ask-password"]), Refused);
+    }
+
+    #[test]
+    fn worktree_arguments_are_validated_at_parse_time() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from(["sesame", "ws", "wt"].iter().chain(args).copied());
+        assert!(parse(&["add", "alice/fix", "-R", "org/app", "--fetch"]).is_ok());
+        assert!(parse(&["add", "v1.0", "--detach", "--name", "release"]).is_ok());
+        assert!(parse(&["add", "v1.0", "--detach", "--from", "main"]).is_err());
+        assert!(parse(&["add", "fix", "--name", "Fix"]).is_err());
+        assert!(parse(&["rm", "../fix"]).is_err());
+        let cli = parse(&["rm", "fix", "-ff"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Workspace(WorkspaceCmd::Worktree(WorkspaceWorktreeCmd::Remove {
+                force: 2,
+                ..
+            }))
+        ));
     }
 
     #[test]

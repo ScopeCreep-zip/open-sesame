@@ -37,7 +37,7 @@ Defined in `crates/sesame-cli/Cargo.toml` under `[package.metadata.deb]`.
 | Section | `utils` |
 | Priority | `optional` |
 | Depends | `libc6, libgcc-s1, libseccomp2, libssl3t64 \| libssl3, init-system-helpers (>= 1.66~), polkitd` |
-| Recommends | `openssh-client` |
+| Recommends | `openssh-client, git-lfs` |
 | Suggests | `open-sesame-desktop` |
 
 `init-system-helpers` 1.66 provides `deb-systemd-invoke --user`, which the maintainer scripts

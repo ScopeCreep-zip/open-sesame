@@ -1,7 +1,8 @@
 //! Workspace directory convention, git operations, and discovery for Open Sesame.
 //!
 //! Provides deterministic workspace paths derived from git remote URLs:
-//! `{ROOT}/{USER}/{GIT_SERVER}/{ORG}/{REPO}`
+//! `{ROOT}/{USER}/{GIT_SERVER}/{ORG}/{REPO}`, with a repository's linked
+//! worktrees beside it in `{REPO}.worktrees/{WORKTREE}`
 //!
 //! Git operations use `gix` (pure Rust) for most tasks and `git2` (bundled
 //! libgit2) for init-around-existing-directory and pull --ff-only.
@@ -26,6 +27,7 @@ pub mod platform;
 pub mod pool;
 pub mod progress;
 pub mod project;
+pub mod worktree;
 
 pub use config::{
     ConfigProvenance, EffectiveWorkspaceConfig, WorkspaceLayout, login_user,
@@ -35,8 +37,8 @@ pub use convention::{CloneInput, ParsedPath, RemoteRef, RemoteTarget};
 pub use discover::{DiscoveredWorkspace, Discovery, DiscoveryIssue};
 pub use inspection::{
     AheadBehind, DiskUsage, Field, FieldState, InspectionFailure, InspectionFailureKind,
-    InspectionRequest, InspectionResult, RepoStatus, format_bytes, format_relative_time,
-    parse_stale_duration,
+    InspectionRequest, InspectionResult, RemoteEntry, RepoStatus, format_bytes,
+    format_relative_time, parse_stale_duration,
 };
 pub use layout::Skipped;
 

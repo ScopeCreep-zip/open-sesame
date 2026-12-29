@@ -173,6 +173,11 @@ recognizes for Home Manager modules. It configures Open Sesame declaratively und
 | `profiles` | `attrsOf (tomlFormat.type)` | `{}` | Additional profile configuration keyed by trust profile name |
 | `logLevel` | enum | `"info"` | `RUST_LOG` level for all daemons. One of: `error`, `warn`, `info`, `debug`, `trace` |
 
+### Installed Packages
+
+The module adds `package` and `git-lfs` to `home.packages`. `sesame workspace` runs `git-lfs` as the
+content filter of repositories that store files with it, and finds it on `PATH`.
+
 ### Generated Configuration
 
 When `settings` or `profiles` is non-empty, the module generates `~/.config/pds/config.toml` (via
@@ -224,7 +229,8 @@ through `homeManagerConfiguration`, in both desktop and headless mode. It runs u
 - links anything that is not a unit file of the mode's packages;
 - leaves a shipped unit unlinked;
 - enables a unit for a target other than its `[Install] WantedBy=`;
-- omits a service's `logLevel` drop-in.
+- omits a service's `logLevel` drop-in;
+- does not install `git-lfs`.
 
 ### tmpfiles.d Rules
 
@@ -278,8 +284,9 @@ every user:
 
 When `enable` is set, the module:
 
-- adds the package to `environment.systemPackages`. NixOS links the package's
-  `share/polkit-1/actions` into the system profile, where the polkit module reads it.
+- adds the package and `git-lfs`, the content filter `sesame workspace` runs, to
+  `environment.systemPackages`. NixOS links the package's `share/polkit-1/actions` into the system
+  profile, where the polkit module reads it.
 - adds the package to `systemd.packages`, which installs its socket, its service and its user
   units. This follows nixpkgs' tailscale module.
 - writes a non-empty `policy` as `environment.etc."pds/policy.toml"` with `mode = "0644"`. The
