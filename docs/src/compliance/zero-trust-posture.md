@@ -11,15 +11,13 @@ Every interaction is authenticated, authorized, and audited, regardless of origi
 Every IPC message on the bus is authenticated via the Noise IK protocol. There is no
 unauthenticated communication path between daemons.
 
-**Implementation:** When a daemon connects to the IPC bus hosted by `daemon-profile`, the
-Noise IK handshake verifies the connecting daemon's X25519 static public key against the
-clearance registry (`core-ipc/src/registry.rs`). UCred (pid, uid, gid) from the Unix domain
-socket is bound into the Noise prologue, preventing a compromised process from reusing
-another process's Noise session.
+**Implementation:** When an end connects to the IPC bus hosted by `daemon-profile`, the hub looks
+its X25519 static public key up in its registry during the Noise IK handshake
+(`sesame-bus/src/v1/hub.rs`). The process and user ids the kernel reports for the Unix domain
+socket are mixed into the handshake, so ends that see different credentials do not agree.
 
-Unregistered clients (e.g., the `sesame` CLI) receive `Open` clearance. They can send and
-receive `Open`-level messages but are excluded from `Internal`, `ProfileScoped`, and
-`SecretsOnly` traffic.
+An unregistered key gets no response: there is no anonymous session. The `sesame` command line
+holds the user's own key and is admitted under it, as the user.
 
 The `SecurityLevel` enum (`core-types/src/security.rs`) defines the clearance hierarchy:
 
@@ -32,12 +30,12 @@ pub enum SecurityLevel {
 }
 ```
 
-A message at `SecretsOnly` level is delivered only to daemons registered at `SecretsOnly`
-clearance. A daemon at `Internal` clearance never sees it. This is enforced in the IPC
-server's message routing loop (`core-ipc/src/server.rs`): the server checks
-`conn.security_clearance >= msg.security_level` before delivering each message, and checks
-`conn.security_clearance >= msg.security_level` before accepting each sent message from a
-daemon.
+A session is admitted at the level its principal is registered at and carries nothing above it: a
+request above the sender's level is not sent, and an event above a subscriber's level is withheld
+from that subscriber. The level is not the whole rule. For every operation, `askers`
+(`sesame-bus/src/v1/serve.rs`) states whether the user may ask it and which daemons may, and
+`publisher` states the one daemon that may publish each event. A refused request is recorded in the
+audit log. [IPC Bus Protocol](../architecture/ipc-protocol.md) describes both.
 
 ### Least Privilege
 
@@ -49,8 +47,8 @@ boundaries are enforced at multiple layers:
 | Daemon | Clearance | Rationale |
 | --- | --- | --- |
 | `daemon-secrets` | SecretsOnly | Holds decrypted vault keys; must not leak to other daemons |
-| `daemon-clipboard` | ProfileScoped | Handles clipboard content scoped to the active profile |
-| `daemon-profile` | Internal | IPC bus host; sees all Internal-level and below |
+| `daemon-clipboard` | Internal | Clipboard history; no access to vault secrets |
+| `daemon-profile` | Internal | IPC bus host; passes requests on without constructing the secrets in them |
 | `daemon-wm` | Internal | Window management; no access to secrets |
 | `daemon-launcher` | Internal | Application launching; receives secrets only via env injection |
 | `daemon-input` | Internal | Keyboard/mouse capture; no secret access |

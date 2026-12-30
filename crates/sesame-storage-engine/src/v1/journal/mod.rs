@@ -1,24 +1,29 @@
 //! Durable, append-only, hash-chained operation journal.
 //!
-//! Format (schema 2), one JSON record per newline-terminated line:
+//! Format (schema 3): stored records of `sesame_types::v1::log_frame`, each
+//! holding one envelope in deterministic CBOR:
 //!
 //! ```text
-//! {"sequence":0,"prev":"00…00","digest":"…","body":{"Header":{…}}}
-//! {"sequence":1,"prev":"<digest 0>","digest":"…","body":{"Event":{…}}}
+//! {0: sequence, 1: prev (32 bytes), 2: digest (32 bytes), 3: body (bytes)}
 //! ```
+//!
+//! `body` is a byte string holding the record's body, `[0, header]` or
+//! `[1, event]`, as it was encoded once. Those bytes are what the link
+//! covers and what a reader decodes, so nothing is ever encoded again to be
+//! checked.
 //!
 //! `digest = BLAKE3(domain ‖ prev ‖ u64be(sequence) ‖ u64be(len(body)) ‖ body)`.
 //! Record 0 binds schema, journal identity and product domain. The link
 //! detects inconsistent edits; it cannot prove that a suffix is present.
 //!
 //! Integrity:
-//! - only a matching complete header permits repair. A subsequent
-//!   incomplete frame shorter than the frame limit is a torn tail; it is
-//!   preserved as `<journal>.broken.<sequence>` evidence, then the file
-//!   is truncated to the last valid record and synchronized;
-//! - any terminated line that fails to parse, fails its digest, breaks
-//!   the chain or sequence, or violates the state machine is
-//!   corruption, and the journal refuses to open;
+//! - only a matching complete header permits repair. A record its file
+//!   cannot hold whole is a torn tail; it is preserved as
+//!   `<journal>.broken.<sequence>` evidence, then the file is truncated to
+//!   the last valid record and synchronized;
+//! - any complete record that is no envelope, fails its digest, breaks the
+//!   chain or sequence, or violates the state machine is corruption, and
+//!   the journal refuses to open;
 //! - one writer: a non-blocking exclusive lock is held for the store's
 //!   lifetime;
 //! - error permanence: after an append whose
@@ -37,12 +42,17 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::{Entry, OccupiedEntry};
 use std::fmt;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use dcbor::bounded::encoding::ByteSlice;
+use dcbor::{
+    ByteString, CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, FixedBytes, TryClone,
+    TryReserveError,
+};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyFile, Evidence};
+use sesame_storage_types::v1::ids::JournalId;
 use sesame_storage_types::v1::operation::{ActionId, OperationState, legal_transition};
 use sesame_storage_types::v1::outcome::{Completion, DeferralReason};
 use sesame_storage_types::v1::plan::{Digest, OperationId, PlanId, StorageEffect};
@@ -50,25 +60,65 @@ use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 use sesame_storage_types::v1::recovery::RecoveryPolicy;
 
 use crate::v1::traits::{JournalAppendError, JournalStore};
-use sesame_storage_backend::v1::{NativeAction, NativeIntent};
+use sesame_storage_backend::v1::{
+    ActionRecord, NativeAction, NativeIntent, OwnedIntent, ReplayError,
+};
 use sesame_storage_types::v1::authorization::principal::RecoveryPrincipal;
 use sesame_storage_types::v1::identity::StorageIdentity;
-use sesame_types::v1::exact::{Decode, DecodeOwned, Encode, Payload};
-use sesame_types::v1::log_frame::{Failure, Frame, Link, Replay, Step, Writer, end_position};
+use sesame_types::v1::exact::driver::{Carries, Contract, Governance, Scope};
+use sesame_types::v1::exact::identifier::{Build, ProductDomain};
+use sesame_types::v1::exact::{self, DecodeError, EncodeError, Payload};
+use sesame_types::v1::log_frame::{Failure, Frame, HEADER, Link, Replay, Step, end_position};
 
-/// Selects the domain-separated binary link over the stored JSON body.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
+/// Selects the record format and the domain-separated link over each
+/// record's stored body.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
 
-/// Inclusive bound on the journal, including every terminating LF.
+/// Inclusive bound on the journal: every stored record, whole.
 pub const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
-// An intent carries the full native plan. Subsequent records each report
-// one action or operation state, including its disposition and identity.
-const STATE_FRAME_BYTES: u64 = 64 * 1024;
-const INTENT_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+/// A record that states the header, or one action's or operation's state
+/// with its disposition and identity: its envelope's ceiling.
+pub enum StateFrame {}
 
-// Leave room for the envelope, fixed fields, action identifier and LF.
-const IDENTITY_BYTES: u64 = 32 * 1024;
+/// A record that establishes an operation and so carries its full native
+/// plan: its envelope's ceiling, and that of any record's body.
+pub enum IntentFrame {}
+
+// A stored record is its header and its payload, so each ceiling is what a
+// record of 64 KiB or of 4 MiB leaves for the payload. `stored_bytes` holds
+// the eight bytes to the frame's own header.
+impl Contract for StateFrame {
+    const BYTES: usize = 64 * 1024 - 8;
+}
+
+impl Contract for IntentFrame {
+    const BYTES: usize = 4 * 1024 * 1024 - 8;
+}
+
+/// The most a stored record of contract `T` occupies: its header and a
+/// payload at the ceiling, which is a multiple of eight, so no zeros follow.
+const fn stored_bytes<T: Contract>() -> u64 {
+    assert!(HEADER == 8 && T::BYTES % HEADER == 0);
+    Scope::<'static, T>::FILE_BYTES + 8
+}
+
+const STATE_FRAME_BYTES: u64 = stored_bytes::<StateFrame>();
+const INTENT_FRAME_BYTES: u64 = stored_bytes::<IntentFrame>();
+
+impl<B> Carries<Envelope<B>> for StateFrame {}
+impl<B> Carries<Envelope<B>> for IntentFrame {}
+impl<X, Y> Carries<BodyRecord<X, Y>> for IntentFrame {}
+
+/// An identity an action observed, as a state record can hold it: room is
+/// left for the envelope, the fixed fields and the action's identifier.
+pub enum ObservedIdentity {}
+
+impl Contract for ObservedIdentity {
+    const BYTES: usize = 32 * 1024;
+}
+
+impl Carries<StorageIdentity> for ObservedIdentity {}
 
 #[cfg(test)]
 std::thread_local! {
@@ -76,18 +126,12 @@ std::thread_local! {
 }
 
 // Never shorten or discard an identity to turn an observation into success.
-pub(super) fn admits_identity(identity: &StorageIdentity) -> bool {
-    let capacity = IDENTITY_BYTES;
+pub(super) fn admits_identity(owner: &Governance, identity: &StorageIdentity) -> bool {
     #[cfg(test)]
-    let capacity = if REFUSE_IDENTITY.replace(false) {
-        1
-    } else {
-        capacity
-    };
-    let mut writer = Writer::new(capacity + 1);
-    sesame_types::v1::archive::write(&mut writer, identity).is_ok()
-        && sesame_types::v1::archive::decode::<StorageIdentity>(writer.payload_mut())
-            .is_ok_and(|decoded| &decoded == identity)
+    if REFUSE_IDENTITY.replace(false) {
+        return false;
+    }
+    exact::encode_bounded(&owner.scope::<ObservedIdentity>(), identity).is_ok()
 }
 
 // Cardinality is independent of file length: a short effect name or
@@ -99,33 +143,23 @@ const MAX_FOLD_ENTRIES: usize = 65_536;
 // Chain digest
 // ============================================================================
 
-/// BLAKE3 digest in the record chain, serialized as lowercase hex.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ChainDigest([u8; 32]);
+/// BLAKE3 digest in the record chain: its 32 bytes on the wire, lowercase
+/// hexadecimal in a diagnostic.
+#[derive(Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct ChainDigest(FixedBytes<32>);
 
 impl ChainDigest {
     /// `prev` of the header record.
-    pub const GENESIS: Self = Self([0; 32]);
+    pub const GENESIS: Self = Self(FixedBytes::new([0; 32]));
 }
 
 impl fmt::Debug for ChainDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(blake3::Hash::from_bytes(self.0).to_hex().as_str())
-    }
-}
-
-impl Serialize for ChainDigest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(blake3::Hash::from_bytes(self.0).to_hex().as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for ChainDigest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        blake3::Hash::from_hex(text.as_bytes())
-            .map(|hash| Self(*hash.as_bytes()))
-            .map_err(|_| serde::de::Error::custom("chain digest is not 64 hex characters"))
+        f.write_str(
+            blake3::Hash::from_bytes(*self.0.as_array())
+                .to_hex()
+                .as_str(),
+        )
     }
 }
 
@@ -133,25 +167,57 @@ impl<'de> Deserialize<'de> for ChainDigest {
 // Records
 // ============================================================================
 
-/// First record of every journal.
-/// Keys: 0 `schema_version`, 1 `journal_id`, 2 `product_domain`, 3 `helper_version`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// First record of every journal. A closed record.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct JournalHeader {
+    #[cbor(n = 0)]
     pub schema_version: u32,
-    pub journal_id: uuid::Uuid,
+    #[cbor(n = 1)]
+    pub journal_id: JournalId,
     /// Generated product domain; a different domain is a conflict.
-    #[serde(with = "sesame_types::v1::exact::identifier::product_domain")]
-    pub product_domain: String,
+    #[cbor(n = 2)]
+    pub product_domain: ProductDomain,
     /// Helper build that created the journal (diagnostic).
-    #[serde(with = "sesame_types::v1::exact::identifier::build")]
-    pub helper_version: String,
+    #[cbor(n = 3)]
+    pub helper_version: Build,
 }
 
-/// Complete durable intent of one operation.
-/// Keys: 0 `operation_id`, 1 `plan_id`, 2 `recovery_principal`, 3 `canonical_spec`,
-/// 4 `spec_digest`, 5 `evidence_digest`, 6 `effect_digest`, 7 `effects`,
-/// 8 `storage_identity`, 9 `protocol_version`, 10 `backend_version`, 11 `actions`.
+/// Complete durable intent of one operation, over how its actions hold
+/// their native intent (`X` an action, `Y` a condition): native values in
+/// memory ([`OperationIntent`]), their durable forms in a record read back.
+/// A closed record, the same keys either way.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct OperationRecord<X, Y> {
+    #[cbor(n = 0)]
+    pub operation_id: OperationId,
+    #[cbor(n = 1)]
+    pub plan_id: PlanId,
+    /// Durable identity allowed to resume this intent. Excludes the
+    /// ephemeral audit session and pidfs process binding.
+    #[cbor(n = 2)]
+    pub recovery_principal: RecoveryPrincipal,
+    #[cbor(n = 3)]
+    pub canonical_spec: WorkspaceStorageSpec,
+    #[cbor(n = 4)]
+    pub spec_digest: Digest,
+    #[cbor(n = 5)]
+    pub evidence_digest: Digest,
+    #[cbor(n = 6)]
+    pub effect_digest: Digest,
+    #[cbor(n = 7)]
+    pub effects: Vec<StorageEffect>,
+    #[cbor(n = 8)]
+    pub storage_identity: Option<StorageIdentity>,
+    #[cbor(n = 9)]
+    pub protocol_version: u32,
+    #[cbor(n = 10)]
+    pub backend_version: Build,
+    /// Exact actions in execution order.
+    #[cbor(n = 11)]
+    pub actions: Vec<ActionRecord<X, Y>>,
+}
+
+/// An operation's intent as the engine holds and executes it.
 ///
 /// ```compile_fail,E0599
 /// use sesame_storage_backend::v1::NativeIntent;
@@ -160,52 +226,28 @@ pub struct JournalHeader {
 ///     let _ = intent.clone();
 /// }
 /// ```
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(bound(
-    serialize = "NativeAction<A, C>: Encode",
-    deserialize = "NativeAction<A, C>: Decode<'de>"
-))]
-pub struct OperationIntent<A: NativeIntent, C: NativeIntent> {
-    pub operation_id: OperationId,
-    pub plan_id: PlanId,
-    /// Durable identity allowed to resume this intent. Excludes the
-    /// ephemeral audit session and pidfs process binding.
-    pub recovery_principal: RecoveryPrincipal,
-    pub canonical_spec: WorkspaceStorageSpec,
-    pub spec_digest: Digest,
-    pub evidence_digest: Digest,
-    pub effect_digest: Digest,
-    pub effects: Vec<StorageEffect>,
-    pub storage_identity: Option<StorageIdentity>,
-    pub protocol_version: u32,
-    #[serde(with = "sesame_types::v1::exact::identifier::build")]
-    pub backend_version: String,
-    /// Exact actions in execution order.
-    pub actions: Vec<NativeAction<A, C>>,
-}
-
-impl<A: NativeIntent, C: NativeIntent> TryFrom<&Self> for OperationIntent<A, C> {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(intent: &Self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            recovery_principal: RecoveryPrincipal::try_from(&intent.recovery_principal)?,
-            canonical_spec: WorkspaceStorageSpec::try_from(&intent.canonical_spec)?,
-            effects: super::plan_store::retain_effects(&intent.effects)?,
-            storage_identity: intent
-                .storage_identity
-                .as_ref()
-                .map(StorageIdentity::try_from)
-                .transpose()?,
-            backend_version: sesame_types::v1::own_text(&intent.backend_version)?,
-            actions: NativeAction::retain_all(&intent.actions)?,
-            ..*intent
-        })
-    }
-}
+pub type OperationIntent<A, C> = OperationRecord<OwnedIntent<A>, OwnedIntent<C>>;
 
 impl<A: NativeIntent, C: NativeIntent> OperationIntent<A, C> {
+    /// The intent a record states, each native intent replayed from its
+    /// durable form and every other field copied.
+    fn replay(stored: &OperationRecord<A::Durable, C::Durable>) -> Result<Self, ReplayError> {
+        Ok(Self {
+            operation_id: stored.operation_id,
+            plan_id: stored.plan_id,
+            recovery_principal: stored.recovery_principal.try_clone()?,
+            canonical_spec: stored.canonical_spec.try_clone()?,
+            spec_digest: stored.spec_digest,
+            evidence_digest: stored.evidence_digest,
+            effect_digest: stored.effect_digest,
+            effects: stored.effects.try_clone()?,
+            storage_identity: stored.storage_identity.try_clone()?,
+            protocol_version: stored.protocol_version,
+            backend_version: stored.backend_version.try_clone()?,
+            actions: NativeAction::<A, C>::replay_all(&stored.actions)?,
+        })
+    }
+
     /// The persisted action with `action_id`.
     #[must_use]
     pub fn action(&self, action_id: &ActionId) -> Option<&NativeAction<A, C>> {
@@ -215,68 +257,50 @@ impl<A: NativeIntent, C: NativeIntent> OperationIntent<A, C> {
     }
 }
 
-/// Durable state of one action.
-/// Variants: 0 `Started`, 1 `AlreadySatisfied` (0 `observed_identity`),
-/// 2 `Completed` (0 `observed_identity`, 1 `disposition`), 3 `Failed`, 4 `Indeterminate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Durable state of one action. An identity is stated only where one was
+/// observed.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
 pub enum ActionState {
     /// Recorded before the native command runs. A command that fails is
     /// run again under this one record while the action's precondition
     /// holds and its deadline has not passed.
-    Started = 0,
+    #[cbor(n = 0)]
+    Started,
     /// The postcondition held before the helper acted; never
     /// attributed to or reverted by the helper.
+    #[cbor(n = 1)]
     AlreadySatisfied {
+        #[cbor(n = 0)]
         observed_identity: Option<StorageIdentity>,
-    } = 1,
+    },
     /// The helper's action converged to its postcondition.
+    #[cbor(n = 2)]
     Completed {
+        #[cbor(n = 0)]
         observed_identity: Option<StorageIdentity>,
+        #[cbor(n = 1)]
         disposition: Disposition,
-    } = 2,
+    },
     /// Verified failure: postcondition unmet, precondition unchanged.
-    Failed = 3,
+    #[cbor(n = 3)]
+    Failed,
     /// Outcome unknown: postcondition unmet and precondition changed,
     /// or the command outcome could not be established.
-    Indeterminate = 4,
+    #[cbor(n = 4)]
+    Indeterminate,
 }
 
-/// Result of convergence. Variants: 0 `Completed`, 1 `Deferred`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of convergence.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum Disposition {
-    Completed(Completion) = 0,
-    Deferred(DeferralReason) = 1,
-}
-
-impl TryFrom<&Self> for ActionState {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(state: &Self) -> Result<Self, Self::Error> {
-        Ok(match state {
-            Self::Started => Self::Started,
-            Self::AlreadySatisfied { observed_identity } => Self::AlreadySatisfied {
-                observed_identity: observed_identity
-                    .as_ref()
-                    .map(StorageIdentity::try_from)
-                    .transpose()?,
-            },
-            Self::Completed {
-                observed_identity,
-                disposition,
-            } => Self::Completed {
-                observed_identity: observed_identity
-                    .as_ref()
-                    .map(StorageIdentity::try_from)
-                    .transpose()?,
-                disposition: *disposition,
-            },
-            Self::Failed => Self::Failed,
-            Self::Indeterminate => Self::Indeterminate,
-        })
-    }
+    #[cbor(n = 0)]
+    Completed(Completion),
+    #[cbor(n = 1)]
+    Deferred(DeferralReason),
 }
 
 impl ActionState {
@@ -310,66 +334,72 @@ pub const fn legal_action_transition(from: Option<&ActionState>, to: &ActionStat
     }
 }
 
-/// One journal event.
-/// Variants: 0 `Established` (0 `intent`), 1 `Transition` (0 `operation_id`,
-/// 1 `state`), 2 `Action` (0 `operation_id`, 1 `action_id`, 2 `state`).
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One journal event, over how an established intent holds its native
+/// intent (as [`OperationRecord`]).
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(bound(
-    serialize = "OperationIntent<A, C>: Encode",
-    deserialize = "OperationIntent<A, C>: Decode<'de>"
-))]
 #[expect(
     clippy::large_enum_variant,
     reason = "each event, including each fake journal slot, pays for an inline intent to avoid infallible Box allocation"
 )]
-pub enum JournalEvent<A: NativeIntent, C: NativeIntent> {
+pub enum EventRecord<X, Y> {
     /// Complete intent became durable (state `Established`).
-    Established { intent: OperationIntent<A, C> },
+    #[cbor(n = 0)]
+    Established {
+        #[cbor(n = 0)]
+        intent: OperationRecord<X, Y>,
+    },
     /// Operation state transition (never `Established`).
+    #[cbor(n = 1)]
     Transition {
+        #[cbor(n = 0)]
         operation_id: OperationId,
+        #[cbor(n = 1)]
         state: OperationState,
     },
     /// Action state transition.
+    #[cbor(n = 2)]
     Action {
+        #[cbor(n = 0)]
         operation_id: OperationId,
+        #[cbor(n = 1)]
         action_id: ActionId,
+        #[cbor(n = 2)]
         state: ActionState,
     },
 }
 
-/// Record body.
-/// Variants: 0 `Header` (0 `header`), 1 `Event` (0 `event`).
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An event as the engine makes and folds it.
+pub type JournalEvent<A, C> = EventRecord<OwnedIntent<A>, OwnedIntent<C>>;
+
+/// A record's body: what its link covers, in the bytes it was encoded as.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(bound(
-    serialize = "JournalEvent<A, C>: Encode",
-    deserialize = "JournalEvent<A, C>: Decode<'de>"
-))]
 #[expect(
     clippy::large_enum_variant,
     reason = "even headers reserve intent-sized storage; replay retains only the current frame and its conversion"
 )]
-pub enum RecordBody<A: NativeIntent, C: NativeIntent> {
+pub enum BodyRecord<X, Y> {
+    #[cbor(n = 0)]
     Header(JournalHeader),
-    Event(JournalEvent<A, C>),
+    #[cbor(n = 1)]
+    Event(EventRecord<X, Y>),
+}
+
+/// A body as the engine holds it.
+pub type RecordBody<A, C> = BodyRecord<OwnedIntent<A>, OwnedIntent<C>>;
+
+/// A body as a stored record lends it: each native intent in its durable
+/// form, native again only through [`RecordBody::replay`].
+type StoredBody<A, C> = BodyRecord<<A as NativeIntent>::Durable, <C as NativeIntent>::Durable>;
+
+/// A journal's records are public, because the native intent they hold is
+/// declared so.
+impl<X: Payload<Storage = Vec<u8>>, Y: Payload<Storage = Vec<u8>>> Payload for BodyRecord<X, Y> {
+    type Storage = Vec<u8>;
 }
 
 /// One chained record.
-///
-/// Even a header cannot instantiate a journal with guarded action storage.
-///
-/// ```compile_fail,E0277
-/// use sesame_storage_engine::v1::journal::JournalRecord;
-/// use sesame_storage_backend::v1::NativeIntent;
-/// use sesame_types::v1::{GuardedRecord, exact::Payload};
-/// struct Credential;
-/// impl Payload for Credential { type Storage = GuardedRecord; }
-/// fn invalid<C: NativeIntent>(_: &JournalRecord<Credential, C>) {}
-/// ```
 #[derive(Debug)]
 pub struct JournalRecord<A: NativeIntent, C: NativeIntent> {
     pub sequence: u64,
@@ -378,110 +408,92 @@ pub struct JournalRecord<A: NativeIntent, C: NativeIntent> {
     pub body: RecordBody<A, C>,
 }
 
-/// Keys: 0 `sequence`, 1 `prev`, 2 `digest`, 3 `body`. The frame owns
-/// the bytes covered by the link, including whitespace inside the body.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Wire<B> {
+/// What one stored record holds. `body` is the encoded [`BodyRecord`] as a
+/// byte string (`B` borrows it to write, owns it once read): the link covers
+/// those bytes and a reader decodes those bytes.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+struct Envelope<B> {
+    #[cbor(n = 0)]
     sequence: u64,
+    #[cbor(n = 1)]
     prev: ChainDigest,
+    #[cbor(n = 2)]
     digest: ChainDigest,
+    #[cbor(n = 3)]
     body: B,
 }
 
-impl<A: NativeIntent, C: NativeIntent> TryFrom<&Wire<RecordBody<A, C>>> for JournalRecord<A, C> {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(wire: &Wire<RecordBody<A, C>>) -> Result<Self, Self::Error> {
-        use sesame_types::v1::own_text;
-        let body = match &wire.body {
-            RecordBody::Header(header) => RecordBody::Header(JournalHeader {
-                product_domain: own_text(&header.product_domain)?,
-                helper_version: own_text(&header.helper_version)?,
-                ..*header
-            }),
-            RecordBody::Event(event) => RecordBody::Event(JournalEvent::try_from(event)?),
-        };
-        Ok(Self {
-            sequence: wire.sequence,
-            prev: wire.prev,
-            digest: wire.digest,
-            body,
-        })
-    }
+impl<B: Payload<Storage = Vec<u8>>> Payload for Envelope<B> {
+    type Storage = Vec<u8>;
 }
 
-impl<A: NativeIntent, C: NativeIntent> TryFrom<&Self> for JournalEvent<A, C> {
-    type Error = std::collections::TryReserveError;
+/// A [`BodyRecord`] as it was encoded, borrowed to be written. Bytes alone
+/// carry no classification; these are a public record's.
+#[derive(CBORBoundedEncodable)]
+struct EncodedBody<'a>(ByteSlice<'a>);
 
-    fn try_from(event: &Self) -> Result<Self, Self::Error> {
-        Ok(match event {
-            Self::Established { intent } => Self::Established {
-                intent: OperationIntent::try_from(intent)?,
+impl Payload for EncodedBody<'_> {
+    type Storage = Vec<u8>;
+}
+
+impl<A: NativeIntent, C: NativeIntent> JournalEvent<A, C> {
+    /// The event a record states, in storage of its own.
+    fn replay(stored: &EventRecord<A::Durable, C::Durable>) -> Result<Self, ReplayError> {
+        Ok(match stored {
+            EventRecord::Established { intent } => Self::Established {
+                intent: OperationIntent::<A, C>::replay(intent)?,
             },
-            Self::Action {
+            EventRecord::Transition {
+                operation_id,
+                state,
+            } => Self::Transition {
+                operation_id: *operation_id,
+                state: state.try_clone()?,
+            },
+            EventRecord::Action {
                 operation_id,
                 action_id,
                 state,
             } => Self::Action {
                 operation_id: *operation_id,
-                action_id: ActionId::try_from(action_id)?,
-                state: ActionState::try_from(state)?,
-            },
-            Self::Transition {
-                operation_id,
-                state,
-            } => Self::Transition {
-                operation_id: *operation_id,
-                state: OperationState::try_from(state)?,
+                action_id: action_id.try_clone()?,
+                state: state.try_clone()?,
             },
         })
     }
 }
 
-impl<A: NativeIntent, C: NativeIntent> Payload for RecordBody<A, C> {
-    type Storage = Vec<u8>;
-}
-
-// Keep the authenticated input attached to the decoded body until retention.
-struct Received<'frame, A: NativeIntent, C: NativeIntent> {
-    wire: Wire<RecordBody<A, C>>,
-    covered: &'frame [u8],
-}
-
-impl<A: NativeIntent, C: NativeIntent> Received<'_, A, C> {
-    fn retain(&self) -> Result<JournalRecord<A, C>, JournalOpenError> {
-        let wire = &self.wire;
-        let digest = chain_digest(wire.prev, wire.sequence, self.covered)
-            .map_err(JournalOpenError::Encoding)?;
-        if digest != wire.digest {
-            return Err(JournalOpenError::Corrupt {
-                sequence: wire.sequence,
-                detail: "digest mismatch".into(),
-            });
+impl<X, Y> BodyRecord<X, Y> {
+    /// Whether the record establishes an operation, and so is held to the
+    /// intent's ceiling and not a state's.
+    const fn establishes(&self) -> bool {
+        match self {
+            Self::Event(EventRecord::Established { .. }) => true,
+            Self::Header(_)
+            | Self::Event(EventRecord::Action { .. } | EventRecord::Transition { .. }) => false,
         }
-        JournalRecord::try_from(wire).map_err(JournalOpenError::from)
+    }
+
+    /// The most a stored record of this kind occupies.
+    const fn frame_limit(&self) -> u64 {
+        if self.establishes() {
+            INTENT_FRAME_BYTES
+        } else {
+            STATE_FRAME_BYTES
+        }
     }
 }
 
 impl<A: NativeIntent, C: NativeIntent> RecordBody<A, C> {
-    fn frame_limit(&self) -> u64 {
-        match self {
-            Self::Event(JournalEvent::Established { .. }) => INTENT_FRAME_BYTES,
-            Self::Header(_)
-            | Self::Event(JournalEvent::Action { .. } | JournalEvent::Transition { .. }) => {
-                STATE_FRAME_BYTES
-            }
-        }
+    /// The body a stored record states, in storage of its own: every native
+    /// intent replayed from its durable form, every other field copied. The
+    /// record stays with whoever lent it.
+    fn replay(stored: &StoredBody<A, C>) -> Result<Self, ReplayError> {
+        Ok(match stored {
+            BodyRecord::Header(header) => Self::Header(header.try_clone()?),
+            BodyRecord::Event(event) => Self::Event(JournalEvent::<A, C>::replay(event)?),
+        })
     }
-}
-
-// The envelope fixes the outer field order and lowercase hex spelling. The
-// body is the last value, so it needs no delimiter search or re-encoding.
-fn prefix(sequence: u64, prev: ChainDigest, digest: ChainDigest) -> String {
-    let prev = blake3::Hash::from_bytes(prev.0).to_hex();
-    let digest = blake3::Hash::from_bytes(digest.0).to_hex();
-    format!("{{\"sequence\":{sequence},\"prev\":\"{prev}\",\"digest\":\"{digest}\",\"body\":")
 }
 
 fn chain_digest(
@@ -490,12 +502,12 @@ fn chain_digest(
     body: &[u8],
 ) -> Result<ChainDigest, &'static str> {
     let mut hasher = blake3::Hasher::new();
-    Link::StorageV2
-        .feed(&prev.0, sequence, body, |part| {
+    Link::StorageV3
+        .feed(prev.0.as_array(), sequence, body, |part| {
             hasher.update(part);
         })
         .map_err(|_| "journal body length exceeds u64")?;
-    Ok(ChainDigest(*hasher.finalize().as_bytes()))
+    Ok(ChainDigest(FixedBytes::new(*hasher.finalize().as_bytes())))
 }
 
 // ============================================================================
@@ -855,8 +867,8 @@ pub enum JournalOpenError {
     Encoding(&'static str),
 }
 
-impl From<std::collections::TryReserveError> for JournalOpenError {
-    fn from(_: std::collections::TryReserveError) -> Self {
+impl From<TryReserveError> for JournalOpenError {
+    fn from(_: TryReserveError) -> Self {
         Self::Replay(io::ErrorKind::OutOfMemory.into())
     }
 }
@@ -871,12 +883,10 @@ struct Parsed<A: NativeIntent, C: NativeIntent> {
 }
 
 fn parse<A: NativeIntent, C: NativeIntent>(
+    owner: &Governance,
     file: &mut CustodyFile,
     identity: &JournalIdentity,
-) -> Result<Parsed<A, C>, JournalOpenError>
-where
-    NativeAction<A, C>: DecodeOwned,
-{
+) -> Result<Parsed<A, C>, JournalOpenError> {
     let length = file.len()?;
     if length > MAX_JOURNAL_BYTES {
         return Err(CustodyError::TooLarge {
@@ -892,10 +902,12 @@ where
     let torn = loop {
         let sequence = folded.next_sequence;
         let corrupt = |detail: String| JournalOpenError::Corrupt { sequence, detail };
+        // A payload's ceiling: the header's is a state's, and any later
+        // record may establish an operation.
         let limit = if sequence == 0 {
-            STATE_FRAME_BYTES
+            Scope::<StateFrame>::FILE_BYTES
         } else {
-            INTENT_FRAME_BYTES
+            Scope::<IntentFrame>::FILE_BYTES
         };
         let frame = match log.read(limit) {
             Err(Failure::Input(error)) => return Err(error.into()),
@@ -919,13 +931,13 @@ where
             return Err(changed().into());
         }
         fingerprint.update(frame.stored());
-        let record = envelope(&folded, &frame)?.retain()?;
+        let record = admit(owner, &folded, &frame)?;
         match (record.body, sequence) {
             (RecordBody::Header(header), 0) => {
                 if header.product_domain != identity.product_domain {
                     return Err(JournalOpenError::ProductConflict {
-                        found: header.product_domain,
-                        expected: sesame_types::v1::own_text(&identity.product_domain)?,
+                        found: header.product_domain.into_string(),
+                        expected: identity.product_domain.try_clone()?.into_string(),
                     });
                 }
                 folded.header = Some(header);
@@ -968,73 +980,114 @@ fn verify_evidence(expected: blake3::Hash) -> impl FnMut(Evidence<'_>) -> io::Re
     }
 }
 
-fn envelope<'frame, A: NativeIntent, C: NativeIntent>(
+/// A refusal to read one record's bytes: local exhaustion is the reader's,
+/// and anything else is what the file holds.
+fn unread(sequence: u64) -> impl Fn(DecodeError) -> JournalOpenError {
+    move |refusal| match refusal {
+        DecodeError::LocalResource => JournalOpenError::Replay(io::ErrorKind::OutOfMemory.into()),
+        DecodeError::Malformed
+        | DecodeError::Trailing
+        | DecodeError::Unsupported
+        | DecodeError::DepthLimit => JournalOpenError::Corrupt {
+            sequence,
+            detail: "invalid journal record".into(),
+        },
+    }
+}
+
+/// The record `frame` holds, as the next record of `folded`: its envelope
+/// and its body decoded from the stored bytes and lent, its place in the
+/// chain and its link checked against those same bytes, and only then its
+/// values made in storage of their own.
+fn admit<A: NativeIntent, C: NativeIntent>(
+    owner: &Governance,
     folded: &FoldedJournal<A, C>,
-    frame: &'frame Frame,
-) -> Result<Received<'frame, A, C>, JournalOpenError>
-where
-    NativeAction<A, C>: DecodeOwned,
-{
+    frame: &Frame,
+) -> Result<JournalRecord<A, C>, JournalOpenError> {
+    let sequence = folded.next_sequence;
     let corrupt = |detail: &'static str| JournalOpenError::Corrupt {
-        sequence: folded.next_sequence,
+        sequence,
         detail: detail.into(),
     };
-    let line = frame.payload();
-    let record: Wire<RecordBody<A, C>> =
-        sesame_types::v1::archive::decode(line).map_err(|error| {
-            if error.codec_class() == sesame_types::v1::exact::DecodeError::LocalResource {
-                JournalOpenError::Replay(io::ErrorKind::OutOfMemory.into())
-            } else {
-                corrupt("invalid journal record")
+    let scope = owner.scope::<IntentFrame>();
+    let stored = frame.stored().len();
+    scope
+        .decode(frame.payload(), |envelope: &Envelope<ByteString>| {
+            let covered = envelope.body.data();
+            scope
+                .decode(covered, |body: &StoredBody<A, C>| {
+                    if end_position(0, stored, body.frame_limit()).is_none() {
+                        return Err(corrupt("journal frame too large"));
+                    }
+                    if envelope.sequence != sequence || envelope.prev != folded.last_digest {
+                        return Err(corrupt("invalid journal sequence or predecessor"));
+                    }
+                    // An unsupported header can only refuse admission. It
+                    // cannot authorize repair, even if its product identity
+                    // matches and the suffix is torn.
+                    if let BodyRecord::Header(header) = body
+                        && header.schema_version != JOURNAL_SCHEMA_VERSION
+                    {
+                        return Err(JournalOpenError::UnsupportedSchema {
+                            found: header.schema_version,
+                        });
+                    }
+                    let digest = chain_digest(envelope.prev, envelope.sequence, covered)
+                        .map_err(JournalOpenError::Encoding)?;
+                    if digest != envelope.digest {
+                        return Err(corrupt("digest mismatch"));
+                    }
+                    let body = RecordBody::replay(body).map_err(|refusal| match refusal {
+                        ReplayError::Storage(_) => {
+                            JournalOpenError::Replay(io::ErrorKind::OutOfMemory.into())
+                        }
+                        ReplayError::Invalid(_) => corrupt("invalid native intent"),
+                    })?;
+                    Ok(JournalRecord {
+                        sequence,
+                        prev: envelope.prev,
+                        digest,
+                        body,
+                    })
+                })
+                .map_err(unread(sequence))?
+        })
+        .map_err(unread(sequence))?
+}
+
+/// Why a record was not encoded: local exhaustion is retryable, and a
+/// value its frame or the codec refuses is the caller's.
+impl From<EncodeError> for JournalOpenError {
+    fn from(refusal: EncodeError) -> Self {
+        match refusal {
+            EncodeError::Allocation(_) | EncodeError::Unavailable => {
+                Self::Replay(io::ErrorKind::OutOfMemory.into())
             }
-        })?;
-    if end_position(0, frame.stored().len(), record.body.frame_limit()).is_none() {
-        return Err(corrupt("journal frame too large"));
+            EncodeError::TooLarge => Self::Encoding("journal frame too large"),
+            EncodeError::Codec(_) => Self::Encoding("journal encoding refused"),
+        }
     }
-    let expected = prefix(folded.next_sequence, folded.last_digest, record.digest);
-    let body = line
-        .strip_prefix(expected.as_bytes())
-        .and_then(|rest| rest.strip_suffix(b"}"))
-        .ok_or_else(|| corrupt("invalid journal sequence, predecessor or envelope"))?;
-    // An unsupported header can only refuse admission. It cannot authorize
-    // repair, even if its product identity matches and the suffix is torn.
-    if let RecordBody::Header(header) = &record.body
-        && header.schema_version != JOURNAL_SCHEMA_VERSION
-    {
-        return Err(JournalOpenError::UnsupportedSchema {
-            found: header.schema_version,
-        });
-    }
-    Ok(Received {
-        wire: record,
-        covered: body,
-    })
 }
 
 fn encode_record<A: NativeIntent, C: NativeIntent>(
+    owner: &Governance,
     folded: &FoldedJournal<A, C>,
     body: &RecordBody<A, C>,
-) -> Result<(JournalRecord<A, C>, Frame), JournalOpenError>
-where
-    NativeAction<A, C>: Encode + DecodeOwned,
-{
+) -> Result<(JournalRecord<A, C>, Frame), JournalOpenError> {
+    let covered = exact::encode_bounded(&owner.scope::<IntentFrame>(), body)?;
     let frame = linked_frame(
+        owner,
         folded.next_sequence,
         folded.last_digest,
-        body.frame_limit(),
-        |writer| {
-            sesame_types::v1::archive::write(writer, body).map_err(|_| "journal encoding refused")
-        },
-    )
-    .map_err(JournalOpenError::Encoding)?;
-    let record = envelope(folded, &frame)
-        .and_then(|received| received.retain())
-        .map_err(|error| match error {
-            JournalOpenError::Corrupt { .. } => {
-                JournalOpenError::Encoding("journal encoding cannot reopen")
-            }
-            other => other,
-        })?;
+        body.establishes(),
+        &covered,
+    )?;
+    let record = admit(owner, folded, &frame).map_err(|error| match error {
+        JournalOpenError::Corrupt { .. } => {
+            JournalOpenError::Encoding("journal encoding cannot reopen")
+        }
+        other => other,
+    })?;
     if &record.body != body {
         return Err(JournalOpenError::Encoding(
             "journal encoding changes intent",
@@ -1043,26 +1096,28 @@ where
     Ok((record, frame))
 }
 
+/// The one builder of a stored record: the link over `covered`, then the
+/// envelope around those bytes, written once into a frame of its exact
+/// length under the ceiling of its kind.
 fn linked_frame(
+    owner: &Governance,
     sequence: u64,
     prev: ChainDigest,
-    limit: u64,
-    write_body: impl FnOnce(&mut Writer) -> Result<(), &'static str>,
-) -> Result<Frame, &'static str> {
-    let mut writer = Writer::new(limit);
-    let envelope = prefix(sequence, prev, ChainDigest::GENESIS);
-    writer
-        .write_all(envelope.as_bytes())
-        .map_err(|_| "journal encoding refused")?;
-    let start = envelope.len();
-    write_body(&mut writer)?;
-    let line = writer.payload_mut();
-    let digest = chain_digest(prev, sequence, &line[start..])?;
-    line[..start].copy_from_slice(prefix(sequence, prev, digest).as_bytes());
-    writer
-        .write_all(b"}")
-        .map_err(|_| "journal encoding refused")?;
-    writer.finish().map_err(|_| "invalid journal framing")
+    establishes: bool,
+    covered: &[u8],
+) -> Result<Frame, JournalOpenError> {
+    let digest = chain_digest(prev, sequence, covered).map_err(JournalOpenError::Encoding)?;
+    let envelope = Envelope {
+        sequence,
+        prev,
+        digest,
+        body: EncodedBody(ByteSlice(covered)),
+    };
+    Ok(if establishes {
+        exact::encode_frame(&owner.scope::<IntentFrame>(), &envelope)?
+    } else {
+        exact::encode_frame(&owner.scope::<StateFrame>(), &envelope)?
+    })
 }
 
 // ============================================================================
@@ -1078,30 +1133,30 @@ struct Inner<A: NativeIntent, C: NativeIntent> {
 
 /// File-backed journal under root custody.
 pub struct FileJournal<A: NativeIntent, C: NativeIntent> {
+    owner: Arc<Governance>,
     inner: Mutex<Inner<A, C>>,
 }
 
 /// Identity the journal header must match.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct JournalIdentity {
-    pub product_domain: String,
-    pub helper_version: String,
+    pub product_domain: ProductDomain,
+    pub helper_version: Build,
 }
 
-impl<A: NativeIntent, C: NativeIntent> FileJournal<A, C>
-where
-    NativeAction<A, C>: Encode + DecodeOwned,
-{
+impl<A: NativeIntent, C: NativeIntent> FileJournal<A, C> {
     /// Open (creating if absent) `file_name` in `directory`, take the
     /// lifetime writer lock and validate every complete record and
     /// the product identity before preserving and repairing a torn tail.
-    /// An unsupported schema leaves the entire file untouched.
+    /// An unsupported schema leaves the entire file untouched. Every record
+    /// is read and written under `owner`, the binary's codec authority.
     ///
     /// # Errors
     ///
     /// Custody violations, another live writer, corruption, schema or
     /// product conflicts.
     pub fn open(
+        owner: Arc<Governance>,
         directory: &Path,
         custody: sesame_platform_unix::v1::custody::CustodyPolicy,
         file_name: &str,
@@ -1115,7 +1170,7 @@ where
             file.try_lock_exclusive_until_close()?;
             file
         };
-        let parsed = parse::<A, C>(&mut file, identity)?;
+        let parsed = parse::<A, C>(&owner, &mut file, identity)?;
         if parsed.torn {
             let evidence = format!("{file_name}.broken.{}", parsed.folded.next_sequence);
             trusted.preserve_copy(
@@ -1137,11 +1192,11 @@ where
         if inner.folded.header.is_none() {
             let header = RecordBody::Header(JournalHeader {
                 schema_version: JOURNAL_SCHEMA_VERSION,
-                journal_id: uuid::Uuid::now_v7(),
-                product_domain: sesame_types::v1::own_text(&identity.product_domain)?,
-                helper_version: sesame_types::v1::own_text(&identity.helper_version)?,
+                journal_id: JournalId::generate(),
+                product_domain: identity.product_domain.try_clone()?,
+                helper_version: identity.helper_version.try_clone()?,
             });
-            let (record, line) = encode_record(&inner.folded, &header)?;
+            let (record, line) = encode_record(&owner, &inner.folded, &header)?;
             let RecordBody::Header(header) = record.body else {
                 return Err(JournalOpenError::Encoding(
                     "journal header changed record type",
@@ -1157,6 +1212,7 @@ where
             inner.folded.last_digest = record.digest;
         }
         Ok(Self {
+            owner,
             inner: Mutex::new(inner),
         })
     }
@@ -1195,10 +1251,7 @@ fn execute_step(step: FileStep<'_>, file: &mut CustodyFile) -> Result<(), Custod
     }
 }
 
-impl<A: NativeIntent, C: NativeIntent> FileJournal<A, C>
-where
-    NativeAction<A, C>: Encode + DecodeOwned,
-{
+impl<A: NativeIntent, C: NativeIntent> FileJournal<A, C> {
     fn append_with(
         &self,
         event: JournalEvent<A, C>,
@@ -1217,7 +1270,8 @@ where
             }
         })?;
         let body = RecordBody::Event(event);
-        let (record, line) = encode_record(&inner.folded, &body).map_err(|error| match error {
+        let encoded = encode_record(&self.owner, &inner.folded, &body);
+        let (record, line) = encoded.map_err(|error| match error {
             JournalOpenError::Replay(source) => JournalAppendError::NotWritten {
                 source: Box::new(source),
             },
@@ -1278,10 +1332,7 @@ where
     }
 }
 
-impl<A: NativeIntent, C: NativeIntent> JournalStore<A, C> for FileJournal<A, C>
-where
-    NativeAction<A, C>: Encode + DecodeOwned,
-{
+impl<A: NativeIntent, C: NativeIntent> JournalStore<A, C> for FileJournal<A, C> {
     fn append(&self, event: JournalEvent<A, C>) -> Result<JournalRecord<A, C>, JournalAppendError> {
         self.append_with(event, execute_step)
     }
@@ -1320,6 +1371,7 @@ impl<A: NativeIntent, C: NativeIntent> FileJournal<A, C> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -1328,12 +1380,13 @@ mod tests {
     use sesame_storage_types::v1::operation::OperationFailure;
     use sesame_storage_types::v1::plan::StorageEffect;
     use sesame_storage_types::v1::recovery::ConvergencePolicy;
-    use sesame_types::v1::archive;
+    use sesame_types::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
 
     use super::*;
 
     use crate::v1::test_seams::backend::{FakeAction, FakeCondition, REFUSE_CONDITION, RELEASES};
     type TestJournal = FileJournal<FakeAction, FakeCondition>;
+    type TestBody = RecordBody<FakeAction, FakeCondition>;
 
     impl TestJournal {
         fn snapshot(&self) -> Result<FoldedJournal<FakeAction, FakeCondition>, JournalAppendError> {
@@ -1341,11 +1394,28 @@ mod tests {
         }
     }
 
+    fn owner() -> Arc<Governance> {
+        Arc::new(Governance::start())
+    }
+
     fn identity() -> JournalIdentity {
+        identified("zip.scopecreep.open-sesame")
+    }
+
+    fn identified(product_domain: &str) -> JournalIdentity {
         JournalIdentity {
-            product_domain: "zip.scopecreep.open-sesame".into(),
-            helper_version: "test".into(),
+            product_domain: ProductDomain::new(product_domain).unwrap(),
+            helper_version: Build::new("test").unwrap(),
         }
+    }
+
+    /// A stored record its file cannot hold whole: its header states sixteen
+    /// bytes and three follow.
+    const TORN: &[u8] = b"\x10\0\0\0\0\0\0\0abc";
+
+    /// The stored record of `body` as the next record of `folded`.
+    fn recorded(folded: &FoldedJournal<FakeAction, FakeCondition>, body: &TestBody) -> Frame {
+        encode_record(&owner(), folded, body).unwrap().1
     }
 
     fn action(id: &str) -> NativeAction<FakeAction, FakeCondition> {
@@ -1379,13 +1449,23 @@ mod tests {
             effects: vec![StorageEffect::CreateStorage; 2],
             storage_identity: None,
             protocol_version: crate::v1::testing::PROTOCOL_VERSION,
-            backend_version: "test".into(),
+            backend_version: Build::new("test").unwrap(),
             actions: vec![action("one"), action("two")],
         }
     }
 
     fn open(path: &Path) -> TestJournal {
-        TestJournal::open(path, CustodyPolicy::user_private(), "journal", &identity()).unwrap()
+        reopen(path, &identity()).unwrap()
+    }
+
+    fn reopen(path: &Path, identity: &JournalIdentity) -> Result<TestJournal, JournalOpenError> {
+        TestJournal::open(
+            owner(),
+            path,
+            CustodyPolicy::user_private(),
+            "journal",
+            identity,
+        )
     }
 
     fn act(
@@ -1407,49 +1487,47 @@ mod tests {
         }
     }
 
+    /// An action's state is its number, with its fields where it has any:
+    /// an identity only where one was observed, a disposition always.
     #[test]
-    fn action_dispositions_have_independent_positional_vectors() {
-        use sesame_types::v1::exact;
-        for (literal, state) in [
-            (&[0_u8][..], ActionState::Started),
+    fn action_states_are_closed_and_numbered() {
+        wire_cases(&[
+            (&[0x00][..], ActionState::Started),
             (
-                &[1, 0],
+                // `[1, {}]`
+                &[0x82, 0x01, 0xa0],
                 ActionState::AlreadySatisfied {
                     observed_identity: None,
                 },
             ),
-            (&[2, 0, 0, 0], completed()),
-            (
-                &[2, 0, 1, 1],
-                ActionState::Completed {
-                    observed_identity: None,
-                    disposition: Disposition::Deferred(DeferralReason::ApprovalRequired),
-                },
-            ),
-            (&[3], ActionState::Failed),
-            (&[4], ActionState::Indeterminate),
-        ] {
-            assert_eq!(exact::decode::<ActionState>(literal).unwrap(), state);
-        }
+            // `[2, {1: [0, 0]}]`
+            (&[0x82, 0x02, 0xa1, 0x01, 0x82, 0x00, 0x00], completed()),
+            (&[0x03], ActionState::Failed),
+            (&[0x04], ActionState::Indeterminate),
+        ]);
+        // `[2, {1: [1, 1]}]`
+        vector(
+            &ActionState::Completed {
+                observed_identity: None,
+                disposition: Disposition::Deferred(DeferralReason::ApprovalRequired),
+            },
+            &[0x82, 0x02, 0xa1, 0x01, 0x82, 0x01, 0x01],
+        );
         for invalid in [
-            &[5_u8][..],
-            &[1, 2],
-            &[2, 2, 0, 0],
-            &[2, 0, 2, 0],
-            &[2, 0, 0, 3],
-            &[2, 0, 1, 2],
-            &[3, 0],
-            &[4, 0],
+            // A completion and a deferral past the last, and a third
+            // disposition.
+            &[0x82, 0x02, 0xa1, 0x01, 0x82, 0x00, 0x03][..],
+            &[0x82, 0x02, 0xa1, 0x01, 0x82, 0x01, 0x02],
+            &[0x82, 0x02, 0xa1, 0x01, 0x82, 0x02, 0x00],
+            // Completed without a disposition, and an identity stated as null.
+            &[0x82, 0x02, 0xa0],
+            &[0x82, 0x01, 0xa1, 0x00, 0xf6],
+            // A narrative beside a failure, in either failed state.
+            &[0x82, 0x03, 0xa1, 0x00, 0x61, b'x'],
+            &[0x82, 0x04, 0xa1, 0x00, 0x61, b'x'],
         ] {
-            assert!(
-                exact::decode::<ActionState>(invalid).is_err(),
-                "{invalid:?}"
-            );
+            refuses::<ActionState>(invalid);
         }
-    }
-
-    #[test]
-    fn action_states_retain_closed_outcomes_and_refuse_narratives() {
         for state in [
             ActionState::Started,
             ActionState::AlreadySatisfied {
@@ -1459,44 +1537,43 @@ mod tests {
             ActionState::Failed,
             ActionState::Indeterminate,
         ] {
-            let retained = ActionState::try_from(&state).unwrap();
-            assert_eq!(retained, state);
-        }
-        for invalid in [
-            r#"{"Failed":{"error":"native stderr"}}"#,
-            r#"{"Indeterminate":{"error":"native stderr"}}"#,
-            r#"{"Completed":{"observed_identity":null,"disposition":{"Completed":"unknown"}}}"#,
-            r#"{"Completed":{"observed_identity":null,"disposition":{"Deferred":"unknown"}}}"#,
-        ] {
-            assert!(
-                archive::decode::<ActionState>(invalid.as_bytes()).is_err(),
-                "{invalid}"
-            );
+            assert_eq!(state.try_clone().unwrap(), state);
         }
     }
 
+    /// An intent whose second action is outside its native domain is
+    /// written, and replays to nothing: the first action's three values are
+    /// reclaimed, and the record lent is unchanged for the next reader.
     #[test]
-    fn rejected_intent_reclaims_actions_before_the_enclosing_record_exists() {
-        type Intent = OperationIntent<FakeAction, FakeCondition>;
+    fn a_refused_intent_reclaims_the_actions_replayed_before_it() {
+        let owner = owner();
+        let scope = owner.scope::<IntentFrame>();
+        let established = |intent| TestBody::Event(JournalEvent::Established { intent });
+        let mut invalid = intent(OperationId::generate());
+        invalid.actions[1].action = FakeAction(String::new()).into();
+        let invalid = exact::encode_bounded(&scope, &established(invalid)).unwrap();
+        let source = established(intent(OperationId::generate()));
+        let valid = exact::encode_bounded(&scope, &source).unwrap();
 
-        let source = intent(OperationId::generate());
-        let text = serde_json::to_string(&source).unwrap();
-        let prefix = text.strip_suffix('}').unwrap();
-        for (invalid, acquired) in [
-            (text.replace("\"do-two\"", "\"\""), 3),
-            (format!("{prefix},\"unknown\":0}}"), 6),
-            (format!("{prefix},\"actions\":[]}}"), 6),
-            (format!("{text}[]"), 6),
-        ] {
-            RELEASES.set(0);
-            assert!(sesame_types::v1::archive::decode::<Intent>(invalid.as_bytes()).is_err());
-            assert_eq!(RELEASES.get(), acquired);
-            let retried = sesame_types::v1::archive::decode::<Intent>(text.as_bytes()).unwrap();
-            assert_eq!(retried, source);
-            assert_eq!(RELEASES.get(), acquired);
-            drop(retried);
-            assert_eq!(RELEASES.get(), acquired + 6);
-        }
+        RELEASES.set(0);
+        let refused = scope
+            .decode(
+                &invalid,
+                |stored: &StoredBody<FakeAction, FakeCondition>| TestBody::replay(stored),
+            )
+            .unwrap();
+        assert!(matches!(refused, Err(ReplayError::Invalid(_))));
+        assert_eq!(RELEASES.get(), 3);
+        let replayed = scope
+            .decode(&valid, |stored: &StoredBody<FakeAction, FakeCondition>| {
+                TestBody::replay(stored)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed, source);
+        assert_eq!(RELEASES.get(), 3);
+        drop(replayed);
+        assert_eq!(RELEASES.get(), 9);
     }
 
     #[test]
@@ -1509,7 +1586,7 @@ mod tests {
         let original = intent(id);
         let condition_count = original.actions.len() * 2;
         let event = || JournalEvent::Established {
-            intent: OperationIntent::try_from(&original).unwrap(),
+            intent: original.try_clone().unwrap(),
         };
         let sequence = journal.snapshot().unwrap().next_sequence;
         let memory = FakeJournal::new();
@@ -1537,24 +1614,27 @@ mod tests {
     }
 
     #[test]
-    fn native_retention_refusal_leaves_the_wire_and_fold_usable() {
+    fn native_retention_refusal_leaves_the_frame_and_fold_usable() {
         let id = OperationId::generate();
         let root = CustodyRoot::new();
+        let owner = owner();
         let mut fold = open(root.path()).snapshot().unwrap();
         let source = RecordBody::Event(JournalEvent::Established { intent: intent(id) });
-        let (_, frame) = encode_record(&fold, &source).unwrap();
-        let received = envelope(&fold, &frame).unwrap();
+        let frame = recorded(&fold, &source);
+        let stored = frame.stored().to_vec();
         RELEASES.set(0);
         REFUSE_CONDITION.set(Some(3));
         assert!(
-            matches!(received.retain(), Err(JournalOpenError::Replay(error))
+            matches!(admit(&owner, &fold, &frame), Err(JournalOpenError::Replay(error))
             if error.kind() == io::ErrorKind::OutOfMemory)
         );
+        // The first action's three values and the second's first two.
         assert_eq!(RELEASES.get(), 5);
-        let record = received.retain().unwrap();
-        drop(received);
+        assert_eq!(frame.stored(), stored);
+        let record = admit(&owner, &fold, &frame).unwrap();
+        // A lent record holds no native value, so releasing it reclaims none.
         drop(frame);
-        assert_eq!(RELEASES.get(), 11);
+        assert_eq!(RELEASES.get(), 5);
         assert_eq!(record.body, source);
         let RecordBody::Event(event) = record.body else {
             panic!("missing event")
@@ -1563,65 +1643,42 @@ mod tests {
         let snapshot = fold.operations[&id].clone();
         assert!(Arc::ptr_eq(&snapshot.intent, &fold.operations[&id].intent));
         drop(fold);
-        assert_eq!(RELEASES.get(), 11);
+        assert_eq!(RELEASES.get(), 5);
         assert_eq!(
             snapshot.intent.actions[1].postcondition.as_ref().0,
             "present"
         );
         drop(snapshot);
-        assert_eq!(RELEASES.get(), 17);
+        assert_eq!(RELEASES.get(), 11);
         drop(source);
-        assert_eq!(RELEASES.get(), 23);
+        assert_eq!(RELEASES.get(), 17);
     }
 
+    /// What a record's link covers is its body as it was encoded once, and
+    /// the intent replayed from it outlives the frame it was read from.
     #[test]
-    fn retained_intent_survives_wire_reclamation_and_frame_release() {
+    fn a_replayed_intent_outlives_its_frame_and_is_linked_by_its_stored_body() {
         let operation_id = OperationId::generate();
+        let owner = owner();
         let source = RecordBody::Event(JournalEvent::Established {
             intent: intent(operation_id),
         });
         let folded = FoldedJournal::default();
-        let (expected, frame) = encode_record(&folded, &source).unwrap();
+        let (expected, frame) = encode_record(&owner, &folded, &source).unwrap();
+        let covered = exact::encode_bounded(&owner.scope::<IntentFrame>(), &source).unwrap();
         drop(source);
-        let received = envelope(&folded, &frame).unwrap();
-        let retained = received.retain().unwrap();
+        let retained = admit(&owner, &folded, &frame).unwrap();
         assert_eq!(
-            chain_digest(retained.prev, retained.sequence, received.covered).unwrap(),
+            chain_digest(retained.prev, retained.sequence, &covered).unwrap(),
             retained.digest
         );
-        let RecordBody::Event(JournalEvent::Established { intent: wire }) = &received.wire.body
-        else {
-            panic!("expected durable intent")
-        };
+        // The stored record holds those bytes whole, once.
+        let payload = frame.payload();
+        assert!(payload.ends_with(&covered));
+        drop(frame);
         let RecordBody::Event(JournalEvent::Established { intent }) = &retained.body else {
             panic!("expected retained intent")
         };
-        assert_ne!(
-            wire.backend_version.as_ptr(),
-            intent.backend_version.as_ptr()
-        );
-        assert_ne!(wire.effects.as_ptr(), intent.effects.as_ptr());
-        assert_ne!(wire.actions.as_ptr(), intent.actions.as_ptr());
-        for (original, owned) in wire.actions.iter().zip(&intent.actions) {
-            assert_ne!(
-                original.action_id.as_str().as_ptr(),
-                owned.action_id.as_str().as_ptr()
-            );
-            assert_ne!(
-                original.action.as_ref().0.as_ptr(),
-                owned.action.as_ref().0.as_ptr()
-            );
-            assert_ne!(
-                original.precondition.as_ref().0.as_ptr(),
-                owned.precondition.as_ref().0.as_ptr()
-            );
-            assert_ne!(
-                original.postcondition.as_ref().0.as_ptr(),
-                owned.postcondition.as_ref().0.as_ptr()
-            );
-        }
-        drop(received);
-        drop(frame);
         assert_eq!(intent.operation_id, operation_id);
         assert_eq!(intent.actions[1].action.as_ref().0, "do-two");
         assert_eq!(retained.body, expected.body);
@@ -1739,10 +1796,7 @@ mod tests {
             ),
         ] {
             let before = recompute(&fold);
-            let proposed = fold
-                .stage(JournalEvent::try_from(&event).unwrap())
-                .unwrap()
-                .proposed;
+            let proposed = fold.stage(event.try_clone().unwrap()).unwrap().proposed;
             assert_eq!(fold.reserved_slots, before);
             assert_eq!(recompute(&fold), before);
             fold.apply(event).unwrap();
@@ -1772,7 +1826,7 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             let previous = journal.snapshot().unwrap();
             let mut steps = Vec::new();
-            let retry = JournalEvent::try_from(&event).unwrap();
+            let retry = event.try_clone().unwrap();
             let result = journal.append_with(retry, |step, file| {
                 match step {
                     FileStep::Append(bytes) => {
@@ -1842,7 +1896,7 @@ mod tests {
             let event = JournalEvent::Established { intent: intent(op) };
             let path = root.path().join("journal");
             let before = std::fs::read(&path).unwrap();
-            let retry = JournalEvent::try_from(&event).unwrap();
+            let retry = event.try_clone().unwrap();
             let result = journal.append_with(retry, |step, file| match step {
                 FileStep::Append(bytes) if fault != Fault::CommitSync => {
                     file.append(&bytes[..10])?;
@@ -1956,7 +2010,7 @@ mod tests {
         let path = root.path().to_path_buf();
         let _first = open(&path);
         assert!(matches!(
-            TestJournal::open(&path, CustodyPolicy::user_private(), "journal", &identity()),
+            reopen(&path, &identity()),
             Err(JournalOpenError::Custody(
                 sesame_platform_unix::v1::custody::CustodyError::Locked { .. }
             ))
@@ -1968,34 +2022,27 @@ mod tests {
         let root = CustodyRoot::new();
         let path = root.path().to_path_buf();
         drop(open(&path));
-        let other = JournalIdentity {
-            product_domain: "io.example.other".into(),
-            helper_version: "test".into(),
-        };
         assert!(matches!(
-            TestJournal::open(&path, CustodyPolicy::user_private(), "journal", &other),
-            Err(JournalOpenError::ProductConflict { .. })
+            reopen(&path, &identified("io.example.other")),
+            Err(JournalOpenError::ProductConflict { found, expected })
+                if found == "zip.scopecreep.open-sesame" && expected == "io.example.other"
         ));
     }
 
+    /// A file that begins with a torn record, or with bytes of another
+    /// format, has no header to authorize a repair: it is left as it is.
     #[test]
     fn unidentified_torn_journal_is_untouched() {
-        let root = CustodyRoot::new();
-        root.held().create_file("journal", b"{partial").unwrap();
-        assert!(matches!(
-            TestJournal::open(
-                root.path(),
-                CustodyPolicy::user_private(),
-                "journal",
-                &identity()
-            ),
-            Err(JournalOpenError::Corrupt { sequence: 0, .. })
-        ));
-        assert_eq!(
-            std::fs::read(root.path().join("journal")).unwrap(),
-            b"{partial"
-        );
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        for content in [TORN, &b"{\"sequence\":0,\"prev\":\"00"[..]] {
+            let root = CustodyRoot::new();
+            root.held().create_file("journal", content).unwrap();
+            assert!(matches!(
+                reopen(root.path(), &identity()),
+                Err(JournalOpenError::Corrupt { sequence: 0, .. })
+            ));
+            assert_eq!(std::fs::read(root.path().join("journal")).unwrap(), content);
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -2004,42 +2051,33 @@ mod tests {
         drop(open(root.path()));
         let file = root.path().join("journal");
         let mut original = std::fs::read(&file).unwrap();
-        original.extend_from_slice(b"torn");
+        original.extend_from_slice(TORN);
         std::fs::write(&file, &original).unwrap();
-        let other = JournalIdentity {
-            product_domain: "io.example.other".into(),
-            ..identity()
-        };
         assert!(matches!(
-            TestJournal::open(
-                root.path(),
-                CustodyPolicy::user_private(),
-                "journal",
-                &other
-            ),
+            reopen(root.path(), &identified("io.example.other")),
             Err(JournalOpenError::ProductConflict { .. })
         ));
         assert_eq!(std::fs::read(file).unwrap(), original);
         assert!(!root.path().join("journal.broken.1").exists());
     }
 
+    /// Every byte of a stored body is covered by its link: one changed
+    /// letter of the helper's build label, still a build label, is refused.
     #[test]
-    fn body_whitespace_is_part_of_the_link() {
+    fn every_byte_of_a_body_is_part_of_the_link() {
         let root = CustodyRoot::new();
         drop(open(root.path()));
         let file = root.path().join("journal");
-        let text = std::fs::read_to_string(&file).unwrap();
-        let changed = text.replace("\"Header\":", "\"Header\": ");
-        assert_ne!(text, changed);
-        std::fs::write(file, changed).unwrap();
+        let mut stored = std::fs::read(&file).unwrap();
+        let label = stored
+            .windows(5)
+            .rposition(|window| window == b"\x64test")
+            .unwrap();
+        stored[label + 4] = b'u';
+        std::fs::write(file, stored).unwrap();
         assert!(matches!(
-            TestJournal::open(
-                root.path(),
-                CustodyPolicy::user_private(),
-                "journal",
-                &identity()
-            ),
-            Err(JournalOpenError::Corrupt { sequence: 0, .. })
+            reopen(root.path(), &identity()),
+            Err(JournalOpenError::Corrupt { sequence: 0, detail }) if detail == "digest mismatch"
         ));
     }
 
@@ -2052,8 +2090,8 @@ mod tests {
     ) {
         let snapshot = journal.snapshot().unwrap();
         assert_eq!(snapshot.next_sequence, sequence);
-        let body = RecordBody::Event(JournalEvent::try_from(&event).unwrap());
-        let (_, frame) = encode_record(&snapshot, &body).unwrap();
+        let body = RecordBody::Event(event.try_clone().unwrap());
+        let frame = recorded(&snapshot, &body);
         let path = root.path().join("journal");
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(
@@ -2070,7 +2108,7 @@ mod tests {
             .write_all(frame.stored())
             .unwrap();
         assert!(matches!(
-            TestJournal::open(root.path(), CustodyPolicy::user_private(), "journal", &identity()),
+            reopen(root.path(), &identity()),
             Err(JournalOpenError::Corrupt { sequence: found, .. }) if found == sequence
         ));
     }
@@ -2170,8 +2208,7 @@ mod tests {
             .append(act(op, "one", ActionState::Started))
             .unwrap();
         let outcome = || act(op, "one", ActionState::Indeterminate);
-        let (_, frame) =
-            encode_record(&journal.snapshot().unwrap(), &RecordBody::Event(outcome())).unwrap();
+        let frame = recorded(&journal.snapshot().unwrap(), &RecordBody::Event(outcome()));
         let required = STATE_FRAME_BYTES + u64::try_from(frame.stored().len()).unwrap();
         journal.inner.lock().unwrap().len = MAX_JOURNAL_BYTES - required + 1;
         assert!(matches!(
@@ -2291,9 +2328,20 @@ mod tests {
         rejected_on_append_and_replay(&root, journal, act(op, "one", ActionState::Started), 3);
     }
 
-    fn terminal_prefix(root: &CustodyRoot, op: OperationId) -> u64 {
-        use std::io::Write;
+    fn stored_len(frame: &Frame) -> u64 {
+        u64::try_from(frame.stored().len()).unwrap()
+    }
 
+    /// A journal holding `op`, established, and a real chain after it that
+    /// ends `left(exact)` bytes before the limit, `exact` being what `op`'s
+    /// terminal record occupies there. Reopen must validate all of it.
+    ///
+    /// The chain is operations with no actions, each established and then
+    /// failed, so none holds a reservation. An establishing record is as
+    /// long as its build label makes it, which is how the last one is made
+    /// to end where it must.
+    fn terminal_prefix(root: &CustodyRoot, op: OperationId, left: impl Fn(u64) -> u64) -> u64 {
+        let owner = owner();
         let path = root.path().join("journal");
         let journal = open(root.path());
         let mut plan = intent(op);
@@ -2305,66 +2353,66 @@ mod tests {
         let mut folded = journal.snapshot().unwrap();
         drop(journal);
 
-        // Build a real chain of unsuccessful attempts without thousands of
-        // syncs. Reopen must independently validate all of it before append.
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-        let remaining = MAX_JOURNAL_BYTES - file.metadata().unwrap().len();
-        // Distribute authenticated JSON whitespace evenly over the failures.
-        // Reserve the terminal frame at its actual sequence (decimal width).
-        let attempts = remaining.div_ceil(STATE_FRAME_BYTES);
-        folded.next_sequence += 2 * attempts;
-        let (_, exact) = encode_record(
-            &folded,
-            &RecordBody::Event(terminal(op, OperationFailure::Verification)),
-        )
-        .unwrap();
-        folded.next_sequence -= 2 * attempts;
-        let available = remaining
-            .checked_sub(u64::try_from(exact.stored().len()).unwrap())
-            .unwrap();
-        for index in 0..attempts {
-            let budget = available / attempts + u64::from(index < available % attempts);
-            let (record, start) = encode_record(
-                &folded,
-                &RecordBody::Event(act(op, "one", ActionState::Started)),
-            )
-            .unwrap();
-            file.write_all(start.stored()).unwrap();
-            folded.next_sequence += 1;
-            folded.last_digest = record.digest;
+        let mut length = file.metadata().unwrap().len();
+        let failed = |id| TestBody::Event(terminal(id, OperationFailure::Verification));
+        let established = |id, label: usize| {
+            let mut plan = intent(id);
+            plan.actions.clear();
+            plan.effects.clear();
+            plan.backend_version = Build::new("x".repeat(label)).unwrap();
+            TestBody::Event(JournalEvent::Established { intent: plan })
+        };
+        // A failure's record `ahead` records on: every failure is one size
+        // but for the width of its sequence.
+        let failure_len = |folded: &mut FoldedJournal<FakeAction, FakeCondition>, ahead: u64| {
+            folded.next_sequence += ahead;
+            let size = stored_len(&recorded(folded, &failed(op)));
+            folded.next_sequence -= ahead;
+            size
+        };
+        loop {
+            // After this establishment come its own failure and, were it
+            // the last, what is left for the terminal record.
+            let reserved = failure_len(&mut folded, 1) + left(failure_len(&mut folded, 2));
+            let space = MAX_JOURNAL_BYTES - length - reserved;
+            let last = space <= INTENT_FRAME_BYTES;
+            let target = if last { space } else { INTENT_FRAME_BYTES / 2 };
 
-            let (failure, frame) = encode_record(
-                &folded,
-                &RecordBody::Event(act(op, "one", ActionState::Failed)),
-            )
-            .unwrap();
-            let padding = usize::try_from(budget)
+            let id = OperationId::generate();
+            let shortest = stored_len(&recorded(&folded, &established(id, 1)));
+            // A label's head and its envelope's grow by a few bytes with
+            // it: start short of the target and close in.
+            let mut label = usize::try_from(target - shortest)
                 .unwrap()
-                .checked_sub(start.stored().len() + frame.stored().len())
-                .expect("attempt must fit its share of the journal");
-            let body = envelope(&folded, &frame).unwrap().covered;
-            let padded = linked_frame(
-                failure.sequence,
-                failure.prev,
-                failure.body.frame_limit(),
-                |writer| {
-                    writer.write_all(body).unwrap();
-                    writer.write_all(&vec![b' '; padding]).unwrap();
-                    Ok(())
-                },
-            )
-            .unwrap();
-            let linked = envelope(&folded, &padded).unwrap().retain().unwrap();
-            file.write_all(padded.stored()).unwrap();
-            folded.next_sequence += 1;
-            folded.last_digest = linked.digest;
+                .saturating_sub(16)
+                + 1;
+            let establishment = loop {
+                let encoded = encode_record(&owner, &folded, &established(id, label)).unwrap();
+                if stored_len(&encoded.1) >= target {
+                    break encoded;
+                }
+                label += 1;
+            };
+            assert_eq!(stored_len(&establishment.1), target);
+            // Each record is written before the next is linked to it.
+            let mut chain =
+                |folded: &mut FoldedJournal<FakeAction, FakeCondition>,
+                 (record, frame): (JournalRecord<_, _>, Frame)| {
+                    file.write_all(frame.stored()).unwrap();
+                    length += stored_len(&frame);
+                    folded.next_sequence += 1;
+                    folded.last_digest = record.digest;
+                };
+            chain(&mut folded, establishment);
+            let failure = encode_record(&owner, &folded, &failed(id)).unwrap();
+            chain(&mut folded, failure);
+            if last {
+                break;
+            }
         }
         file.sync_all().unwrap();
-        let length = file.metadata().unwrap().len();
-        assert_eq!(
-            length + u64::try_from(exact.stored().len()).unwrap(),
-            MAX_JOURNAL_BYTES
-        );
+        assert_eq!(length, file.metadata().unwrap().len());
         length
     }
 
@@ -2378,70 +2426,63 @@ mod tests {
         }
     }
 
+    /// A stored record is a multiple of eight bytes, so the limit is met one
+    /// such unit short, exactly, and with one to spare.
     #[test]
     fn terminal_frame_obeys_the_inclusive_file_limit() {
-        use std::io::Write;
+        let failure = |op| terminal(op, OperationFailure::Verification);
 
+        // Eight bytes short of the terminal record's room: refused whole.
         let root = CustodyRoot::new();
         let path = root.path().join("journal");
         let op = OperationId::generate();
-        let prefix_len = terminal_prefix(&root, op);
+        let prefix_len = terminal_prefix(&root, op, |exact| exact - 8);
         let journal = open(root.path());
         assert!(matches!(
-            journal.append(terminal(op, OperationFailure::Indeterminate)),
+            journal.append(failure(op)),
             Err(JournalAppendError::Rejected { .. })
         ));
+        drop(journal);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), prefix_len);
-        journal
-            .append(terminal(op, OperationFailure::Application))
-            .unwrap();
-        drop(journal);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            MAX_JOURNAL_BYTES - 1
-        );
-        assert!(
-            open(root.path())
-                .operation(op)
-                .unwrap()
-                .unwrap()
-                .state
-                .is_terminal()
-        );
 
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        file.set_len(prefix_len).unwrap();
-        let journal = open(root.path());
-        journal
-            .append(terminal(op, OperationFailure::Verification))
-            .unwrap();
-        drop(journal);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_JOURNAL_BYTES);
-        assert!(
-            open(root.path())
-                .operation(op)
-                .unwrap()
-                .unwrap()
-                .state
-                .is_terminal()
-        );
-        file.write_all(b"x").unwrap();
-        assert!(matches!(
-            TestJournal::open(
-                root.path(),
-                CustodyPolicy::user_private(),
-                "journal",
-                &identity()
-            ),
-            Err(JournalOpenError::Custody(_))
-        ));
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            MAX_JOURNAL_BYTES + 1
-        );
+        for spare in [8, 0] {
+            let root = CustodyRoot::new();
+            let path = root.path().join("journal");
+            let op = OperationId::generate();
+            terminal_prefix(&root, op, |exact| exact + spare);
+            let journal = open(root.path());
+            journal.append(failure(op)).unwrap();
+            drop(journal);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                MAX_JOURNAL_BYTES - spare
+            );
+            assert!(
+                open(root.path())
+                    .operation(op)
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .is_terminal()
+            );
+            if spare == 0 {
+                // One byte past the limit is no journal of this store.
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"x")
+                    .unwrap();
+                assert!(matches!(
+                    reopen(root.path(), &identity()),
+                    Err(JournalOpenError::Custody(_))
+                ));
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().len(),
+                    MAX_JOURNAL_BYTES + 1
+                );
+            }
+        }
     }
 
     #[test]
@@ -2469,13 +2510,11 @@ mod tests {
         let event = JournalEvent::Established {
             intent: intent(OperationId::generate()),
         };
-        let (_, line) = encode_record(
+        let line = recorded(
             &journal.snapshot().unwrap(),
-            &RecordBody::Event(JournalEvent::try_from(&event).unwrap()),
-        )
-        .unwrap();
-        journal.inner.lock().unwrap().len =
-            MAX_JOURNAL_BYTES - u64::try_from(line.stored().len()).unwrap() + 1;
+            &RecordBody::Event(event.try_clone().unwrap()),
+        );
+        journal.inner.lock().unwrap().len = MAX_JOURNAL_BYTES - stored_len(&line) + 1;
         assert!(matches!(
             journal.append(event),
             Err(JournalAppendError::Rejected { .. })
@@ -2494,18 +2533,16 @@ mod tests {
             let mut header = open(root.path()).snapshot().unwrap().header.unwrap();
             header.schema_version = version;
             // The chain is valid. Only the version can refuse this header.
-            let body = RecordBody::<FakeAction, FakeCondition>::Header(header);
-            let frame = linked_frame(0, ChainDigest::GENESIS, body.frame_limit(), |writer| {
-                archive::write(writer, &body).unwrap();
-                Ok(())
-            })
-            .unwrap();
-            let bytes = [frame.stored(), b"{partial"].concat();
+            let owner = owner();
+            let body = TestBody::Header(header);
+            let covered = exact::encode_bounded(&owner.scope::<IntentFrame>(), &body).unwrap();
+            let frame = linked_frame(&owner, 0, ChainDigest::GENESIS, false, &covered).unwrap();
+            let bytes = [frame.stored(), TORN].concat();
             std::fs::write(&path, &bytes).unwrap();
             let original = std::fs::metadata(&path).unwrap();
             for _ in 0..2 {
                 assert!(matches!(
-                    TestJournal::open(root.path(), CustodyPolicy::user_private(), "journal", &identity()),
+                    reopen(root.path(), &identity()),
                     Err(JournalOpenError::UnsupportedSchema { found }) if found == version
                 ));
                 let current = std::fs::metadata(&path).unwrap();
@@ -2519,67 +2556,100 @@ mod tests {
         }
     }
 
+    /// `{0: 3, 1: h'00…01', 2: "io.example", 3: "v1"}`: a header's fields are
+    /// held to their rules where it is read, as where it is made.
     #[test]
-    fn journal_identifiers_are_checked_before_retention_and_publication() {
-        let literal = r#"{"schema_version":2,"journal_id":"00000000-0000-0000-0000-000000000001","product_domain":"io.example","helper_version":"v1"}"#;
-        let header: JournalHeader = archive::decode(literal.as_bytes()).unwrap();
-        assert_eq!(serde_json::to_string(&header).unwrap(), literal);
-        for (valid, invalid) in [("io.example", "io..example"), ("v1", "v/1")] {
-            let wire = literal.replace(valid, invalid);
-            assert!(archive::decode::<JournalHeader>(wire.as_bytes()).is_err());
-        }
-        let mut invalid = header.clone();
-        invalid.product_domain = "single".into();
-        assert!(serde_json::to_vec(&invalid).is_err());
-        let mut invalid = header;
-        invalid.helper_version = "v/1".into();
-        assert!(serde_json::to_vec(&invalid).is_err());
-
-        let mut plan = intent(OperationId::generate());
-        let wire = serde_json::to_string(&plan).unwrap();
-        let malformed = wire.replace(r#""backend_version":"test""#, r#""backend_version":"a/b""#);
-        assert_ne!(wire, malformed);
-        assert!(
-            archive::decode::<OperationIntent<FakeAction, FakeCondition>>(malformed.as_bytes())
-                .is_err()
+    fn a_header_is_closed_and_its_identifiers_are_ruled() {
+        const HEADER: &[u8] = b"\xa4\x00\x03\x01\x50\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\
+            \x02\x6aio.example\x03\x62v1";
+        let header = JournalHeader {
+            schema_version: 3,
+            journal_id: JournalId::new(uuid::Uuid::from_u128(1)).unwrap(),
+            product_domain: ProductDomain::new("io.example").unwrap(),
+            helper_version: Build::new("v1").unwrap(),
+        };
+        vector(&header, HEADER);
+        let retained = header.try_clone().unwrap();
+        assert_eq!(retained, header);
+        assert_ne!(
+            retained.product_domain.as_ref().as_ptr(),
+            header.product_domain.as_ref().as_ptr()
         );
-        plan.backend_version.clear();
-        assert!(serde_json::to_vec(&plan).is_err());
+        let replaced = |from: &[u8], to: &[u8]| {
+            let at = HEADER.windows(from.len()).position(|w| w == from).unwrap();
+            [&HEADER[..at], to, &HEADER[at + from.len()..]].concat()
+        };
+        for invalid in [
+            // A domain with an empty label, and one of one label.
+            replaced(b"\x6aio.example", b"\x6bio..example"),
+            replaced(b"\x6aio.example", b"\x66single"),
+            // A build label with a separator.
+            replaced(b"\x62v1", b"\x63v/1"),
+            // The nil journal, and a fifth field.
+            replaced(b"\x01\x02", b"\x00\x02"),
+            [&[0xa5][..], &HEADER[1..], &[0x04, 0x00]].concat(),
+        ] {
+            refuses::<JournalHeader>(&invalid);
+        }
+        assert!(ProductDomain::new("single").is_err());
+        assert!(Build::new("v/1").is_err());
+        assert!(Build::new("").is_err());
     }
 
+    /// The stored header record, written by hand: its eight-byte record
+    /// header (134 bytes of payload, two zeros after it), the envelope
+    /// `{0: 0, 1: h'00…', 2: digest, 3: h'body'}` and the 58-byte body
+    /// `[0, {0: 3, 1: h'00…01', 2: "zip.scopecreep.open-sesame", 3: "test"}]`.
+    ///
+    /// The digest is `b3sum` of the 132-byte transcript written apart from
+    /// this code: `sesame.storage.journal.v3\0`, 32 zero bytes, the sequence
+    /// and the body's length as big-endian `u64`, then the body.
     #[test]
-    fn schema_two_header_matches_the_binary_transcript() {
-        let expected = concat!(
-            r#"{"sequence":0,"prev":"0000000000000000000000000000000000000000000000000000000000000000","#,
-            r#""digest":"9d446e222ebc5555e86bd7b99ddb210e3628bb385d96a1ea2bdae6b073f5d8c1","body":"#,
-            r#"{"Header":{"schema_version":2,"journal_id":"00000000-0000-0000-0000-000000000001","#,
-            r#""product_domain":"zip.scopecreep.open-sesame","helper_version":"test"}}}"#,
-            "\n"
-        );
+    fn schema_three_header_matches_the_binary_transcript() {
+        const BODY: &[u8] = b"\x82\x00\xa4\x00\x03\x01\x50\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\
+            \x02\x78\x1azip.scopecreep.open-sesame\x03\x64test";
+        const DIGEST: [u8; 32] = [
+            0x31, 0xea, 0x4e, 0xae, 0xc7, 0x27, 0x73, 0x28, 0x6e, 0xca, 0xde, 0xf9, 0xdc, 0x01,
+            0xe5, 0x85, 0xd6, 0xaa, 0x6b, 0xde, 0x76, 0x26, 0x1e, 0xf6, 0xdb, 0x31, 0x14, 0x70,
+            0xd5, 0x79, 0x1a, 0x59,
+        ];
+        assert_eq!(BODY.len(), 58);
+        let expected = [
+            &b"\x86\0\0\0\0\0\0\x02"[..],
+            b"\xa4\x00\x00\x01\x58\x20",
+            &[0; 32],
+            b"\x02\x58\x20",
+            &DIGEST,
+            b"\x03\x58\x3a",
+            BODY,
+            &[0; 2],
+        ]
+        .concat();
+        assert_eq!(expected.len(), 144);
+
         let root = CustodyRoot::new();
-        root.held()
-            .create_file("journal", expected.as_bytes())
-            .unwrap();
+        root.held().create_file("journal", &expected).unwrap();
         let state = open(root.path()).snapshot().unwrap();
+        assert_eq!(state.next_sequence, 1);
+        assert_eq!(
+            format!("{:?}", state.last_digest),
+            blake3::Hash::from_bytes(DIGEST).to_hex().as_str()
+        );
         let header = state.header.unwrap();
-        assert_eq!(header.journal_id, uuid::Uuid::from_u128(1));
+        assert_eq!(*header.journal_id.as_uuid(), uuid::Uuid::from_u128(1));
         let (record, frame) = encode_record(
+            &owner(),
             &FoldedJournal::<FakeAction, FakeCondition>::default(),
             &RecordBody::Header(header),
         )
         .unwrap();
-        assert_eq!(frame.stored(), expected.as_bytes());
-        let wire = Wire {
-            sequence: record.sequence,
-            prev: record.prev,
-            digest: record.digest,
-            body: &record.body,
-        };
-        assert_eq!(serde_json::to_vec(&wire).unwrap(), frame.payload());
-        assert_eq!(
-            prefix(record.sequence, record.prev, record.digest),
-            expected.split_once(r#"{"Header":"#).unwrap().0
-        );
+        assert_eq!(frame.stored(), expected);
+        assert_eq!(record.digest, state.last_digest);
+        // The body is one closed value of two kinds.
+        complete(BODY, |body: &StoredBody<FakeAction, FakeCondition>| {
+            assert!(matches!(body, BodyRecord::Header(_)));
+        });
+        refuses::<StoredBody<FakeAction, FakeCondition>>(&[&[0x82, 0x02][..], &BODY[2..]].concat());
     }
 
     #[test]
@@ -2589,14 +2659,10 @@ mod tests {
         let path = root.path().join("journal");
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let size = file.metadata().unwrap().len() + INTENT_FRAME_BYTES;
+        // Zeros state a record of no length, which no writer makes.
         file.set_len(size).unwrap();
         assert!(matches!(
-            TestJournal::open(
-                root.path(),
-                CustodyPolicy::user_private(),
-                "journal",
-                &identity()
-            ),
+            reopen(root.path(), &identity()),
             Err(JournalOpenError::Corrupt { sequence: 1, .. })
         ));
         assert_eq!(file.metadata().unwrap().len(), size);
@@ -2642,18 +2708,13 @@ mod tests {
         drop(open(root.path()));
         let path = root.path().join("journal");
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes.extend_from_slice(b"{partial");
+        bytes.extend_from_slice(TORN);
         std::fs::write(&path, &bytes).unwrap();
         root.held()
             .create_file("journal.broken.1", b"prior")
             .unwrap();
         assert!(matches!(
-            TestJournal::open(
-                root.path(),
-                CustodyPolicy::user_private(),
-                "journal",
-                &identity()
-            ),
+            reopen(root.path(), &identity()),
             Err(JournalOpenError::Custody(
                 sesame_platform_unix::v1::custody::CustodyError::AlreadyExists { .. }
             ))
@@ -2678,8 +2739,26 @@ mod tests {
         }
         let file = path.join("journal");
         let valid = std::fs::read(&file).unwrap();
+        // The next record, cut off inside its header and inside its payload.
+        let journal = open(&path);
+        let next = recorded(
+            &journal.snapshot().unwrap(),
+            &RecordBody::Event(act(op, "one", ActionState::Started)),
+        );
+        drop(journal);
+        for cut in [3, HEADER, next.stored().len() - 1] {
+            let mut torn = valid.clone();
+            torn.extend_from_slice(&next.stored()[..cut]);
+            std::fs::write(&file, &torn).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let evidence = path.join("journal.broken.2");
+            drop(open(&path));
+            assert_eq!(std::fs::read(&file).unwrap(), valid);
+            assert_eq!(std::fs::read(&evidence).unwrap(), torn);
+            std::fs::remove_file(evidence).unwrap();
+        }
         let mut torn = valid.clone();
-        torn.extend_from_slice(b"{\"sequence\":2,\"prev\":\"ab");
+        torn.extend_from_slice(TORN);
         std::fs::write(&file, &torn).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -2706,14 +2785,18 @@ mod tests {
                 .unwrap();
         }
         let file = path.join("journal");
-        let text = std::fs::read_to_string(&file).unwrap();
-        let tampered = text.replacen("\"do-one\"", "\"do-evil\"", 1);
-        assert_ne!(text, tampered);
+        // Another action of the same length, so only the link refuses it.
+        let mut tampered = std::fs::read(&file).unwrap();
+        let name = tampered
+            .windows(6)
+            .position(|window| window == b"do-one")
+            .unwrap();
+        tampered[name..name + 6].copy_from_slice(b"do-bad");
         std::fs::write(&file, tampered).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(
-            TestJournal::open(&path, CustodyPolicy::user_private(), "journal", &identity()),
-            Err(JournalOpenError::Corrupt { sequence: 1, .. })
+            reopen(&path, &identity()),
+            Err(JournalOpenError::Corrupt { sequence: 1, detail }) if detail == "digest mismatch"
         ));
     }
 
@@ -2733,13 +2816,18 @@ mod tests {
             journal.append(act(op, "one", completed())).unwrap();
         }
         let file = path.join("journal");
-        let text = std::fs::read_to_string(&file).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        let spliced = format!("{}\n{}\n{}\n", lines[0], lines[1], lines[3]);
+        let stored = std::fs::read(&file).unwrap();
+        let mut log = Replay::new(&stored[..], MAX_JOURNAL_BYTES);
+        let mut records = Vec::new();
+        while let Step::Complete(frame) = log.read(Scope::<IntentFrame>::FILE_BYTES).unwrap() {
+            records.push(frame);
+        }
+        assert_eq!(records.len(), 4);
+        let spliced = [0, 1, 3].map(|index| records[index].stored()).concat();
         std::fs::write(&file, spliced).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(
-            TestJournal::open(&path, CustodyPolicy::user_private(), "journal", &identity()),
+            reopen(&path, &identity()),
             Err(JournalOpenError::Corrupt { sequence: 2, .. })
         ));
     }
@@ -2778,7 +2866,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    journal.append(JournalEvent::try_from(&event).unwrap()),
+                    journal.append(event.try_clone().unwrap()),
                     Err(JournalAppendError::Rejected { .. })
                 ),
                 "{event:?}"

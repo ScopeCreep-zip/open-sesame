@@ -6,23 +6,37 @@
 //! `GlobalShortcuts` portal id), the description a shortcut is presented
 //! with, and the `sesame` command a desktop binding runs.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 
 use super::KeyCombo;
 
 /// One overlay activation.
-/// Wire variants: 0 `Forward`, 1 `Backward`, 2 `Launcher`, 3 `LauncherBackward`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum OverlayRequest {
     /// The window switcher, next window first.
-    Forward = 0,
+    #[cbor(n = 0)]
+    Forward,
     /// The window switcher, previous window first.
-    Backward = 1,
+    #[cbor(n = 1)]
+    Backward,
     /// The launcher with the window list.
-    Launcher = 2,
+    #[cbor(n = 2)]
+    Launcher,
     /// The launcher, previous window first.
-    LauncherBackward = 3,
+    #[cbor(n = 3)]
+    LauncherBackward,
 }
 
 impl OverlayRequest {
@@ -121,9 +135,12 @@ impl OverlayRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dcbor::bounded::{Ceilings, governance::Governor};
 
     #[test]
     fn every_carrier_round_trips_to_the_same_request() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
         for (code, request) in [
             (0, OverlayRequest::Forward),
             (1, OverlayRequest::Backward),
@@ -131,10 +148,10 @@ mod tests {
             (3, OverlayRequest::LauncherBackward),
         ] {
             assert_eq!(OverlayRequest::from_id(request.id()), Some(request));
-            assert_eq!(crate::v1::exact::encode(&request).unwrap(), [code]);
+            assert_eq!(scope.encode(&request).unwrap().as_ref(), [code]);
             assert_eq!(
-                crate::v1::exact::decode::<OverlayRequest>(&[code]).unwrap(),
-                request
+                scope.decode::<OverlayRequest>(&[code]).unwrap().value(),
+                &request
             );
             assert_eq!(
                 OverlayRequest::new(request.is_launcher(), request.is_backward()),
@@ -183,6 +200,8 @@ mod tests {
     fn an_unknown_id_or_discriminant_is_no_activation() {
         assert_eq!(OverlayRequest::from_id(""), None);
         assert_eq!(OverlayRequest::from_id("overlay-sideways"), None);
-        assert!(crate::v1::exact::decode::<OverlayRequest>(&[4]).is_err());
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        assert!(scope.decode::<OverlayRequest>(&[4]).is_err());
     }
 }

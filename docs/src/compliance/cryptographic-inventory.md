@@ -14,11 +14,14 @@ Sesame, where it is used, the key sizes and parameters, and the relevant standar
 | AES-256-GCM | Key wrapping (WrappedKey, EnrollmentBlob), per-entry vault encryption | 256-bit key | NIST SP 800-38D, FIPS 197 | `core-crypto` (encryption.rs) |
 | OS random source | Platform keyring KEK (256-bit), salts, nonces | 32 bytes (KEK) | `getrandom(2)` | `core-crypto` (random.rs) |
 | AES-256-CBC + HMAC-SHA512 | SQLCipher page encryption | 256-bit key (encrypt) + 512-bit key (MAC) | FIPS 197, FIPS 198-1 | SQLCipher (via `rusqlite`) |
-| X25519 | Noise IK key agreement | 256-bit (32 bytes) | RFC 7748 | `snow` (via `core-ipc`) |
-| ChaChaPoly | Noise IK transport encryption (default) | 256-bit key | RFC 7539 | `snow` (via `core-ipc`) |
-| BLAKE2s | Noise IK hashing (default) | 256-bit output | RFC 7693 | `snow` (via `core-ipc`) |
-| AES-256-GCM (Noise) | Noise IK transport encryption (governance-compatible) | 256-bit key | NIST SP 800-38D | `snow` (via `core-ipc`) |
-| SHA-256 (Noise) | Noise IK hashing (governance-compatible) | 256-bit output | FIPS 180-4 | `snow` (via `core-ipc`) |
+| X25519 | Bus handshake key agreement | 256-bit (32 bytes) | RFC 7748 | `snow` (via `rekindle-transport-ipc`) |
+| ChaChaPoly | Bus handshake encryption (default) | 256-bit key | RFC 7539 | `snow` (via `rekindle-transport-ipc`) |
+| BLAKE2s | Bus handshake hashing (default) | 256-bit output | RFC 7693 | `snow` (via `rekindle-transport-ipc`) |
+| AES-256-GCM (Noise) | Bus handshake encryption (governance-compatible) | 256-bit key | NIST SP 800-38D | `snow` (via `rekindle-transport-ipc`) |
+| SHA-256 (Noise) | Bus handshake hashing (governance-compatible) | 256-bit output | FIPS 180-4 | `snow` (via `rekindle-transport-ipc`) |
+| HKDF-SHA256 (bus) | Bus session keys | 32 bytes output | RFC 5869 | `aws-lc-rs` (via `rekindle-transport-ipc`) |
+| AES-256-GCM (bus) | Every bus message after the handshake | 256-bit key | NIST SP 800-38D | `rekindle-aead` (via `rekindle-transport-ipc`) |
+| BLAKE3 (bus) | Bus envelope and header authentication, per-session packet chain, key file checksum | 256-bit output | BLAKE3 spec | `rekindle-transport-ipc`, `sesame-bus` |
 | BLAKE3 | Audit log hash chain (default) | 256-bit output | BLAKE3 spec | `core-profile` |
 | SHA-256 | Audit log hash chain (governance-compatible) | 256-bit output | FIPS 180-4 | `core-profile` |
 | Ed25519 | Delegation grant signatures | 256-bit key (32 bytes) | RFC 8032 | `core-types` (security.rs) |
@@ -145,14 +148,22 @@ encryption, and forward secrecy.
 | Component | Default (LeadingEdge) | Governance-Compatible |
 | --- | --- | --- |
 | Key agreement | X25519 (RFC 7748) | X25519 (RFC 7748) |
-| Cipher | ChaChaPoly (RFC 7539) | AES-256-GCM (NIST SP 800-38D) |
-| Hash | BLAKE2s (RFC 7693) | SHA-256 (FIPS 180-4) |
+| Handshake cipher | ChaChaPoly (RFC 7539) | AES-256-GCM (NIST SP 800-38D) |
+| Handshake hash | BLAKE2s (RFC 7693) | SHA-256 (FIPS 180-4) |
+| Session keys | HKDF-SHA256 (RFC 5869) | HKDF-SHA256 (RFC 5869) |
+| Message encryption | AES-256-GCM (NIST SP 800-38D) | AES-256-GCM (NIST SP 800-38D) |
+| Envelope and header authentication, packet chain | BLAKE3 | BLAKE3 |
 
-**Additional binding:** The UCred (pid, uid, gid) of the connecting process is bound into
-the Noise prologue, preventing a process from impersonating another process's Noise session.
+The configured cipher and hash protect the handshake alone. The session's own keys are derived from
+its key agreement, and every message after it is sealed under them with AES-256-GCM. The transport
+has two faster AEGIS ciphers, used only when both ends propose them; `sesame-bus` proposes neither.
+BLAKE3 is used by every session, under either configuration.
 
-**Implementation:** `core-ipc`, using the `snow` crate. Cipher suite selection is configured
-via `CryptoConfigToml.noise_cipher` and `CryptoConfigToml.noise_hash` in
+**Additional binding:** Both ends mix the process and user ids the kernel reports for the socket
+into the Noise prologue, so ends that see different credentials do not agree.
+
+**Implementation:** `sesame-bus`, over `rekindle-transport-ipc`. The handshake's cipher and hash are
+configured via `CryptoConfigToml.noise_cipher` and `CryptoConfigToml.noise_hash` in
 `core-config/src/schema_crypto.rs`.
 
 ## Ed25519 (Delegation Signatures)
@@ -173,7 +184,7 @@ The following table summarizes FIPS 140 validation status for each algorithm:
 | --- | --- | --- |
 | Argon2id | No FIPS 140 validation exists | LeadingEdge only |
 | PBKDF2-SHA256 | Yes (multiple vendors) | GovernanceCompatible |
-| BLAKE3 | No FIPS 140 validation exists | LeadingEdge only |
+| BLAKE3 | No FIPS 140 validation exists | Key derivation and audit log: LeadingEdge only. IPC bus: both profiles |
 | HKDF-SHA256 | Yes (via HMAC-SHA256) | GovernanceCompatible |
 | AES-256-GCM | Yes (multiple vendors) | Both profiles |
 | AES-256-CBC | Yes (multiple vendors) | Both profiles (SQLCipher) |
@@ -185,8 +196,8 @@ The following table summarizes FIPS 140 validation status for each algorithm:
 | SHA-256 | Yes (multiple vendors) | GovernanceCompatible |
 | Ed25519 | Partial (some FIPS modules include it) | Both profiles |
 
-For deployments requiring full FIPS 140 compliance, set the crypto profile to
-`governance-compatible`:
+For deployments that need algorithms with FIPS 140-validated implementations, set the crypto
+profile to `governance-compatible`:
 
 ```toml
 [crypto]
@@ -198,9 +209,11 @@ audit_hash = "sha256"
 minimum_peer_profile = "governance-compatible"
 ```
 
-This configuration uses only algorithms with widely available FIPS 140-validated
-implementations. Open Sesame itself is not a FIPS-validated module; the FIPS boundary is
-at the cryptographic library level.
+Every algorithm this configuration selects has widely available FIPS 140-validated
+implementations. One use it does not select has none: the IPC bus authenticates its envelopes and
+headers and chains its packets with BLAKE3 under every configuration. The messages themselves are
+encrypted and authenticated with AES-256-GCM. Open Sesame itself is not a FIPS-validated module;
+the FIPS boundary is at the cryptographic library level.
 
 ## Crypto Agility
 

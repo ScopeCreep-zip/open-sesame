@@ -30,14 +30,14 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
-use serde::{Deserialize, Serialize};
-use sesame_storage_backend::v1::specification::{self, AccountResolver, OwnerAccount};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, TryClone, Verbatim};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
+use sesame_storage_backend::v1::specification::{self, AccountResolver, Node, OwnerAccount};
 use sesame_storage_backend::v1::{
-    ActionOutcome, BackendError, ConditionResult, DerivedPlan, InvalidIntent, NativeAction,
-    NativeIntent, StorageBackend, Verification,
+    ActionOutcome, BackendError, ConditionResult, DerivedPlan, NativeAction, NativeIntent,
+    ReplayError, StorageBackend, Verification,
 };
-use sesame_storage_types::v1::diagnostic::{NonDirectory, StorageDiagnostic};
+use sesame_storage_types::v1::diagnostic::StorageDiagnostic;
 use sesame_storage_types::v1::identity::StorageIdentity;
 use sesame_storage_types::v1::operation::ActionId;
 use sesame_storage_types::v1::plan::{InterruptionRequirement, OperationId, StorageEffect};
@@ -49,9 +49,14 @@ use sesame_storage_types::v1::state::{
     StorageHealth, StorageIdentityState, WorkspaceStorageCapabilities, WorkspaceStorageState,
 };
 use sesame_types::v1::CANONICAL_WORKSPACE_MOUNT;
-use sesame_types::v1::exact::identifier::LINUX_NAME_MAX as NAME_MAX;
+use sesame_types::v1::exact::identifier::{Build, Component, LINUX_NAME_MAX as NAME_MAX};
 
 const BACKEND_VERSION: &str = "linux-directory-v3";
+
+/// One file name beside the workspace entry: no separator, neither `.` nor
+/// `..`, at most a name's length. A recorded action can direct a creation
+/// nowhere else, since no other value is one.
+pub type Staging = Verbatim<String, Component>;
 
 /// Mode of the staging directory until its owner and the requested mode
 /// are set on its handle: the creating account's alone.
@@ -66,30 +71,19 @@ std::thread_local! {
 // Native types
 // ============================================================================
 
-/// Observed node at the workspace entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum Node {
-    Absent,
-    Directory {
-        uid: u32,
-        gid: u32,
-        mode: u32,
-    },
-    /// Anything else, including a symlink; never followed.
-    Other {
-        file_type: NonDirectory,
-    },
-}
-
-/// Canonical native evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Canonical native evidence. A closed record: every fact a plan is derived
+/// from is one of its fields, so every one is compared and committed to.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct LinuxEvidence {
+    /// What is at the workspace entry.
+    #[cbor(n = 0)]
     node: Node,
+    #[cbor(n = 1)]
     owner: OwnerAccount,
-    requested_mode: u32,
+    #[cbor(n = 2)]
+    requested_mode: PermissionMode,
     /// What the specification says of a directory already at the entry.
+    #[cbor(n = 3)]
     existing: ConflictResolution,
 }
 
@@ -97,51 +91,80 @@ impl sesame_types::v1::exact::Payload for LinuxEvidence {
     type Storage = Vec<u8>;
 }
 
-/// Exact native action. Carries no path: the target is fixed, and a
-/// staging name is one file name beside it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Exact native action, recorded as itself. Carries no path: the target is
+/// fixed, and a staging name is one file name beside it. Every value of the
+/// type is in the native domain, a mode by its range and a staging name by
+/// its rule, so a recorded action is replayed by copying it.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+#[repr(u8)]
 pub enum LinuxAction {
     /// Make the directory under `staging`, give it its owner and mode,
     /// and publish it at the workspace entry without replacing anything.
+    #[cbor(n = 0)]
     CreateDirectory {
-        staging: String,
+        #[cbor(n = 0)]
+        staging: Staging,
+        #[cbor(n = 1)]
         uid: u32,
+        #[cbor(n = 2)]
         gid: u32,
-        mode: u32,
+        #[cbor(n = 3)]
+        mode: PermissionMode,
     },
     /// Give the directory the owner `uid:gid`. `found_uid:found_gid` is
     /// the owner the plan observes: the directory's owner is read on the
     /// handle the change is made through, and a third owner is refused.
+    #[cbor(n = 1)]
     SetOwner {
+        #[cbor(n = 0)]
         uid: u32,
+        #[cbor(n = 1)]
         gid: u32,
+        #[cbor(n = 2)]
         found_uid: u32,
+        #[cbor(n = 3)]
         found_gid: u32,
     },
     /// Give the directory the mode `mode`, where the plan observes
     /// `found_mode`, held the same way.
-    SetMode { mode: u32, found_mode: u32 },
+    #[cbor(n = 2)]
+    SetMode {
+        #[cbor(n = 0)]
+        mode: PermissionMode,
+        #[cbor(n = 1)]
+        found_mode: PermissionMode,
+    },
 }
 
-/// Typed condition on the workspace entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Typed condition on the workspace entry, recorded as itself.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+#[repr(u8)]
 pub enum LinuxCondition {
+    #[cbor(n = 0)]
     Absent,
+    #[cbor(n = 1)]
     Directory,
+    #[cbor(n = 2)]
     Owner {
+        #[cbor(n = 0)]
         uid: u32,
+        #[cbor(n = 1)]
         gid: u32,
     },
+    #[cbor(n = 3)]
     Mode {
-        mode: u32,
+        #[cbor(n = 0)]
+        mode: PermissionMode,
     },
     /// A directory with this owner and this mode.
+    #[cbor(n = 4)]
     Provisioned {
+        #[cbor(n = 0)]
         uid: u32,
+        #[cbor(n = 1)]
         gid: u32,
-        mode: u32,
+        #[cbor(n = 2)]
+        mode: PermissionMode,
     },
 }
 
@@ -153,54 +176,15 @@ impl sesame_types::v1::exact::Payload for LinuxCondition {
     type Storage = Vec<u8>;
 }
 
-fn staging_component(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && name.len() <= NAME_MAX && !name.contains(['/', '\0'])
-}
-
 impl NativeIntent for LinuxAction {
     type Durable = Self;
-
-    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
-        Ok(match *self {
-            Self::CreateDirectory {
-                ref staging,
-                uid,
-                gid,
-                mode,
-            } => Self::CreateDirectory {
-                staging: sesame_types::v1::own_text(staging)?,
-                uid,
-                gid,
-                mode,
-            },
-            Self::SetOwner {
-                uid,
-                gid,
-                found_uid,
-                found_gid,
-            } => Self::SetOwner {
-                uid,
-                gid,
-                found_uid,
-                found_gid,
-            },
-            Self::SetMode { mode, found_mode } => Self::SetMode { mode, found_mode },
-        })
-    }
 
     fn durable(&self) -> &Self {
         self
     }
 
-    fn replay(value: Self) -> Result<Self, InvalidIntent> {
-        let valid = match &value {
-            Self::CreateDirectory { staging, mode, .. } => {
-                staging_component(staging) && *mode <= 0o7777
-            }
-            Self::SetMode { mode, found_mode } => *mode <= 0o7777 && *found_mode <= 0o7777,
-            Self::SetOwner { .. } => true,
-        };
-        valid.then_some(value).ok_or(InvalidIntent)
+    fn replay(stored: &Self) -> Result<Self, ReplayError> {
+        Ok(stored.try_clone()?)
     }
 
     fn reclaim(self) {
@@ -219,26 +203,12 @@ impl NativeIntent for LinuxAction {
 impl NativeIntent for LinuxCondition {
     type Durable = Self;
 
-    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
-        const { assert!(!std::mem::needs_drop::<LinuxCondition>()) }
-        Ok(self.clone())
-    }
-
     fn durable(&self) -> &Self {
         self
     }
 
-    fn replay(value: Self) -> Result<Self, InvalidIntent> {
-        match value {
-            Self::Mode { mode } | Self::Provisioned { mode, .. } if mode > 0o7777 => {
-                Err(InvalidIntent)
-            }
-            Self::Absent
-            | Self::Directory
-            | Self::Owner { .. }
-            | Self::Mode { .. }
-            | Self::Provisioned { .. } => Ok(value),
-        }
+    fn replay(stored: &Self) -> Result<Self, ReplayError> {
+        Ok(stored.try_clone()?)
     }
 
     fn reclaim(self) {
@@ -261,15 +231,15 @@ impl NativeIntent for LinuxCondition {
 enum Step {
     Create {
         owner: OwnerAccount,
-        mode: u32,
+        mode: PermissionMode,
     },
     SetOwner {
         owner: OwnerAccount,
         found: OwnerAccount,
     },
     SetMode {
-        mode: u32,
-        found: u32,
+        mode: PermissionMode,
+        found: PermissionMode,
     },
 }
 
@@ -368,7 +338,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
 
     /// The staging name of `operation`'s creation: one file name beside
     /// the entry that no other operation derives.
-    fn staging_name(&self, operation: &OperationId) -> Result<String, BackendError> {
+    fn staging_name(&self, operation: &OperationId) -> Result<Staging, BackendError> {
         let name = format!(".{}.{operation}.creating", self.entry);
         if name.len() > NAME_MAX {
             return Err(BackendError::Inconsistent {
@@ -380,7 +350,15 @@ impl<R: AccountResolver> LinuxBackend<R> {
                 ),
             });
         }
-        Ok(name)
+        // The entry is one file name already; what is left to refuse is a
+        // control character in it, which no staging name carries.
+        Staging::new(name).map_err(|_| BackendError::Inconsistent {
+            detail: format!(
+                "the workspace entry {:?} holds a control character; no staging name is \
+                 derived from it and nothing is created",
+                self.entry
+            ),
+        })
     }
 
     /// Make the staging directory, give it its owner and mode on its
@@ -391,9 +369,9 @@ impl<R: AccountResolver> LinuxBackend<R> {
         parent: &OwnedFd,
         staging: &str,
         owner: OwnerAccount,
-        mode: u32,
+        mode: PermissionMode,
     ) -> Result<(), BackendError> {
-        let mode = workspace_mode("mode workspace staging directory", mode)?;
+        let mode = workspace_mode("mode workspace staging directory", mode.bits())?;
         let staging_mode = workspace_mode("mode workspace staging directory", STAGING_MODE)?;
         match rustix::fs::mkdirat(parent, staging, staging_mode) {
             Ok(()) => {}
@@ -504,26 +482,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
     fn observe(&self) -> Result<Node, BackendError> {
         let parent = self.open_parent()?;
         match rustix::fs::statat(&parent, self.entry.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => {
-                let file_type = FileType::from_raw_mode(stat.st_mode);
-                let file_type = match file_type {
-                    FileType::Directory => {
-                        return Ok(Node::Directory {
-                            uid: stat.st_uid,
-                            gid: stat.st_gid,
-                            mode: stat.st_mode & 0o7777,
-                        });
-                    }
-                    FileType::RegularFile => NonDirectory::RegularFile,
-                    FileType::Symlink => NonDirectory::Symlink,
-                    FileType::Fifo => NonDirectory::Fifo,
-                    FileType::Socket => NonDirectory::Socket,
-                    FileType::CharacterDevice => NonDirectory::CharacterDevice,
-                    FileType::BlockDevice => NonDirectory::BlockDevice,
-                    FileType::Unknown => NonDirectory::Unknown,
-                };
-                Ok(Node::Other { file_type })
-            }
+            Ok(stat) => Node::observed(&stat),
             Err(rustix::io::Errno::NOENT) => Ok(Node::Absent),
             Err(rustix::io::Errno::ACCESS) => Err(BackendError::Inaccessible {
                 subject: self.mount_point().display().to_string(),
@@ -576,12 +535,9 @@ impl<R: AccountResolver> LinuxBackend<R> {
         }
     }
 
-    fn state(
-        evidence: &LinuxEvidence,
-        expected_mode: PermissionMode,
-    ) -> Result<WorkspaceStorageState, BackendError> {
+    fn state(evidence: &LinuxEvidence, expected_mode: PermissionMode) -> WorkspaceStorageState {
         let owner = evidence.owner;
-        Ok(match &evidence.node {
+        match &evidence.node {
             Node::Absent => state(
                 StorageAvailability::Absent,
                 OwnershipState::Unknown,
@@ -595,7 +551,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                 vec![StorageDiagnostic::NotDirectory { kind: *file_type }],
             ),
             Node::Directory { uid, gid, mode } => {
-                let ownership = owner.ownership(expected_mode, *uid, *gid, *mode)?;
+                let ownership = owner.ownership(expected_mode, *uid, *gid, *mode);
                 let OwnershipState::Incorrect {
                     expected_owner,
                     actual_owner,
@@ -603,7 +559,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                     ..
                 } = ownership
                 else {
-                    return Ok(state(
+                    return state(
                         if ownership == OwnershipState::Correct {
                             StorageAvailability::Available
                         } else {
@@ -616,7 +572,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                             StorageHealth::Unknown
                         },
                         Vec::new(),
-                    ));
+                    );
                 };
                 let mut diagnostics = Vec::new();
                 if expected_mode != actual_mode {
@@ -646,7 +602,7 @@ impl<R: AccountResolver> LinuxBackend<R> {
                     )
                 }
             }
-        })
+        }
     }
 }
 
@@ -667,19 +623,22 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
             "Linux directory backend",
             "it removes no directory",
         )?;
-        let requested_mode = specification::permission_bits(spec)?;
+        // Held to the permission bits a workspace root takes; the mode
+        // itself is the specification's.
+        specification::permission_bits(spec)?;
         let owner = specification::owner(&self.accounts, spec)?;
         let evidence = LinuxEvidence {
             node: self.observe()?,
             owner,
-            requested_mode,
+            requested_mode: spec.root_mode,
             existing,
         };
-        let mut observed = Self::state(&evidence, spec.root_mode)?;
+        let mut observed = Self::state(&evidence, spec.root_mode);
         if observed.availability != StorageAvailability::Absent {
             observed.mount = MountState::DirectoryTarget {
-                path: (&spec.mount_point)
-                    .try_into()
+                path: spec
+                    .mount_point
+                    .try_clone()
                     .map_err(BackendError::Reservation)?,
             };
         }
@@ -740,7 +699,11 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
             interruption: InterruptionRequirement::None,
             native_plan: LinuxPlan { steps },
             storage_identity: None,
-            backend_version: BACKEND_VERSION.into(),
+            backend_version: Build::new(BACKEND_VERSION).map_err(|_| {
+                BackendError::Inconsistent {
+                    detail: format!("backend version {BACKEND_VERSION:?} is no build label"),
+                }
+            })?,
         })
     }
 
@@ -818,19 +781,12 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
                 gid,
                 mode,
             } => {
-                // A journaled staging name is one file name, so the journal
-                // directs the creation nowhere but beside the entry.
-                if !staging_component(staging) {
-                    return Err(BackendError::Inconsistent {
-                        detail: format!(
-                            "journaled staging name {staging:?} is not one file name; the \
-                             action is refused and nothing is created"
-                        ),
-                    });
-                }
+                // A staging name is one file name by its type, so a
+                // journaled action directs the creation nowhere but beside
+                // the entry.
                 self.create(
                     &parent,
-                    staging,
+                    staging.as_str(),
                     OwnerAccount {
                         uid: *uid,
                         gid: *gid,
@@ -876,20 +832,23 @@ impl<R: AccountResolver + 'static> StorageBackend for LinuxBackend<R> {
                 let entry = self.open_entry(&parent)?;
                 let stat = rustix::fs::fstat(&entry)
                     .map_err(|errno| io_error("fstat workspace entry", errno))?;
-                let actual = stat.st_mode & 0o7777;
+                let actual = specification::permission_mode(&stat)?;
                 if actual == *mode {
                     // Already the mode asked for: a repeated action.
                 } else if actual == *found_mode {
-                    let mode = workspace_mode("mode workspace entry", *mode)?;
+                    let mode = workspace_mode("mode workspace entry", mode.bits())?;
                     rustix::fs::fchmod(entry.as_fd(), mode)
                         .map_err(|errno| io_error("fchmod workspace entry", errno))?;
                 } else {
                     return Err(BackendError::Inconsistent {
                         detail: format!(
-                            "{} has mode {actual:o}; the plan observes {found_mode:o} and sets \
-                             {mode:o}; the mode changes between the plan and its execution, \
-                             so nothing is changed; inspect and plan again",
-                            self.mount_point().display()
+                            "{} has mode {:o}; the plan observes {:o} and sets {:o}; the mode \
+                             changes between the plan and its execution, so nothing is \
+                             changed; inspect and plan again",
+                            self.mount_point().display(),
+                            actual.bits(),
+                            found_mode.bits(),
+                            mode.bits()
                         ),
                     });
                 }
@@ -1009,6 +968,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use sesame_storage_backend::v1::conformance;
+    use sesame_storage_types::v1::diagnostic::NonDirectory;
     use sesame_storage_types::v1::policy::WorkspaceMountPoint;
     use sesame_storage_types::v1::state::DirectoryOwner;
 
@@ -1110,13 +1070,7 @@ mod tests {
         let mode = || std::fs::metadata(&f.mount).unwrap().permissions().mode() & 0o7777;
 
         // The mode is neither the one observed nor the one asked for.
-        let drifted = f.backend.apply_action(
-            &LinuxAction::SetMode {
-                mode: 0o700,
-                found_mode: 0o711,
-            },
-            None,
-        );
+        let drifted = f.backend.apply_action(&set_mode(0o700, 0o711), None);
         assert!(
             matches!(&drifted, Err(BackendError::Inconsistent { detail }) if detail.contains("plan again")),
             "{drifted:?}"
@@ -1124,10 +1078,7 @@ mod tests {
         assert_eq!(mode(), 0o755, "nothing is changed");
 
         // Observed as planned: changed. Applied again: already as asked.
-        let planned = LinuxAction::SetMode {
-            mode: 0o700,
-            found_mode: 0o755,
-        };
+        let planned = set_mode(0o700, 0o755);
         f.backend.apply_action(&planned, None).unwrap();
         assert_eq!(mode(), 0o700);
         f.backend.apply_action(&planned, None).unwrap();
@@ -1167,13 +1118,24 @@ mod tests {
         }
     }
 
+    fn bits(mode: u32) -> PermissionMode {
+        PermissionMode::new(mode).unwrap()
+    }
+
+    fn set_mode(mode: u32, found: u32) -> LinuxAction {
+        LinuxAction::SetMode {
+            mode: bits(mode),
+            found_mode: bits(found),
+        }
+    }
+
     fn creation(staging: &str, mode: u32) -> LinuxAction {
         let me = me();
         LinuxAction::CreateDirectory {
-            staging: staging.to_owned(),
+            staging: Staging::new(staging).unwrap(),
             uid: me.uid,
             gid: me.gid,
-            mode,
+            mode: bits(mode),
         }
     }
 
@@ -1219,7 +1181,7 @@ mod tests {
             let LinuxAction::CreateDirectory { staging, .. } = entry.action.as_ref() else {
                 panic!("expected a directory creation, got {entry:?}");
             };
-            staging.clone()
+            staging.as_str().to_owned()
         };
         let (first, second) = (OperationId::generate(), OperationId::generate());
         assert_eq!(staging(&first), staging(&first));
@@ -1276,9 +1238,22 @@ mod tests {
         );
     }
 
+    /// A staging name that is not one file name is no staging name: it is
+    /// not made, and a record stating one is no action, so nothing replays
+    /// to a creation anywhere but beside the entry.
     #[test]
-    fn a_journaled_staging_name_that_is_not_one_file_name_creates_nothing() {
-        let f = fixture(0o755);
+    fn a_staging_name_that_is_not_one_file_name_is_no_action() {
+        use sesame_types::v1::exact::test_seams::{BYTES, complete, refuses, string};
+
+        // `[0, {0: h'<name>', 1: 1, 2: 1, 3: 0o755}]`
+        let recorded = |name: &str| {
+            [
+                &[0x82, 0x00, 0xa4, 0x00][..],
+                &string(BYTES, name.as_bytes()),
+                &[0x01, 0x01, 0x02, 0x01, 0x03, 0x19, 0x01, 0xed],
+            ]
+            .concat()
+        };
         for staging in [
             "",
             ".",
@@ -1288,40 +1263,53 @@ mod tests {
             "a\0b",
             &"x".repeat(NAME_MAX + 1),
         ] {
-            assert_eq!(
-                LinuxAction::replay(creation(staging, 0o755)),
-                Err(InvalidIntent)
-            );
-            assert!(
-                matches!(
-                    f.backend.apply_action(&creation(staging, 0o755), None),
-                    Err(BackendError::Inconsistent { .. })
-                ),
-                "{staging:?}"
-            );
+            assert!(Staging::new(staging).is_err(), "{staging:?}");
+            refuses::<LinuxAction>(&recorded(staging));
         }
-        assert_eq!(beside(&f), Vec::<String>::new());
+        let longest = "x".repeat(NAME_MAX);
+        for staging in [".staging", "...", longest.as_str()] {
+            complete(&recorded(staging), |stored: &LinuxAction| {
+                let replayed = LinuxAction::replay(stored).unwrap();
+                assert_eq!(&replayed, stored);
+                let (
+                    LinuxAction::CreateDirectory { staging: copy, .. },
+                    LinuxAction::CreateDirectory { staging: lent, .. },
+                ) = (&replayed, stored)
+                else {
+                    panic!("expected a creation, got {stored:?}");
+                };
+                assert_eq!(lent.as_str(), staging);
+                assert_ne!(copy.as_str().as_ptr(), lent.as_str().as_ptr());
+            });
+        }
     }
 
-    /// A mode outside the permission bits is refused as the local mode
-    /// step, with the platform's cause, before the staging directory or the
-    /// workspace entry exists.
+    /// A mode outside the permission bits is no mode: it is not made, and
+    /// a record stating one is neither an action nor a condition, so none
+    /// reaches the step that creates or changes anything.
     #[test]
-    fn an_invalid_mode_is_refused_before_anything_is_created() {
-        let f = fixture(0o755);
-        for mode in [0o10_755, u32::MAX] {
-            let error = f
-                .backend
-                .apply_action(&creation(".staging", mode), None)
-                .unwrap_err();
-            assert!(
-                matches!(&error, BackendError::Io {
-                    operation: "mode workspace staging directory",
-                    source,
-                } if source.kind() == std::io::ErrorKind::InvalidInput),
-                "{error:?}"
-            );
-            assert_eq!(beside(&f), Vec::<String>::new());
+    fn a_mode_outside_the_permission_bits_is_no_action_or_condition() {
+        use sesame_types::v1::exact::test_seams::refuses;
+
+        /// `0o10000`, one past the last mode.
+        const PAST: [u8; 3] = [0x19, 0x10, 0x00];
+
+        for mode in [0o10_000, 0o10_755, u32::MAX] {
+            assert!(PermissionMode::new(mode).is_err(), "{mode:o}");
+        }
+        for recorded in [
+            // A creation, and a mode set or found.
+            [&b"\x82\x00\xa4\x00\x41s\x01\x01\x02\x01\x03"[..], &PAST].concat(),
+            [&b"\x82\x02\xa2\x00"[..], &PAST, &b"\x01\x00"[..]].concat(),
+            [&b"\x82\x02\xa2\x00\x00\x01"[..], &PAST].concat(),
+        ] {
+            refuses::<LinuxAction>(&recorded);
+        }
+        for recorded in [
+            [&b"\x82\x03\xa1\x00"[..], &PAST].concat(),
+            [&b"\x82\x04\xa3\x00\x01\x01\x01\x02"[..], &PAST].concat(),
+        ] {
+            refuses::<LinuxCondition>(&recorded);
         }
     }
 
@@ -1412,13 +1400,7 @@ mod tests {
         );
         assert!(f.backend.derive_plan(&f.spec, &evidence).is_err());
         assert!(matches!(
-            f.backend.apply_action(
-                &LinuxAction::SetMode {
-                    mode: 0o777,
-                    found_mode: 0o700
-                },
-                None
-            ),
+            f.backend.apply_action(&set_mode(0o777, 0o700), None),
             Err(BackendError::Io {
                 operation: "open workspace entry",
                 ..
@@ -1502,7 +1484,46 @@ mod tests {
         converge(&f);
         let (_, after) = f.backend.inspect(&f.spec).unwrap();
         assert_eq!(before.node, Node::Absent);
-        assert!(matches!(after.node, Node::Directory { mode: 0o755, .. }));
+        assert!(matches!(after.node, Node::Directory { mode, .. } if mode == bits(0o755)));
+    }
+
+    /// `{0: 0, 1: {0: 1000, 1: 1000}, 2: 0o755, 3: 0}`: nothing at the
+    /// entry, for the account 1000:1000, asked with mode 755, rejecting a
+    /// directory already there. A change of any of them is other evidence.
+    #[test]
+    fn evidence_is_committed_to_as_every_fact_a_plan_is_derived_from() {
+        use sesame_types::v1::exact::test_seams::{refuses, vector};
+
+        const ABSENT: &[u8] =
+            b"\xa4\x00\x00\x01\xa2\x00\x19\x03\xe8\x01\x19\x03\xe8\x02\x19\x01\xed\x03\x00";
+        let evidence = LinuxEvidence {
+            node: Node::Absent,
+            owner: OwnerAccount {
+                uid: 1000,
+                gid: 1000,
+            },
+            requested_mode: bits(0o755),
+            existing: ConflictResolution::Reject,
+        };
+        vector(&evidence, ABSENT);
+        // A directory `[1, {0: 0, 1: 0, 2: 0o700}]` at the entry, under
+        // adoption.
+        vector(
+            &LinuxEvidence {
+                node: Node::Directory {
+                    uid: 0,
+                    gid: 0,
+                    mode: bits(0o700),
+                },
+                existing: ConflictResolution::AdoptIfValid,
+                ..evidence.clone()
+            },
+            b"\xa4\x00\x82\x01\xa3\x00\x00\x01\x00\x02\x19\x01\xc0\
+              \x01\xa2\x00\x19\x03\xe8\x01\x19\x03\xe8\x02\x19\x01\xed\x03\x01",
+        );
+        // A fifth fact, and evidence without the policy.
+        refuses::<LinuxEvidence>(&[&[0xa5][..], &ABSENT[1..], &[0x04, 0x00]].concat());
+        refuses::<LinuxEvidence>(&[&[0xa3][..], &ABSENT[1..ABSENT.len() - 2]].concat());
     }
 
     #[test]
@@ -1511,91 +1532,68 @@ mod tests {
         assert_eq!(backend.mount_point(), Path::new(CANONICAL_WORKSPACE_MOUNT));
     }
 
+    /// Every action and condition as the journal records it, one literal
+    /// per variant in the order of their numbers: a variant added without
+    /// its literal is the number after the last, which the table requires
+    /// refused. No field of either is a path.
     #[test]
-    fn journaled_actions_carry_no_path() {
-        let f = fixture(0o755);
-        let (_, evidence) = f.backend.inspect(&f.spec).unwrap();
-        let plan = f.backend.derive_plan(&f.spec, &evidence).unwrap();
-        let actions = f
-            .backend
-            .plan_actions(&plan.native_plan, &OperationId::generate())
-            .unwrap();
-        let json = serde_json::to_string(&actions).unwrap();
-        assert!(!json.contains('/'), "{json}");
-        let json = serde_json::to_string(&LinuxAction::SetOwner {
-            uid: 1,
-            gid: 2,
-            found_uid: 0,
-            found_gid: 0,
-        })
-        .unwrap();
-        assert!(!json.contains('/'));
-    }
+    fn every_action_and_condition_is_recorded_under_its_number() {
+        use sesame_types::v1::exact::test_seams::wire_cases;
 
-    /// Every action and condition variant round-trips through the journal
-    /// encoding. The matches are exhaustive on purpose: a new variant fails
-    /// to compile here until it is added to the round-tripped lists.
-    #[test]
-    fn every_variant_round_trips_through_the_journal_encoding() {
-        let actions = vec![
-            LinuxAction::CreateDirectory {
-                staging: ".workspace.0190.creating".into(),
-                uid: 1000,
-                gid: 1000,
-                mode: 0o755,
-            },
-            LinuxAction::SetOwner {
-                uid: 1000,
-                gid: 1000,
-                found_uid: 0,
-                found_gid: 0,
-            },
-            LinuxAction::SetMode {
-                mode: 0o755,
-                found_mode: 0o700,
-            },
-        ];
-        for action in &actions {
-            match action {
-                LinuxAction::CreateDirectory { .. }
-                | LinuxAction::SetOwner { .. }
-                | LinuxAction::SetMode { .. } => {}
-            }
-        }
-        for action in actions {
-            let json = serde_json::to_string(&action).unwrap();
-            let back: LinuxAction = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-            assert_eq!(back, action, "{json}");
-            assert!(!json.contains('/'), "no path in {json}");
-        }
-
-        let conditions = vec![
-            LinuxCondition::Absent,
-            LinuxCondition::Directory,
-            LinuxCondition::Owner {
-                uid: 1000,
-                gid: 1000,
-            },
-            LinuxCondition::Mode { mode: 0o755 },
-            LinuxCondition::Provisioned {
-                uid: 1000,
-                gid: 1000,
-                mode: 0o755,
-            },
-        ];
-        for condition in &conditions {
-            match condition {
-                LinuxCondition::Absent
-                | LinuxCondition::Directory
-                | LinuxCondition::Owner { .. }
-                | LinuxCondition::Mode { .. }
-                | LinuxCondition::Provisioned { .. } => {}
-            }
-        }
-        for condition in conditions {
-            let json = serde_json::to_string(&condition).unwrap();
-            let back: LinuxCondition = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-            assert_eq!(back, condition, "{json}");
-        }
+        wire_cases(&[
+            (
+                // `[0, {0: h'.workspace.0190.creating', 1: 1000, 2: 1000,
+                //   3: 0o755}]`
+                &b"\x82\x00\xa4\x00\x58\x18.workspace.0190.creating\
+                   \x01\x19\x03\xe8\x02\x19\x03\xe8\x03\x19\x01\xed"[..],
+                LinuxAction::CreateDirectory {
+                    staging: Staging::new(".workspace.0190.creating").unwrap(),
+                    uid: 1000,
+                    gid: 1000,
+                    mode: bits(0o755),
+                },
+            ),
+            (
+                // `[1, {0: 1000, 1: 1000, 2: 0, 3: 0}]`
+                b"\x82\x01\xa4\x00\x19\x03\xe8\x01\x19\x03\xe8\x02\x00\x03\x00",
+                LinuxAction::SetOwner {
+                    uid: 1000,
+                    gid: 1000,
+                    found_uid: 0,
+                    found_gid: 0,
+                },
+            ),
+            (
+                // `[2, {0: 0o755, 1: 0o700}]`
+                b"\x82\x02\xa2\x00\x19\x01\xed\x01\x19\x01\xc0",
+                set_mode(0o755, 0o700),
+            ),
+        ]);
+        wire_cases(&[
+            (&b"\x00"[..], LinuxCondition::Absent),
+            (b"\x01", LinuxCondition::Directory),
+            (
+                // `[2, {0: 1000, 1: 1000}]`
+                b"\x82\x02\xa2\x00\x19\x03\xe8\x01\x19\x03\xe8",
+                LinuxCondition::Owner {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            ),
+            (
+                // `[3, {0: 0o755}]`
+                b"\x82\x03\xa1\x00\x19\x01\xed",
+                LinuxCondition::Mode { mode: bits(0o755) },
+            ),
+            (
+                // `[4, {0: 1000, 1: 1000, 2: 0o755}]`
+                b"\x82\x04\xa3\x00\x19\x03\xe8\x01\x19\x03\xe8\x02\x19\x01\xed",
+                LinuxCondition::Provisioned {
+                    uid: 1000,
+                    gid: 1000,
+                    mode: bits(0o755),
+                },
+            ),
+        ]);
     }
 }

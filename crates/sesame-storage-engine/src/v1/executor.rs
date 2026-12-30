@@ -25,6 +25,7 @@
 //! (`established`): the latest one a completed action observed in the
 //! journal, and before any does, the intent's.
 
+use dcbor::TryClone;
 use sesame_storage_types::v1::operation::{ActionId, OperationFailure};
 use sesame_storage_types::v1::outcome::Completion;
 use sesame_storage_types::v1::plan::OperationId;
@@ -64,6 +65,9 @@ impl ExecutionError {
 
 /// Executes persisted actions against a backend.
 pub(super) struct JournalDriver<'a, B: StorageBackend> {
+    /// The binary's codec authority: an observed identity is measured
+    /// against a state record's room before it is recorded.
+    pub owner: &'a sesame_types::v1::exact::driver::Governance,
     pub backend: &'a B,
     pub journal: &'a dyn JournalStore<B::Action, B::Condition>,
     pub clock: &'a dyn Clock,
@@ -223,7 +227,8 @@ impl<B: StorageBackend> JournalDriver<'_, B> {
         post: &ConditionResult,
         prior: Option<&ActionState>,
     ) -> Result<(), ExecutionError> {
-        if post.observed_identity.as_ref().is_none_or(admits_identity) {
+        let admitted = |identity| admits_identity(self.owner, identity);
+        if post.observed_identity.as_ref().is_none_or(admitted) {
             return Ok(());
         }
         if matches!(prior, Some(ActionState::Started)) {
@@ -288,7 +293,7 @@ impl<B: StorageBackend> JournalDriver<'_, B> {
         self.journal
             .append(JournalEvent::Action {
                 operation_id,
-                action_id: ActionId::try_from(action_id)?,
+                action_id: action_id.try_clone()?,
                 state,
             })
             .map(|_| ())

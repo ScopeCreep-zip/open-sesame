@@ -6,6 +6,6 @@ pub enum Message {
     Read,
     Write,
 }
-named_and_redacted!(@describe Message {} { Read });
+named_and_redacted!(@describe Message as Operation {} { Read });
 
 fn main() {}

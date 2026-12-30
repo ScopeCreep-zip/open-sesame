@@ -3,7 +3,10 @@
 //! Stored at `Layout::installation_file`, generated once at `sesame init`.
 
 use serde::{Deserialize, Serialize};
-use sesame_types::v1::{InstallationId, MachineBinding, MachineBindingType, OrganizationNamespace};
+use sesame_types::v1::exact::identifier::ProductDomain;
+use sesame_types::v1::{
+    InstallationId, InstallationUuid, MachineBinding, MachineBindingType, OrganizationNamespace,
+};
 use uuid::Uuid;
 
 /// BLAKE3 key-derivation context of the machine binding: the application
@@ -33,14 +36,40 @@ pub struct InstallationConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Organization {
-    domain: String,
+    #[serde(with = "domain")]
+    domain: ProductDomain,
     namespace: Uuid,
+}
+
+/// The organization's domain, admitted once as the reverse DNS name every
+/// record carries it as.
+mod domain {
+    use super::ProductDomain;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        domain: &ProductDomain,
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        out.serialize_str(domain.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<ProductDomain, D::Error> {
+        ProductDomain::new(String::deserialize(input)?).map_err(|_| {
+            serde::de::Error::custom("installation organization domain is not a reverse DNS name")
+        })
+    }
 }
 
 impl From<OrganizationNamespace> for Organization {
     fn from(value: OrganizationNamespace) -> Self {
         let OrganizationNamespace { domain, namespace } = value;
-        Self { domain, namespace }
+        Self {
+            domain,
+            namespace: namespace.into(),
+        }
     }
 }
 
@@ -48,7 +77,7 @@ impl From<&Organization> for OrganizationNamespace {
     fn from(value: &Organization) -> Self {
         Self {
             domain: value.domain.clone(),
-            namespace: value.namespace,
+            namespace: value.namespace.into(),
         }
     }
 }
@@ -88,7 +117,7 @@ enum Binding {
 impl From<&MachineBindingConfig> for MachineBinding {
     fn from(value: &MachineBindingConfig) -> Self {
         Self {
-            binding_hash: *value.binding_hash.as_bytes(),
+            binding_hash: (*value.binding_hash.as_bytes()).into(),
             binding_type: match value.binding_type {
                 Binding::MachineId => MachineBindingType::MachineId,
                 Binding::TpmBound => MachineBindingType::TpmBound,
@@ -103,11 +132,15 @@ impl InstallationConfig {
     /// machine binding when `machine_id` (the contents of the machine
     /// identity file) is present.
     #[must_use]
-    pub fn new(id: Uuid, org_domain: Option<&str>, machine_id: Option<&str>) -> Self {
+    pub fn new(id: Uuid, org_domain: Option<ProductDomain>, machine_id: Option<&str>) -> Self {
         let org = org_domain.map(OrganizationNamespace::for_domain);
         Self {
             id,
-            namespace: InstallationId::derive_namespace(&id, org.as_ref()),
+            namespace: InstallationId::derive_namespace(
+                InstallationUuid::from_uuid(id),
+                org.as_ref(),
+            )
+            .into(),
             org: org.map(Organization::from),
             machine_binding: machine_id.map(|machine_id| MachineBindingConfig {
                 binding_hash: machine_binding_hash(machine_id, &id),
@@ -121,9 +154,9 @@ impl InstallationConfig {
 impl From<&InstallationConfig> for InstallationId {
     fn from(value: &InstallationConfig) -> Self {
         Self {
-            id: value.id,
+            id: value.id.into(),
             org_ns: value.org.as_ref().map(OrganizationNamespace::from),
-            namespace: value.namespace,
+            namespace: value.namespace.into(),
             machine_binding: value.machine_binding.as_ref().map(MachineBinding::from),
         }
     }
@@ -144,14 +177,21 @@ fn machine_binding_hash(machine_id: &str, id: &Uuid) -> blake3::Hash {
 mod tests {
     use super::*;
 
+    fn example() -> ProductDomain {
+        ProductDomain::new("example.invalid").unwrap()
+    }
+
     #[test]
     fn new_identity_derives_its_namespaces() {
         let id = Uuid::from_u128(42);
-        let config = InstallationConfig::new(id, Some("example.invalid"), None);
-        let org = OrganizationNamespace::for_domain("example.invalid");
+        let config = InstallationConfig::new(id, Some(example()), None);
+        let org = OrganizationNamespace::for_domain(example());
         assert_eq!(
             config.namespace,
-            InstallationId::derive_namespace(&id, Some(&org))
+            Uuid::from(InstallationId::derive_namespace(
+                InstallationUuid::from_uuid(id),
+                Some(&org)
+            ))
         );
         assert_eq!(InstallationId::from(&config).org_ns, Some(org));
         assert!(config.machine_binding.is_none());
@@ -160,18 +200,18 @@ mod tests {
     #[test]
     fn identity_carries_every_persisted_field() {
         let id = Uuid::from_u128(7);
-        let config = InstallationConfig::new(id, Some("example.invalid"), Some("0123abcd\n"));
+        let config = InstallationConfig::new(id, Some(example()), Some("0123abcd\n"));
         let identity = InstallationId::from(&config);
-        assert_eq!(identity.id, id);
-        assert_eq!(identity.namespace, config.namespace);
+        assert_eq!(*identity.id.as_uuid(), id);
+        assert_eq!(*identity.namespace.as_uuid(), config.namespace);
         assert_eq!(
             identity.org_ns,
-            Some(OrganizationNamespace::for_domain("example.invalid"))
+            Some(OrganizationNamespace::for_domain(example()))
         );
         let binding = identity.machine_binding.unwrap();
         assert_eq!(
-            binding.binding_hash,
-            *machine_binding_hash("0123abcd", &id).as_bytes()
+            binding.binding_hash.as_array(),
+            machine_binding_hash("0123abcd", &id).as_bytes()
         );
         assert_eq!(binding.binding_type, MachineBindingType::MachineId);
     }
@@ -208,7 +248,14 @@ mod tests {
                         binding_hash = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
                         binding_type = \"machine-id\"\n";
         let config: InstallationConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.org.as_ref().unwrap().domain, "example.invalid");
+        assert_eq!(
+            config.org.as_ref().unwrap().domain.as_str(),
+            "example.invalid"
+        );
+        assert_eq!(
+            toml::from_str::<InstallationConfig>(&toml::to_string(&config).unwrap()),
+            Ok(config.clone())
+        );
         assert_eq!(
             InstallationId::from(&config)
                 .machine_binding
@@ -223,13 +270,24 @@ mod tests {
             identity.machine_binding.unwrap().binding_type,
             MachineBindingType::TpmBound
         );
-        assert_eq!(identity.namespace, Uuid::from_u128(2));
-        assert_eq!(identity.org_ns.unwrap().namespace, Uuid::from_u128(3));
+        assert_eq!(*identity.namespace.as_uuid(), Uuid::from_u128(2));
+        assert_eq!(
+            *identity.org_ns.unwrap().namespace.as_uuid(),
+            Uuid::from_u128(3)
+        );
         for section in ["id =", "domain =", "binding_hash ="] {
             let extra = toml_str.replace(section, &format!("extra = true\n{section}"));
             assert!(toml::from_str::<InstallationConfig>(&extra).is_err());
         }
         let unknown = toml_str.replace("machine-id\"", "fingerprint\"");
         assert!(toml::from_str::<InstallationConfig>(&unknown).is_err());
+        // A domain no record could carry is refused where the file is read.
+        for domain in ["example", "example..invalid", "-a.b", "a_b.c"] {
+            let invalid = toml_str.replace("example.invalid", domain);
+            assert!(
+                toml::from_str::<InstallationConfig>(&invalid).is_err(),
+                "{domain}"
+            );
+        }
     }
 }

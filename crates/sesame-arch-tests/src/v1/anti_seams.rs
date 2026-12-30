@@ -450,7 +450,13 @@ impl<'ast> Visit<'ast> for Checker<'_> {
                 );
             }
         }
-        visit::visit_expr_call(self, call);
+        if let Some(work) = self.blocking_closure(call) {
+            let previous = self.detached();
+            self.closure_body(work);
+            self.codec = previous;
+        } else {
+            visit::visit_expr_call(self, call);
+        }
     }
 
     fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
@@ -620,9 +626,11 @@ impl<'ast> Visit<'ast> for Checker<'_> {
 
     fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
         if !super::source_graph::test_only(&function.attrs)
-            && !function.attrs.iter().any(|attr| {
-                attr.path().is_ident("test") || self.resolve(attr.path()) == ["tokio", "test"]
-            })
+            // A runtime's test attribute under another name.
+            && !function
+                .attrs
+                .iter()
+                .any(|attr| self.resolve(attr.path()) == ["tokio", "test"])
         {
             let previous = self.enter_function(&function.sig, false);
             self.codec.output = Some(function.block.brace_token.span.open().start());

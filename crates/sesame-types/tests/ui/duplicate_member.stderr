@@ -1,0 +1,230 @@
+error[E0428]: the name `Read` is defined multiple times
+  --> tests/ui/duplicate_member.rs:16:5
+   |
+15 |     Read = 0 => "read",
+   |     ---- previous definition of the type `Read` here
+16 |     Read = 1 => "write",
+   |     ^^^^ `Read` redefined here
+   |
+   = note: `Read` must be defined only once in the type namespace of this enum
+
+error[E0428]: the name `Read` is defined multiple times
+  --> tests/ui/../../src/v1/members.rs
+   |
+   |           pub enum $member { $($(#[$attr])* #[cbor(n = $code)] $name),+ }
+   |                                                                ^^^^^ `Read` redefined here
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+   = note: `Read` must be defined only once in the type namespace of this enum
+   = note: this error originates in the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0080]: evaluation panicked: assertion failed: *member as usize == index
+  --> tests/ui/../../src/v1/configuration_names.rs
+   |
+   |                   assert!(*member as usize == index);
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+   = note: this error originates in the macro `assert` which comes from the expansion of the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0004]: non-exhaustive patterns: `&Kind::Read` not covered
+  --> tests/ui/../../src/v1/members.rs
+   |
+   |               Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash,
+   |               ^^^^^ pattern `&Kind::Read` not covered
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+note: `Kind` defined here
+  --> tests/ui/duplicate_member.rs:13:5
+   |
+13 |     Kind,
+   |     ^^^^
+...
+16 |     Read = 1 => "write",
+   |     ---- not covered
+   = note: the matched value is of type `&Kind`
+   = note: this error originates in the derive macro `Debug` which comes from the expansion of the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0004]: non-exhaustive patterns: `Kind::Read` not covered
+  --> tests/ui/../../src/v1/members.rs
+   |
+   |               dcbor::CBORBoundedEncodable, dcbor::CBORBoundedDecodable,
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ pattern `Kind::Read` not covered
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+note: `Kind` defined here
+  --> tests/ui/duplicate_member.rs:13:5
+   |
+13 |     Kind,
+   |     ^^^^
+...
+16 |     Read = 1 => "write",
+   |     ---- not covered
+   = note: the matched value is of type `Kind`
+   = note: this error originates in the derive macro `dcbor::CBORBoundedEncodable` which comes from the expansion of the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: unreachable pattern
+  --> tests/ui/../../src/v1/configuration_names.rs
+   |
+   |                   match self { $(Self::$variant => $name),+ }
+   |                                  ^^^^^^^^^^^^^^
+   |                                  |
+   |                                  no value can reach this
+   |                                  matches all the relevant values
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+note: the lint level is defined here
+  --> tests/ui/../../src/v1/configuration_names.rs
+   |
+   |               #[deny(unreachable_patterns)]
+   |                      ^^^^^^^^^^^^^^^^^^^^
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   = note: this error originates in the macro `$crate::configuration_names` which comes from the expansion of the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0004]: non-exhaustive patterns: `Kind::Read` not covered
+  --> tests/ui/../../src/v1/configuration_names.rs
+   |
+   |                   match self { $(Self::$variant => $name),+ }
+   |                         ^^^^ pattern `Kind::Read` not covered
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+note: `Kind` defined here
+  --> tests/ui/duplicate_member.rs:13:5
+   |
+13 |     Kind,
+   |     ^^^^
+...
+16 |     Read = 1 => "write",
+   |     ---- not covered
+   = note: the matched value is of type `Kind`
+   = note: this error originates in the macro `$crate::configuration_names` which comes from the expansion of the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+   |
+24 |                 match self { $(Self, Kind::Read => todo!()::$variant => $name),+ }
+   |                                    +++++++++++++++++++++++
+
+warning: unreachable pattern
+  --> tests/ui/../../src/v1/members.rs
+   |
+   |                       $(Self::$name => 1 << $code),+
+   |                         ^^^^^^^^^^^
+   |                         |
+   |                         no value can reach this
+   |                         matches all the relevant values
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+   = note: this warning originates in the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0004]: non-exhaustive patterns: `Kind::Read` not covered
+  --> tests/ui/../../src/v1/members.rs
+   |
+   |                   match self {
+   |                         ^^^^ pattern `Kind::Read` not covered
+   |
+  ::: tests/ui/duplicate_member.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Read = 1 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+note: `Kind` defined here
+  --> tests/ui/duplicate_member.rs:13:5
+   |
+13 |     Kind,
+   |     ^^^^
+...
+16 |     Read = 1 => "write",
+   |     ---- not covered
+   = note: the matched value is of type `Kind`
+   = note: this error originates in the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+   |
+42 ~                     $(Self::$name => 1 <<,
+43 ~         Kind::Read => todo!() $code),+
+   |

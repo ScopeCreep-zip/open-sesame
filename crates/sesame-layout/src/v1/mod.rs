@@ -349,25 +349,28 @@ impl KeyFile {
 
 /// One file of the authenticated audit log, in the configuration
 /// directory ([`Layout::audit_file`]). Every one is read and written
-/// through one custody of that directory, by its name.
+/// through one custody of that directory, by its name. The records, the
+/// trust, the origin and the checkpoints are binary: none of their names
+/// says a text format, and none is a name an earlier schema's file had, so
+/// such a file is never opened as this schema's. The two seeds are 32 bytes
+/// under either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditFile {
-    /// The records (`audit.jsonl`).
+    /// The records (`audit.log`).
     Log,
     /// The installation's provisioned audit trust: the log's identity and
-    /// the custodian's public key (`audit.installation.json`).
+    /// the custodian's public key (`audit.installation`).
     Installation,
     /// The audit signing seed (`audit.seed`).
     Seed,
     /// The signed origin of the history, published for verifiers
-    /// (`audit.genesis.json`).
+    /// (`audit.genesis`).
     Genesis,
     /// The signing seed of a custody the account keeps itself
     /// (`audit.custody.seed`). Absent where the storage helper keeps it.
     CustodySeed,
     /// The checkpoint journal of a custody the account keeps itself
-    /// (`audit.checkpoints.jsonl`). Absent where the storage helper keeps
-    /// it.
+    /// (`audit.checkpoints`). Absent where the storage helper keeps it.
     Checkpoints,
 }
 
@@ -386,12 +389,27 @@ impl AuditFile {
     #[must_use]
     pub const fn file_name(self) -> &'static str {
         match self {
-            Self::Log => "audit.jsonl",
-            Self::Installation => "audit.installation.json",
+            Self::Log => "audit.log",
+            Self::Installation => "audit.installation",
             Self::Seed => "audit.seed",
-            Self::Genesis => "audit.genesis.json",
+            Self::Genesis => "audit.genesis",
             Self::CustodySeed => "audit.custody.seed",
-            Self::Checkpoints => "audit.checkpoints.jsonl",
+            Self::Checkpoints => "audit.checkpoints",
+        }
+    }
+
+    /// The name the same file had under the earlier schema, or `None` for a
+    /// seed, whose name and bytes did not change. A file under one of these
+    /// is evidence: it is found and digested, never decoded, written or
+    /// removed.
+    #[must_use]
+    pub const fn sealed_name(self) -> Option<&'static str> {
+        match self {
+            Self::Log => Some("audit.jsonl"),
+            Self::Installation => Some("audit.installation.json"),
+            Self::Genesis => Some("audit.genesis.json"),
+            Self::Checkpoints => Some("audit.checkpoints.jsonl"),
+            Self::Seed | Self::CustodySeed => None,
         }
     }
 
@@ -1825,12 +1843,12 @@ mod tests {
         assert_eq!(
             AuditFile::ALL.map(|file| layout.audit_file(file).unwrap()),
             [
-                "audit.jsonl",
-                "audit.installation.json",
+                "audit.log",
+                "audit.installation",
                 "audit.seed",
-                "audit.genesis.json",
+                "audit.genesis",
                 "audit.custody.seed",
-                "audit.checkpoints.jsonl"
+                "audit.checkpoints"
             ]
             .map(|name| root.join("config/pds").join(name))
         );

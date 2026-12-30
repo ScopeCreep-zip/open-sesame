@@ -10,8 +10,6 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use crate::v1::{
     GitHost, NamespaceDir, NamespacePath, RemoteIdentity, RepoDir, WorkspaceUser, WorktreeDir,
 };
@@ -21,8 +19,7 @@ use crate::v1::{
 /// Workspace semantics (whether a repository is the org-level
 /// workspace repository) are assigned by command context and
 /// configuration, not by repository name parsing.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WorkspaceKind {
     /// A regular repository, placed in its own directory.
     Repository(RepoDir),
@@ -74,8 +71,7 @@ impl WorkspaceKind {
 /// coordinate that computes filesystem paths. Does not carry remote
 /// spelling, transport, port, or user information. Those belong in
 /// `RemoteEndpoint`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceCoordinate {
     host: GitHost,
     namespace: NamespaceDir,
@@ -386,11 +382,6 @@ mod tests {
             Some("fix-login")
         );
         assert!(!worktree.kind().is_cloneable());
-        let json = serde_json::to_string(&worktree).unwrap();
-        assert_eq!(
-            sesame_types::v1::archive::decode::<WorkspaceCoordinate>(json.as_bytes()).unwrap(),
-            worktree
-        );
     }
 
     #[test]
@@ -428,35 +419,5 @@ mod tests {
             Some("konductor")
         );
         assert!(github_org().kind().repository_dir().is_none());
-    }
-
-    #[test]
-    fn placement_refuses_unknown_fields_and_noncanonical_components() {
-        use sesame_types::v1::archive::decode;
-        let input = r#"{"host":"github.com","namespace":"org","kind":{"repository":"repo"}}"#;
-        assert_eq!(
-            decode::<WorkspaceCoordinate>(input.as_bytes())
-                .unwrap()
-                .components(),
-            ["github.com", "org", "repo"]
-        );
-        for invalid in [
-            input.replace("\"kind\"", "\"user\":\"root\",\"kind\""),
-            input.replace("github.com", "GitHub.com"),
-            input.replace("github.com", ".."),
-            input.replace("\"org\"", "\"Org\""),
-            input.replace("\"repo\"", "\"Repo\""),
-        ] {
-            assert!(decode::<WorkspaceCoordinate>(invalid.as_bytes()).is_err());
-        }
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let coord = github_repo();
-        let json = serde_json::to_string(&coord).unwrap();
-        let parsed: WorkspaceCoordinate =
-            sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-        assert_eq!(coord, parsed);
     }
 }

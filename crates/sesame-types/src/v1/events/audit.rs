@@ -1,19 +1,24 @@
 //! Closed secret audit classes. Labels are for local diagnostics.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 
-/// Wire variants: 0 `Get`, 1 `Set`, 2 `Delete`, 3 `List`, 4 `Lock`,
-/// 5 `FactorSubmit`, 6 `FactorUnlock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum SecretAction {
-    Get = 0,
-    Set = 1,
-    Delete = 2,
-    List = 3,
-    Lock = 4,
-    FactorSubmit = 5,
-    FactorUnlock = 6,
+    #[cbor(n = 0)]
+    Get,
+    #[cbor(n = 1)]
+    Set,
+    #[cbor(n = 2)]
+    Delete,
+    #[cbor(n = 3)]
+    List,
+    #[cbor(n = 4)]
+    Lock,
+    #[cbor(n = 5)]
+    FactorSubmit,
+    #[cbor(n = 6)]
+    FactorUnlock,
 }
 
 impl SecretAction {
@@ -31,32 +36,45 @@ impl SecretAction {
     }
 }
 
-/// Wire variants: 0 `Success`, 1 `Locked`, 2 `ProfileNotActive`, 3 `AccessDenied`,
-/// 4 `RateLimited`, 5 `NotFound`, 6 `InvalidKey`, 7 `Failed`, 8 `Empty`,
-/// 9 `PolicyUnavailable`, 10 `RegulationUnavailable`, 11 `FactorNotTaken`,
-/// 12 `KeyRejected`, 13 `CombinedKeyRejected`, 14 `AlreadyUnlocked`, 15 `Regulated`,
-/// 16 `EnrollmentChanged`, 17 `AcceptedPartial`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum SecretOutcome {
-    Success = 0,
-    Locked = 1,
-    ProfileNotActive = 2,
-    AccessDenied = 3,
-    RateLimited = 4,
-    NotFound = 5,
-    InvalidKey = 6,
-    Failed = 7,
-    Empty = 8,
-    PolicyUnavailable = 9,
-    RegulationUnavailable = 10,
-    FactorNotTaken = 11,
-    KeyRejected = 12,
-    CombinedKeyRejected = 13,
-    AlreadyUnlocked = 14,
-    Regulated = 15,
-    EnrollmentChanged = 16,
-    AcceptedPartial = 17,
+    #[cbor(n = 0)]
+    Success,
+    #[cbor(n = 1)]
+    Locked,
+    #[cbor(n = 2)]
+    ProfileNotActive,
+    #[cbor(n = 3)]
+    AccessDenied,
+    #[cbor(n = 4)]
+    RateLimited,
+    #[cbor(n = 5)]
+    NotFound,
+    #[cbor(n = 6)]
+    InvalidKey,
+    #[cbor(n = 7)]
+    Failed,
+    #[cbor(n = 8)]
+    Empty,
+    #[cbor(n = 9)]
+    PolicyUnavailable,
+    #[cbor(n = 10)]
+    RegulationUnavailable,
+    #[cbor(n = 11)]
+    FactorNotTaken,
+    #[cbor(n = 12)]
+    KeyRejected,
+    #[cbor(n = 13)]
+    CombinedKeyRejected,
+    #[cbor(n = 14)]
+    AlreadyUnlocked,
+    #[cbor(n = 15)]
+    Regulated,
+    #[cbor(n = 16)]
+    EnrollmentChanged,
+    #[cbor(n = 17)]
+    AcceptedPartial,
 }
 
 impl SecretOutcome {
@@ -88,86 +106,61 @@ impl SecretOutcome {
 #[cfg(test)]
 mod tests {
     use super::{SecretAction as Action, SecretOutcome as Outcome};
-    use crate::v1::{BorrowedEvent, DaemonId, Event, MessageStorage, TrustProfileName, exact};
+    use crate::v1::exact::test_seams::{refuses, wire_cases};
 
     #[test]
-    fn secret_audit_discriminants_match_the_positional_wire() {
+    fn each_secret_audit_class_has_its_number_and_its_label() {
         let actions = [
-            (Action::Get, 0, "get"),
-            (Action::Set, 1, "set"),
-            (Action::Delete, 2, "delete"),
-            (Action::List, 3, "list"),
-            (Action::Lock, 4, "lock"),
-            (Action::FactorSubmit, 5, "factor-submit"),
-            (Action::FactorUnlock, 6, "factor-unlock"),
+            ([0], Action::Get, "get"),
+            ([1], Action::Set, "set"),
+            ([2], Action::Delete, "delete"),
+            ([3], Action::List, "list"),
+            ([4], Action::Lock, "lock"),
+            ([5], Action::FactorSubmit, "factor-submit"),
+            ([6], Action::FactorUnlock, "factor-unlock"),
         ];
         let outcomes = [
-            (Outcome::Success, 0, "success"),
-            (Outcome::Locked, 1, "denied-locked"),
-            (Outcome::ProfileNotActive, 2, "denied-profile-not-active"),
-            (Outcome::AccessDenied, 3, "denied-acl"),
-            (Outcome::RateLimited, 4, "rate-limited"),
-            (Outcome::NotFound, 5, "not-found"),
-            (Outcome::InvalidKey, 6, "denied-invalid-key"),
-            (Outcome::Failed, 7, "failed"),
-            (Outcome::Empty, 8, "empty"),
-            (Outcome::PolicyUnavailable, 9, "denied-policy-unavailable"),
-            (Outcome::RegulationUnavailable, 10, "regulation-unavailable"),
-            (Outcome::FactorNotTaken, 11, "factor-not-taken"),
-            (Outcome::KeyRejected, 12, "factor-verification-failed"),
-            (Outcome::CombinedKeyRejected, 13, "combined-key-rejected"),
-            (Outcome::AlreadyUnlocked, 14, "rejected-already-unlocked"),
-            (Outcome::Regulated, 15, "refused-regulated"),
-            (Outcome::EnrollmentChanged, 16, "enrollment-changed"),
-            (Outcome::AcceptedPartial, 17, "accepted-partial"),
+            ([0], Outcome::Success, "success"),
+            ([1], Outcome::Locked, "denied-locked"),
+            ([2], Outcome::ProfileNotActive, "denied-profile-not-active"),
+            ([3], Outcome::AccessDenied, "denied-acl"),
+            ([4], Outcome::RateLimited, "rate-limited"),
+            ([5], Outcome::NotFound, "not-found"),
+            ([6], Outcome::InvalidKey, "denied-invalid-key"),
+            ([7], Outcome::Failed, "failed"),
+            ([8], Outcome::Empty, "empty"),
+            ([9], Outcome::PolicyUnavailable, "denied-policy-unavailable"),
+            (
+                [10],
+                Outcome::RegulationUnavailable,
+                "regulation-unavailable",
+            ),
+            ([11], Outcome::FactorNotTaken, "factor-not-taken"),
+            ([12], Outcome::KeyRejected, "factor-verification-failed"),
+            ([13], Outcome::CombinedKeyRejected, "combined-key-rejected"),
+            ([14], Outcome::AlreadyUnlocked, "rejected-already-unlocked"),
+            ([15], Outcome::Regulated, "refused-regulated"),
+            ([16], Outcome::EnrollmentChanged, "enrollment-changed"),
+            ([17], Outcome::AcceptedPartial, "accepted-partial"),
         ];
-        for (action, operation, label) in actions {
-            assert_eq!(action as u8, operation);
+        for (_, action, label) in actions {
             assert_eq!(action.label(), label);
-            for (outcome, code, expected) in outcomes {
-                assert_eq!(outcome as u8, code);
-                assert_eq!(outcome.label(), expected);
-                let event = Event::SecretOperationAudit {
-                    action,
-                    profile: TrustProfileName::try_from("p").unwrap(),
-                    key: None,
-                    requester: DaemonId::from_uuid(uuid::Uuid::nil()),
-                    requester_name: None,
-                    outcome,
-                };
-                let mut bytes = vec![25, operation, 1, b'p', 0, 16];
-                bytes.extend_from_slice(&[0; 17]);
-                bytes.push(code);
-                let MessageStorage::Public(body) = event.storage() else {
-                    panic!("audit metadata must be public")
-                };
-                assert_eq!(exact::encode(&body).unwrap(), bytes);
-                let wire = BorrowedEvent::inspect(&bytes).unwrap();
-                assert!(matches!(
-                    Event::try_from(&wire).unwrap(),
-                    Event::SecretOperationAudit { action: a, outcome: o, .. }
-                        if (a, o) == (action, outcome)
-                ));
-            }
         }
-    }
-
-    #[test]
-    fn unknown_truncated_and_text_audit_fields_are_refused() {
-        let mut frame = vec![25, 0, 1, b'p', 0, 16];
-        frame.extend_from_slice(&[0; 18]);
-        assert!(BorrowedEvent::inspect(&frame).is_ok());
-        for end in 0..frame.len() {
-            assert!(BorrowedEvent::inspect(&frame[..end]).is_err());
+        for (_, outcome, label) in outcomes {
+            assert_eq!(outcome.label(), label);
         }
-        for (index, unknown) in [(1, 7), (23, 18)] {
-            let mut invalid = frame.clone();
-            invalid[index] = unknown;
-            assert!(BorrowedEvent::inspect(&invalid).is_err());
-            invalid.splice(index..=index, *b"\x07private");
-            assert!(BorrowedEvent::inspect(&invalid).is_err());
-        }
-        frame.push(0);
-        assert!(BorrowedEvent::inspect(&frame).is_err());
+        let actions: Vec<(&[u8], Action)> = actions
+            .iter()
+            .map(|(number, action, _)| (&number[..], *action))
+            .collect();
+        wire_cases(&actions);
+        let outcomes: Vec<(&[u8], Outcome)> = outcomes
+            .iter()
+            .map(|(number, outcome, _)| (&number[..], *outcome))
+            .collect();
+        wire_cases(&outcomes);
+        // A label in place of a number.
+        refuses::<Action>(b"\x63get");
+        refuses::<Outcome>(b"\x67success");
     }
 }

@@ -170,7 +170,7 @@ Each ID type:
 
 - Wraps a `Uuid` (UUID v7 via `Uuid::now_v7()`).
 - Displays with a type prefix (e.g., `prof-01234567-...`, `agent-89abcdef-...`).
-- Implements `Serialize`/`Deserialize` as a transparent UUID.
+- Is written in a message or a stored record as a byte string of its 16 bytes.
 - Is `Copy`, `Eq`, `Hash`, and `Ord`.
 
 UUID v7 is time-ordered, so IDs generated later sort after IDs generated earlier. This

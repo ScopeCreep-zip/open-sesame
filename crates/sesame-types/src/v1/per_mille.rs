@@ -1,16 +1,16 @@
-use serde::{Deserialize, Serialize};
+use dcbor::deranged::RangedU16;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 
 /// A unit interval represented as an integer number of thousandths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u16", into = "u16")]
-pub struct PerMille(u16);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct PerMille(RangedU16<0, 1000>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("measurement is outside the unit interval")]
 pub struct InvalidPerMille;
 
 impl PerMille {
-    const SCALE: u16 = 1000;
+    const SCALE: u16 = RangedU16::<0, 1000>::MAX.get();
 
     /// Round a fraction to the nearest thousandth, rounding ties upward.
     ///
@@ -26,13 +26,13 @@ impl PerMille {
             reason = "the rounded value is an integer in 0..=SCALE"
         )]
         let units = (fraction * f64::from(Self::SCALE)).round() as u16;
-        Ok(Self(units))
+        Self::try_from(units)
     }
 }
 
 impl From<PerMille> for f64 {
     fn from(value: PerMille) -> Self {
-        Self::from(value.0) / Self::from(PerMille::SCALE)
+        Self::from(u16::from(value)) / Self::from(PerMille::SCALE)
     }
 }
 
@@ -40,22 +40,20 @@ impl TryFrom<u16> for PerMille {
     type Error = InvalidPerMille;
 
     fn try_from(value: u16) -> Result<Self, Self::Error> {
-        (value <= Self::SCALE)
-            .then_some(Self(value))
-            .ok_or(InvalidPerMille)
+        RangedU16::new(value).map(Self).ok_or(InvalidPerMille)
     }
 }
 
 impl From<PerMille> for u16 {
     fn from(value: PerMille) -> Self {
-        value.0
+        value.0.get()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{BorrowedEvent, archive, exact};
+    use dcbor::bounded::{Ceilings, governance::Governor};
 
     #[test]
     fn fractions_are_checked_before_rounding_to_thousandths() {
@@ -70,30 +68,35 @@ mod tests {
     }
 
     #[test]
-    fn construction_and_both_readers_share_the_closed_interval() {
-        for (value, binary) in [
+    fn construction_decoding_and_inspection_share_the_closed_interval() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        for (value, wire) in [
             (0, &b"\x00"[..]),
             (1, b"\x01"),
-            (999, b"\xe7\x07"),
-            (1000, b"\xe8\x07"),
-            (1001, b"\xe9\x07"),
-            (u16::MAX, b"\xff\xff\x03"),
+            (999, b"\x19\x03\xe7"),
+            (1000, b"\x19\x03\xe8"),
+            (1001, b"\x19\x03\xe9"),
+            (u16::MAX, b"\x19\xff\xff"),
         ] {
             let measurement = PerMille::try_from(value);
             assert_eq!(
                 measurement.map(u16::from).ok(),
                 (value <= 1000).then_some(value)
             );
+            assert_eq!(scope.inspect::<PerMille>(wire).is_ok(), measurement.is_ok());
+            let decoded = scope.decode::<PerMille>(wire);
             assert_eq!(
-                archive::decode::<PerMille>(value.to_string().as_bytes()).ok(),
+                decoded.as_ref().ok().map(|decoded| *decoded.value()),
                 measurement.ok()
             );
-            assert_eq!(exact::decode::<PerMille>(binary).ok(), measurement.ok());
-            let event = [&b"\x2d\x01\x01\x00\x01\x00"[..], binary].concat();
-            assert_eq!(
-                exact::decode::<BorrowedEvent<'_>>(&event).is_ok(),
-                measurement.is_ok()
-            );
+            if let Ok(measurement) = measurement {
+                assert_eq!(scope.encode(&measurement).unwrap().as_ref(), wire);
+            }
+        }
+        // Not the shortest form, a negative, a float and a text.
+        for invalid in [&b"\x18\x01"[..], b"\x20", b"\xf9\x38\x00", b"\x611"] {
+            assert!(scope.decode::<PerMille>(invalid).is_err());
         }
     }
 }

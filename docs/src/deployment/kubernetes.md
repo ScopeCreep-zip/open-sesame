@@ -132,20 +132,20 @@ at `Open` or `Internal` clearance cannot read `SecretsOnly` messages on the shar
 
 ## Service Mesh Integration (Design Intent)
 
-Open Sesame's Noise IK transport (`core-ipc`) provides mutual authentication with forward
+Open Sesame's Noise IK transport (`sesame-bus`, over `rekindle-transport-ipc`) provides mutual authentication with forward
 secrecy. In service mesh contexts, Noise IK can serve as an alternative to mTLS for
 service-to-service communication:
 
 | Property | mTLS (Istio/Linkerd) | Noise IK |
 | --- | --- | --- |
-| Key exchange | X.509 certificates, CA hierarchy | X25519 static keys, clearance registry |
+| Key exchange | X.509 certificates, CA hierarchy | X25519 static keys, the hub's registry |
 | Forward secrecy | Per-connection via TLS 1.3 | Per-connection via Noise IK |
 | Identity binding | SPIFFE ID in SAN | `AgentId` + `InstallationId` |
-| Revocation | CRL/OCSP, short-lived certs | Clearance registry generation counter |
-| Trust model | Centralized CA | Peer-to-peer, registry-based |
+| Revocation | CRL/OCSP, short-lived certs | Key replaced hourly; sessions under the old one closed |
+| Trust model | Centralized CA | The hub admits registered keys alone |
 
-The clearance registry (`core-ipc/src/registry.rs`) maps X25519 public keys to daemon
-identities and security levels. In a Kubernetes context, the registry could be populated
+The hub's registry (`sesame-bus/src/v1/hub.rs`) maps X25519 public keys to principals and their
+security levels. In a Kubernetes context, the registry could be populated
 from a shared ConfigMap or CRD, enabling cross-pod Noise IK authentication without a
 certificate authority.
 

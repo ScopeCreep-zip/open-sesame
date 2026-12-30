@@ -6,9 +6,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::Context;
-use sesame_bus::v1::dialler::{Asked, Dialler};
+use sesame_bus::v1::dialler::{Asked, Dialler, Served};
 use sesame_types::v1::{Daemon, DaemonRequest, Reply, Serves};
-use std::ops::ControlFlow;
 
 use crate::v1::{ConfigWatch, Reload, Shutdown, ShutdownSignal};
 
@@ -64,7 +63,6 @@ impl Watchdog {
 
 /// What a daemon handles next. `R` is the requests the daemon serves that
 /// no other does (`sesame_types::v1::Serves`).
-#[derive(Debug)]
 pub enum Wake<R, T> {
     /// A request the daemon serves, which it owes one answer.
     Asked(Asked<R>),
@@ -76,6 +74,18 @@ pub enum Wake<R, T> {
     Own(T),
     /// A termination signal: the daemon stops.
     Shutdown(ShutdownSignal),
+}
+
+/// A request is shown as who asked it and at what level: never its fields.
+impl<R, T: std::fmt::Debug> std::fmt::Debug for Wake<R, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Asked(asked) => f.debug_tuple("Asked").field(asked).finish(),
+            Self::ConfigReloaded(reload) => f.debug_tuple("ConfigReloaded").field(reload).finish(),
+            Self::Own(own) => f.debug_tuple("Own").field(own).finish(),
+            Self::Shutdown(signal) => f.debug_tuple("Shutdown").field(signal).finish(),
+        }
+    }
 }
 
 /// The loop a daemon in session with the hub waits in.
@@ -208,10 +218,9 @@ impl EventLoop {
             tokio::select! {
                 () = self.watchdog.kept() => {}
                 question = client.asked::<R>() => {
-                    let received = question.context("the session with the bus ended")?;
-                    match received.directed() {
-                        ControlFlow::Continue(asked) => return Ok(Wake::Asked(asked)),
-                        ControlFlow::Break(asked) => {
+                    match question.context("the session with the bus ended")? {
+                        Served::Own(asked) => return Ok(Wake::Asked(asked)),
+                        Served::OfItself(asked) => {
                             let DaemonRequest::ConfigStatus = asked.request();
                             let requester = asked.asker().daemon_id();
                             let reply = Reply::ConfigStatus {

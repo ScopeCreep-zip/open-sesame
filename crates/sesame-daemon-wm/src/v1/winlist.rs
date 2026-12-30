@@ -265,8 +265,8 @@ mod tests {
         let window = |app: &str| {
             Window::new(
                 sesame_types::v1::WindowId::new(),
-                sesame_types::v1::AppId::new(app),
-                app.into(),
+                sesame_types::v1::AppId::new(app).unwrap(),
+                app,
                 true,
             )
         };
@@ -306,8 +306,8 @@ mod tests {
             .map(|&app| {
                 Window::new(
                     sesame_types::v1::WindowId::new(),
-                    sesame_types::v1::AppId::new(app),
-                    app.into(),
+                    sesame_types::v1::AppId::new(app).unwrap(),
+                    app,
                     false,
                 )
             })

@@ -7,8 +7,8 @@ a partial unlock state machine.
 ## AuthCombineMode
 
 Defined in `core-types/src/auth.rs`, the `AuthCombineMode` enum determines both the key wrapping
-scheme at initialization and the unlock policy evaluation at runtime. It derives `Serialize`,
-`Deserialize`, and uses `#[serde(rename_all = "kebab-case")]`.
+scheme at initialization and the unlock policy evaluation at runtime. Messages and the vault
+metadata carry it as a numbered variant; the configuration has a form of its own, shown below.
 
 ### Any (default)
 
@@ -172,12 +172,11 @@ further factors are needed.
 
 ### Phase 2: Query Remaining Factors
 
-The CLI sends a `VaultAuthQuery` IPC message to daemon-secrets, which returns:
+The CLI asks daemon-secrets `VaultAuthQuery`, which answers `Reply::VaultAuth`:
 
 - `enrolled_factors`: All enrolled factor IDs.
 - `auth_policy`: The vault's `AuthCombineMode`.
-- `partial_in_progress`: Whether a `PartialUnlock` exists.
-- `received_factors`: Which factors have already been accepted.
+- `partial`: The factors a `PartialUnlock` in progress has accepted, or nothing when there is none.
 
 The CLI filters out already-received factors to determine what remains.
 
@@ -189,20 +188,20 @@ The CLI iterates over remaining factors:
   the master key client-side using `PasswordBackend::unlock()`, and submits via `FactorSubmit`.
 - Other factors: The CLI reports that the factor is not yet supported and exits with an error.
 
-Each `FactorSubmit` response includes `unlock_complete`, `remaining_factors`, and
-`remaining_additional`, allowing the CLI to track progress.
+Each `FactorSubmit` is answered with what the factor did (`FactorOutcome`): `Unlocked`;
+`MoreRequired`, naming the factors still needed and how many others; or `Rejected`, with the reason.
 
 ### Factor Submission IPC
 
-The `submit_factor()` function sends `EventKind::FactorSubmit` with:
+The `submit_factor()` function asks `SecretsRequest::FactorSubmit` with:
 
 - `factor_id`: Which factor type.
 - `key_material`: The master key in a `SensitiveBytes` (mlock'd `ProtectedAlloc`).
 - `profile`: Target profile name.
 - `audit_metadata`: Backend-specific audit fields.
 
-The daemon responds with `EventKind::FactorResponse` containing acceptance status, completion
-status, and remaining factor information.
+The daemon answers `Reply::Factor`, naming the profile and the outcome, or `Reply::UnlockRejected`
+when the vault is already unlocked.
 
 ## Daemon-Side Verification
 

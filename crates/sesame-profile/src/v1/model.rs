@@ -1,16 +1,21 @@
 //! Profile state, context signals, isolated resources, and the audit
 //! record: `ProfileState`, `ContextSignal`, `IsolatedResource`, `AuditEntry`,
 //! `AuditAction`.
+//!
+//! An audit entry is one closed record, the same value where it is written,
+//! replayed and verified: a decoded entry is lent by its owner, so nothing
+//! copies it field by field.
 
 use super::transition::TransitionRecord;
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
+use sesame_types::v1::exact::identifier::{Identifier, Operation, ProductDomain, SecretKey};
 use sesame_types::v1::{
-    AgentDisconnect, AgentId, AgentType, AppId, AuthorizationDenial, CapabilitySet, Daemon,
-    DaemonId, DelegationRevocation, FederationTermination, InstallationId, KeyRevocation,
-    Principal, ProfileId, SecretAction, SecretOutcome, TransitionExecution, TransitionFailure,
-    TrustProfileName, own_text,
+    AgentDisconnect, AgentId, AgentType, AppId, AuditSchema, AuthorizationDenial,
+    AuthorizationRequestId, CapabilitySet, Daemon, DaemonId, DelegationId, DelegationRevocation,
+    FederationSessionId, FederationTermination, InstallationId, KeyRevocation, PerMille, Principal,
+    ProfileId, SecretAction, SecretOutcome, TransitionExecution, TransitionFailure,
+    TrustProfileName,
 };
-use uuid::Uuid;
 
 // ============================================================================
 // Profile State Machine
@@ -51,161 +56,73 @@ pub enum ContextSignal {
 // ============================================================================
 
 /// Resources that can be isolated between profiles.
-/// Wire variants: 0 `Clipboard`, 1 `Secrets`, 2 `Frecency`, 3 `Extensions`, 4 `WindowList`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum IsolatedResource {
-    Clipboard = 0,
-    Secrets = 1,
-    Frecency = 2,
-    Extensions = 3,
-    WindowList = 4,
+    #[cbor(n = 0)]
+    Clipboard,
+    #[cbor(n = 1)]
+    Secrets,
+    #[cbor(n = 2)]
+    Frecency,
+    #[cbor(n = 3)]
+    Extensions,
+    #[cbor(n = 4)]
+    WindowList,
 }
 
 // ============================================================================
 // Audit Log Entry
 // ============================================================================
 
-/// The link bytes stored in a record. The authenticated origin supplies
-/// their algorithm; a record cannot select one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuditPredecessor([u8; 32]);
-
-impl From<[u8; 32]> for AuditPredecessor {
-    fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-}
-
-impl From<AuditPredecessor> for [u8; 32] {
-    fn from(value: AuditPredecessor) -> Self {
-        value.0
-    }
-}
-
-impl TryFrom<&str> for AuditPredecessor {
-    type Error = &'static str;
-
-    fn try_from(text: &str) -> Result<Self, Self::Error> {
-        let mut bytes = [0; 32];
-        if text.len() != 64
-            || text.bytes().any(|b| b.is_ascii_uppercase())
-            || hex::decode_to_slice(text, &mut bytes).is_err()
-        {
-            return Err("invalid audit predecessor");
-        }
-        Ok(Self(bytes))
-    }
-}
-
-impl std::fmt::Display for AuditPredecessor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
-impl Serialize for AuditPredecessor {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for AuditPredecessor {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = std::borrow::Cow::<str>::deserialize(deserializer)?;
-        Self::try_from(text.as_ref()).map_err(serde::de::Error::custom)
-    }
-}
-
 /// A hash-chained audit log entry for profile operations.
-#[derive(Debug)]
+///
+/// Every entry states the schema it is written under, and one of another
+/// schema is refused where it is read: [`AuditSchema`] holds the current
+/// one alone, so no entry of another can be built either.
+#[derive(Debug, PartialEq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct AuditEntry {
     /// Monotonically increasing sequence number.
+    #[cbor(n = 0)]
     pub sequence: u64,
     /// Wall clock timestamp (ms since epoch).
+    #[cbor(n = 1)]
     pub timestamp_ms: u64,
     /// The profile operation that occurred.
+    #[cbor(n = 2)]
     pub action: AuditAction,
-    /// The digest of the history before this entry, in lowercase hex, under
-    /// the history's hash algorithm: the origin digest for the first entry,
-    /// the previous entry's link digest after it.
-    pub prev_hash: AuditPredecessor,
+    /// The digest of the history before this entry: the origin digest for
+    /// the first entry, the previous entry's link digest after it. The
+    /// authenticated origin supplies its algorithm; a record cannot select
+    /// one.
+    #[cbor(n = 3)]
+    pub prev_hash: FixedBytes<32>,
     /// Optional agent identity that triggered this action.
+    #[cbor(n = 4)]
     pub agent_id: Option<AgentId>,
-}
-
-use sesame_types::v1::AuditSchema;
-
-/// Wire keys: 0 `sequence`, 1 `timestamp_ms`, 2 `action`, 3 `prev_hash`,
-/// 4 `agent_id`, 5 `schema_version`. The version leads the JSON frame.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Wire<A = AuditAction> {
+    #[cbor(n = 5)]
     schema_version: AuditSchema,
-    sequence: u64,
-    timestamp_ms: u64,
-    action: A,
-    prev_hash: AuditPredecessor,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent_id: Option<AgentId>,
 }
 
-impl sesame_types::v1::exact::Payload for Wire {
-    type Storage = Vec<u8>;
-}
-
-impl sesame_types::v1::archive::Record for Wire {
-    type Limits = sesame_types::v1::AuditFrame;
-}
-
-impl sesame_types::v1::archive::Record for AuditEntry {
-    type Limits = sesame_types::v1::AuditFrame;
-}
-
-impl Serialize for AuditEntry {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self {
+impl AuditEntry {
+    /// The entry at `sequence`, after the history whose digest is
+    /// `prev_hash`, under the current schema.
+    #[must_use]
+    pub fn new(
+        sequence: u64,
+        timestamp_ms: u64,
+        action: AuditAction,
+        prev_hash: [u8; 32],
+        agent_id: Option<AgentId>,
+    ) -> Self {
+        Self {
             sequence,
             timestamp_ms,
             action,
-            prev_hash,
+            prev_hash: FixedBytes::new(prev_hash),
             agent_id,
-        } = self;
-        Wire {
-            schema_version: AuditSchema,
-            sequence: *sequence,
-            timestamp_ms: *timestamp_ms,
-            action,
-            prev_hash: *prev_hash,
-            agent_id: *agent_id,
+            schema_version: AuditSchema::CURRENT,
         }
-        .serialize(serializer)
-    }
-}
-
-impl TryFrom<&Wire> for AuditEntry {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(wire: &Wire) -> Result<Self, Self::Error> {
-        let Wire {
-            schema_version: AuditSchema,
-            sequence,
-            timestamp_ms,
-            action,
-            prev_hash,
-            agent_id,
-        } = wire;
-        Ok(Self {
-            sequence: *sequence,
-            timestamp_ms: *timestamp_ms,
-            action: action.retain()?,
-            prev_hash: *prev_hash,
-            agent_id: *agent_id,
-        })
     }
 }
 
@@ -213,351 +130,401 @@ impl sesame_types::v1::exact::Payload for AuditEntry {
     type Storage = Vec<u8>;
 }
 
-/// Wire variants: 0 `Operation` (0 `name`), 1 `SessionClosed` (0 `refusals`).
-#[derive(Debug, Serialize, Deserialize)]
+/// An entry is what one record of the history holds, within that record's
+/// limit.
+impl sesame_types::v1::exact::driver::Carries<AuditEntry> for sesame_types::v1::AuditFrame {}
+
+/// What the bus refused of an end: one operation, or the session itself
+/// for the refusals it caused.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum Refused {
-    Operation { name: OperationName } = 0,
-    SessionClosed { refusals: u32 } = 1,
-}
-
-/// A request, event or authorization operation identifier.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct OperationName(#[serde(with = "sesame_types::v1::exact::identifier::operation")] String);
-
-impl AsRef<str> for OperationName {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<&str> for OperationName {
-    type Error = sesame_types::v1::Error;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        sesame_types::v1::exact::identifier::operation::admit(value)
-            .map_err(|_| Self::Error::Validation("invalid audit operation".into()))?;
-        own_text(value)
-            .map(Self)
-            .map_err(Self::Error::audit_storage("operation storage unavailable"))
-    }
-}
-
-/// The same domain spelling as the installation's organization namespace.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct OrganizationDomain(
-    #[serde(with = "sesame_types::v1::exact::identifier::product_domain")] String,
-);
-
-impl AsRef<str> for OrganizationDomain {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for OrganizationDomain {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        sesame_types::v1::exact::identifier::product_domain::admit(&value)?;
-        Ok(Self(value))
-    }
+    #[cbor(n = 0)]
+    Operation {
+        #[cbor(n = 0)]
+        name: Operation,
+    },
+    #[cbor(n = 1)]
+    SessionClosed {
+        #[cbor(n = 0)]
+        refusals: u32,
+    },
 }
 
 /// Auditable profile actions.
-/// Wire variants (field keys start at zero in declaration order):
-/// 0 `ProfileTransitionExecuted`, 1 `ProfileTransition`, 2 `ProfileActivated`,
-/// 3 `ProfileDeactivated`, 4 `ProfileActivationFailed`, 5 `ProfileDeactivationFailed`,
-/// 6 `DefaultProfileChanged`, 7 `IsolationViolationAttempt`, 8 `SecretAccessed`,
-/// 9 `KeyRotationStarted`, 10 `KeyRotationCompleted`, 11 `KeyRevoked`,
-/// 12 `SecretOperationAudited`, 13 `BusSendRefused`, 14 `AgentConnected`,
-/// 15 `AgentDisconnected`, 16 `InstallationCreated`, 17 `AuthorizationRequired`,
-/// 18 `AuthorizationGranted`, 19 `AuthorizationDenied`, 20 `AuthorizationTimeout`,
-/// 21 `DelegationRevoked`, 22 `HeartbeatRenewed`, 23 `FederationSessionEstablished`,
-/// 24 `FederationSessionTerminated`, 25 `PostureEvaluated`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum AuditAction {
+    #[cbor(n = 0)]
     ProfileTransitionExecuted {
+        #[cbor(n = 0)]
         execution: TransitionExecution,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     ProfileTransition {
+        #[cbor(n = 0)]
         record: TransitionRecord,
-    } = 1,
+    },
+    #[cbor(n = 2)]
     ProfileActivated {
+        #[cbor(n = 0)]
         target: ProfileId,
+        #[cbor(n = 1)]
         duration_ms: u32,
-    } = 2,
+    },
+    #[cbor(n = 3)]
     ProfileDeactivated {
+        #[cbor(n = 0)]
         target: ProfileId,
+        #[cbor(n = 1)]
         duration_ms: u32,
-    } = 3,
+    },
+    #[cbor(n = 4)]
     ProfileActivationFailed {
+        #[cbor(n = 0)]
         target: ProfileId,
+        #[cbor(n = 1)]
         reason: TransitionFailure,
-    } = 4,
+    },
+    #[cbor(n = 5)]
     ProfileDeactivationFailed {
+        #[cbor(n = 0)]
         target: ProfileId,
+        #[cbor(n = 1)]
         reason: TransitionFailure,
-    } = 5,
+    },
+    #[cbor(n = 6)]
     DefaultProfileChanged {
+        #[cbor(n = 0)]
         previous: ProfileId,
+        #[cbor(n = 1)]
         current: ProfileId,
-    } = 6,
+    },
+    #[cbor(n = 7)]
     IsolationViolationAttempt {
+        #[cbor(n = 0)]
         from_profile: TrustProfileName,
+        #[cbor(n = 1)]
         resource: IsolatedResource,
-    } = 7,
+    },
+    #[cbor(n = 8)]
     SecretAccessed {
+        #[cbor(n = 0)]
         profile_id: ProfileId,
-        #[serde(with = "sesame_types::v1::exact::identifier")]
-        secret_ref: String,
-    } = 8,
+        #[cbor(n = 1)]
+        secret_ref: Identifier,
+    },
+    #[cbor(n = 9)]
     KeyRotationStarted {
+        #[cbor(n = 0)]
         principal: Principal,
+        #[cbor(n = 1)]
         generation: u64,
-    } = 9,
+    },
+    #[cbor(n = 10)]
     KeyRotationCompleted {
+        #[cbor(n = 0)]
         principal: Principal,
+        #[cbor(n = 1)]
         generation: u64,
-    } = 10,
+    },
+    #[cbor(n = 11)]
     KeyRevoked {
+        #[cbor(n = 0)]
         daemon: Daemon,
+        #[cbor(n = 1)]
         reason: KeyRevocation,
+        #[cbor(n = 2)]
         generation: u64,
-    } = 11,
+    },
     /// A secret operation was performed (or denied). Logged for forensic audit trail.
+    #[cbor(n = 12)]
     SecretOperationAudited {
+        #[cbor(n = 0)]
         action: SecretAction,
+        #[cbor(n = 1)]
         profile: TrustProfileName,
-        #[serde(with = "sesame_types::v1::exact::identifier::optional")]
-        key: Option<String>,
+        /// The key in the spelling it was asked under, by the vault's own
+        /// rule; none for an operation on no one key.
+        #[cbor(n = 2)]
+        key: Option<SecretKey>,
+        #[cbor(n = 3)]
         requester: DaemonId,
-        requester_principal: Option<Principal>,
+        /// The requester as the hub admitted it.
+        #[cbor(n = 4)]
+        requester_principal: Principal,
+        #[cbor(n = 5)]
         outcome: SecretOutcome,
-    } = 12,
+    },
     /// The bus refused what an end sent because that end may not send it:
     /// who sent it (as its session's admission established), what it was,
     /// and of whom it was asked (`None` for an event, asked of nobody).
+    #[cbor(n = 13)]
     BusSendRefused {
+        #[cbor(n = 0)]
         sender: DaemonId,
+        #[cbor(n = 1)]
         sender_principal: Option<Principal>,
+        #[cbor(n = 2)]
         refused: Refused,
+        #[cbor(n = 3)]
         asked_of: Option<Daemon>,
-    } = 13,
+    },
+    #[cbor(n = 14)]
     AgentConnected {
+        #[cbor(n = 0)]
         agent_id: AgentId,
+        #[cbor(n = 1)]
         agent_type: AgentType,
-    } = 14,
+    },
+    #[cbor(n = 15)]
     AgentDisconnected {
+        #[cbor(n = 0)]
         agent_id: AgentId,
+        #[cbor(n = 1)]
         reason: AgentDisconnect,
-    } = 15,
+    },
+    #[cbor(n = 16)]
     InstallationCreated {
+        #[cbor(n = 0)]
         id: InstallationId,
-        org: Option<OrganizationDomain>,
+        /// The same domain as the installation's organization namespace.
+        #[cbor(n = 1)]
+        org: Option<ProductDomain>,
+        #[cbor(n = 2)]
         machine_binding_present: bool,
-    } = 16,
+    },
+    #[cbor(n = 17)]
     AuthorizationRequired {
-        request_id: Uuid,
-        operation: OperationName,
-    } = 17,
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+        #[cbor(n = 1)]
+        operation: Operation,
+    },
+    #[cbor(n = 18)]
     AuthorizationGranted {
-        request_id: Uuid,
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+        #[cbor(n = 1)]
         delegator: AgentId,
+        #[cbor(n = 2)]
         scope: CapabilitySet,
-    } = 18,
+    },
+    #[cbor(n = 19)]
     AuthorizationDenied {
-        request_id: Uuid,
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+        #[cbor(n = 1)]
         reason: AuthorizationDenial,
-    } = 19,
+    },
+    #[cbor(n = 20)]
     AuthorizationTimeout {
-        request_id: Uuid,
-    } = 20,
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+    },
+    #[cbor(n = 21)]
     DelegationRevoked {
-        delegation_id: Uuid,
+        #[cbor(n = 0)]
+        delegation_id: DelegationId,
+        #[cbor(n = 1)]
         revoker: AgentId,
+        #[cbor(n = 2)]
         reason: DelegationRevocation,
-    } = 21,
+    },
+    #[cbor(n = 22)]
     HeartbeatRenewed {
-        delegation_id: Uuid,
+        #[cbor(n = 0)]
+        delegation_id: DelegationId,
+        #[cbor(n = 1)]
         renewal_source: AgentId,
-    } = 22,
+    },
+    #[cbor(n = 23)]
     FederationSessionEstablished {
-        session_id: Uuid,
+        #[cbor(n = 0)]
+        session_id: FederationSessionId,
+        #[cbor(n = 1)]
         remote_installation: InstallationId,
-    } = 23,
+    },
+    #[cbor(n = 24)]
     FederationSessionTerminated {
-        session_id: Uuid,
+        #[cbor(n = 0)]
+        session_id: FederationSessionId,
+        #[cbor(n = 1)]
         reason: FederationTermination,
-    } = 24,
+    },
+    #[cbor(n = 25)]
     PostureEvaluated {
-        composite: sesame_types::v1::PerMille,
-    } = 25,
-}
-
-impl AuditAction {
-    fn retain(&self) -> Result<Self, std::collections::TryReserveError> {
-        use sesame_types::v1::TransitionIntent;
-        // Every arm names all fields. Only Copy fields can be carried directly.
-        macro_rules! actions {
-            ($($variant:ident { $($field:ident: $value:expr),+ $(,)? }),+ $(,)?) => {
-                match self {
-                    $(Self::$variant { $($field),+ } => Self::$variant {
-                        $($field: $value),+
-                    }),+
-                }
-            };
-        }
-        Ok(actions! {
-            ProfileTransitionExecuted { execution: TransitionExecution::try_from(execution)? },
-            ProfileTransition { record: match record {
-                TransitionRecord::Intent(intent) => TransitionRecord::Intent(TransitionIntent::try_from(intent)?),
-                TransitionRecord::Unresolved { operation_id, reason } => TransitionRecord::Unresolved {
-                    operation_id: *operation_id, reason: *reason,
-                },
-            } },
-            ProfileActivated { target: *target, duration_ms: *duration_ms },
-            ProfileDeactivated { target: *target, duration_ms: *duration_ms },
-            ProfileActivationFailed { target: *target, reason: reason.clone() },
-            ProfileDeactivationFailed { target: *target, reason: reason.clone() },
-            DefaultProfileChanged { previous: *previous, current: *current },
-            IsolationViolationAttempt {
-                from_profile: TrustProfileName::try_from(from_profile)?, resource: *resource,
-            },
-            SecretAccessed { profile_id: *profile_id, secret_ref: own_text(secret_ref)? },
-            KeyRotationStarted { principal: *principal, generation: *generation },
-            KeyRotationCompleted { principal: *principal, generation: *generation },
-            KeyRevoked { daemon: *daemon, reason: *reason, generation: *generation },
-            SecretOperationAudited {
-                action: *action,
-                profile: TrustProfileName::try_from(profile)?,
-                key: key.as_deref().map(own_text).transpose()?,
-                requester: *requester,
-                requester_principal: *requester_principal,
-                outcome: *outcome,
-            },
-            BusSendRefused {
-                sender: *sender,
-                sender_principal: *sender_principal,
-                refused: match refused {
-                    Refused::Operation { name } => Refused::Operation {
-                        name: OperationName(own_text(&name.0)?),
-                    },
-                    Refused::SessionClosed { refusals } => Refused::SessionClosed { refusals: *refusals },
-                },
-                asked_of: *asked_of,
-            },
-            AgentConnected { agent_id: *agent_id, agent_type: AgentType::try_from(agent_type)? },
-            AgentDisconnected { agent_id: *agent_id, reason: *reason },
-            InstallationCreated {
-                id: InstallationId::try_from(id)?,
-                org: org.as_ref().map(|domain| own_text(&domain.0).map(OrganizationDomain)).transpose()?,
-                machine_binding_present: *machine_binding_present,
-            },
-            AuthorizationRequired { request_id: *request_id, operation: OperationName(own_text(&operation.0)?) },
-            AuthorizationGranted { request_id: *request_id, delegator: *delegator, scope: CapabilitySet::try_from(scope)? },
-            AuthorizationDenied { request_id: *request_id, reason: *reason },
-            AuthorizationTimeout { request_id: *request_id },
-            DelegationRevoked { delegation_id: *delegation_id, revoker: *revoker, reason: *reason },
-            HeartbeatRenewed { delegation_id: *delegation_id, renewal_source: *renewal_source },
-            FederationSessionEstablished {
-                session_id: *session_id, remote_installation: InstallationId::try_from(remote_installation)?,
-            },
-            FederationSessionTerminated { session_id: *session_id, reason: *reason },
-            PostureEvaluated { composite: *composite },
-        })
-    }
+        #[cbor(n = 0)]
+        composite: PerMille,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sesame_types::v1::archive;
+    use sesame_types::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
 
     #[test]
-    fn session_closure_retains_the_count_and_the_user_without_an_operation() {
-        let bytes = br#"{"BusSendRefused":{"sender":"00000000-0000-4000-8000-000000000001","sender_principal":"User","refused":{"SessionClosed":{"refusals":37}},"asked_of":null}}"#;
-        let action = archive::decode::<AuditAction>(bytes).unwrap();
-        let retained = action.retain().unwrap();
-        drop(action);
-        assert!(matches!(
-            &retained,
-            AuditAction::BusSendRefused {
-                sender_principal: Some(Principal::User),
-                refused: Refused::SessionClosed { refusals: 37 },
-                asked_of: None,
-                ..
-            }
-        ));
-        assert_eq!(serde_json::to_vec(&retained).unwrap(), bytes);
-        assert!(matches!(
-            OperationName::try_from(""),
-            Err(sesame_types::v1::Error::Validation(_))
-        ));
-        for invalid in [
-            r#"{"SessionClosed":{}}"#,
-            r#"{"SessionClosed":{"refusals":-1}}"#,
-            r#"{"Operation":"SecretGet"}"#,
-            r#"{"Operation":{}}"#,
-            r#"{"Operation":{"name":""}}"#,
-            r#"{"Operation":{"name":"SecretGet","refusals":1}}"#,
-            r#""SessionRefusalLimit""#,
-        ] {
-            assert!(archive::decode::<Refused>(invalid.as_bytes()).is_err());
-        }
+    fn an_isolated_resource_is_its_number() {
+        use IsolatedResource::{Clipboard, Extensions, Frecency, Secrets, WindowList};
+        wire_cases(&[
+            (&[0x00][..], Clipboard),
+            (&[0x01], Secrets),
+            (&[0x02], Frecency),
+            (&[0x03], Extensions),
+            (&[0x04], WindowList),
+        ]);
+        // A report's name in a number's place.
+        refuses::<IsolatedResource>(b"\x69clipboard");
     }
 
     #[test]
-    fn closed_secret_classes_and_spelling_survive_wire_release() {
-        let bytes = concat!(
-            r#"{"schema_version":2,"sequence":1,"timestamp_ms":2,"action":{"SecretOperationAudited":{"action":"Get","#,
-            r#""profile":"work","key":""#,
-            "e\u{301}",
-            r#"","requester":"00000000-0000-4000-8000-000000000001","#,
-            r#""requester_principal":{"Daemon":"Launcher"},"outcome":"Success"}},"#,
-            r#""prev_hash":"abababababababababababababababababababababababababababababababab"}"#
+    fn a_refusal_is_of_an_operation_or_of_the_session_by_number() {
+        // [0, {0: "SecretGet"}] and [1, {0: 37}]
+        wire_cases(&[
+            (
+                &b"\x82\x00\xa1\x00\x69SecretGet"[..],
+                Refused::Operation {
+                    name: Operation::new("SecretGet").unwrap(),
+                },
+            ),
+            (
+                &[0x82, 0x01, 0xa1, 0x00, 0x18, 0x25],
+                Refused::SessionClosed { refusals: 37 },
+            ),
+        ]);
+        vector(
+            &Refused::SessionClosed { refusals: u32::MAX },
+            &[0x82, 0x01, 0xa1, 0x00, 0x1a, 0xff, 0xff, 0xff, 0xff],
         );
-        let wire: Wire = archive::decode(bytes.as_bytes()).unwrap();
-        for invalid in [
-            bytes.replace("\"schema_version\":2,", ""),
-            bytes.replace("\"schema_version\":2", "\"schema_version\":1"),
-            bytes.replace("\"schema_version\":2", "\"schema_version\":3"),
-            bytes.replace("\"Get\"", "\"get\""),
-            bytes.replace("\"Success\"", "\"allowed\""),
-            bytes.replace("\"Launcher\"", "\"user\""),
-            bytes.replace("\"key\":\"e\u{301}\"", "\"key\":\"\""),
+        assert!(Operation::new("").is_err());
+        for refused in [
+            // An empty name, and a name that begins with a digit.
+            &b"\x82\x00\xa1\x00\x60"[..],
+            b"\x82\x00\xa1\x00\x621x",
+            // A count beside the name, and a name beside the count.
+            b"\x82\x00\xa2\x00\x69SecretGet\x01\x01",
+            b"\x82\x01\xa2\x00\x18\x25\x01\x00",
+            // A count that is a text, negative, or over 32 bits.
+            b"\x82\x01\xa1\x00\x61x",
+            b"\x82\x01\xa1\x00\x20",
+            b"\x82\x01\xa1\x00\x1b\x00\x00\x00\x01\x00\x00\x00\x00",
+            // Neither variant bare, nor a label in a number's place.
+            b"\x00",
+            b"\x01",
+            b"\x73SessionRefusalLimit",
         ] {
-            assert_ne!(invalid, bytes);
-            assert!(archive::decode::<Wire>(invalid.as_bytes()).is_err());
+            refuses::<Refused>(refused);
         }
-        let entry = AuditEntry::try_from(&wire).unwrap();
-        let addresses = |action: &AuditAction| {
-            let AuditAction::SecretOperationAudited {
+    }
+
+    /// The requester `00000000-0000-4000-8000-000000000001`, encoded.
+    const REQUESTER: &[u8] =
+        b"\x50\x00\x00\x00\x00\x00\x00\x40\x00\x80\x00\x00\x00\x00\x00\x00\x01";
+
+    /// The secret action `get`, the key `e` with a combining accent, and a
+    /// predecessor of thirty-two bytes, each as its field states it.
+    const GET: &[u8] = &[0x00];
+    const KEY: &[u8] = b"\x43e\xcc\x81";
+
+    /// A byte string of `length` bytes of `0xab`, at most 255.
+    fn predecessor(length: u8) -> Vec<u8> {
+        let mut wire = vec![0x58, length];
+        wire.resize(2 + usize::from(length), 0xab);
+        wire
+    }
+
+    /// `{0: 1, 1: 2, 2: [12, {0: action, 1: "work", 2: key, 3: requester,
+    /// 4: [0, 3], 5: 0}], 3: predecessor, <rest>}`: a secret operation of
+    /// the launcher's. `count` is the map's head and `rest` what follows
+    /// the predecessor.
+    fn encoded(count: u8, action: &[u8], key: &[u8], predecessor: &[u8], rest: &[u8]) -> Vec<u8> {
+        [
+            &[count, 0x00, 0x01, 0x01, 0x02, 0x02][..],
+            &[0x82, 0x0c, 0xa6, 0x00],
+            action,
+            b"\x01\x64work\x02",
+            key,
+            &[0x03],
+            REQUESTER,
+            &[0x04, 0x82, 0x00, 0x03, 0x05, 0x00, 0x03],
+            predecessor,
+            rest,
+        ]
+        .concat()
+    }
+
+    /// A secret read: [`encoded`] with its own action, key and predecessor.
+    fn secret_read(count: u8, rest: &[u8]) -> Vec<u8> {
+        encoded(count, GET, KEY, &predecessor(32), rest)
+    }
+
+    fn secret_entry(agent_id: Option<AgentId>) -> AuditEntry {
+        AuditEntry::new(
+            1,
+            2,
+            AuditAction::SecretOperationAudited {
                 action: SecretAction::Get,
-                profile,
-                key: Some(key),
-                requester_principal: Some(Principal::Daemon(Daemon::Launcher)),
+                profile: TrustProfileName::try_from("work").unwrap(),
+                key: Some(SecretKey::new("e\u{301}").unwrap()),
+                requester: DaemonId::from_uuid(uuid::Uuid::from_u128(
+                    0x0000_0000_0000_4000_8000_0000_0000_0001,
+                )),
+                requester_principal: Principal::Daemon(Daemon::Launcher),
                 outcome: SecretOutcome::Success,
-                ..
-            } = action
-            else {
+            },
+            [0xab; 32],
+            agent_id,
+        )
+    }
+
+    /// An entry is one closed record under the current schema. Its key
+    /// keeps the spelling it was asked under, and an agent is stated only
+    /// where there is one.
+    #[test]
+    fn an_entry_is_its_closed_record_under_the_current_schema() {
+        // Key 5 states schema 3.
+        let schema = &[0x05, 0x03][..];
+        let current = secret_read(0xa5, schema);
+        vector(&secret_entry(None), &current);
+        complete(&current, |entry: &AuditEntry| {
+            let AuditAction::SecretOperationAudited { key: Some(key), .. } = &entry.action else {
                 panic!("missing secret audit fields")
             };
-            assert_eq!(key.as_bytes(), b"e\xcc\x81");
-            [profile.as_ptr(), key.as_ptr()]
-        };
-        for (source, retained) in addresses(&wire.action)
-            .into_iter()
-            .zip(addresses(&entry.action))
-        {
-            assert_ne!(source, retained);
+            assert_eq!(key.as_str().as_bytes(), b"e\xcc\x81");
+            assert_eq!(entry.prev_hash.as_array(), &[0xab; 32]);
+        });
+        // The agent `…0002`, at key 4.
+        let agent = AgentId::from_uuid(uuid::Uuid::from_u128(2));
+        let mut stated = vec![0x04, 0x50];
+        stated.extend_from_slice(&[0; 15]);
+        stated.push(0x02);
+        stated.extend_from_slice(schema);
+        vector(&secret_entry(Some(agent)), &secret_read(0xa6, &stated));
+        for refused in [
+            // No schema, the schema before and the schema after.
+            secret_read(0xa4, &[]),
+            secret_read(0xa5, &[0x05, 0x02]),
+            secret_read(0xa5, &[0x05, 0x04]),
+            // A seventh field, and an agent that is null.
+            secret_read(0xa6, &[0x05, 0x03, 0x06, 0x00]),
+            secret_read(0xa6, &[0x04, 0xf6, 0x05, 0x03]),
+        ] {
+            refuses::<AuditEntry>(&refused);
         }
-        drop(wire);
-        assert_eq!(serde_json::to_string(&entry).unwrap(), bytes);
+        let whole = predecessor(32);
+        for refused in [
+            // A predecessor of 31 bytes and one of 33.
+            encoded(0xa5, GET, KEY, &predecessor(31), schema),
+            encoded(0xa5, GET, KEY, &predecessor(33), schema),
+            // An empty key, and a key that is a text.
+            encoded(0xa5, GET, &[0x40], &whole, schema),
+            encoded(0xa5, GET, b"\x63e\xcc\x81", &whole, schema),
+            // A label in the action's place, and an action past the last.
+            encoded(0xa5, b"\x63get", KEY, &whole, schema),
+            encoded(0xa5, &[0x07], KEY, &whole, schema),
+        ] {
+            refuses::<AuditEntry>(&refused);
+        }
     }
 }

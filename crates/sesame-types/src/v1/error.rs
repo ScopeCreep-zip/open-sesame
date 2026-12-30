@@ -76,24 +76,17 @@ impl PrivateCause {
         Self(Detail::Shared(std::sync::Arc::from(cause.into())))
     }
 
-    /// Decoder coordinates are safe to report without rendering the rejected document.
+    /// The class a governed record was refused with, at the first disclosure
+    /// boundary: all a refused record states, and safe to report. Never
+    /// search through a private cause.
     #[must_use]
-    pub fn position(&self) -> Option<(super::archive::Class, usize, usize)> {
-        self.inspect::<super::archive::Error>()?.position()
-    }
-
-    /// Locate the first disclosure boundary. Never search through a private cause.
-    #[must_use]
-    pub fn decoder_position(
+    pub fn decode_class(
         error: &(dyn std::error::Error + 'static),
-    ) -> Option<(super::archive::Class, usize, usize)> {
-        diagnostic_chain(error).find_map(|cause| cause.downcast_ref::<Self>()?.position())
-    }
-}
-
-impl From<super::archive::Error> for PrivateCause {
-    fn from(error: super::archive::Error) -> Self {
-        Self(Detail::Shared(std::sync::Arc::new(error)))
+    ) -> Option<super::exact::DecodeError> {
+        diagnostic_chain(error)
+            .find_map(|cause| cause.downcast_ref::<Self>())?
+            .inspect::<super::exact::DecodeError>()
+            .copied()
     }
 }
 
@@ -244,35 +237,54 @@ pub enum Error {
     Other(String),
 }
 
-/// Public failure categories. Wire variants: 0 `Ipc`, 1 `AuditCustody`, 2 `InvalidRecord`,
-/// 3 `Timeout`, 4 `Configuration`, 5 `PolicyUnavailable`, 6 `Profile`, 7 `Secrets`, 8 `Crypto`,
-/// 9 `SecureMemory`, 10 `GuardedAllocation`, 11 `GuardedLength`, 12 `Platform`, 13 `Extension`,
-/// 14 `PolicyLocked`, 15 `CapabilityDenied`, 16 `IsolationDenied`, 17 `Validation`,
-/// 18 `NotFound`, 19 `Io`, 20 `Other`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Public failure categories.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, dcbor::CBORBoundedEncodable, dcbor::CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum ErrorClass {
-    Ipc = 0,
-    AuditCustody = 1,
-    InvalidRecord = 2,
-    Timeout = 3,
-    Configuration = 4,
-    PolicyUnavailable = 5,
-    Profile = 6,
-    Secrets = 7,
-    Crypto = 8,
-    SecureMemory = 9,
-    GuardedAllocation = 10,
-    GuardedLength = 11,
-    Platform = 12,
-    Extension = 13,
-    PolicyLocked = 14,
-    CapabilityDenied = 15,
-    IsolationDenied = 16,
-    Validation = 17,
-    NotFound = 18,
-    Io = 19,
-    Other = 20,
+    #[cbor(n = 0)]
+    Ipc,
+    #[cbor(n = 1)]
+    AuditCustody,
+    #[cbor(n = 2)]
+    InvalidRecord,
+    #[cbor(n = 3)]
+    Timeout,
+    #[cbor(n = 4)]
+    Configuration,
+    #[cbor(n = 5)]
+    PolicyUnavailable,
+    #[cbor(n = 6)]
+    Profile,
+    #[cbor(n = 7)]
+    Secrets,
+    #[cbor(n = 8)]
+    Crypto,
+    #[cbor(n = 9)]
+    SecureMemory,
+    #[cbor(n = 10)]
+    GuardedAllocation,
+    #[cbor(n = 11)]
+    GuardedLength,
+    #[cbor(n = 12)]
+    Platform,
+    #[cbor(n = 13)]
+    Extension,
+    #[cbor(n = 14)]
+    PolicyLocked,
+    #[cbor(n = 15)]
+    CapabilityDenied,
+    #[cbor(n = 16)]
+    IsolationDenied,
+    #[cbor(n = 17)]
+    Validation,
+    #[cbor(n = 18)]
+    NotFound,
+    #[cbor(n = 19)]
+    Io,
+    #[cbor(n = 20)]
+    Other,
 }
 
 impl ErrorClass {
@@ -393,42 +405,28 @@ pub type Result<T> = std::result::Result<T, Error>;
 // Secret Key Validation
 // ============================================================================
 
-/// Validate a secret key name.
-///
-/// Rejects keys that are empty, contain path traversal patterns, path
-/// separators, or exceed 256 characters. Applied at both the CLI trust
-/// boundary and in sesame-daemon-secrets as defense-in-depth.
+/// Check a proposed secret key against the rule a [`SecretKey`] carries.
+/// Applied at both the CLI trust boundary and in sesame-daemon-secrets as
+/// defense-in-depth.
 ///
 /// # Errors
 ///
-/// Returns `Error::Validation` if the key is empty, too long, contains
-/// path traversal (`..`), or path separators (`/`, `\`).
+/// Returns `Error::Validation`, naming the part of the rule and nothing of
+/// the key.
+///
+/// [`SecretKey`]: super::exact::identifier::SecretKey
 pub fn validate_secret_key(key: &str) -> Result<()> {
-    if key.is_empty() {
-        return Err(Error::Validation("secret key must not be empty".into()));
-    }
-    if key.len() > 256 {
-        return Err(Error::Validation(format!(
-            "secret key exceeds 256 characters (got {})",
-            key.len()
-        )));
-    }
-    if key.contains("..") {
-        return Err(Error::Validation(
-            "secret key must not contain '..' (path traversal)".into(),
-        ));
-    }
-    if key.contains('/') || key.contains('\\') {
-        return Err(Error::Validation(
-            "secret key must not contain path separators ('/' or '\\')".into(),
-        ));
-    }
-    if key.contains('\0') {
-        return Err(Error::Validation(
-            "secret key must not contain null bytes".into(),
-        ));
-    }
-    Ok(())
+    super::exact::identifier::SecretKey::check(key).map_err(|refusal| {
+        Error::Validation(match refusal {
+            dcbor::Error::RuleLength { length: 0, .. } => "secret key must not be empty".into(),
+            dcbor::Error::RuleLength { length, max, .. } => {
+                format!("secret key exceeds {max} bytes (got {length})")
+            }
+            _ => "secret key must not contain '..' (path traversal), a path separator \
+                  ('/' or '\\') or a null byte"
+                .into(),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -495,11 +493,34 @@ mod tests {
         );
         assert_eq!(diagnostic_chain(&Cycle).take(17).count(), 16);
         assert_eq!(Diagnostic(&Cycle).to_string(), ["cycle"; 16].join(": "));
-        let inner = super::super::archive::stored::<u32>(b"!", "invalid number").unwrap_err();
-        assert_eq!(Diagnostic(&inner).to_string(), "invalid number");
-        assert!(PrivateCause::decoder_position(&inner).is_some());
-        let private = PrivateCause::new(inner);
+        let private = PrivateCause::new(policy);
         assert_eq!(diagnostic_chain(&private).count(), 1);
-        assert_eq!(PrivateCause::decoder_position(&private), None);
+        assert_eq!(PrivateCause::errno(&private), Some(13));
+    }
+
+    #[test]
+    fn a_refused_records_class_is_read_at_the_first_boundary_alone() {
+        use super::super::exact::DecodeError;
+        let refused = Error::InvalidRecord {
+            detail: "invalid record",
+            cause: PrivateCause::new(DecodeError::Trailing),
+        };
+        assert_eq!(
+            PrivateCause::decode_class(&refused),
+            Some(DecodeError::Trailing)
+        );
+        // Another cause at the boundary states no class, and a class behind
+        // a second boundary is not searched for.
+        assert_eq!(PrivateCause::decode_class(&policy_refusal()), None);
+        let nested = Error::InvalidRecord {
+            detail: "invalid record",
+            cause: PrivateCause::new(PrivateCause::new(DecodeError::Malformed)),
+        };
+        assert_eq!(PrivateCause::decode_class(&nested), None);
+        assert_eq!(PrivateCause::decode_class(&Cycle), None);
+    }
+
+    fn policy_refusal() -> Error {
+        Error::PolicyUnavailable(PrivateCause::new(std::io::Error::from_raw_os_error(13)))
     }
 }

@@ -85,8 +85,8 @@ older user manager.
 ### The `exec` Helper
 
 The unit runs the launcher's own binary as a helper (`daemon-launcher/src/spawn.rs`). The helper
-connects to the launch's report socket, receives the launch spec (a length, a format byte, then a
-postcard-encoded command line, variables to set and working directory), applies it to its own
+connects to the launch's report socket, receives the launch spec (a length, a format byte, then the
+command line, variables to set and working directory in deterministic CBOR), applies it to its own
 environment, sets `GIO_LAUNCHED_DESKTOP_FILE_PID` to its own PID, points standard input at
 `/dev/null`, resolves the program in the `PATH` it now has, and executes it: the program keeps the
 PID. A program that is not installed ends the helper with status 127, any other failure with 126.

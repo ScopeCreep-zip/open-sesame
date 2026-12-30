@@ -44,11 +44,14 @@ pub const LINUX_HELPER_INSTALL_PATH: &str = "/usr/bin/sesame-storage-helper";
 // `sesame_product_identity::v1`'s; the storage helper's own filenames
 // live here.
 
-/// Journal filename.
-pub const JOURNAL_FILENAME: &str = "workspace-journal.jsonl";
+/// Journal filename: binary records of schema 3. A journal of an earlier
+/// schema has another name, so this reader never opens one.
+pub const JOURNAL_FILENAME: &str = "workspace-journal.log";
 
-/// APFS enrollment filename.
-pub const ENROLLMENT_FILENAME: &str = "workspace-enrollment.toml";
+/// APFS enrollment filename: one binary record of schema 2. An enrollment
+/// of schema 1 has another name, so neither the helper nor the boot mounter
+/// opens one.
+pub const ENROLLMENT_FILENAME: &str = "workspace-enrollment.record";
 
 /// The directory of the storage helper's state that holds every account's
 /// audit histories.
@@ -128,16 +131,53 @@ impl AuthorizationRight {
 /// a request: an authentication dialog or prompt. The requester states it;
 /// without it a decision that needs the user is its own outcome, never a
 /// prompt nobody answers.
-/// Wire variants: 0 `Refused`, 1 `Allowed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    dcbor::CBORBoundedEncodable,
+    dcbor::CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum AuthorizationInteraction {
     /// No interaction.
     #[default]
-    Refused = 0,
+    #[cbor(n = 0)]
+    Refused,
     /// The authority may ask the user.
-    Allowed = 1,
+    #[cbor(n = 1)]
+    Allowed,
 }
+
+// ============================================================================
+// Helper capabilities
+// ============================================================================
+
+members!(
+    /// The operation families a storage helper offers on a connection: what
+    /// its hello states and a client requires.
+    HelperCapabilities,
+    /// An operation family the storage helper advertises. A capability gates
+    /// every operation of its family; negotiation alone needs none.
+    HelperCapability,
+    "helper capability",
+    Inspect = 0 => "inspect",
+    Plan = 1 => "plan",
+    Apply = 2 => "apply",
+    Verify = 3 => "verify",
+    Status = 4 => "status",
+    Cancel = 5 => "cancel",
+    AuthorizeRecovery = 6 => "authorize-recovery",
+    Attach = 7 => "attach",
+    AuditCustody = 8 => "audit-custody",
+    /// Issuing and listing leases.
+    Lease = 9 => "lease",
+    /// Running and reloading the asker's daemons as system services.
+    Service = 10 => "service",
+);
 
 // ============================================================================
 // Build identity queries
@@ -224,6 +264,42 @@ mod tests {
         assert_eq!(
             AuthorizationInteraction::default(),
             AuthorizationInteraction::Refused
+        );
+        crate::v1::exact::test_seams::wire_cases(&[
+            (&[0x00][..], AuthorizationInteraction::Refused),
+            (&[0x01], AuthorizationInteraction::Allowed),
+        ]);
+        // A report's name in a number's place.
+        crate::v1::exact::test_seams::refuses::<AuthorizationInteraction>(b"\x67allowed");
+    }
+
+    /// A set of capabilities is the integer of its members' bits: one
+    /// encoding however they were stated, and no bit past the last.
+    #[test]
+    fn a_set_of_capabilities_is_the_integer_of_its_members() {
+        use crate::v1::exact::test_seams::{refuses, vector};
+        use HelperCapability::{Inspect, Service};
+        vector(&HelperCapabilities::EMPTY, &[0x00]);
+        vector(
+            &HelperCapabilities::of(&[Service, Inspect, Service]),
+            &[0x19, 0x04, 0x01],
+        );
+        vector(&HelperCapabilities::ALL, &[0x19, 0x07, 0xff]);
+        assert_eq!(HelperCapabilities::ALL.len(), HelperCapability::ALL.len());
+        assert_eq!(
+            HelperCapabilities::of(&[Service, Inspect])
+                .members()
+                .collect::<Vec<_>>(),
+            [Inspect, Service]
+        );
+        // A twelfth bit, a list of members, and a member's name.
+        refuses::<HelperCapabilities>(&[0x19, 0x08, 0x00]);
+        refuses::<HelperCapabilities>(&[0x82, 0x00, 0x0a]);
+        refuses::<HelperCapabilities>(b"\x67inspect");
+        vector(&Service, &[0x0a]);
+        assert_eq!(
+            HelperCapability::named("audit-custody"),
+            Some(HelperCapability::AuditCustody)
         );
     }
 

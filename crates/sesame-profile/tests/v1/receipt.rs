@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 
 use sesame_profile::v1::AuditAction;
+use sesame_profile::v1::AuditEntry;
 use sesame_profile::v1::audit::attestation::{AuditAuthority, CustodyAuthority};
 use sesame_profile::v1::audit::custody::FileCheckpointCustody;
 use sesame_profile::v1::audit::history::{AuthenticatedAuditHead, HistoryIdentity};
@@ -10,13 +11,14 @@ use sesame_profile::v1::audit::writer::{
     AuditResumeState, AuthenticatedAuditWriter, SigningHistory,
 };
 use sesame_types::v1::exact::driver::{Contract, Governance};
+use sesame_types::v1::exact::test_seams::refuses;
+use sesame_types::v1::log_frame::{Frame, Replay, Step};
 use sesame_types::v1::{
-    AuditCheckpoint, AuditFrame, AuditGenesis, AuditReceipt, AuditSigner, BorrowedReply,
-    MessageStorage, ReceiptResult, Reply, exact,
+    AuditCheckpoint, AuditFrame, AuditGenesis, AuditHash, AuditLogId, AuditReceipt, AuditSigner,
+    InstallationUuid, exact,
 };
-use sesame_types::v1::{AuditHash, archive};
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionIntent,
+    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionId, TransitionIntent,
     TransitionOutcome, TrustProfileName,
 };
 use std::sync::Arc;
@@ -62,8 +64,8 @@ async fn fixture_with_log(open_log: fn(&std::path::Path) -> File) -> Fixture {
     let custody_key = custody_signer().public_key();
     let genesis = AuditGenesis::create(
         AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
+        AuditLogId::new(Uuid::from_u128(1)).unwrap(),
+        InstallationUuid::from_uuid(Uuid::from_u128(2)),
         &authority,
     )
     .unwrap();
@@ -72,7 +74,7 @@ async fn fixture_with_log(open_log: fn(&std::path::Path) -> File) -> Fixture {
         &owner,
         &io,
         open(&directory.path().join("checkpoints")),
-        initial.clone(),
+        initial,
         log_key,
         custody_signer(),
     )
@@ -88,7 +90,7 @@ async fn fixture_with_log(open_log: fn(&std::path::Path) -> File) -> Fixture {
             authority: &log_key,
         },
         &initial,
-        "",
+        &[],
     )
     .await
     .unwrap();
@@ -98,7 +100,7 @@ async fn fixture_with_log(open_log: fn(&std::path::Path) -> File) -> Fixture {
         open_log(&directory.path().join("records")),
         custody,
         SigningHistory {
-            genesis: genesis.clone(),
+            genesis,
             authority,
             agent: None,
         },
@@ -111,7 +113,7 @@ async fn fixture_with_log(open_log: fn(&std::path::Path) -> File) -> Fixture {
     .await
     .unwrap();
     let intent = TransitionIntent {
-        operation_id: Uuid::from_u128(3),
+        operation_id: TransitionId::new(Uuid::from_u128(3)).unwrap(),
         target: ProfileId::from_uuid(Uuid::from_u128(4)),
         profile: TrustProfileName::try_from("work").unwrap(),
         requested_by: DaemonId::new(),
@@ -189,36 +191,89 @@ impl Fixture {
     }
 }
 
+/// The stored records of the log at `path`, each whole.
+fn records(path: &std::path::Path) -> Vec<Frame> {
+    let contents = std::fs::read(path).unwrap();
+    let mut log = Replay::new(&contents[..], u64::MAX);
+    let mut frames = Vec::new();
+    while let Step::Complete(frame) = log.read(AuditFrame::LIMIT).unwrap() {
+        frames.push(frame);
+    }
+    assert_eq!(usize::try_from(log.position()).unwrap(), contents.len());
+    frames
+}
+
+/// A receipt alone, under a ceiling of its own: its record and what its
+/// acknowledgement adds.
+struct ReceiptVector;
+
+impl Contract for ReceiptVector {
+    const BYTES: usize = 128 * 1024;
+}
+
+impl exact::driver::Carries<AuditReceipt> for ReceiptVector {}
+
+fn wire(owner: &Governance, receipt: &AuditReceipt) -> Vec<u8> {
+    exact::encode_bounded(&owner.scope::<ReceiptVector>(), receipt).unwrap()
+}
+
+/// `{0: record, 1: acknowledgement}` with `record` in the first's place.
+fn restated(wire: &[u8], payload: &[u8], record: &[u8]) -> Vec<u8> {
+    // The record of this fixture is a byte string with a one-byte length.
+    let head = [0xa2, 0x00, 0x58, u8::try_from(payload.len()).unwrap()];
+    assert_eq!(wire[..4], head);
+    assert_eq!(&wire[4..4 + payload.len()], payload);
+    [&wire[..2], record, &wire[4 + payload.len()..]].concat()
+}
+
 #[tokio::test]
 async fn lookup_and_receipt_bind_the_original_complete_record() {
     let mut fixture = fixture().await;
     let path = fixture.directory.path().join("records");
-    let original = std::fs::read_to_string(&path).unwrap();
+    let stored = records(&path);
+    let [original] = &stored[..] else {
+        panic!("one record was committed");
+    };
+    let payload = original.payload();
     let intent = &fixture.execution.intent;
-    let mut wire = serde_json::to_value(fixture.receipt.proof()).unwrap();
-    assert_eq!(wire["record"], original);
-    let mut legacy = wire.clone();
-    legacy.as_object_mut().unwrap().remove("record");
-    legacy["entry"] = archive::decode(original.as_bytes()).unwrap();
-    assert!(archive::decode::<AuditReceipt>(legacy.to_string().as_bytes()).is_err());
+    let proof = fixture.receipt.proof();
+    // The receipt carries the record's own bytes, as a byte string.
+    assert_eq!(proof.record.payload(), payload);
+    let bytes = wire(&fixture.owner, proof);
+    // An entry in the bytes' place is no receipt: there is no second form.
+    refuses::<AuditReceipt>(&restated(&bytes, payload, payload));
     let retrieved = fixture
         .writer
         .execution_receipt(&budget(), intent)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(serde_json::to_value(retrieved.proof()).unwrap(), wire);
-    for malformed in [
-        original.trim_end().to_owned(),
-        format!("{original}\n"),
-        "x".repeat(AuditFrame::BYTES + 1) + "\n",
-    ] {
-        wire["record"] = serde_json::json!(malformed);
-        assert!(archive::decode::<AuditReceipt>(wire.to_string().as_bytes()).is_err());
-    }
-    let changed = format!(" {original}");
-    wire["record"] = serde_json::json!(changed);
-    let received = archive::decode::<AuditReceipt>(wire.to_string().as_bytes()).unwrap();
+    assert_eq!(retrieved.proof(), proof);
+    // No record, and a record one byte past the history's limit.
+    refuses::<AuditReceipt>(&restated(&bytes, payload, &[0x40]));
+    let over = u32::try_from(AuditFrame::BYTES + 1).unwrap().to_be_bytes();
+    let over = [&[0x5a][..], &over, &vec![0; AuditFrame::BYTES + 1]].concat();
+    refuses::<AuditReceipt>(&restated(&bytes, payload, &over));
+    // Another record under the same acknowledgement: read, and refused by
+    // its commitment.
+    let entry = AuditEntry::held(&fixture.owner.scope(), payload).unwrap();
+    let changed = exact::encode_frame(
+        &fixture.owner.scope::<AuditFrame>(),
+        &AuditEntry::new(
+            entry.sequence,
+            entry.timestamp_ms + 1,
+            AuditAction::ProfileTransitionExecuted {
+                execution: fixture.execution.clone(),
+            },
+            *entry.prev_hash.as_array(),
+            entry.agent_id,
+        ),
+    )
+    .unwrap();
+    let received = AuditReceipt {
+        record: AuditFrame::try_from(&changed).unwrap(),
+        acknowledgement: proof.acknowledgement,
+    };
     assert!(
         fixture
             .verify(
@@ -228,7 +283,7 @@ async fn lookup_and_receipt_bind_the_original_complete_record() {
             )
             .is_err()
     );
-    std::fs::write(path, changed).unwrap();
+    std::fs::write(path, changed.stored()).unwrap();
     assert!(
         fixture
             .writer
@@ -275,14 +330,14 @@ async fn a_failed_positioned_read_leaves_the_next_append_verifiable() {
         )
         .await
         .unwrap();
-    let records = std::fs::read_to_string(&path).unwrap();
-    assert!(records.as_bytes().starts_with(&original));
+    let contents = std::fs::read(&path).unwrap();
+    assert!(contents.starts_with(&original));
     let head = AuthenticatedAuditHead::verify(
         &fixture.owner,
         &budget(),
         fixture.identity(),
         fixture.writer.checkpoint(),
-        &records,
+        &contents,
     )
     .await
     .unwrap();
@@ -339,7 +394,10 @@ async fn cancelled_or_conflicting_lookup_does_not_disable_recording() {
 #[tokio::test]
 async fn lookup_cannot_leave_a_writer_ready_to_append_after_an_uncommitted_suffix() {
     use std::io::Write;
-    for suffix in [b"{partial".as_slice(), b"{}\n", b"\n"] {
+    // A header cut short, a whole record that holds no entry, and a header
+    // no writer makes.
+    let junk = Frame::holding(b"junk", AuditFrame::LIMIT).unwrap();
+    for suffix in [b"\x03\0\0".as_slice(), junk.stored(), &[0; 8]] {
         let mut fixture = fixture().await;
         let path = fixture.directory.path().join("records");
         open(&path).write_all(suffix).unwrap();
@@ -415,14 +473,6 @@ async fn lookup_keeps_the_first_equal_execution_and_refuses_conflicts() {
     );
 }
 
-struct ReceiptVector;
-
-impl exact::driver::Contract for ReceiptVector {
-    const BYTES: usize = 128 * 1024;
-}
-
-impl exact::driver::Carries<sesame_types::v1::PublicMessage<'_, Reply>> for ReceiptVector {}
-
 #[tokio::test]
 async fn receipt_binds_exact_operation_and_survives_later_commits_and_reopen() {
     let mut fixture = fixture().await;
@@ -437,53 +487,28 @@ async fn receipt_binds_exact_operation_and_survives_later_commits_and_reopen() {
         )
         .await
         .unwrap();
-    let operation_id = fixture.execution.intent.operation_id;
     let receipt = fixture
         .writer
         .execution_receipt(&budget(), &fixture.execution.intent)
         .await
         .unwrap()
         .unwrap();
-    let original = receipt.proof().record.frame().stored().as_ptr();
+    // The receipt hands over its record's storage; nothing is copied again.
+    let original = receipt.proof().record.payload().as_ptr();
     let receipt = AuditReceipt::from(receipt);
-    assert_eq!(receipt.record.frame().stored().as_ptr(), original);
-    let reply = Reply::ProfileReceipt {
-        operation_id,
-        result: ReceiptResult::Found { receipt },
-    };
-    let proof = fixture.execution.intent.receipt_in(&reply).unwrap();
-    assert_eq!(proof.record.frame().stored().as_ptr(), original);
-    let MessageStorage::Public(message) = reply.storage() else {
-        panic!("a receipt contains public evidence")
-    };
-    let wire = exact::encode_bounded(&fixture.owner.scope::<ReceiptVector>(), &message).unwrap();
-    let bytes = wire.as_slice();
-    let stored = fixture.receipt.proof().record.frame().stored();
-    assert_eq!(bytes[0], 5);
-    assert_eq!(bytes[1], 16);
-    assert_eq!(&bytes[2..18], operation_id.as_bytes());
-    assert_eq!(bytes[18], 0);
-    assert_eq!(
-        bytes
-            .windows(stored.len())
-            .filter(|part| *part == stored)
-            .count(),
-        1
-    );
-    let field = b"\"acknowledgement\"";
-    assert!(!bytes.windows(field.len()).any(|part| part == field));
+    assert_eq!(receipt.record.payload().as_ptr(), original);
+    let payload = fixture.receipt.proof().record.payload();
+    assert_eq!(receipt.record.payload(), payload);
+    // {0: h'record', 1: acknowledgement}: the record's bytes once, whole.
+    let bytes = wire(&fixture.owner, &receipt);
+    let head = [0xa2, 0x00, 0x58, u8::try_from(payload.len()).unwrap()];
+    assert_eq!(bytes[..4], head);
+    assert_eq!(&bytes[4..4 + payload.len()], payload);
+    assert_eq!(bytes[4 + payload.len()], 0x01);
     for end in 0..bytes.len() {
-        assert!(exact::decode::<BorrowedReply<'_>>(&bytes[..end]).is_err());
+        refuses::<AuditReceipt>(&bytes[..end]);
     }
-    let BorrowedReply::ProfileReceipt {
-        operation_id: received_id,
-        result: ReceiptResult::Found { receipt },
-    } = exact::decode(bytes).unwrap()
-    else {
-        panic!("missing typed receipt")
-    };
-    assert_eq!(received_id, operation_id);
-    assert_eq!(receipt.record.frame().stored(), stored);
+    refuses::<AuditReceipt>(&[&bytes[..], &[0x00]].concat());
     let received = Receipt::admit(&fixture.owner.scope(), &receipt).unwrap();
     assert!(std::ptr::eq(received.proof(), &raw const receipt));
     assert_eq!(
@@ -508,13 +533,7 @@ async fn receipt_binds_exact_operation_and_survives_later_commits_and_reopen() {
     .await
     .unwrap();
     assert_eq!(custody.current().sequence, 2);
-    assert_eq!(
-        std::fs::read_to_string(fixture.directory.path().join("records"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(records(&fixture.directory.path().join("records")).len(), 2);
 }
 
 #[tokio::test]
@@ -522,7 +541,7 @@ async fn operation_identity_requester_target_and_executor_cannot_be_substituted(
     let fixture = fixture().await;
     let original = &fixture.execution.intent;
     let mut operation = original.clone();
-    operation.operation_id = Uuid::from_u128(5);
+    operation.operation_id = TransitionId::new(Uuid::from_u128(5)).unwrap();
     let mut requester = original.clone();
     requester.requested_by = DaemonId::new();
     let mut target = original.clone();
@@ -554,15 +573,25 @@ async fn log_writer_key_cannot_replace_custody_proof_and_record_modification_fai
     );
     let wrong = CustodyAuthority::from_seed(Zeroizing::new([9; 32])).public_key();
     assert!(fixture.receipt.verify(fixture.identity(), &wrong).is_err());
-    let mut modified = serde_json::to_value(fixture.receipt.proof()).unwrap();
-    let mut entry = sesame_profile::v1::AuditEntry::decode(
-        &fixture.owner.scope(),
-        &fixture.receipt.proof().record,
+    let proof = fixture.receipt.proof();
+    let entry = AuditEntry::held(&fixture.owner.scope(), proof.record.payload()).unwrap();
+    let restamped = exact::encode_frame(
+        &fixture.owner.scope::<AuditFrame>(),
+        &AuditEntry::new(
+            entry.sequence,
+            0,
+            AuditAction::ProfileTransitionExecuted {
+                execution: fixture.execution.clone(),
+            },
+            *entry.prev_hash.as_array(),
+            entry.agent_id,
+        ),
     )
     .unwrap();
-    entry.timestamp_ms = 0;
-    modified["record"] = serde_json::json!(serde_json::to_string(&entry).unwrap() + "\n");
-    let modified: AuditReceipt = archive::decode(modified.to_string().as_bytes()).unwrap();
+    let modified = AuditReceipt {
+        record: AuditFrame::try_from(&restamped).unwrap(),
+        acknowledgement: proof.acknowledgement,
+    };
     assert!(
         fixture
             .verify(
@@ -572,12 +601,15 @@ async fn log_writer_key_cannot_replace_custody_proof_and_record_modification_fai
             )
             .is_err()
     );
-    let mut modified = serde_json::to_value(fixture.receipt.proof()).unwrap();
-    let byte = modified["acknowledgement"]["signature"][0]
-        .as_u64()
+    // The last byte of the receipt is the last of the custodian's signature.
+    let mut bytes = wire(&fixture.owner, proof);
+    *bytes.last_mut().unwrap() ^= 1;
+    let modified = fixture
+        .owner
+        .scope::<ReceiptVector>()
+        .hold::<AuditReceipt>(&bytes)
         .unwrap();
-    modified["acknowledgement"]["signature"][0] = serde_json::json!(byte ^ 1);
-    let modified: AuditReceipt = archive::decode(modified.to_string().as_bytes()).unwrap();
+    assert_ne!(&*modified, proof);
     assert!(
         fixture
             .verify(
@@ -603,7 +635,7 @@ async fn historical_receipt_reconstruction_uses_retained_commit_without_appendin
         )
         .await
         .unwrap();
-    let checkpoint = fixture.receipt.checkpoint().clone();
+    let checkpoint = *fixture.receipt.checkpoint();
     drop(fixture.writer);
     let path = fixture.directory.path().join("checkpoints");
     let before = std::fs::read(&path).unwrap();
@@ -619,8 +651,8 @@ async fn historical_receipt_reconstruction_uses_retained_commit_without_appendin
     .await
     .unwrap();
     let acknowledgement = custody.acknowledge(&io, &checkpoint).await.unwrap();
-    let records = std::fs::read_to_string(fixture.directory.path().join("records")).unwrap();
-    let entry = records.split_inclusive('\n').next().unwrap().to_owned();
+    let stored = records(&fixture.directory.path().join("records"));
+    let entry = AuditFrame::try_from(&stored[0]).unwrap();
     let recovered = Receipt::recover(
         &fixture.owner.scope(),
         entry,
@@ -634,10 +666,7 @@ async fn historical_receipt_reconstruction_uses_retained_commit_without_appendin
         &fixture.custody_key,
     )
     .unwrap();
-    assert_eq!(
-        serde_json::to_vec(recovered.proof()).unwrap(),
-        serde_json::to_vec(fixture.receipt.proof()).unwrap()
-    );
+    assert_eq!(recovered.proof(), fixture.receipt.proof());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(custody.current().sequence, 2);
     let authority = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
@@ -654,17 +683,21 @@ async fn historical_receipt_reconstruction_uses_retained_commit_without_appendin
 
 #[test]
 fn receipt_frame_enforces_the_history_limit_before_domain_admission() {
-    let mut exact_fit = vec![b' '; AuditFrame::BYTES];
-    exact_fit.push(b'\n');
-    let mut wire = vec![0x81, 0x80, 0x04];
-    wire.extend_from_slice(&exact_fit);
-    let frame = exact::decode::<AuditFrame>(&wire).unwrap();
-    assert_eq!(frame.frame().stored(), exact_fit);
-    assert!(sesame_profile::v1::AuditEntry::decode(&Governance::start().scope(), &frame).is_err());
-    wire[0] = 0x82;
-    wire.insert(3, b' ');
-    assert!(exact::decode::<AuditFrame>(&wire).is_err());
-    for invalid in [b"\x01\n".as_slice(), b"\x02x ", b"\x02\xff\n", b"\x03x\n\n"] {
-        assert!(exact::decode::<AuditFrame>(invalid).is_err());
+    let owner = Governance::start();
+    let scope = owner.scope::<AuditFrame>();
+    // A record of exactly the limit is a record's bytes, and is then judged
+    // as an entry: 65536 zeros are none.
+    let exact_fit = vec![0; AuditFrame::BYTES];
+    let stored = Frame::holding(&exact_fit, AuditFrame::LIMIT).unwrap();
+    let frame = AuditFrame::try_from(&stored).unwrap();
+    assert_eq!(frame.payload(), exact_fit);
+    assert!(AuditEntry::held(&scope, frame.payload()).is_err());
+    // One byte more is no record, stored or carried.
+    assert!(Frame::holding(&vec![0; AuditFrame::BYTES + 1], AuditFrame::LIMIT).is_err());
+    let over = u32::try_from(AuditFrame::BYTES + 1).unwrap().to_be_bytes();
+    refuses::<AuditFrame>(&[&[0x5a][..], &over, &vec![0; AuditFrame::BYTES + 1]].concat());
+    // No bytes, a text, an array of bytes and a length past its bytes.
+    for invalid in [&[0x40][..], b"\x61x", &[0x81, 0x00], &[0x42, 0x00]] {
+        refuses::<AuditFrame>(invalid);
     }
 }

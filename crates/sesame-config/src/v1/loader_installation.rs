@@ -104,7 +104,9 @@ mod tests {
         let layout = Layout::under(dir.path());
         let config = crate::v1::schema::InstallationConfig::new(
             uuid::Uuid::from_u128(42),
-            Some("example.invalid"),
+            Some(
+                sesame_types::v1::exact::identifier::ProductDomain::new("example.invalid").unwrap(),
+            ),
             Some("0123abcd"),
         );
         write_installation(&layout, &config).unwrap();

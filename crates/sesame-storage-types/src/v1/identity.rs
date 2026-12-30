@@ -1,9 +1,11 @@
 //! Resource observations with their validation context, never mutation grants.
 
-use serde::{Deserialize, Serialize};
-use sesame_types::v1::exact::IdentifierBytes;
-use sesame_types::v1::exact::identifier::device;
-use std::num::NonZeroU64;
+use dcbor::{
+    CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, State, Step, ValueRule,
+    Verbatim,
+};
+use sesame_types::v1::exact::identifier::LINUX_NAME_MAX;
+use sesame_types::v1::exact::{IdentifierBytes, Positive};
 
 use super::ids::BootId;
 
@@ -18,24 +20,14 @@ pub struct NilResourceUuid;
 
 /// Native filesystem handle, meaningful only on the recorded filesystem and
 /// with the platform's supported handle-reopen contract. Not a pathname.
-/// Wire keys: 0 `filesystem_uuid`, 1 `handle_type`, 2 opaque `bytes`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct FilesystemHandle {
+    #[cbor(n = 0)]
     pub filesystem_uuid: ResourceUuid,
+    #[cbor(n = 1)]
     pub handle_type: i32,
+    #[cbor(n = 2)]
     pub bytes: IdentifierBytes<128>,
-}
-
-impl TryFrom<&Self> for FilesystemHandle {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(handle: &Self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            bytes: IdentifierBytes::try_from(&handle.bytes)?,
-            ..*handle
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -43,124 +35,143 @@ impl TryFrom<&Self> for FilesystemHandle {
 pub struct InvalidDeviceIdentifier;
 
 /// Native lookup bytes. Spaces and Unicode spelling participate in identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DeviceIdentifier(#[serde(with = "device")] String);
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct DeviceIdentifier(Verbatim<String, DeviceIdentifierRule>);
+
+/// One `/dev/disk/by-id` link: a path component without control characters
+/// that is not white space alone (`char::is_whitespace`).
+pub enum DeviceIdentifierRule {}
+
+impl ValueRule for DeviceIdentifierRule {
+    const RULE: Rule = {
+        // After `.` alone, `..` alone, white space alone, and any other name.
+        const DOT: u16 = 1;
+        const DOTS: u16 = 2;
+        const BLANK: u16 = 3;
+        const NAMED: u16 = 4;
+        const ANY: &[Step] = &[
+            Step::chars(' ', '.', NAMED),
+            Step::chars('0', '~', NAMED),
+            Step::chars('\u{A0}', char::MAX, NAMED),
+        ];
+        Rule::new(&[
+            State::open(&[
+                Step::chars(' ', ' ', BLANK),
+                Step::chars('!', '-', NAMED),
+                Step::chars('.', '.', DOT),
+                Step::chars('0', '~', NAMED),
+                Step::chars('\u{A0}', '\u{A0}', BLANK),
+                Step::chars('\u{A1}', '\u{167F}', NAMED),
+                Step::chars('\u{1680}', '\u{1680}', BLANK),
+                Step::chars('\u{1681}', '\u{1FFF}', NAMED),
+                Step::chars('\u{2000}', '\u{200A}', BLANK),
+                Step::chars('\u{200B}', '\u{2027}', NAMED),
+                Step::chars('\u{2028}', '\u{2029}', BLANK),
+                Step::chars('\u{202A}', '\u{202E}', NAMED),
+                Step::chars('\u{202F}', '\u{202F}', BLANK),
+                Step::chars('\u{2030}', '\u{205E}', NAMED),
+                Step::chars('\u{205F}', '\u{205F}', BLANK),
+                Step::chars('\u{2060}', '\u{2FFF}', NAMED),
+                Step::chars('\u{3000}', '\u{3000}', BLANK),
+                Step::chars('\u{3001}', char::MAX, NAMED),
+            ]),
+            State::open(&[
+                Step::chars(' ', '-', NAMED),
+                Step::chars('.', '.', DOTS),
+                Step::chars('0', '~', NAMED),
+                Step::chars('\u{A0}', char::MAX, NAMED),
+            ]),
+            State::open(ANY),
+            State::open(&[
+                Step::chars(' ', ' ', BLANK),
+                Step::chars('!', '.', NAMED),
+                Step::chars('0', '~', NAMED),
+                Step::chars('\u{A0}', '\u{A0}', BLANK),
+                Step::chars('\u{A1}', '\u{167F}', NAMED),
+                Step::chars('\u{1680}', '\u{1680}', BLANK),
+                Step::chars('\u{1681}', '\u{1FFF}', NAMED),
+                Step::chars('\u{2000}', '\u{200A}', BLANK),
+                Step::chars('\u{200B}', '\u{2027}', NAMED),
+                Step::chars('\u{2028}', '\u{2029}', BLANK),
+                Step::chars('\u{202A}', '\u{202E}', NAMED),
+                Step::chars('\u{202F}', '\u{202F}', BLANK),
+                Step::chars('\u{2030}', '\u{205E}', NAMED),
+                Step::chars('\u{205F}', '\u{205F}', BLANK),
+                Step::chars('\u{2060}', '\u{2FFF}', NAMED),
+                Step::chars('\u{3000}', '\u{3000}', BLANK),
+                Step::chars('\u{3001}', char::MAX, NAMED),
+            ]),
+            State::ending(ANY),
+        ])
+        .length(1, LINUX_NAME_MAX)
+    };
+}
 
 impl DeviceIdentifier {
     /// # Errors
     /// Refuses blank names, controls, path traversal and names exceeding Linux `NAME_MAX`.
-    pub fn new<'a>(
-        value: impl Into<std::borrow::Cow<'a, str>>,
-    ) -> Result<Self, InvalidDeviceIdentifier> {
-        let value = value.into();
-        device::admit(&value).map_err(|_| InvalidDeviceIdentifier)?;
-        Ok(Self(value.into_owned()))
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidDeviceIdentifier> {
+        Verbatim::new(value)
+            .map(Self)
+            .map_err(|_| InvalidDeviceIdentifier)
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<&Self> for DeviceIdentifier {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(id: &Self) -> Result<Self, Self::Error> {
-        sesame_types::v1::own_text(id.as_str()).map(Self)
+        self.0.as_str()
     }
 }
 
 /// Evidence identifying backing. Matching these fields still requires native
 /// validation of instance continuity and mapping stability at mutation time.
-/// Wire variants: 0 `Image` (0 `handle`, 1 `size_bytes`),
-/// 1 `Device` (0 `persistent_id`, 1 `size_bytes`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum BackingIdentity {
+    #[cbor(n = 0)]
     Image {
+        #[cbor(n = 0)]
         handle: FilesystemHandle,
-        size_bytes: NonZeroU64,
-    } = 0,
+        #[cbor(n = 1)]
+        size_bytes: Positive,
+    },
+    #[cbor(n = 1)]
     Device {
+        #[cbor(n = 0)]
         persistent_id: DeviceIdentifier,
-        size_bytes: NonZeroU64,
-    } = 1,
+        #[cbor(n = 1)]
+        size_bytes: Positive,
+    },
 }
 
-impl TryFrom<&Self> for BackingIdentity {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(backing: &Self) -> Result<Self, Self::Error> {
-        Ok(match backing {
-            Self::Image { handle, size_bytes } => Self::Image {
-                handle: FilesystemHandle::try_from(handle)?,
-                size_bytes: *size_bytes,
-            },
-            Self::Device {
-                persistent_id,
-                size_bytes,
-            } => Self::Device {
-                persistent_id: DeviceIdentifier::try_from(persistent_id)?,
-                size_bytes: *size_bytes,
-            },
-        })
-    }
-}
-
-/// Wire variants: 0 `Apfs` (0 `container_uuid`, 1 `volume_uuid`),
-/// 1 `LinuxDedicated` (0 `backing`, 1 `luks_uuid`, 2 `filesystem_uuid`),
-/// 2 `Directory` (0 `handle`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Native identity of workspace storage, by the kind of storage.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum StorageIdentity {
+    #[cbor(n = 0)]
     Apfs {
+        #[cbor(n = 0)]
         container_uuid: ResourceUuid,
+        #[cbor(n = 1)]
         volume_uuid: ResourceUuid,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     LinuxDedicated {
+        #[cbor(n = 0)]
         backing: BackingIdentity,
+        #[cbor(n = 1)]
         luks_uuid: Option<ResourceUuid>,
+        #[cbor(n = 2)]
         filesystem_uuid: ResourceUuid,
-    } = 1,
+    },
+    #[cbor(n = 2)]
     Directory {
+        #[cbor(n = 0)]
         handle: FilesystemHandle,
-    } = 2,
+    },
 }
 
 impl sesame_types::v1::exact::Payload for StorageIdentity {
     type Storage = Vec<u8>;
-}
-
-impl TryFrom<&Self> for StorageIdentity {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(identity: &Self) -> Result<Self, Self::Error> {
-        Ok(match identity {
-            Self::Apfs {
-                container_uuid,
-                volume_uuid,
-            } => Self::Apfs {
-                container_uuid: *container_uuid,
-                volume_uuid: *volume_uuid,
-            },
-            Self::LinuxDedicated {
-                backing,
-                luks_uuid,
-                filesystem_uuid,
-            } => Self::LinuxDedicated {
-                backing: BackingIdentity::try_from(backing)?,
-                luks_uuid: *luks_uuid,
-                filesystem_uuid: *filesystem_uuid,
-            },
-            Self::Directory { handle } => Self::Directory {
-                handle: FilesystemHandle::try_from(handle)?,
-            },
-        })
-    }
 }
 
 impl StorageIdentity {
@@ -180,54 +191,41 @@ impl StorageIdentity {
 }
 
 /// Process instance evidence. A numeric PID alone is not process identity.
-/// Wire keys: 0 `boot_id`, 1 `pid`, 2 `start_time`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 pub struct ProcessInstance {
+    #[cbor(n = 0)]
     pub boot_id: BootId,
+    #[cbor(n = 1)]
     pub pid: u32,
+    #[cbor(n = 2)]
     pub start_time: u64,
 }
 
 /// Platform-specific workload observation. Darwin tracking does not acquire
 /// Linux cgroup membership guarantees merely by sharing this representation.
-/// Wire variants: 0 `LinuxCgroup` (0 `boot_id`, 1 `handle_type`, 2 opaque `handle`),
-/// 1 `DarwinTracked` (0 `root`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum WorkloadScope {
+    #[cbor(n = 0)]
     LinuxCgroup {
+        #[cbor(n = 0)]
         boot_id: BootId,
+        #[cbor(n = 1)]
         handle_type: i32,
         /// Retain evidence up to the lease frame ceiling. The kernel's
         /// narrower reopen bound decides whether observation can resume.
+        #[cbor(n = 2)]
         handle: IdentifierBytes<
             { <super::session::LeaseRecord as sesame_types::v1::exact::driver::Contract>::BYTES },
         >,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     DarwinTracked {
+        #[cbor(n = 0)]
         root: ProcessInstance,
-    } = 1,
-}
-
-impl TryFrom<&Self> for WorkloadScope {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(scope: &Self) -> Result<Self, Self::Error> {
-        Ok(match scope {
-            Self::LinuxCgroup {
-                boot_id,
-                handle_type,
-                handle,
-            } => Self::LinuxCgroup {
-                boot_id: *boot_id,
-                handle_type: *handle_type,
-                handle: IdentifierBytes::try_from(handle)?,
-            },
-            Self::DarwinTracked { root } => Self::DarwinTracked { root: *root },
-        })
-    }
+    },
 }
 
 impl WorkloadScope {
@@ -243,6 +241,7 @@ impl WorkloadScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dcbor::TryClone;
 
     #[test]
     fn retained_identity_has_independent_native_storage() {
@@ -279,14 +278,14 @@ mod tests {
             StorageIdentity::Directory { handle: handle() },
             linux(BackingIdentity::Image {
                 handle: handle(),
-                size_bytes: NonZeroU64::MIN,
+                size_bytes: Positive::MIN,
             }),
             linux(BackingIdentity::Device {
                 persistent_id: DeviceIdentifier::new("device").unwrap(),
-                size_bytes: NonZeroU64::new(2).unwrap(),
+                size_bytes: Positive::new(2).unwrap(),
             }),
         ] {
-            let retained = StorageIdentity::try_from(&source).unwrap();
+            let retained = source.try_clone().unwrap();
             assert_eq!(source, retained);
             if let Some(address) = allocation(&source) {
                 assert_ne!(allocation(&retained).unwrap(), address);

@@ -95,7 +95,7 @@ impl TryFrom<SecretSource> for SecretRef {
         let (SecretSource::Keyring(value)
         | SecretSource::OnePassword(value)
         | SecretSource::Env(value)) = &source;
-        sesame_types::v1::exact::identifier::admit(value)
+        sesame_types::v1::exact::identifier::Identifier::check(value)
             .map_err(|_| Self::Error::Config("invalid secret reference".into()))?;
         Ok(match source {
             SecretSource::Keyring(secret) => Self::Keyring { secret },

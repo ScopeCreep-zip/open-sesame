@@ -14,18 +14,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
 use sesame_profile::v1::audit::custody::{
-    CustodyFiles, DirectoryCustodyError, FileCheckpointCustody,
+    CustodyFiles, DirectoryCustodyError, FileCheckpointCustody, sealed_journal,
 };
 use sesame_profile::v1::audit::provisioned::{AuditIo, StepBudget, Steps};
 use sesame_profile::v1::audit::writer::CheckpointCustody;
 use sesame_storage_engine::v1::authentication::AuthorizationError as ClassifiedAuthorization;
 use sesame_storage_protocol::v1::{AuditCustodyRequest, CustodyOperation, CustodyResult};
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
+use sesame_types::v1::exact::DecodeError;
 use sesame_types::v1::exact::driver::{Contract, Governance};
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis};
+use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuditHash, InstallationUuid, PrivateCause};
 use uuid::Uuid;
 
 use super::authentication::context::AuthenticatedClient;
@@ -37,13 +38,19 @@ const MAX_OPEN_HISTORIES: usize = 128;
 /// request that removes a history.
 pub const MAX_HISTORIES_PER_OWNER: usize = 256;
 
-/// The admission record of a history, in the history's directory.
-const ENROLLMENT: &str = "enrollment.json";
-/// The custody's files in the history's directory.
+/// The admission record of a history, in the history's directory: one
+/// encoded [`Wire`].
+const ENROLLMENT: &str = "enrollment.cbor";
+/// The custody's files in the history's directory: its seed and its journal
+/// of checkpoint records.
 const FILES: CustodyFiles = CustodyFiles {
     seed: "custody.seed",
-    journal: "checkpoints.jsonl",
+    journal: "checkpoints.log",
 };
+/// The checkpoint journal of the installation's history in the earlier
+/// schema, in the same directory and under the same seed. It is digested,
+/// never decoded, written or removed.
+const SEALED_JOURNAL: &str = "checkpoints.jsonl";
 
 impl From<DirectoryCustodyError> for CustodyServiceError {
     fn from(error: DirectoryCustodyError) -> Self {
@@ -84,7 +91,7 @@ pub enum CustodyServiceError {
         "audit custody: installation {installation} has no enrolled history; `sesame init` \
          enrolls it"
     )]
-    NotEnrolled { installation: Uuid },
+    NotEnrolled { installation: InstallationUuid },
     /// The enrollment record names a different owner uid or installation
     /// than the directory it is stored in.
     #[error("audit custody: the history is not this account's")]
@@ -110,7 +117,8 @@ pub enum CustodyServiceError {
     #[error("audit custody authority: {0}")]
     Authority(&'static str),
     /// An enrollment found what is not its to replace: another genesis
-    /// held for the installation, or an interrupted enrollment's files.
+    /// held for the installation, an earlier history its genesis does not
+    /// name, or an interrupted enrollment's files.
     #[error("audit custody enrollment: {0}")]
     Enrollment(&'static str),
     /// The platform's authority did not grant the audit enrollment right.
@@ -127,20 +135,23 @@ impl std::fmt::Debug for CustodyServiceError {
     }
 }
 
-impl From<sesame_types::v1::archive::Error> for CustodyServiceError {
-    fn from(error: sesame_types::v1::archive::Error) -> Self {
-        Self::Encoding(error.into())
+/// A record that does not decode: its class is the retained cause.
+impl From<DecodeError> for CustodyServiceError {
+    fn from(class: DecodeError) -> Self {
+        Self::Encoding(PrivateCause::new(class))
     }
 }
 
-/// Wire keys: 0 `owner_uid`, 1 `genesis`, 2 `custody_authority` (32 bytes).
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The admission record as it is stored: who owns the history, its origin,
+/// and the key its custodian signs under.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 struct Wire {
+    #[cbor(n = 0)]
     owner_uid: u32,
+    #[cbor(n = 1)]
     genesis: AuditGenesis,
-    #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")]
-    custody_authority: [u8; 32],
+    #[cbor(n = 2)]
+    custody_authority: FixedBytes<32>,
 }
 
 impl sesame_types::v1::exact::Payload for Wire {
@@ -162,11 +173,15 @@ impl TryFrom<&Wire> for Enrollment {
 
     fn try_from(wire: &Wire) -> Result<Self, Self::Error> {
         let genesis = &wire.genesis;
-        let origin = genesis.verify(genesis.log_id, genesis.installation_id, &genesis.authority)?;
+        let origin = genesis.verify(
+            genesis.log_id,
+            genesis.installation_id,
+            genesis.authority.as_array(),
+        )?;
         Ok(Self {
-            genesis: genesis.clone(),
+            genesis: *genesis,
             origin,
-            custody_authority: wire.custody_authority,
+            custody_authority: *wire.custody_authority.as_array(),
         })
     }
 }
@@ -185,14 +200,14 @@ impl EnrolledHistory {
         io: &impl AuditIo,
     ) -> Result<CustodyResult, CustodyServiceError> {
         Ok(CustodyResult::Retained {
-            genesis: self.genesis.clone(),
-            custody_authority: self.custody.authority(),
+            genesis: self.genesis,
+            custody_authority: self.custody.authority().into(),
             checkpoint: runtime.block_on(self.custody.retained(io))?,
         })
     }
 }
 
-type HistoryKey = (u32, Uuid);
+type HistoryKey = (u32, InstallationUuid);
 type HistorySlot = Arc<Mutex<Option<EnrolledHistory>>>;
 
 /// One helper-owned journal and exclusive descriptor lock per admitted
@@ -262,10 +277,15 @@ impl AuditCustodian {
             return Err(CustodyServiceError::RuntimeContext);
         }
         let installation_id = request.installation_id;
-        if installation_id.is_nil() {
+        if installation_id.as_uuid().is_nil() {
             return Err(CustodyServiceError::WrongInstallation);
         }
         let uid = principal.effective_uid().as_raw();
+        let io = StepBudget(sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
+        // Asked before a history is enrolled, so it opens none.
+        if let CustodyOperation::Sealed { hash } = &request.operation {
+            return self.sealed(&io, (uid, installation_id), *hash);
+        }
         let enrollment = if let CustodyOperation::Enroll {
             genesis,
             initial,
@@ -276,8 +296,9 @@ impl AuditCustodian {
                 return Err(CustodyServiceError::WrongInstallation);
             }
             self.authorize_enrollment(principal, installation_id, authorization)?;
-            let origin = genesis.verify(genesis.log_id, installation_id, &genesis.authority)?;
-            initial.verify(origin, &genesis.authority, 0, origin)?;
+            let writer = genesis.authority.as_array();
+            let origin = genesis.verify(genesis.log_id, installation_id, writer)?;
+            initial.verify(origin, writer, 0, origin)?;
             Some((genesis, initial))
         } else {
             None
@@ -285,7 +306,6 @@ impl AuditCustodian {
         let key = (uid, installation_id);
         let slot = self.slot(key)?;
         let mut held = slot.lock().map_err(|_| CustodyServiceError::Poisoned)?;
-        let io = StepBudget(sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
         let history = if let Some(history) = held.as_mut() {
             history
         } else {
@@ -326,7 +346,40 @@ impl AuditCustodian {
                 self.runtime
                     .block_on(history.custody.acknowledge(&io, checkpoint))?,
             )),
+            CustodyOperation::Sealed { hash } => self.sealed(&io, key, *hash),
         }
+    }
+
+    /// The digest of the earlier schema's journal held for this account and
+    /// installation, absent where there is none. Nothing is created.
+    fn sealed(
+        &self,
+        io: &impl Steps,
+        (uid, installation): HistoryKey,
+        hash: AuditHash,
+    ) -> Result<CustodyResult, CustodyServiceError> {
+        let directory = match Self::existing(&self.directory, &uid.to_string())? {
+            Some(owner) => Self::existing(&owner, &installation.to_string())?,
+            None => None,
+        };
+        let journal = match directory {
+            Some(directory) => self.sealed_in(io, &Arc::new(directory), hash)?,
+            None => None,
+        };
+        Ok(CustodyResult::Sealed {
+            journal: journal.map(FixedBytes::new),
+        })
+    }
+
+    fn sealed_in(
+        &self,
+        io: &impl Steps,
+        directory: &Arc<TrustedDirectory>,
+        hash: AuditHash,
+    ) -> Result<Option<[u8; 32]>, CustodyServiceError> {
+        Ok(self
+            .runtime
+            .block_on(sealed_journal(&io.step(), directory, SEALED_JOURNAL, hash))?)
     }
 
     /// The audit enrollment right, asked of the helper's authority about
@@ -334,13 +387,15 @@ impl AuditCustodian {
     fn authorize_enrollment(
         &self,
         principal: &AuthenticatedClient,
-        installation: Uuid,
+        installation: InstallationUuid,
         evidence: &AuthorizationEvidence,
     ) -> Result<(), CustodyServiceError> {
         self.authorizer
             .authorize(OperationAuthorization {
                 principal,
-                asked: AuthorizationAsk::AuditEnrollment { installation },
+                asked: AuthorizationAsk::AuditEnrollment {
+                    installation: installation.into(),
+                },
                 evidence,
             })
             .map_err(|error| CustodyServiceError::Authorization(classified(error)))
@@ -390,7 +445,7 @@ impl AuditCustodian {
     fn open_history(
         &self,
         io: &impl Steps,
-        installation: Uuid,
+        installation: InstallationUuid,
         uid: u32,
     ) -> Result<EnrolledHistory, CustodyServiceError> {
         let not_enrolled = CustodyServiceError::NotEnrolled { installation };
@@ -404,20 +459,21 @@ impl AuditCustodian {
         let bytes = directory
             .read_file(ENROLLMENT, scope.file_bytes())?
             .ok_or(CustodyServiceError::NotEnrolled { installation })?;
-        let enrollment = {
-            let wire: Wire = sesame_types::v1::archive::decode_local(&scope, &bytes)?;
+        // The stored record is lent to its own admission: whose it is, then
+        // what it attests.
+        let enrollment = scope.decode(&bytes, |wire: &Wire| {
             if wire.owner_uid != uid || wire.genesis.installation_id != installation {
                 return Err(CustodyServiceError::ForeignPrincipal);
             }
-            Enrollment::try_from(&wire)?
-        };
+            Enrollment::try_from(wire)
+        })??;
         let custody = self.runtime.block_on(FileCheckpointCustody::open_in(
             &self.owner,
             io,
             &Arc::new(directory),
             FILES,
             enrollment.origin,
-            enrollment.genesis.authority,
+            *enrollment.genesis.authority.as_array(),
         ))?;
         if custody.authority() != enrollment.custody_authority {
             return Err(CustodyServiceError::Authority(
@@ -455,6 +511,12 @@ impl AuditCustodian {
     /// record is published. Returns `OwnerCapacity` and writes nothing
     /// when `uid` has `MAX_HISTORIES_PER_OWNER` histories and this
     /// installation is not among them.
+    ///
+    /// Where the directory holds the installation's history in the earlier
+    /// schema, `genesis` must name that journal by its digest, taken here
+    /// from the file and not from the request, and the new journal is
+    /// enrolled under the seed the earlier one was. The earlier files stay
+    /// as they are.
     fn create_enrollment(
         &self,
         io: &impl Steps,
@@ -485,32 +547,42 @@ impl AuditCustodian {
         drop(quota);
         let enrollment_lock = directory.open_append("enrollment.lock")?;
         enrollment_lock.try_lock_exclusive_until_close()?;
-        for name in [ENROLLMENT, FILES.seed, FILES.journal] {
+        let sealed = self.sealed_in(io, &directory, genesis.hash)?;
+        if sealed.is_some() && genesis.sealed != sealed.map(FixedBytes::new) {
+            return Err(CustodyServiceError::Enrollment(
+                "the genesis does not name the installation's earlier history, which custody holds",
+            ));
+        }
+        // The earlier history's seed is not an interrupted enrollment's.
+        let interrupted = [ENROLLMENT, FILES.journal]
+            .into_iter()
+            .chain(sealed.is_none().then_some(FILES.seed));
+        for name in interrupted {
             if directory.exists(name)? {
                 return Err(CustodyServiceError::Enrollment(
                     "an interrupted enrollment's files are present; an administrator removes them",
                 ));
             }
         }
-        let custody = self.runtime.block_on(FileCheckpointCustody::enroll_in(
-            &self.owner,
-            &io.step(),
-            &directory,
-            FILES,
-            initial.clone(),
-            genesis.authority,
-        ))?;
+        let custody = self
+            .runtime
+            .block_on(FileCheckpointCustody::enroll_or_continue_in(
+                &self.owner,
+                io,
+                &directory,
+                FILES,
+                *initial,
+                *genesis.authority.as_array(),
+            ))?;
         let enrollment = Wire {
             owner_uid: uid,
-            custody_authority: custody.authority(),
-            genesis: genesis.clone(),
+            custody_authority: custody.authority().into(),
+            genesis: *genesis,
         };
         // Publish admission last, after both authority and initial checkpoint are durable.
         let bytes =
-            sesame_types::v1::archive::encode_public(&self.owner.scope::<Wire>(), &enrollment)
-                .map_err(|error| {
-                    CustodyServiceError::Encoding(sesame_types::v1::PrivateCause::new(error))
-                })?;
+            sesame_types::v1::exact::encode_bounded(&self.owner.scope::<Wire>(), &enrollment)
+                .map_err(|error| CustodyServiceError::Encoding(PrivateCause::new(error)))?;
         directory.create_file(ENROLLMENT, &bytes)?;
         drop(custody);
         Ok(())

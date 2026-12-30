@@ -10,37 +10,39 @@ and verifies it.
 
 ## Records
 
-One JSON object a line in `~/.config/pds/audit.jsonl`:
+`~/.config/pds/audit.log` is binary: one record after another, nothing between them. A record is
 
-```json
-{
-  "sequence": 1,
-  "timestamp_ms": 1700000000000,
-  "action": { "ProfileActivated": { "target": "...", "duration_ms": 42 } },
-  "prev_hash": "…",
-  "agent_id": "..."
-}
-```
+1. eight bytes, one little-endian word: the low 56 bits are the payload's length, never zero, and
+   the top byte is the count of zero bytes after the payload;
+2. the payload, at most 64 KiB;
+3. zero bytes to the next multiple of eight.
 
-| Field | Type | Description |
-| -------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sequence` | `u64` | Position in the history, from 1. |
-| `timestamp_ms` | `u64` | Wall clock, milliseconds since the Unix epoch. |
-| `action` | `AuditAction` | What happened (below). |
-| `prev_hash` | `AuditPredecessor` | Lowercase hex digest of the history before this record: the origin's digest for the first record, the previous record's link digest after it. |
-| `agent_id` | `Option<AgentId>` | The agent that caused it; omitted when unknown. |
+A record whose header states more than the file holds is an incomplete record; any other departure
+is an invalid one. `sesame audit tail` prints records as JSON; the file is not text.
 
-A record's link digest covers a domain string, the origin's digest, the previous digest, the
-sequence, the payload length and the exact stored payload (`history::link_digest`). The required
-line feed is excluded. The payload can contain up to 64 KiB, including whitespace. The digest is
-under the history's algorithm, `[crypto] audit_hash`: BLAKE3 by default, or SHA-256. A history is
-verified only under the algorithm its origin states.
+The payload is one deterministic CBOR map with integer keys, closed: an unknown key is refused.
+
+| Key | Field | Type | Description |
+| --- | -------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| 0 | `sequence` | unsigned integer | Position in the history, from 1. |
+| 1 | `timestamp_ms` | unsigned integer | Wall clock, milliseconds since the Unix epoch. |
+| 2 | `action` | `AuditAction` | What happened (below): `[number, {fields}]`. |
+| 3 | `prev_hash` | 32-byte byte string | Digest of the history before this record: the origin's digest for the first record, the previous record's link digest after it. |
+| 4 | `agent_id` | 16-byte byte string | The agent that caused it; the key is absent when there is none. |
+| 5 | schema | unsigned integer | 3. A record that states another schema, or none, is refused. |
+
+A record's link digest covers the domain string `sesame.audit.entry.v2`, the origin's digest, the
+previous digest, the sequence, the payload's length and the exact stored payload
+(`log_frame::Link::AuditV2`). The header and the padding are not covered. A second encoding of the
+same values is a different payload and does not reach the checkpoint signed over the first. The
+digest is under the history's algorithm, `[crypto] audit_hash`: BLAKE3 by default, or SHA-256. A
+history is verified only under the algorithm its origin states.
 
 ## Origin, Checkpoints, Custody
 
 | Record | Signed by | States |
 | ------------------------------ | ------------- | -------------------------------------------------------------------------------- |
-| Genesis (`audit.genesis.json`) | The writer | The hash algorithm, the log's id, the installation's id, the writer's public key |
+| Genesis (`audit.genesis`) | The writer | The schema, the hash algorithm, the log's id, the installation's id, the writer's public key, and the digest of an earlier history's checkpoint journal where there is one ([below](#an-earlier-history)) |
 | Checkpoint | The writer | The origin's digest, a sequence, the history's digest at that sequence |
 | Acknowledgement | The custodian | That it durably retains exactly that checkpoint |
 
@@ -49,7 +51,7 @@ is refused.
 
 A record is committed in this order (`AuthenticatedAuditWriter::append`):
 
-1. The record and its newline are written and synchronized to disk.
+1. The whole record is written and synchronized to disk.
 2. The custodian is asked to commit the record's checkpoint over the one it retains. It commits only
    an exact successor.
 3. The custodian's acknowledgement is verified against its key.
@@ -60,14 +62,14 @@ The profile daemon ends when a record is not committed.
 
 ## Who Holds the Checkpoints
 
-`sesame init` records the custodian in `audit.installation.json`, and that custodian is the one the
+`sesame init` records the custodian in `audit.installation`, and that custodian is the one the
 log is opened with from then on. A recorded custodian that is not reached is an error; no other is
 used in its place.
 
 | Holder | Where the checkpoints are | Chosen when |
 | --------- | ---------------------------------------------------------------------------------------- | ------------------------------- |
 | `helper` | The storage helper's state, root's, under a key the account never holds | The storage helper is installed |
-| `account` | `audit.checkpoints.jsonl` and `audit.custody.seed` in `~/.config/pds`, the account's own | No storage helper is installed |
+| `account` | `audit.checkpoints` and `audit.custody.seed` in `~/.config/pds`, the account's own | No storage helper is installed |
 
 The helper keeps each history under the uid its connection is admitted as,
 `<state>/audit/<uid>/<installation>`. A request reaches only the histories of its own uid: another
@@ -80,7 +82,9 @@ ships that polkit action granted, and a host's own rule restricts it
 On a host whose system journal keeps persistent storage (`/var/log/journal`), every acknowledged
 checkpoint is also sent to journald as an entry (`MESSAGE_ID=6f1c2c0a8d7e4b5fa3b1e9d2c4a6f8b0`,
 `SYSLOG_IDENTIFIER=sesame-audit`, fields `SESAME_AUDIT_LOG`, `SESAME_AUDIT_INSTALLATION`,
-`SESAME_AUDIT_SEQUENCE`, `SESAME_AUDIT_CHECKPOINT`). This is the witness:
+`SESAME_AUDIT_SEQUENCE`, `SESAME_AUDIT_CHECKPOINT`). `SESAME_AUDIT_CHECKPOINT` is the signed
+checkpoint's bytes in lowercase hexadecimal, because journald exports a field that is not printable
+text as an array of numbers. This is the witness:
 
 - journald stamps `_UID` from the sender's kernel credentials and refuses a sender's own
   underscore-prefixed fields, so an entry read back under `_UID=<uid>` was sent by a process of that
@@ -135,7 +139,7 @@ OK: the system journal witnessed 1248 checkpoints up to sequence 1247; 0 later r
 WARN: A process of the account rewrites the audit records the system journal has not yet witnessed, undetected.
 ```
 
-It holds the log to three things:
+It holds the log to four things:
 
 1. The recorded trust and the genesis it names.
 2. The checkpoint the recorded custodian retains: the log is replayed from the origin and must reach
@@ -146,6 +150,7 @@ It holds the log to three things:
    checkpoint that differs from the one the history holds at that sequence means it was rewritten.
    Either is an error. Entries under the witness's identifier that are not this writer's checkpoints
    of this log are counted and set aside.
+4. The [earlier history](#an-earlier-history) the genesis names, where it names one.
 
 The account's checkpoint journal is read without its custodian's lock, so verification runs while
 the profile daemon does. The journal's witness is read first and the custody after it: the writer
@@ -173,7 +178,8 @@ The profile daemon opens the log once `installation.toml` exists:
 
 ## AuditAction Variants
 
-`AuditAction` (`sesame_profile::v1`, `#[non_exhaustive]`):
+`AuditAction` (`sesame_profile::v1`), a closed set numbered 0 to 25 in the order below. On the wire
+a variant is its number and a map of its fields by their own numbers, in the order listed.
 
 | Variant | Fields | Description |
 | ------------------------------ | -------------------------------------------------------------------- | -------------------------------------------------------------------------- |
@@ -186,11 +192,11 @@ The profile daemon opens the log once `installation.toml` exists:
 | `DefaultProfileChanged` | `previous`, `current` | The default profile for new launches changed. |
 | `IsolationViolationAttempt` | `from_profile`, `resource` | A cross-profile resource access was blocked. |
 | `SecretAccessed` | `profile_id`, `secret_ref` | A secret was read from a vault. |
-| `KeyRotationStarted` | `daemon_name`, `generation` | IPC key rotation began. |
-| `KeyRotationCompleted` | `daemon_name`, `generation` | Key rotation completed. |
-| `KeyRevoked` | `daemon_name`, `reason`, `generation` | A daemon's key was revoked. |
-| `SecretOperationAudited` | `action`, `profile`, `key`, `requester`, `requester_name`, `outcome` | A secret operation was performed or denied. |
-| `BusSendRefused` | `sender`, `sender_name`, `operation`, `asked_of` | The bus refused what an end sent because that end may not send it. |
+| `KeyRotationStarted` | `principal`, `generation` | IPC key rotation began. |
+| `KeyRotationCompleted` | `principal`, `generation` | Key rotation completed. |
+| `KeyRevoked` | `daemon`, `reason`, `generation` | A daemon's key was revoked. |
+| `SecretOperationAudited` | `action`, `profile`, `key`, `requester`, `requester_principal`, `outcome` | A secret operation was performed or denied. |
+| `BusSendRefused` | `sender`, `sender_principal`, `refused`, `asked_of` | The bus refused what an end sent because that end may not send it. |
 | `AgentConnected` | `agent_id`, `agent_type` | An agent connected. |
 | `AgentDisconnected` | `agent_id`, `reason` | An agent disconnected. |
 | `InstallationCreated` | `id`, `org`, `machine_binding_present` | An installation was created. |
@@ -202,7 +208,7 @@ The profile daemon opens the log once `installation.toml` exists:
 | `HeartbeatRenewed` | `delegation_id`, `renewal_source` | A delegation heartbeat was renewed. |
 | `FederationSessionEstablished` | `session_id`, `remote_installation` | A federation session was established. |
 | `FederationSessionTerminated` | `session_id`, `reason` | A federation session ended. |
-| `PostureEvaluated` | `composite_score` | A device posture evaluation produced a score. |
+| `PostureEvaluated` | `composite` | A device posture evaluation produced a score, in thousandths. |
 
 ## sesame audit tail
 
@@ -223,13 +229,50 @@ All in `~/.config/pds`, the user's alone (`0700` directory, `0600` files), read 
 custody:
 
 | File | Content |
-| ------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `audit.jsonl` | The records. |
-| `audit.installation.json` | The trust: the log's id, the installation's id, the custodian (`helper` or `account`) and its public key. |
-| `audit.genesis.json` | The signed origin. |
-| `audit.seed` | The writer's signing seed. |
-| `audit.checkpoints.jsonl` | The checkpoint journal of a custody the account keeps. Absent under the helper. |
-| `audit.custody.seed` | The signing seed of a custody the account keeps. Absent under the helper. |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `audit.log` | The records, framed as above. |
+| `audit.installation` | The trust, one CBOR record: the log's id, the installation's id, the custodian (`helper` or `account`) and its public key. |
+| `audit.genesis` | The signed origin, one CBOR record. |
+| `audit.seed` | The writer's signing seed, 32 bytes. |
+| `audit.checkpoints` | The checkpoint journal of a custody the account keeps, framed as the records are. Absent under the helper. |
+| `audit.custody.seed` | The signing seed of a custody the account keeps, 32 bytes. Absent under the helper. |
+
+None of these is text.
+
+### An Earlier History
+
+Files named `audit.jsonl`, `audit.installation.json`, `audit.genesis.json` or
+`audit.checkpoints.jsonl`, and the storage helper's `checkpoints.jsonl`, are a history in schema 2.
+This release does not decode, change or remove them. `sesame init` begins a new history that names
+the earlier one: its signed genesis holds the digest of the exact bytes of the earlier checkpoint
+journal, whose last checkpoint commits to every record of that history.
+
+The journal is digested where it is kept:
+
+- **By the account**, `audit.checkpoints.jsonl` in the directory above.
+- **By the storage helper**, in its own state. The helper gives `sesame init` the digest, and refuses
+  to enroll a genesis that does not name the journal it holds. The custody key stays the same.
+
+`sesame init` stops, and signs nothing, when:
+
+- the earlier release still records. Stop its services first;
+- files of an earlier history are here and its checkpoints are not, because the storage helper that
+  kept them is not installed or no longer holds them;
+- both the account and the helper hold a checkpoint journal, because a handover did not finish.
+  Finish it with the earlier release's `sesame audit adopt-helper`;
+- a genesis was already signed and the earlier journal has changed since.
+
+Verify the earlier history with the release that wrote it, before upgrading. This release proves
+only that the journal is the one the new history names. `sesame audit verify` checks that each time.
+A journal that changed is an error. One that was archived elsewhere is a warning that prints the
+digest, which is the file's plain BLAKE3 or SHA-256:
+
+```bash
+b3sum audit.checkpoints.jsonl
+```
+
+An account that keeps its own checkpoints can remove its earlier files before `sesame init`, and
+nothing detects it. The helper's cannot be left out.
 
 The profile daemon's agent id is `uuid::Uuid::new_v5(&install_ns, "agent:human:uid{uid}")`, from the
 installation namespace and the process's Unix UID.

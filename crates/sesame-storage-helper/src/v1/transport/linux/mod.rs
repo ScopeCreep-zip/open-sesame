@@ -57,8 +57,8 @@ use super::SystemAccounts;
 use sesame_storage_protocol::v1::MAX_MESSAGE_SIZE;
 use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
-    HelperMeasured, HelperProtection, LINUX_HELPER_FD_NAME, LINUX_HELPER_RUNTIME_DIR,
-    LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, ListenerMeasured,
+    HelperMeasured, HelperProtection, HelperProtections, LINUX_HELPER_FD_NAME,
+    LINUX_HELPER_RUNTIME_DIR, LINUX_HELPER_SOCKET_PATH, LINUX_HELPER_STATE_DIR, ListenerMeasured,
 };
 
 use super::frame::AuthenticatedFrame;
@@ -302,8 +302,8 @@ pub fn run(activation: Activation, owner: Governance) -> Result<(), ServiceError
     let unenforced = unenforced_of(&held, manager.version());
     if !unenforced.is_empty() {
         tracing::warn!(
-            unenforced = %sesame_types::v1::names(&unenforced),
-            detail = %sesame_types::v1::describe(&unenforced),
+            unenforced = %sesame_types::v1::names(unenforced),
+            detail = %sesame_types::v1::describe(unenforced),
             "helper protections not enforced"
         );
     }
@@ -317,7 +317,7 @@ pub fn run(activation: Activation, owner: Governance) -> Result<(), ServiceError
     let service: Arc<dyn WorkspaceHelperService> = super::recover(
         &owner,
         &authorizer,
-        super::journal()?,
+        super::journal(&owner)?,
         LinuxBackend::canonical(SystemAccounts)?,
     )?;
     let audit = Arc::new(AuditCustodian::installed(
@@ -342,7 +342,7 @@ pub fn run(activation: Activation, owner: Governance) -> Result<(), ServiceError
     serve(&listener, &service, &audit, &native)
 }
 
-/// The helper protections that are not in effect, in the kind's own order:
+/// The set of helper protections that are not in effect:
 /// `listener-options` where the service manager, of major version
 /// `manager`, did not set the listener's options, and `descriptor-refusal`
 /// where the kernel has no option that refuses a descriptor at its sender.
@@ -353,16 +353,17 @@ pub fn run(activation: Activation, owner: Governance) -> Result<(), ServiceError
 /// listener alone does not say: it outlives the helper's process, so a
 /// helper started again finds the options its last run set, under a
 /// manager that set none.
-fn unenforced_of(held: &listener::HeldOptions, manager: u32) -> Vec<HelperProtection> {
+fn unenforced_of(held: &listener::HeldOptions, manager: u32) -> HelperProtections {
     use sesame_platform_linux_bus::v1::systemd::SOCKET_PEER_OPTIONS_VERSION;
-    let mut unenforced = Vec::new();
-    if manager < SOCKET_PEER_OPTIONS_VERSION || !held.set.is_empty() {
-        unenforced.push(HelperProtection::ListenerOptions);
-    }
-    if held.unsupported.contains(&listener::SO_PASSRIGHTS) {
-        unenforced.push(HelperProtection::DescriptorRefusal);
-    }
-    unenforced
+    let unset = manager < SOCKET_PEER_OPTIONS_VERSION || !held.set.is_empty();
+    let unrefused = held.unsupported.contains(&listener::SO_PASSRIGHTS);
+    [
+        (unset, HelperProtection::ListenerOptions),
+        (unrefused, HelperProtection::DescriptorRefusal),
+    ]
+    .into_iter()
+    .filter_map(|(off, protection)| off.then_some(protection))
+    .collect()
 }
 
 /// What a connection's native services are built on: the lease keeper,
@@ -375,7 +376,7 @@ struct Native {
     keeper: Arc<Keeper>,
     units: Arc<Units>,
     authorizer: Arc<dyn OperationAuthorizer>,
-    unenforced: Vec<HelperProtection>,
+    unenforced: HelperProtections,
     listener: Arc<Listener>,
 }
 
@@ -581,7 +582,7 @@ fn serve_admitted(
         let manager = units.manager.version();
         let uid = identity.effective_uid();
         session = session
-            .with_unenforced(unenforced.clone())
+            .with_unenforced(unenforced)
             .with_measures(Arc::new(move || HelperMeasured {
                 listener: listener.measured(uid),
                 service_manager: services::measured(manager, uid),
@@ -668,14 +669,14 @@ impl Drop for ConnectionSlot {
 #[cfg(test)]
 mod tests {
     use sesame_storage_protocol::v1::{
-        ClientHello, HelperErrorCode, HelperOperation, HelperRequest, HelperResponse, HelperResult,
-        InspectRequest, PROTOCOL_VERSION, StatusRequest,
+        HelperCall, HelperErrorCode, HelperResponse, HelperResult, InspectRequest, StatusRequest,
     };
     use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
+    use sesame_types::v1::exact::Held;
 
     use super::*;
     use crate::v1::authentication::context::PlatformPrincipal;
-    use crate::v1::testing::RecordingService;
+    use crate::v1::testing::{RecordingService, current_hello as hello, frame_as, held};
 
     /// A connected pair with the kernel's default options, as a
     /// connection queued before the listener was held has them.
@@ -697,12 +698,16 @@ mod tests {
         (server, client)
     }
 
-    fn request(operation: HelperOperation) -> Vec<u8> {
-        serde_json::to_vec(&HelperRequest {
-            request_id: "r".into(),
-            operation,
-        })
-        .unwrap()
+    fn request(request: impl HelperCall) -> Vec<u8> {
+        frame_as("r", request)
+    }
+
+    fn inspection() -> InspectRequest {
+        InspectRequest {
+            spec: WorkspaceStorageSpec::default_for_user(
+                sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+            ),
+        }
     }
 
     /// The next record the helper sent `client`; empty when it closed.
@@ -728,19 +733,11 @@ mod tests {
         );
     }
 
-    fn exchange(client: &OwnedFd, operation: HelperOperation) -> HelperResponse {
-        record::send(client.as_fd(), &request(operation)).unwrap();
-        let response: HelperResponse =
-            sesame_types::v1::archive::decode(received(client).as_ref()).unwrap();
-        assert_eq!(response.request_id, "r");
+    fn exchange(client: &OwnedFd, asked: impl HelperCall) -> Held<HelperResponse> {
+        record::send(client.as_fd(), &request(asked)).unwrap();
+        let response = held(received(client).as_ref());
+        assert!(response.answers("r"));
         response
-    }
-
-    fn hello() -> HelperOperation {
-        HelperOperation::Negotiate(ClientHello {
-            protocol_version: PROTOCOL_VERSION,
-            client_version: "test".into(),
-        })
     }
 
     #[test]
@@ -762,23 +759,16 @@ mod tests {
         admitted(&client);
         let negotiated = exchange(&client, hello());
         assert!(matches!(negotiated.result, HelperResult::Negotiated(_)));
-        let inspected = exchange(
-            &client,
-            HelperOperation::Inspect(InspectRequest {
-                spec: WorkspaceStorageSpec::default_for_user(
-                    sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
-                ),
-            }),
-        );
+        let inspected = exchange(&client, inspection());
         assert!(matches!(inspected.result, HelperResult::Inspected(_)));
         let repeated = exchange(&client, hello());
         assert!(matches!(repeated.result, HelperResult::Error(error)
             if error.code == HelperErrorCode::InvalidRequest));
         let status = exchange(
             &client,
-            HelperOperation::Status(StatusRequest {
+            StatusRequest {
                 operation_id: sesame_storage_types::v1::plan::OperationId::generate(),
-            }),
+            },
         );
         assert!(matches!(status.result, HelperResult::Error(error)
             if error.code == HelperErrorCode::UnknownOperation));
@@ -867,15 +857,7 @@ mod tests {
     #[test]
     fn a_record_sent_before_the_admission_is_refused_and_nothing_is_dispatched() {
         let (server, client) = default_pair();
-        record::send(
-            client.as_fd(),
-            &request(HelperOperation::Inspect(InspectRequest {
-                spec: WorkspaceStorageSpec::default_for_user(
-                    sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
-                ),
-            })),
-        )
-        .unwrap();
+        record::send(client.as_fd(), &request(inspection())).unwrap();
         let service = Arc::new(RecordingService::default());
         let dyn_service: Arc<dyn WorkspaceHelperService> = service.clone();
         let outcome = serve_connection(
@@ -935,24 +917,28 @@ mod tests {
             set: set.to_vec(),
             unsupported: unsupported.to_vec(),
         };
-        assert_eq!(unenforced_of(&held(&[], &[]), STATES), []);
-        assert_eq!(unenforced_of(&held(&[], &[]), 255), [ListenerOptions]);
+        let stated = |members: &[HelperProtection]| HelperProtections::of(members);
+        assert_eq!(unenforced_of(&held(&[], &[]), STATES), stated(&[]));
+        assert_eq!(
+            unenforced_of(&held(&[], &[]), 255),
+            stated(&[ListenerOptions])
+        );
         assert_eq!(
             unenforced_of(&held(&["SO_PASSPIDFD"], &[]), 255),
-            [ListenerOptions]
+            stated(&[ListenerOptions])
         );
         assert_eq!(
             unenforced_of(&held(&["SO_PASSPIDFD"], &[]), STATES),
-            [ListenerOptions]
+            stated(&[ListenerOptions])
         );
         assert_eq!(
             unenforced_of(&held(&[], &[listener::SO_PASSRIGHTS]), STATES),
-            [DescriptorRefusal]
+            stated(&[DescriptorRefusal])
         );
-        assert_eq!(
-            unenforced_of(&held(&["SO_PASSPIDFD"], &[listener::SO_PASSRIGHTS]), 255),
-            [ListenerOptions, DescriptorRefusal]
-        );
+        let both = unenforced_of(&held(&["SO_PASSPIDFD"], &[listener::SO_PASSRIGHTS]), 255);
+        assert_eq!(both, stated(&[ListenerOptions, DescriptorRefusal]));
+        // A helper that answers serves: `serving` is never stated.
+        assert!(!both.contains(HelperProtection::Serving));
     }
 
     #[test]

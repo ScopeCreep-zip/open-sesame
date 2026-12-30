@@ -15,9 +15,25 @@ use sesame_profile::v1::audit::writer::{
 use sesame_types::v1::AuditHash;
 use sesame_types::v1::ProfileId;
 use sesame_types::v1::exact::driver::Governance;
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuditSigner};
+use sesame_types::v1::log_frame::{Frame, Replay, Step};
+use sesame_types::v1::{AuditCheckpoint, AuditFrame, AuditGenesis, AuditSigner};
+use sesame_types::v1::{AuditLogId, InstallationUuid};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+fn genesis(key: &AuditAuthority) -> AuditGenesis {
+    AuditGenesis::create(
+        AuditHash::Blake3,
+        AuditLogId::new(Uuid::from_u128(1)).unwrap(),
+        InstallationUuid::from_uuid(Uuid::from_u128(2)),
+        key,
+    )
+    .unwrap()
+}
+
+/// A record cut short while it was written: a header that states 200 bytes
+/// and nine of them, two of which are no text.
+const TORN: &[u8] = b"\xc8\0\0\0\0\0\0\0partial\xff\x00";
 
 fn create(path: &std::path::Path) -> File {
     let mut options = OpenOptions::new();
@@ -35,16 +51,10 @@ async fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_return
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
+    let genesis = genesis(&key);
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
     let mut records = create(&records_path);
-    let original = b"{partial\xff\x00";
+    let original = TORN;
     records.write_all(original).unwrap();
     records.sync_all().unwrap();
     let (records, head) = recover_file(
@@ -76,13 +86,7 @@ async fn uncommitted_bytes_are_durably_preserved_before_recovered_file_is_return
 async fn a_foreign_frame_after_an_admitted_tail_prevents_even_the_archive_write() {
     let owner = Governance::start();
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
+    let genesis = genesis(&key);
     let checkpoint = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
     let identity = HistoryIdentity {
         genesis: &genesis,
@@ -90,26 +94,46 @@ async fn a_foreign_frame_after_an_admitted_tail_prevents_even_the_archive_write(
         installation_id: genesis.installation_id,
         authority: &key.public_key(),
     };
-    let current = concat!(
-        r#"{"schema_version":2,"sequence":1,"timestamp_ms":2,"#,
-        r#""action":{"PostureEvaluated":{"composite":500}},"#,
-        r#""prev_hash":"abababababababababababababababababababababababababababababababab"}"#,
-        "\n"
-    );
-    for version in [
-        "",
-        "\"schema_version\":1,",
-        "\"schema_version\":3,",
-        "\"schema_version\":null,",
-        "\"schema_version\":2,",
+    // An entry with no agent: five fields, the last its schema, `05 03`.
+    let current = sesame_types::v1::exact::encode_frame(
+        &owner.scope::<AuditFrame>(),
+        &sesame_profile::v1::AuditEntry::new(
+            1,
+            2,
+            AuditAction::PostureEvaluated {
+                composite: sesame_types::v1::PerMille::try_from(500).unwrap(),
+            },
+            [0xab; 32],
+            None,
+        ),
+    )
+    .unwrap();
+    let payload = current.payload();
+    let (fields, schema) = payload.split_at(payload.len() - 2);
+    assert_eq!((fields[0], schema), (0xa5, &[0x05, 0x03][..]));
+    let restated = |schema: &[u8]| {
+        let mut payload = [fields, schema].concat();
+        if schema.is_empty() {
+            payload[0] = 0xa4;
+        }
+        Frame::holding(&payload, AuditFrame::LIMIT).unwrap()
+    };
+    // No schema, the one before, the one after, none stated, and this one.
+    for schema in [
+        &[][..],
+        &[0x05, 0x02],
+        &[0x05, 0x04],
+        &[0x05, 0xf6],
+        &[0x05, 0x03],
     ] {
         let directory = tempfile::tempdir().unwrap();
         let records_path = directory.path().join("records");
         let archive_path = directory.path().join("archive");
-        let frame = current.replace("\"schema_version\":2,", version);
-        let original = format!("{current}{frame}{{partial");
+        let frame = restated(schema);
+        let is_current = frame.stored() == current.stored();
+        let original = [current.stored(), frame.stored(), TORN].concat();
         let mut records = create(&records_path);
-        records.write_all(original.as_bytes()).unwrap();
+        records.write_all(&original).unwrap();
         drop(records);
         drop(create(&archive_path));
         for _ in 0..2 {
@@ -133,9 +157,9 @@ async fn a_foreign_frame_after_an_admitted_tail_prevents_even_the_archive_write(
                 &checkpoint,
             )
             .await;
-            if frame == current {
+            if is_current {
                 assert_eq!(recovered.unwrap().1.sequence(), 0);
-                assert_eq!(std::fs::read(&archive_path).unwrap(), original.as_bytes());
+                assert_eq!(std::fs::read(&archive_path).unwrap(), original);
                 assert_eq!(std::fs::metadata(&records_path).unwrap().len(), 0);
                 break;
             }
@@ -143,7 +167,7 @@ async fn a_foreign_frame_after_an_admitted_tail_prevents_even_the_archive_write(
                 recovered,
                 Err(sesame_types::v1::Error::InvalidRecord { .. })
             ));
-            assert_eq!(std::fs::read(&records_path).unwrap(), original.as_bytes());
+            assert_eq!(std::fs::read(&records_path).unwrap(), original);
             assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), 0);
         }
     }
@@ -160,13 +184,7 @@ async fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
+    let genesis = genesis(&key);
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
     let recover = async |records: File, archive: File| {
         recover_file(
@@ -190,7 +208,9 @@ async fn a_tail_is_refused_and_left_as_it_is_where_recovery_removes_nothing() {
     };
 
     let mut records = create(&records_path);
-    let original = b"{\"a record custody did not acknowledge\"}\n";
+    // A whole record custody did not acknowledge.
+    let unacknowledged = Frame::holding(b"not acknowledged", AuditFrame::LIMIT).unwrap();
+    let original = unacknowledged.stored();
     records.write_all(original).unwrap();
     records.sync_all().unwrap();
     let Err(refused) = recover(records, create(&archive_path)).await else {
@@ -219,16 +239,10 @@ async fn missing_committed_history_is_never_repaired_into_an_empty_history() {
     let records_path = directory.path().join("records");
     let archive_path = directory.path().join("archive");
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
+    let genesis = genesis(&key);
     let checkpoint = AuditCheckpoint::create(&genesis, 1, genesis.digest(), &key).unwrap();
     let mut records = create(&records_path);
-    records.write_all(b"{partial").unwrap();
+    records.write_all(TORN).unwrap();
     records.sync_all().unwrap();
     assert!(
         recover_file(
@@ -251,7 +265,7 @@ async fn missing_committed_history_is_never_repaired_into_an_empty_history() {
         .await
         .is_err()
     );
-    assert_eq!(std::fs::read(&records_path).unwrap(), b"{partial");
+    assert_eq!(std::fs::read(&records_path).unwrap(), TORN);
     assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), 0);
 }
 
@@ -266,13 +280,7 @@ async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_rec
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let custodian = CustodyAuthority::from_seed(Zeroizing::new([8; 32]));
     let custody_authority = custodian.public_key();
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
+    let genesis = genesis(&key);
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &key).unwrap();
     let custody = FileCheckpointCustody::enroll(
         &owner,
@@ -285,7 +293,7 @@ async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_rec
     .await
     .unwrap();
     let mut records = create(&records_path);
-    records.write_all(b"{partial").unwrap();
+    records.write_all(TORN).unwrap();
     records.sync_all().unwrap();
     let archive_directory = File::open(directory.path()).unwrap();
     let mut writer = AuthenticatedAuditWriter::recover(
@@ -299,7 +307,7 @@ async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_rec
         },
         custody,
         SigningHistory {
-            genesis: genesis.clone(),
+            genesis,
             authority: key,
             agent: None,
         },
@@ -312,7 +320,7 @@ async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_rec
     )
     .await
     .unwrap();
-    assert_eq!(std::fs::read(&archive_path).unwrap(), b"{partial");
+    assert_eq!(std::fs::read(&archive_path).unwrap(), TORN);
     assert_eq!(writer.sequence(), 0);
     assert_eq!(std::fs::read(&records_path).unwrap(), b"");
     writer
@@ -325,7 +333,7 @@ async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_rec
         )
         .await
         .unwrap();
-    let committed = writer.checkpoint().clone();
+    let committed = *writer.checkpoint();
     assert_eq!(writer.sequence(), 1);
     drop(writer);
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
@@ -344,13 +352,11 @@ async fn recovered_writer_preserves_torn_tail_then_commits_without_reopening_rec
     .await
     .unwrap();
     assert_eq!(custody.current(), &committed);
-    assert_eq!(
-        std::fs::read_to_string(records_path)
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    // One whole record, and nothing after it.
+    let contents = std::fs::read(records_path).unwrap();
+    let mut log = Replay::new(&contents[..], u64::MAX);
+    assert!(matches!(log.read(AuditFrame::LIMIT), Ok(Step::Complete(_))));
+    assert!(matches!(log.read(AuditFrame::LIMIT), Ok(Step::End)));
 }
 
 struct ForbiddenCustody;
@@ -384,15 +390,9 @@ async fn foreign_installation_is_rejected_before_custody_or_repair() {
     let key = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let custodian = CustodyAuthority::from_seed(Zeroizing::new([8; 32]));
     let custody_authority = custodian.public_key();
-    let genesis = AuditGenesis::create(
-        AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
-        &key,
-    )
-    .unwrap();
+    let genesis = genesis(&key);
     let mut records = create(&records_path);
-    records.write_all(b"{partial").unwrap();
+    records.write_all(TORN).unwrap();
     records.sync_all().unwrap();
     let archive_directory = File::open(directory.path()).unwrap();
     assert!(
@@ -407,13 +407,13 @@ async fn foreign_installation_is_rejected_before_custody_or_repair() {
             },
             ForbiddenCustody,
             SigningHistory {
-                genesis: genesis.clone(),
+                genesis,
                 authority: key,
                 agent: None,
             },
             AuditInstallation {
                 log_id: genesis.log_id,
-                installation_id: Uuid::from_u128(99),
+                installation_id: InstallationUuid::from_uuid(Uuid::from_u128(99)),
                 custody_authority,
                 hash: AuditHash::Blake3,
             },
@@ -421,6 +421,6 @@ async fn foreign_installation_is_rejected_before_custody_or_repair() {
         .await
         .is_err()
     );
-    assert_eq!(std::fs::read(records_path).unwrap(), b"{partial");
+    assert_eq!(std::fs::read(records_path).unwrap(), TORN);
     assert_eq!(std::fs::metadata(archive_path).unwrap().len(), 0);
 }

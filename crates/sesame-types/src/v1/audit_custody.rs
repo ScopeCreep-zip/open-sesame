@@ -1,7 +1,7 @@
 //! The floor under the audit log's checkpoint custody
 //! (`[global.audit] custody`).
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 
 /// What the configuration accepts as the holder of the audit log's
 /// checkpoints, ordered from least to most strict: the stricter of two
@@ -30,45 +30,19 @@ configuration_names!(AuditCustodyFloor {
     Require => "require",
 });
 
-impl Serialize for AuditCustodyFloor {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.name())
-    }
-}
-
-impl<'de> Deserialize<'de> for AuditCustodyFloor {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        struct FloorName;
-
-        impl serde::de::Visitor<'_> for FloorName {
-            type Value = AuditCustodyFloor;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an audit custody floor name")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
-                AuditCustodyFloor::named(name)
-                    .ok_or_else(|| E::custom("unknown audit custody floor"))
-            }
-        }
-
-        input.deserialize_str(FloorName)
-    }
-}
-
 /// Who holds an installation's audit checkpoints, recorded when the
 /// installation is provisioned and never changed by what is reachable
 /// later.
-/// Wire variants: 0 `Helper`, 1 `Account`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum CustodyHolder {
     /// The storage helper, under a key and a journal that are root's.
-    Helper = 0,
+    #[cbor(n = 0)]
+    Helper,
     /// The account itself, under a second key and a journal in its own
     /// configuration directory.
-    Account = 1,
+    #[cbor(n = 1)]
+    Account,
 }
 
 configuration_names!(CustodyHolder { Helper => "helper", Account => "account" });
@@ -171,7 +145,6 @@ impl std::fmt::Display for AuditCustodyFloor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::archive;
 
     #[test]
     fn custody_floor_accepts_only_configuration_names_in_strength_order() {
@@ -185,35 +158,14 @@ mod tests {
         ] {
             assert_eq!(floor as u8, code);
             assert_eq!(floor.name(), name);
+            assert_eq!(floor.to_string(), name);
             assert_eq!(AuditCustodyFloor::named(name), Some(floor));
         }
-        assert_eq!(
-            archive::decode::<AuditCustodyFloor>(br#""requ\u0069re""#).unwrap(),
-            Require
-        );
-        for invalid in [br#""Prefer""#.as_slice(), br#""require ""#, b"2", b"null"] {
-            assert!(archive::decode::<AuditCustodyFloor>(invalid).is_err());
+        for unknown in ["Prefer", "require ", "allow", ""] {
+            assert_eq!(AuditCustodyFloor::named(unknown), None);
         }
-    }
-
-    #[test]
-    fn the_stricter_floor_is_the_greater_and_each_is_named_as_configured() {
-        assert_eq!(AuditCustodyFloor::default(), AuditCustodyFloor::Prefer);
-        assert!(AuditCustodyFloor::Witnessed > AuditCustodyFloor::Prefer);
-        assert!(AuditCustodyFloor::Require > AuditCustodyFloor::Witnessed);
-        for floor in [
-            AuditCustodyFloor::Prefer,
-            AuditCustodyFloor::Witnessed,
-            AuditCustodyFloor::Require,
-        ] {
-            let named = serde_json::to_string(&floor).unwrap();
-            assert_eq!(named, format!("\"{}\"", floor.name()));
-            assert_eq!(
-                archive::decode::<AuditCustodyFloor>(named.as_bytes()).unwrap(),
-                floor
-            );
-        }
-        assert!(archive::decode::<AuditCustodyFloor>(br#""allow""#).is_err());
+        assert_eq!(AuditCustodyFloor::default(), Prefer);
+        assert!(Prefer < Witnessed && Witnessed < Require);
     }
 
     /// The helper meets every floor; the account meets `prefer`, meets
@@ -233,8 +185,17 @@ mod tests {
         assert!(!custody(Account, false).meets(Witnessed));
         assert!(!custody(Account, true).meets(Require));
         assert_eq!(Account.name(), "account");
-        assert_eq!(serde_json::to_string(&Account).unwrap(), "\"Account\"");
-        assert!(archive::decode::<CustodyHolder>(br#""account""#).is_err());
+    }
+
+    /// A holder is its number on the wire; its configuration name is no
+    /// encoding of it.
+    #[test]
+    fn a_holder_is_stated_by_number() {
+        use crate::v1::exact::test_seams::{refuses, wire_cases};
+        use CustodyHolder::{Account, Helper};
+        wire_cases(&[(&[0x00][..], Helper), (&[0x01], Account)]);
+        // "account"
+        refuses::<CustodyHolder>(&[0x67, b'a', b'c', b'c', b'o', b'u', b'n', b't']);
     }
 
     /// Only the helper's custody leaves nothing undetected. A custody
@@ -284,11 +245,5 @@ mod tests {
             witnessed: false,
         };
         assert_eq!(helper.hold(&floor), Ok(()));
-        // A floor is written as the level a file states it as.
-        assert_eq!(serde_json::to_string(&floor).unwrap(), "\"require\"");
-        assert_eq!(
-            archive::decode::<Minimum<AuditCustodyFloor>>(br#""witnessed""#).unwrap(),
-            Minimum::from(Witnessed)
-        );
     }
 }

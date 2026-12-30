@@ -8,20 +8,8 @@ exports.
 ## Implementation Status
 
 The crate is scaffolded with module declarations only. Windows implementations are deferred until the
-Linux and macOS platforms are validated. The module structure, API boundaries, and dependency
-selections are defined. No functional code exists.
-
-## Dependencies
-
-The `Cargo.toml` declares Windows-specific dependencies:
-
-| Crate | Purpose |
-| --- | --- |
-| `core-types` | Shared types (`Window`, `WindowId`, `Error`, etc.) |
-| `windows` | Official Microsoft Windows API bindings (Win32, COM, WinRT) |
-| `serde` | Serialization for configuration types |
-| `tokio` | Async runtime integration |
-| `tracing` | Structured logging |
+Linux and macOS platforms are validated. The module structure is defined. The crate has no
+dependencies and no functional code.
 
 ## Module Structure
 

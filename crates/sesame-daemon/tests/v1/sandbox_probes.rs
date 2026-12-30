@@ -220,9 +220,7 @@ mod linux {
             let reload = watch.candidate().expect("configuration");
             let _shutdown = sesame_daemon::v1::Shutdown::register().expect("signal handlers");
             let confinement = sesame_types::v1::Confinement::Sandboxed(
-                probe::enforcement()
-                    .expect("a probe child is confined")
-                    .clone(),
+                *probe::enforcement().expect("a probe child is confined"),
             );
             let client = sesame_daemon::v1::connect_bus(
                 &std::sync::Arc::new(sesame_types::v1::exact::driver::Governance::start()),

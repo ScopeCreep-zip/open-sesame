@@ -4,6 +4,10 @@
 //! (container and volume UUID pair); read by the boot mounter to decide
 //! which volume to mount. The mounter has no other configuration input.
 //!
+//! The file is one closed binary record: its schema, the pair, the display
+//! label and the mount point. A record of another schema, with another
+//! field, or followed by anything is no enrollment.
+//!
 //! Custody is descriptor-relative (`sesame_platform_unix::v1::custody`): the state
 //! directory is opened component by component with `O_NOFOLLOW`, every
 //! ancestor is root-owned and not group/world writable, and the
@@ -13,27 +17,43 @@
 //! it over the target, and syncs the directory.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
 use sesame_storage_backend::v1::BackendError;
 use sesame_storage_backend::v1::enrollment::{EnrolledVolume, EnrollmentRecord};
 use sesame_storage_types::v1::identity::{ResourceUuid, StorageIdentity};
+use sesame_types::v1::exact::driver::{Contract, Governance};
+use sesame_types::v1::exact::identifier::Text;
+use sesame_types::v1::exact::{self, EncodeError, NativePath};
 use sesame_types::v1::{CANONICAL_WORKSPACE_MOUNT, ENROLLMENT_FILENAME, MACOS_HELPER_STATE_DIR};
 
-pub const ENROLLMENT_SCHEMA_VERSION: u32 = 1;
+pub const ENROLLMENT_SCHEMA_VERSION: u32 = 2;
 
-/// Upper bound on the enrollment file size.
-pub const MAX_ENROLLMENT_BYTES: u64 = 16 * 1024;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Document<L, P> {
+/// The enrollment as its file holds it. The label and the mount point keep
+/// their exact spelling: each is a byte string.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+struct Document {
+    #[cbor(n = 0)]
     schema_version: u32,
+    #[cbor(n = 1)]
     container_uuid: ResourceUuid,
+    #[cbor(n = 2)]
     volume_uuid: ResourceUuid,
-    volume_label: L,
-    mount_point: P,
+    #[cbor(n = 3)]
+    volume_label: Text,
+    #[cbor(n = 4)]
+    mount_point: NativePath,
+}
+
+/// The whole enrollment file: what is written and what is read.
+impl Contract for Document {
+    const BYTES: usize = 16 * 1024;
+}
+
+impl exact::Payload for Document {
+    type Storage = Vec<u8>;
 }
 
 /// The APFS pair and destination admitted by the store's custody and mount policy.
@@ -62,10 +82,10 @@ impl Enrollment {
     }
 }
 
-impl<'a> TryFrom<&'a EnrolledVolume> for Document<&'a str, &'a Path> {
+impl TryFrom<&EnrolledVolume> for Document {
     type Error = EnrollmentError;
 
-    fn try_from(volume: &'a EnrolledVolume) -> Result<Self, Self::Error> {
+    fn try_from(volume: &EnrolledVolume) -> Result<Self, Self::Error> {
         let StorageIdentity::Apfs {
             container_uuid,
             volume_uuid,
@@ -77,8 +97,9 @@ impl<'a> TryFrom<&'a EnrolledVolume> for Document<&'a str, &'a Path> {
             schema_version: ENROLLMENT_SCHEMA_VERSION,
             container_uuid: *container_uuid,
             volume_uuid: *volume_uuid,
-            volume_label: &volume.label,
-            mount_point: &volume.mount_point,
+            volume_label: Text::from(volume.label.as_str()),
+            mount_point: NativePath::new(volume.mount_point.as_path())
+                .map_err(|_| EnrollmentError::Serialize)?,
         })
     }
 }
@@ -102,8 +123,6 @@ pub enum EnrollmentError {
     NotApfs,
     #[error("enrollment custody failed")]
     Custody(#[from] CustodyError),
-    #[error("enrollment at {path} is not UTF-8")]
-    Encoding { path: PathBuf },
     #[error("unsupported enrollment schema version {version} at {path}")]
     Schema { path: PathBuf, version: u32 },
     #[error("invalid enrollment at {path}")]
@@ -118,6 +137,7 @@ pub enum EnrollmentError {
 
 /// Enrollment file inside a custody-verified state directory.
 pub struct EnrollmentStore {
+    owner: Arc<Governance>,
     directory: PathBuf,
     file_name: String,
     policy: CustodyPolicy,
@@ -126,10 +146,12 @@ pub struct EnrollmentStore {
 
 impl EnrollmentStore {
     /// The installed store: the generated macOS helper state directory,
-    /// root-private custody, canonical `/workspace`.
+    /// root-private custody, canonical `/workspace`, its record encoded and
+    /// read under the binary's `owner`.
     #[must_use]
-    pub fn installed() -> Self {
+    pub fn installed(owner: Arc<Governance>) -> Self {
         Self::at(
+            owner,
             PathBuf::from(MACOS_HELPER_STATE_DIR),
             ENROLLMENT_FILENAME.to_owned(),
             CustodyPolicy::ROOT_PRIVATE,
@@ -140,12 +162,14 @@ impl EnrollmentStore {
     /// A store at an explicit location and custody policy.
     #[must_use]
     pub const fn at(
+        owner: Arc<Governance>,
         directory: PathBuf,
         file_name: String,
         policy: CustodyPolicy,
         canonical_mount: PathBuf,
     ) -> Self {
         Self {
+            owner,
             directory,
             file_name,
             policy,
@@ -179,32 +203,36 @@ impl EnrollmentStore {
     ///
     /// # Errors
     ///
-    /// Custody violations, non-UTF-8 or malformed contents, unsupported
-    /// schema, or a non-canonical mount point.
+    /// Custody violations, contents that are not exactly one enrollment
+    /// record, another schema, or a non-canonical mount point.
     pub fn load(&self) -> Result<Option<Enrollment>, EnrollmentError> {
         let Some(directory) = self.existing()? else {
             return Ok(None);
         };
-        let Some(bytes) = directory.read_file(&self.file_name, MAX_ENROLLMENT_BYTES)? else {
+        let scope = self.owner.scope::<Document>();
+        let Some(bytes) = directory.read_file(&self.file_name, scope.file_bytes())? else {
             return Ok(None);
         };
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| EnrollmentError::Encoding { path: self.path() })?;
-        let document: Document<String, PathBuf> =
-            toml::from_str(text).map_err(|_| EnrollmentError::Parse { path: self.path() })?;
-        if document.schema_version != ENROLLMENT_SCHEMA_VERSION {
-            return Err(EnrollmentError::Schema {
-                path: self.path(),
-                version: document.schema_version,
-            });
-        }
-        self.check_mount(&document.mount_point)?;
-        Ok(Some(Enrollment {
-            container_uuid: document.container_uuid,
-            volume_uuid: document.volume_uuid,
-            volume_label: document.volume_label,
-            mount_point: document.mount_point,
-        }))
+        // The stored record is lent to its own admission; what is kept is a
+        // copy of what it admits.
+        scope
+            .decode(&bytes, |document: &Document| {
+                if document.schema_version != ENROLLMENT_SCHEMA_VERSION {
+                    return Err(EnrollmentError::Schema {
+                        path: self.path(),
+                        version: document.schema_version,
+                    });
+                }
+                self.check_mount(document.mount_point.as_path())?;
+                Ok(Enrollment {
+                    container_uuid: document.container_uuid,
+                    volume_uuid: document.volume_uuid,
+                    volume_label: document.volume_label.as_str().to_owned(),
+                    mount_point: document.mount_point.as_path().to_path_buf(),
+                })
+            })
+            .map_err(|_| EnrollmentError::Parse { path: self.path() })?
+            .map(Some)
     }
 
     /// Durably record `enrollment`: created no-clobber when absent,
@@ -212,24 +240,25 @@ impl EnrollmentStore {
     ///
     /// # Errors
     ///
-    /// Custody violations, serialization failure, or a non-canonical mount
-    /// point (nothing is written).
+    /// Custody violations, a record past the file's bound, or a
+    /// non-canonical mount point (nothing is written).
     fn save(&self, enrollment: &EnrolledVolume) -> Result<(), EnrollmentError> {
+        self.check_mount(&enrollment.mount_point)?;
         let document = Document::try_from(enrollment)?;
-        self.check_mount(document.mount_point)?;
-        let limit = usize::try_from(MAX_ENROLLMENT_BYTES).map_err(|_| EnrollmentError::TooLarge)?;
-        if document.volume_label.len() > limit || document.mount_point.as_os_str().len() > limit {
-            return Err(EnrollmentError::TooLarge);
-        }
-        let contents = toml::to_string_pretty(&document).map_err(|_| EnrollmentError::Serialize)?;
-        if contents.len() > limit {
-            return Err(EnrollmentError::TooLarge);
-        }
+        let contents =
+            exact::encode_bounded(&self.owner.scope::<Document>(), &document).map_err(|error| {
+                match error {
+                    EncodeError::TooLarge => EnrollmentError::TooLarge,
+                    EncodeError::Codec(_)
+                    | EncodeError::Allocation(_)
+                    | EncodeError::Unavailable => EnrollmentError::Serialize,
+                }
+            })?;
         let directory = self.open()?;
-        match directory.create_file(&self.file_name, contents.as_bytes()) {
+        match directory.create_file(&self.file_name, &contents) {
             Ok(()) => Ok(()),
             Err(CustodyError::AlreadyExists { .. }) => {
-                Ok(directory.replace_file(&self.file_name, contents.as_bytes())?)
+                Ok(directory.replace_file(&self.file_name, &contents)?)
             }
             Err(error) => Err(error.into()),
         }
@@ -301,18 +330,16 @@ mod tests {
 
     use super::*;
 
-    const FILE: &str = "workspace-enrollment.toml";
+    const FILE: &str = "workspace-enrollment.record";
+
+    fn id(text: &str) -> ResourceUuid {
+        ResourceUuid::new(Uuid::parse_str(text).unwrap()).unwrap()
+    }
 
     fn test_identity() -> StorageIdentity {
         StorageIdentity::Apfs {
-            container_uuid: ResourceUuid::new(
-                Uuid::parse_str("C621463F-3A0E-4B83-B07C-3E3F1A12B7D9").unwrap(),
-            )
-            .unwrap(),
-            volume_uuid: ResourceUuid::new(
-                Uuid::parse_str("A1B2C3D4-E5F6-7890-ABCD-EF1234567890").unwrap(),
-            )
-            .unwrap(),
+            container_uuid: id("C621463F-3A0E-4B83-B07C-3E3F1A12B7D9"),
+            volume_uuid: id("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
         }
     }
 
@@ -324,18 +351,33 @@ mod tests {
         }
     }
 
-    const VALID: &str = r#"schema_version = 1
-container_uuid = "c621463f-3a0e-4b83-b07c-3e3f1a12b7d9"
-volume_uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
-volume_label = "Workspace"
-mount_point = "/workspace"
-"#;
+    const CONTAINER: &[u8] =
+        b"\x50\xc6\x21\x46\x3f\x3a\x0e\x4b\x83\xb0\x7c\x3e\x3f\x1a\x12\xb7\xd9";
+    const VOLUME: &[u8] = b"\x50\xa1\xb2\xc3\xd4\xe5\xf6\x78\x90\xab\xcd\xef\x12\x34\x56\x78\x90";
+
+    /// `{0: schema, 1: container, 2: volume, 3: h'Workspace',
+    /// 4: h'/workspace'}`, written by hand.
+    fn record(schema: u8, container: &[u8], volume: &[u8]) -> Vec<u8> {
+        [
+            &[0xa5, 0x00, schema, 0x01][..],
+            container,
+            b"\x02",
+            volume,
+            b"\x03\x49Workspace\x04\x4a/workspace",
+        ]
+        .concat()
+    }
+
+    fn valid() -> Vec<u8> {
+        record(0x02, CONTAINER, VOLUME)
+    }
 
     /// A state directory custody accepts, and a store over it.
     fn store() -> (CustodyRoot, PathBuf, EnrollmentStore) {
         let root = CustodyRoot::new();
         let path = root.path().to_path_buf();
         let store = EnrollmentStore::at(
+            Arc::new(Governance::start()),
             path.clone(),
             FILE.to_owned(),
             CustodyPolicy::user_private(),
@@ -345,9 +387,9 @@ mount_point = "/workspace"
     }
 
     #[test]
-    fn the_boot_reader_admits_the_literal_schema_one_pair() {
+    fn the_boot_reader_admits_the_literal_schema_two_pair() {
         let (_temp, path, store) = store();
-        written(&path, VALID.as_bytes());
+        written(&path, &valid());
         let admitted = store.load().unwrap().unwrap();
         assert_eq!(admitted.mount_point(), Path::new("/workspace"));
         let StorageIdentity::Apfs {
@@ -360,6 +402,14 @@ mount_point = "/workspace"
         assert_eq!(admitted.container_uuid(), container_uuid);
         assert_eq!(admitted.volume_uuid(), volume_uuid);
         assert_eq!(EnrolledVolume::from(admitted), enrollment());
+    }
+
+    /// What the writer stores is the literal record, byte for byte.
+    #[test]
+    fn the_writer_stores_the_literal_record() {
+        let (_temp, _path, store) = store();
+        store.save(&enrollment()).unwrap();
+        assert_eq!(std::fs::read(store.path()).unwrap(), valid());
     }
 
     #[test]
@@ -402,6 +452,7 @@ mount_point = "/workspace"
     fn a_host_without_the_state_directory_has_no_enrollment() {
         let (_temp, path, _) = store();
         let store = EnrollmentStore::at(
+            Arc::new(Governance::start()),
             path.join("not-installed"),
             FILE.to_owned(),
             CustodyPolicy::user_private(),
@@ -448,9 +499,7 @@ mount_point = "/workspace"
         let StorageIdentity::Apfs { volume_uuid, .. } = &mut second.identity else {
             panic!("expected APFS");
         };
-        *volume_uuid =
-            ResourceUuid::new(Uuid::parse_str("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF").unwrap())
-                .unwrap();
+        *volume_uuid = id("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF");
         store.save(&second).unwrap();
         assert_eq!(EnrollmentRecord::load(&store).unwrap(), Some(second));
         let names: Vec<_> = std::fs::read_dir(&path)
@@ -469,25 +518,24 @@ mount_point = "/workspace"
         assert_eq!(metadata.nlink(), 1);
     }
 
+    /// Schema 1 was a TOML file; its number, and any other, in this
+    /// record's place is another schema's enrollment and is not read as
+    /// this one.
     #[test]
     fn the_writer_owns_the_version_and_the_reader_rejects_another() {
         let (_temp, path, store) = store();
-        written(
-            &path,
-            VALID
-                .replace("schema_version = 1", "schema_version = 999")
-                .as_bytes(),
-        );
-        assert!(matches!(
-            store.load(),
-            Err(EnrollmentError::Schema { version: 999, .. })
-        ));
+        for (schema, version) in [(0x01, 1), (0x03, 3)] {
+            written(&path, &record(schema, CONTAINER, VOLUME));
+            assert!(matches!(
+                store.load(),
+                Err(EnrollmentError::Schema { version: found, .. }) if found == version
+            ));
+        }
         store.save(&enrollment()).unwrap();
         assert_eq!(EnrollmentRecord::load(&store).unwrap(), Some(enrollment()));
-        assert!(
-            std::fs::read_to_string(store.path())
-                .unwrap()
-                .starts_with("schema_version = 1\n")
+        assert_eq!(
+            std::fs::read(store.path()).unwrap()[..3],
+            [0xa5, 0x00, 0x02]
         );
     }
 
@@ -505,6 +553,20 @@ mount_point = "/workspace"
             ));
         }
         assert!(store.load().unwrap().is_none());
+    }
+
+    /// A stored record that names another mount point is refused by the
+    /// reader too: `h'/elsewhere'` in the path's place.
+    #[test]
+    fn a_stored_mount_point_that_is_not_canonical_is_refused() {
+        let (_temp, path, store) = store();
+        let stored = valid();
+        let elsewhere = [&stored[..stored.len() - 11], &b"\x4a/elsewhere"[..]].concat();
+        written(&path, &elsewhere);
+        assert!(matches!(
+            store.load(),
+            Err(EnrollmentError::MountPoint { .. })
+        ));
     }
 
     #[test]
@@ -534,14 +596,28 @@ mount_point = "/workspace"
         ));
     }
 
+    /// A sixth field, a record cut short, a suffix, and the schema-1 text
+    /// under this name are each no enrollment, and the refusal names the
+    /// file and nothing of its contents.
     #[test]
-    fn unknown_fields_are_rejected() {
+    fn anything_but_one_closed_record_is_rejected() {
         let (_temp, path, store) = store();
-        written(&path, format!("{VALID}private_marker = true\n").as_bytes());
-        let error = store.load().unwrap_err();
-        assert!(matches!(error, EnrollmentError::Parse { .. }));
-        assert!(std::error::Error::source(&error).is_none());
-        assert!(!format!("{error} {error:?}").contains("private_marker"));
+        let stored = valid();
+        let sixth = [&[0xa6][..], &stored[1..], b"\x05\x6eprivate_marker"].concat();
+        let suffixed = [&stored[..], &[0x00]].concat();
+        for contents in [
+            &sixth[..],
+            &stored[..stored.len() - 1],
+            &suffixed,
+            b"schema_version = 1\nprivate_marker = true\n",
+            b"",
+        ] {
+            written(&path, contents);
+            let error = store.load().unwrap_err();
+            assert!(matches!(error, EnrollmentError::Parse { .. }), "{error:?}");
+            assert!(std::error::Error::source(&error).is_none());
+            assert!(!format!("{error} {error:?}").contains("private_marker"));
+        }
     }
 
     /// Write `contents` as the enrollment file, mode `0600`.
@@ -550,54 +626,44 @@ mount_point = "/workspace"
         std::fs::set_permissions(path.join(FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    #[test]
-    fn non_utf8_contents_are_rejected() {
-        let (_temp, path, store) = store();
-        written(&path, b"schema_version = 1\n\xff\xfe");
-        assert!(matches!(
-            store.load(),
-            Err(EnrollmentError::Encoding { .. })
-        ));
-    }
-
+    /// The nil UUID identifies nothing, and an identity is sixteen bytes.
     #[test]
     fn a_nil_or_malformed_resource_identity_is_a_parse_error() {
         let (_temp, path, store) = store();
-        let valid = VALID;
-        for (identity, replacement) in [
-            (
-                "C621463F-3A0E-4B83-B07C-3E3F1A12B7D9",
-                "00000000-0000-0000-0000-000000000000",
-            ),
-            (
-                "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
-                "00000000-0000-0000-0000-000000000000",
-            ),
-            ("C621463F-3A0E-4B83-B07C-3E3F1A12B7D9", "Workspace"),
+        let nil = [&[0x50][..], &[0; 16]].concat();
+        for contents in [
+            record(0x02, &nil, VOLUME),
+            record(0x02, CONTAINER, &nil),
+            record(0x02, b"\x49Workspace", VOLUME),
+            record(0x02, &CONTAINER[..16], VOLUME),
         ] {
-            let serialized = Uuid::parse_str(identity).unwrap().to_string();
-            assert!(valid.contains(&serialized), "{valid}");
-            written(&path, valid.replace(&serialized, replacement).as_bytes());
+            written(&path, &contents);
             assert!(
                 matches!(store.load(), Err(EnrollmentError::Parse { .. })),
-                "{replacement}"
+                "{contents:02x?}"
             );
         }
     }
 
+    /// The file's bound is the record's: a label that brings the record to
+    /// exactly 16 KiB is stored, and one byte more is refused with the last
+    /// enrollment intact. (A label of 256 bytes or more has a head of three
+    /// bytes where `Workspace` has one.)
     #[test]
     fn oversized_replacements_leave_the_last_readable_enrollment_intact() {
         let (_temp, _path, store) = store();
         let mut volume = enrollment();
         store.save(&volume).unwrap();
         let size = std::fs::read(store.path()).unwrap().len();
-        volume.label.push_str(&"x".repeat(16_384 - size));
+        let rest = size - (1 + volume.label.len());
+        volume.label = "x".repeat(Document::BYTES - rest - 3);
         store.save(&volume).unwrap();
         let admitted = std::fs::read(store.path()).unwrap();
-        assert_eq!(admitted.len(), 16_384);
-        let mut larger = volume.clone();
-        larger.label.push('x');
-        for label in [larger.label, "\0".repeat(4096), "x".repeat(16_385)] {
+        assert_eq!(admitted.len(), Document::BYTES);
+        for label in [
+            format!("{}x", volume.label),
+            "x".repeat(Document::BYTES + 1),
+        ] {
             let rejected = EnrolledVolume {
                 label,
                 ..enrollment()
@@ -613,7 +679,7 @@ mount_point = "/workspace"
 
     #[test]
     fn installed_store_uses_generated_identity() {
-        let store = EnrollmentStore::installed();
+        let store = EnrollmentStore::installed(Arc::new(Governance::start()));
         assert_eq!(
             store.path(),
             Path::new(MACOS_HELPER_STATE_DIR).join(ENROLLMENT_FILENAME)

@@ -7,7 +7,7 @@
 //! Portable code receives these normalized facts for UI, policy
 //! decisions, and plan generation.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 
 use super::authorization::principal::{GroupId, UserId};
 use super::diagnostic::StorageDiagnostic;
@@ -20,104 +20,135 @@ use super::specification::PermissionMode;
 /// Produced by `StorageBackend::inspect`. Contains normalized
 /// facts used by portable UI and policy. Native evidence is
 /// retained by the platform adapter and not exposed here.
-/// Wire keys: 0 availability, 1 identity, 2 mount, 3 encryption, 4 ownership,
-/// 5 boot, 6 health, 7 capabilities, 8 diagnostics.
-#[derive(Debug, Clone)]
-#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
+/// A closed record.
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct WorkspaceStorageState {
     /// Whether workspace storage exists and what kind.
+    #[cbor(n = 0)]
     pub availability: StorageAvailability,
 
     /// Stable identity of the storage, if known.
+    #[cbor(n = 1)]
     pub identity: StorageIdentityState,
 
     /// Current mount state.
+    #[cbor(n = 2)]
     pub mount: MountState,
 
     /// Observed encryption state.
+    #[cbor(n = 3)]
     pub encryption: EncryptionState,
 
     /// Ownership of the workspace root directory.
+    #[cbor(n = 4)]
     pub ownership: OwnershipState,
 
     /// Boot-time integration state.
+    #[cbor(n = 5)]
     pub boot: BootIntegrationState,
 
     /// Overall health assessment.
+    #[cbor(n = 6)]
     pub health: StorageHealth,
 
     /// Platform capabilities relevant to workspace storage.
+    #[cbor(n = 7)]
     pub capabilities: WorkspaceStorageCapabilities,
 
     /// Structured diagnostics from the inspection.
+    #[cbor(n = 8)]
     pub diagnostics: Vec<StorageDiagnostic>,
 }
 
 /// Whether workspace storage exists.
-/// Wire variants: 0 absent, 1 available, 2 degraded, 3 conflicting, 4 application managed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum StorageAvailability {
     /// No workspace storage exists. Fresh provisioning is needed.
-    Absent = 0,
+    #[cbor(n = 0)]
+    Absent,
     /// Storage exists and is in a usable state.
-    Available = 1,
+    #[cbor(n = 1)]
+    Available,
     /// Storage exists but is in a degraded or partially configured
     /// state that may be repairable.
-    Degraded = 2,
+    #[cbor(n = 2)]
+    Degraded,
     /// Storage exists but is in a conflicting state that requires
     /// explicit resolution.
-    Conflicting = 3,
+    #[cbor(n = 3)]
+    Conflicting,
     /// The platform does not support dedicated workspace storage.
-    ApplicationManaged = 4,
+    #[cbor(n = 4)]
+    ApplicationManaged,
 }
 
 /// Stable identity of the workspace storage.
-/// Wire variants: 0 none, 1 known (0 identity), 2 mismatch (0 expected, 1 observed), 3 unknown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum StorageIdentityState {
     /// No storage identity established.
-    None = 0,
+    #[cbor(n = 0)]
+    None,
     /// Storage has a known stable identity that matches a
     /// recorded receipt.
-    Known { identity: StorageIdentity } = 1,
+    #[cbor(n = 1)]
+    Known {
+        #[cbor(n = 0)]
+        identity: StorageIdentity,
+    },
     /// Storage exists but its identity does not match the
     /// recorded receipt.
+    #[cbor(n = 2)]
     Mismatched {
+        #[cbor(n = 0)]
         expected: StorageIdentity,
+        #[cbor(n = 1)]
         observed: StorageIdentity,
-    } = 2,
+    },
     /// Storage identity could not be determined.
-    Unknown = 3,
+    #[cbor(n = 3)]
+    Unknown,
 }
 
 /// Current mount state of the workspace volume.
-/// Wire variants: 0 mounted (0 path), 1 elsewhere (0 expected, 1 actual), 2 unmounted,
-/// 3 absent, 4 occupied, 5 inapplicable, 6 directory target (0 inspected path).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
 pub enum MountState {
     /// Mounted at the expected mount point.
-    Mounted { path: WorkspaceMountPoint } = 0,
+    #[cbor(n = 0)]
+    Mounted {
+        #[cbor(n = 0)]
+        path: WorkspaceMountPoint,
+    },
     /// Mounted at an incorrect location.
+    #[cbor(n = 1)]
     MountedElsewhere {
+        #[cbor(n = 0)]
         expected: WorkspaceMountPoint,
+        #[cbor(n = 1)]
         actual: WorkspaceMountPoint,
-    } = 1,
+    },
     /// Not currently mounted.
-    Unmounted = 2,
+    #[cbor(n = 2)]
+    Unmounted,
     /// The mount point does not exist (e.g. `synthetic.conf` not
     /// yet processed, reboot required).
-    MountPointAbsent = 3,
+    #[cbor(n = 3)]
+    MountPointAbsent,
     /// A different volume is mounted at the expected path.
-    OccupiedByOther = 4,
+    #[cbor(n = 4)]
+    OccupiedByOther,
     /// Application-managed storage.
-    NotApplicable = 5,
+    #[cbor(n = 5)]
+    NotApplicable,
     /// Directory backend: inspection does not imply a volume was mounted.
-    DirectoryTarget { path: WorkspaceMountPoint } = 6,
+    #[cbor(n = 6)]
+    DirectoryTarget {
+        /// The path inspected.
+        #[cbor(n = 0)]
+        path: WorkspaceMountPoint,
+    },
 }
 
 impl MountState {
@@ -136,27 +167,32 @@ impl MountState {
 }
 
 /// Observed encryption state.
-/// Wire variants: 0 encrypted, 1 unencrypted, 2 unknown, 3 credential unavailable, 4 inapplicable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum EncryptionState {
     /// The workspace volume is encrypted and verified.
-    Encrypted = 0,
+    #[cbor(n = 0)]
+    Encrypted,
     /// The workspace volume is not encrypted.
-    Unencrypted = 1,
+    #[cbor(n = 1)]
+    Unencrypted,
     /// Encryption state cannot be determined.
-    Unknown = 2,
+    #[cbor(n = 2)]
+    Unknown,
     /// The encrypted volume cannot be unlocked without recovery.
-    EncryptedCredentialUnavailable = 3,
+    #[cbor(n = 3)]
+    EncryptedCredentialUnavailable,
     /// Application-managed storage inherits device encryption.
-    NotApplicable = 4,
+    #[cbor(n = 4)]
+    NotApplicable,
 }
 
-/// Wire keys: 0 user ID, 1 group ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A directory's user and group: a closed record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct DirectoryOwner {
+    #[cbor(n = 0)]
     pub uid: UserId,
+    #[cbor(n = 1)]
     pub gid: GroupId,
 }
 
@@ -171,79 +207,95 @@ impl DirectoryOwner {
 }
 
 /// Ownership state of the workspace root directory.
-/// Wire variants: 0 correct, 1 incorrect (0 expected owner, 1 actual owner,
-/// 2 expected mode, 3 actual mode), 2 unknown, 3 inapplicable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum OwnershipState {
-    Correct = 0,
+    #[cbor(n = 0)]
+    Correct,
+    #[cbor(n = 1)]
     Incorrect {
+        #[cbor(n = 0)]
         expected_owner: DirectoryOwner,
+        #[cbor(n = 1)]
         actual_owner: DirectoryOwner,
+        #[cbor(n = 2)]
         expected_mode: PermissionMode,
+        #[cbor(n = 3)]
         actual_mode: PermissionMode,
-    } = 1,
-    Unknown = 2,
-    NotApplicable = 3,
+    },
+    #[cbor(n = 2)]
+    Unknown,
+    #[cbor(n = 3)]
+    NotApplicable,
 }
 
 /// Boot-time integration state.
-/// Wire variants: 0 installed, 1 approval required, 2 degraded, 3 absent, 4 inapplicable, 5 reboot required.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum BootIntegrationState {
     /// All boot-time components are installed and operational.
-    Installed = 0,
+    #[cbor(n = 0)]
+    Installed,
     /// Components are installed but require user approval before
     /// they will activate (macOS `SMAppService` approval).
-    RequiresApproval = 1,
+    #[cbor(n = 1)]
+    RequiresApproval,
     /// Components are partially installed or stale.
-    Degraded = 2,
+    #[cbor(n = 2)]
+    Degraded,
     /// No boot-time components are installed.
-    Absent = 3,
+    #[cbor(n = 3)]
+    Absent,
     /// Boot-time integration is not needed.
-    NotApplicable = 4,
+    #[cbor(n = 4)]
+    NotApplicable,
     /// A reboot is required for configuration changes to take
     /// effect.
-    RebootRequired = 5,
+    #[cbor(n = 5)]
+    RebootRequired,
 }
 
 /// Overall health of the workspace storage.
-/// Wire variants: 0 healthy, 1 warning, 2 error, 3 unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum StorageHealth {
     /// Everything is functioning correctly.
-    Healthy = 0,
+    #[cbor(n = 0)]
+    Healthy,
     /// Usable but has non-critical issues.
-    Warning = 1,
+    #[cbor(n = 1)]
+    Warning,
     /// Unusable or has critical issues.
-    Error = 2,
+    #[cbor(n = 2)]
+    Error,
     /// Health cannot be determined.
-    Unknown = 3,
+    #[cbor(n = 3)]
+    Unknown,
 }
 
-/// Platform capabilities relevant to workspace storage.
-/// Wire keys: 0 global mount, 1 boot mount, 2 dedicated encryption,
-/// 3 platform encryption, 4 privilege escalation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Platform capabilities relevant to workspace storage: a closed record,
+/// every capability stated.
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "five independent platform capabilities, each reported on its own"
 )]
 pub struct WorkspaceStorageCapabilities {
     /// Whether the platform supports global mount points.
+    #[cbor(n = 0)]
     pub global_mount: bool,
     /// Whether the platform supports boot-time mounting.
+    #[cbor(n = 1)]
     pub boot_mount: bool,
     /// Whether the platform supports dedicated encrypted volumes.
+    #[cbor(n = 2)]
     pub dedicated_encryption: bool,
     /// Whether the platform supports platform-managed encryption.
+    #[cbor(n = 3)]
     pub platform_encryption: bool,
     /// Whether the platform supports privilege escalation for
     /// storage provisioning.
+    #[cbor(n = 4)]
     pub privilege_escalation: bool,
 }
 
@@ -251,13 +303,54 @@ pub struct WorkspaceStorageCapabilities {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    use sesame_types::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
+
+    /// `{0: a, 1: i, 2: m, 3: e, 4: o, 5: b, 6: h, 7: {0..4: capabilities},
+    /// 8: diagnostics}`: an observation whose seven states are the bare
+    /// numbers `states`.
+    fn observed(states: [u8; 7], capabilities: [u8; 5], diagnostics: u8) -> Vec<u8> {
+        let mut wire = vec![0xa9];
+        for (key, state) in (0..).zip(states) {
+            wire.extend_from_slice(&[key, state]);
+        }
+        wire.extend_from_slice(&[0x07, 0xa5]);
+        for (key, capability) in (0..).zip(capabilities) {
+            wire.extend_from_slice(&[key, capability]);
+        }
+        wire.extend_from_slice(&[0x08, diagnostics]);
+        wire
+    }
+
     #[test]
     fn workspace_observation_has_one_closed_wire_shape() {
-        use sesame_types::v1::exact;
+        const STATES: [u8; 7] = [2, 3, 4, 3, 2, 5, 1];
+        const CAPABILITIES: [u8; 5] = [0xf5, 0xf4, 0xf5, 0xf4, 0xf5];
+        complete(
+            &observed(STATES, CAPABILITIES, 0x80),
+            |state: &WorkspaceStorageState| check(state),
+        );
+        // Each state past its last number, and the two that hold fields
+        // stated bare.
+        for (field, code) in [5, 4, 7, 5, 4, 6, 4].into_iter().enumerate() {
+            let mut states = STATES;
+            states[field] = code;
+            refuses::<WorkspaceStorageState>(&observed(states, CAPABILITIES, 0x80));
+        }
+        for (field, code) in [(1, 1), (1, 2), (2, 0), (2, 1), (2, 6), (4, 1)] {
+            let mut states = STATES;
+            states[field] = code;
+            refuses::<WorkspaceStorageState>(&observed(states, CAPABILITIES, 0x80));
+        }
+        // A number in a capability's place, and one in the diagnostics'.
+        for field in 0..CAPABILITIES.len() {
+            let mut capabilities = CAPABILITIES;
+            capabilities[field] = 0x01;
+            refuses::<WorkspaceStorageState>(&observed(STATES, capabilities, 0x80));
+        }
+        refuses::<WorkspaceStorageState>(&observed(STATES, CAPABILITIES, 0x00));
+    }
 
-        let bytes = [2, 3, 4, 3, 2, 5, 1, 1, 0, 1, 0, 1, 0];
-        let state = exact::decode::<WorkspaceStorageState>(&bytes).unwrap();
+    fn check(state: &WorkspaceStorageState) {
         assert_eq!(state.availability, StorageAvailability::Degraded);
         assert_eq!(state.identity, StorageIdentityState::Unknown);
         assert_eq!(state.mount, MountState::OccupiedByOther);
@@ -274,41 +367,40 @@ mod tests {
         assert!(!state.capabilities.platform_encryption);
         assert!(state.capabilities.privilege_escalation);
         assert_eq!(state.diagnostics, []);
-        for (field, code) in [5, 4, 7, 5, 4, 6, 4, 2, 2, 2, 2, 2, 1]
-            .into_iter()
-            .enumerate()
-        {
-            let mut invalid = bytes;
-            invalid[field] = code;
-            assert!(
-                exact::decode::<WorkspaceStorageState>(&invalid).is_err(),
-                "field {field}"
-            );
-        }
-        for end in 0..bytes.len() {
-            assert!(exact::decode::<WorkspaceStorageState>(&bytes[..end]).is_err());
-        }
-        let mut extended = bytes.to_vec();
-        extended.push(0);
-        assert!(exact::decode::<WorkspaceStorageState>(&extended).is_err());
     }
 
     #[test]
-    fn storage_availability_variants_distinct() {
-        let variants = [
-            StorageAvailability::Absent,
-            StorageAvailability::Available,
-            StorageAvailability::Degraded,
-            StorageAvailability::Conflicting,
-            StorageAvailability::ApplicationManaged,
-        ];
-        for (i, a) in variants.iter().enumerate() {
-            for (j, b) in variants.iter().enumerate() {
-                if i != j {
-                    assert_ne!(a, b);
-                }
-            }
-        }
+    fn the_states_without_fields_are_their_numbers() {
+        use BootIntegrationState::{Installed, RebootRequired, RequiresApproval};
+        wire_cases(&[
+            (&[0x00][..], StorageAvailability::Absent),
+            (&[0x01], StorageAvailability::Available),
+            (&[0x02], StorageAvailability::Degraded),
+            (&[0x03], StorageAvailability::Conflicting),
+            (&[0x04], StorageAvailability::ApplicationManaged),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], EncryptionState::Encrypted),
+            (&[0x01], EncryptionState::Unencrypted),
+            (&[0x02], EncryptionState::Unknown),
+            (&[0x03], EncryptionState::EncryptedCredentialUnavailable),
+            (&[0x04], EncryptionState::NotApplicable),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], Installed),
+            (&[0x01], RequiresApproval),
+            (&[0x02], BootIntegrationState::Degraded),
+            (&[0x03], BootIntegrationState::Absent),
+            (&[0x04], BootIntegrationState::NotApplicable),
+            (&[0x05], RebootRequired),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], StorageHealth::Healthy),
+            (&[0x01], StorageHealth::Warning),
+            (&[0x02], StorageHealth::Error),
+            (&[0x03], StorageHealth::Unknown),
+        ]);
+        refuses::<StorageHealth>(b"\x67Healthy");
     }
 
     #[test]
@@ -327,26 +419,40 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn every_mount_path_requires_an_absolute_native_spelling() {
-        use sesame_types::v1::exact;
         use std::os::unix::ffi::OsStrExt;
-        for bytes in [
-            b"\0\x02/\xff".as_slice(),
-            b"\x06\x02/\xff",
-            b"\x01\x02/\xff\x02/a",
+        // `[0, {0: h'2fff'}]`, `[6, {0: h'2fff'}]` and
+        // `[1, {0: h'2fff', 1: h'2f61'}]`: a path that is no text.
+        for wire in [
+            b"\x82\x00\xa1\x00\x42/\xff".as_slice(),
+            b"\x82\x06\xa1\x00\x42/\xff",
+            b"\x82\x01\xa2\x00\x42/\xff\x01\x42/a",
         ] {
-            let state = exact::decode::<MountState>(bytes).unwrap();
-            assert_eq!(
-                state.inspected_path().unwrap().as_os_str().as_bytes(),
-                b"/\xff"
-            );
+            complete(wire, |state: &MountState| {
+                assert_eq!(
+                    state.inspected_path().unwrap().as_os_str().as_bytes(),
+                    b"/\xff"
+                );
+            });
         }
-        for bytes in [
-            b"\0\x01x".as_slice(),
-            b"\x06\x02/\0",
-            b"\x01\x01x\x01/",
-            b"\x01\x01/\x03/..",
+        for refused in [
+            // A relative path, a NUL, a relative expectation, a parent
+            // component, a text in the path's place, and no second path.
+            b"\x82\x00\xa1\x00\x41x".as_slice(),
+            b"\x82\x06\xa1\x00\x42/\0",
+            b"\x82\x01\xa2\x00\x41x\x01\x41/",
+            b"\x82\x01\xa2\x00\x41/\x01\x43/..",
+            b"\x82\x00\xa1\x00\x62/a",
+            b"\x82\x01\xa1\x00\x41/",
         ] {
-            assert!(exact::decode::<MountState>(bytes).is_err());
+            refuses::<MountState>(refused);
+        }
+        for (wire, state) in [
+            (0x02, MountState::Unmounted),
+            (0x03, MountState::MountPointAbsent),
+            (0x04, MountState::OccupiedByOther),
+            (0x05, MountState::NotApplicable),
+        ] {
+            vector(&state, &[wire]);
         }
     }
 
@@ -359,33 +465,71 @@ mod tests {
                 .unwrap(),
         };
         assert!(matches!(state, StorageIdentityState::Mismatched { .. }));
-        for bytes in [
-            br#"{"Known":{"display":"private"}}"#.as_slice(),
-            br#"{"Mismatched":{"expected":"private","observed":"private"}}"#,
+        vector(&StorageIdentityState::None, &[0x00]);
+        vector(&StorageIdentityState::Unknown, &[0x03]);
+        for refused in [
+            // A display text in an identity's place, in each state that
+            // holds one, and a mismatch that states one identity.
+            b"\x82\x01\xa1\x00\x67private".as_slice(),
+            b"\x82\x02\xa2\x00\x67private\x01\x67private",
+            b"\x82\x02\xa1\x00\x67private",
+            b"\x04",
         ] {
-            assert!(sesame_types::v1::archive::decode::<StorageIdentityState>(bytes).is_err());
+            refuses::<StorageIdentityState>(refused);
         }
+    }
+
+    /// `[1, {0: {0: 1, 1: 2}, 1: {0: 3, 1: 4}, 2: 5, 3: m}]`: an owner of
+    /// 1:2 where 3:4 was found, and mode 5 where `mode` was.
+    fn incorrect(count: u8, mode: &[u8]) -> Vec<u8> {
+        [
+            &[0x82, 0x01, 0xa0 | count][..],
+            &[0x00, 0xa2, 0x00, 0x01, 0x01, 0x02],
+            &[0x01, 0xa2, 0x00, 0x03, 0x01, 0x04],
+            &[0x02, 0x05, 0x03],
+            mode,
+        ]
+        .concat()
     }
 
     #[test]
     fn ownership_requires_two_accounts_and_checked_modes() {
-        use sesame_types::v1::exact;
-        assert_eq!(
-            exact::decode::<OwnershipState>(&[1, 1, 2, 3, 4, 5, 6]).unwrap(),
-            OwnershipState::Incorrect {
+        wire_cases(&[
+            (&[0x00][..], OwnershipState::Correct),
+            (
+                incorrect(4, &[0x06]).as_slice(),
+                OwnershipState::Incorrect {
+                    expected_owner: DirectoryOwner::new(1, 2),
+                    actual_owner: DirectoryOwner::new(3, 4),
+                    expected_mode: PermissionMode::new(5).unwrap(),
+                    actual_mode: PermissionMode::new(6).unwrap(),
+                },
+            ),
+            (&[0x02], OwnershipState::Unknown),
+            (&[0x03], OwnershipState::NotApplicable),
+        ]);
+        // The greatest mode, and one bit past it in the actual mode's place.
+        vector(
+            &OwnershipState::Incorrect {
                 expected_owner: DirectoryOwner::new(1, 2),
                 actual_owner: DirectoryOwner::new(3, 4),
                 expected_mode: PermissionMode::new(5).unwrap(),
-                actual_mode: PermissionMode::new(6).unwrap(),
-            }
+                actual_mode: PermissionMode::new(0o7777).unwrap(),
+            },
+            &incorrect(4, &[0x19, 0x0f, 0xff]),
         );
-        for bytes in [
-            &[1, 1][..],
-            &[1, 1, 2, 3],
-            &[1, 1, 2, 3, 4, 128, 32, 0],
-            &[1, 1, 2, 3, 4, 0, 128, 32],
+        refuses::<OwnershipState>(&incorrect(4, &[0x19, 0x10, 0x00]));
+        for refused in [
+            // One account, both accounts without a mode, and a group that is
+            // missing from an account.
+            &[0x82, 0x01, 0xa1, 0x00, 0xa2, 0x00, 0x01, 0x01, 0x02][..],
+            &[
+                0x82, 0x01, 0xa2, 0x00, 0xa2, 0x00, 0x01, 0x01, 0x02, 0x01, 0xa2, 0x00, 0x03, 0x01,
+                0x04,
+            ],
+            &[0x82, 0x01, 0xa1, 0x00, 0xa1, 0x00, 0x01],
         ] {
-            assert!(exact::decode::<OwnershipState>(bytes).is_err());
+            refuses::<OwnershipState>(refused);
         }
     }
 

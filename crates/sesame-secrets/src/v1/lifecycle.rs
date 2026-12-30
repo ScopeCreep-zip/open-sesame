@@ -4,21 +4,27 @@
 //! `SQLite`: an admission without completion is interrupted, never replayed as an
 //! authorization grant. The caller owns filesystem custody and the connection.
 
+use dcbor::TryClone;
 use rusqlite::{Connection, Row, TransactionBehavior, params, types::ValueRef};
-use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::exact::driver::{Carries, Contract, Governance, Scope};
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, TransitionExecution, TransitionIntent, TransitionOutcome,
-    TransitionStatus, TrustProfileName,
+    DaemonId, ProfileAvailability, TransitionExecution, TransitionId, TransitionIntent,
+    TransitionOutcome, TransitionStatus, TrustProfileName,
 };
-use sesame_types::v1::{LifecycleRecord, archive, exact};
+use sesame_types::v1::{LifecycleRecord, exact};
 use std::sync::Arc;
 
 mod error;
 mod transaction;
 pub use error::LifecycleError;
-use transaction::{Change, finish};
+use transaction::finish;
 
 type Grant<'a> = Scope<'a, LifecycleRecord>;
+
+/// The schema of the table and of the records in its columns, as
+/// `PRAGMA user_version` states it. Schema 1 stated none (its version is
+/// zero) and held its records as text.
+const SCHEMA_VERSION: i64 = 2;
 
 pub enum Admission {
     Fresh,
@@ -46,13 +52,14 @@ impl WriterHealth {
 }
 
 impl LifecycleStore {
-    /// Take exclusive custody of `connection`, create the schema if it is
-    /// absent, and validate every retained record.
+    /// Take exclusive custody of `connection`, create the schema in an empty
+    /// database, and validate every retained record.
     ///
     /// # Errors
     ///
-    /// A database failure, an integrity failure, or a retained record that
-    /// is malformed, over its bound, or inconsistent with its index.
+    /// A database failure, a database of another schema (left as it is), an
+    /// integrity failure, or a retained record that is malformed, over its
+    /// bound, or inconsistent with its index.
     pub fn new(
         owner: &Arc<Governance>,
         mut connection: Connection,
@@ -64,22 +71,8 @@ impl LifecycleStore {
              PRAGMA foreign_keys=ON;",
         )?;
         let schema = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        let initialization = schema
-            .execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS lifecycle_operations (
-               operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)=16),
-               profile TEXT NOT NULL,
-               intent BLOB NOT NULL CHECK(length(intent)<={limit}),
-               executor BLOB NOT NULL CHECK(length(executor)=16),
-               execution BLOB CHECK(length(execution)<={limit})
-             ) STRICT;
-             CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_pending_profile
-                ON lifecycle_operations(profile) WHERE execution IS NULL;",
-                limit = LifecycleRecord::BYTES,
-            ))
-            .map(|()| Change::Write(()))
-            .map_err(LifecycleError::from);
-        finish(schema, initialization)?;
+        let admitted = admit_schema(&schema);
+        finish(schema, admitted)?;
         let integrity: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         if integrity != "ok" {
             return Err(LifecycleError::Corrupt(
@@ -170,7 +163,35 @@ impl LifecycleStore {
     }
 }
 
-trait Mutation: archive::Record<Limits = LifecycleRecord, Storage = Vec<u8>> + exact::Encode {
+/// Create the schema in an empty database, or hold a populated one to it:
+/// nothing is written to a database that states another.
+fn admit_schema(database: &Connection) -> Result<(), LifecycleError> {
+    let version: i64 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let objects: i64 =
+        database.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+    if version != 0 || objects != 0 {
+        return Err(LifecycleError::Schema(version));
+    }
+    database.execute_batch(&format!(
+        "CREATE TABLE lifecycle_operations (
+           operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)=16),
+           profile TEXT NOT NULL,
+           intent BLOB NOT NULL CHECK(length(intent)<={limit}),
+           executor BLOB NOT NULL CHECK(length(executor)=16),
+           execution BLOB CHECK(length(execution)<={limit})
+         ) STRICT;
+         CREATE UNIQUE INDEX lifecycle_pending_profile
+            ON lifecycle_operations(profile) WHERE execution IS NULL;",
+        limit = LifecycleRecord::BYTES,
+    ))?;
+    database.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+trait Mutation: exact::Payload<Storage = Vec<u8>> + exact::EncodeAsync {
     type Context;
     type Output;
 
@@ -180,7 +201,7 @@ trait Mutation: archive::Record<Limits = LifecycleRecord, Storage = Vec<u8>> + e
         turn: &Grant<'_>,
         tx: &Connection,
         encoded: &[u8],
-    ) -> Result<Change<Self::Output>, LifecycleError>;
+    ) -> Result<Self::Output, LifecycleError>;
 }
 
 impl Mutation for TransitionIntent {
@@ -193,11 +214,11 @@ impl Mutation for TransitionIntent {
         turn: &Grant<'_>,
         tx: &Connection,
         encoded: &[u8],
-    ) -> Result<Change<Admission>, LifecycleError> {
+    ) -> Result<Admission, LifecycleError> {
         let intent = self;
         let retained = lookup(turn, tx, intent)?;
         if retained != TransitionStatus::Unknown {
-            return Ok(Change::Read(Admission::Retained(retained)));
+            return Ok(Admission::Retained(retained));
         }
         if find(turn, tx, Index::Pending(&intent.profile))?.is_some() {
             return Err(LifecycleError::Conflict);
@@ -205,11 +226,11 @@ impl Mutation for TransitionIntent {
         validate_compensation(turn, tx, intent)?;
         let changed = tx.execute(
                 "INSERT INTO lifecycle_operations(operation,profile,intent,executor) VALUES(?1,?2,?3,?4)",
-                params![intent.operation_id.as_bytes().as_slice(), intent.profile.as_ref(),
+                params![key(&intent.operation_id), intent.profile.as_ref(),
                     encoded, executor.as_uuid().as_bytes().as_slice()],
             )?;
         confirm(turn, tx, changed, intent, executor, None)?;
-        Ok(Change::Write(Admission::Fresh))
+        Ok(Admission::Fresh)
     }
 }
 
@@ -244,11 +265,11 @@ impl Mutation for TransitionExecution {
         turn: &Grant<'_>,
         tx: &Connection,
         encoded: &[u8],
-    ) -> Result<Change<()>, LifecycleError> {
+    ) -> Result<(), LifecycleError> {
         let execution = self;
         match lookup(turn, tx, &execution.intent)? {
             TransitionStatus::Executed(previous) if previous == *execution => {
-                return Ok(Change::Read(()));
+                return Ok(());
             }
             TransitionStatus::Interrupted { executor, .. } if executor == execution.executor => {}
             TransitionStatus::Unknown
@@ -257,7 +278,7 @@ impl Mutation for TransitionExecution {
         }
         let changed = tx.execute(
             "UPDATE lifecycle_operations SET execution=?1 WHERE operation=?2 AND execution IS NULL",
-            params![encoded, execution.intent.operation_id.as_bytes().as_slice()],
+            params![encoded, key(&execution.intent.operation_id)],
         )?;
         confirm(
             turn,
@@ -266,8 +287,7 @@ impl Mutation for TransitionExecution {
             &execution.intent,
             execution.executor,
             Some(execution),
-        )?;
-        Ok(Change::Write(()))
+        )
     }
 }
 
@@ -277,15 +297,13 @@ impl LifecycleStore {
         record: &M,
         context: M::Context,
         deadline: impl Future<Output = ()>,
-    ) -> Result<M::Output, LifecycleError> {
+    ) -> Result<M::Output, LifecycleError>
+    where
+        LifecycleRecord: Carries<M>,
+    {
         let scope = self.owner.scope::<LifecycleRecord>();
         let mut deadline = std::pin::pin!(deadline);
-        let mut storage = [0; LifecycleRecord::BYTES];
-        let encoded = scope
-            .run(deadline.as_mut(), |turn| {
-                archive::encode_into(record, &mut storage[..turn.bytes()])
-            })
-            .await??;
+        let encoded = exact::encode_bounded_async(&scope, record, deadline.as_mut()).await??;
         // A stop at publication must roll back even a confirmed row. COMMIT
         // starts only after the driver has released the successful turn.
         let result = match self
@@ -294,7 +312,7 @@ impl LifecycleStore {
         {
             Ok(tx) => {
                 let change = scope
-                    .run(deadline, |turn| record.apply(context, turn, &tx, encoded))
+                    .run(deadline, |turn| record.apply(context, turn, &tx, &encoded))
                     .await
                     .unwrap_or_else(|stop| Err(stop.into()));
                 finish(tx, change)
@@ -342,24 +360,34 @@ fn validate_retained(scope: &Grant<'_>, connection: &Connection) -> Result<(), L
     Ok(())
 }
 
-fn decode<T: exact::DecodeOwned + archive::Record<Limits = LifecycleRecord>>(
+/// An operation's key: its sixteen bytes.
+fn key(operation: &TransitionId) -> &[u8] {
+    operation.as_uuid().as_bytes()
+}
+
+/// Lend the record a column holds to `consume`.
+fn lent<T: exact::Decode, R>(
     scope: &Grant<'_>,
     bytes: &[u8],
-) -> Result<T, LifecycleError> {
+    consume: impl FnOnce(&T) -> Result<R, LifecycleError>,
+) -> Result<R, LifecycleError>
+where
+    LifecycleRecord: Carries<T>,
+{
     if scope.admit(bytes).is_none() {
         return Err(LifecycleError::Corrupt("record exceeds its byte limit"));
     }
-    Ok(archive::decode_local(scope, bytes)?)
+    scope.decode(bytes, consume)?
 }
 
-// Both decoded columns remain here until the indexes and the entire
-// completion agree. Only a single profile allocation survives admission.
-struct Wire<'a> {
+/// One row as it is lent: both records until the indexes and the entire
+/// completion agree. Only a single profile allocation survives admission.
+struct Lent<'a> {
     operation: &'a [u8],
     profile: &'a [u8],
-    intent: TransitionIntent,
+    intent: &'a TransitionIntent,
     executor: DaemonId,
-    execution: Option<TransitionExecution>,
+    execution: Option<&'a TransitionExecution>,
 }
 
 struct Retained {
@@ -406,57 +434,68 @@ impl Retained {
         let executor = uuid::Uuid::from_slice(executor)
             .map(DaemonId::from_uuid)
             .map_err(|_| LifecycleError::Corrupt("invalid executor width"))?;
-        let wire = Wire {
-            operation,
-            profile,
-            intent: decode(scope, stored)?,
-            executor,
-            execution: match row.get_ref(4)? {
-                ValueRef::Null => None,
-                ValueRef::Blob(bytes) => Some(decode(scope, bytes)?),
-                ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Text(_) => {
-                    return Err(LifecycleError::Corrupt("invalid execution column type"));
-                }
-            },
+        let execution = match row.get_ref(4)? {
+            ValueRef::Null => None,
+            ValueRef::Blob(bytes) => Some(bytes),
+            ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Text(_) => {
+                return Err(LifecycleError::Corrupt("invalid execution column type"));
+            }
         };
-        Self::try_from(&wire)
+        lent(scope, stored, |intent: &TransitionIntent| {
+            let admission = Lent {
+                operation,
+                profile,
+                intent,
+                executor,
+                execution: None,
+            };
+            match execution {
+                None => Self::try_from(&admission),
+                Some(bytes) => lent(scope, bytes, |execution: &TransitionExecution| {
+                    Self::try_from(&Lent {
+                        execution: Some(execution),
+                        ..admission
+                    })
+                }),
+            }
+        })
     }
 }
 
-impl TryFrom<&Wire<'_>> for Retained {
+impl TryFrom<&Lent<'_>> for Retained {
     type Error = LifecycleError;
 
-    fn try_from(wire: &Wire<'_>) -> Result<Self, Self::Error> {
-        Self::retain(wire, TransitionIntent::try_from)
+    fn try_from(row: &Lent<'_>) -> Result<Self, Self::Error> {
+        Self::retain(row, TryClone::try_clone)
     }
 }
 
 impl Retained {
-    fn retain<'a>(
-        wire: &'a Wire<'_>,
+    fn retain(
+        row: &Lent<'_>,
         acquire: impl FnOnce(
-            &'a TransitionIntent,
+            &TransitionIntent,
         ) -> Result<TransitionIntent, std::collections::TryReserveError>,
     ) -> Result<Self, LifecycleError> {
-        let intent = &wire.intent;
+        let intent = row.intent;
         intent
             .validate()
             .map_err(|_| LifecycleError::Corrupt("invalid intent"))?;
-        if wire.operation != intent.operation_id.as_bytes()
-            || wire.profile != intent.profile.as_ref().as_bytes()
+        if row.operation != key(&intent.operation_id)
+            || row.profile != intent.profile.as_ref().as_bytes()
         {
             return Err(LifecycleError::Corrupt(
                 "retained operation index changes intent",
             ));
         }
-        if wire.executor.as_uuid().is_nil() {
+        if row.executor.as_uuid().is_nil() {
             return Err(LifecycleError::Corrupt("stored executor is nil"));
         }
-        if let Some(execution) = &wire.execution {
+        if let Some(execution) = row.execution {
             execution
                 .validate()
                 .map_err(|_| LifecycleError::Corrupt("invalid execution"))?;
-            if execution.intent != *intent || execution.executor != wire.executor {
+            if execution.intent != *intent || execution.executor != row.executor {
                 return Err(LifecycleError::Corrupt(
                     "stored execution changes admission",
                 ));
@@ -464,15 +503,15 @@ impl Retained {
         }
         Ok(Self {
             intent: acquire(intent)?,
-            executor: wire.executor,
-            completion: wire.execution.as_ref().map(|e| (e.actual, e.outcome)),
+            executor: row.executor,
+            completion: row.execution.map(|e| (e.actual, e.outcome)),
         })
     }
 }
 
 #[derive(Clone, Copy)]
 enum Index<'a> {
-    Operation(&'a [u8; 16]),
+    Operation(&'a TransitionId),
     Pending(&'a TrustProfileName),
 }
 
@@ -483,9 +522,9 @@ fn find(
 ) -> Result<Option<Retained>, LifecycleError> {
     let operation;
     let name;
-    let (predicate, key): (&str, &dyn rusqlite::ToSql) = match index {
+    let (predicate, sought): (&str, &dyn rusqlite::ToSql) = match index {
         Index::Operation(id) => {
-            operation = id.as_slice();
+            operation = key(id);
             ("operation=?1", &operation)
         }
         Index::Pending(profile) => {
@@ -494,7 +533,7 @@ fn find(
         }
     };
     let mut statement = connection.prepare(&format!("{SELECT} WHERE {predicate}"))?;
-    let mut rows = statement.query([key])?;
+    let mut rows = statement.query([sought])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -510,12 +549,7 @@ fn lookup(
     connection: &Connection,
     intent: &TransitionIntent,
 ) -> Result<TransitionStatus, LifecycleError> {
-    let Some(retained) = find(
-        scope,
-        connection,
-        Index::Operation(intent.operation_id.as_bytes()),
-    )?
-    else {
+    let Some(retained) = find(scope, connection, Index::Operation(&intent.operation_id))? else {
         return Ok(TransitionStatus::Unknown);
     };
     if retained.intent != *intent {
@@ -535,11 +569,7 @@ fn confirm(
     execution: Option<&TransitionExecution>,
 ) -> Result<(), LifecycleError> {
     if changed == 1
-        && let Some(row) = find(
-            scope,
-            connection,
-            Index::Operation(intent.operation_id.as_bytes()),
-        )?
+        && let Some(row) = find(scope, connection, Index::Operation(&intent.operation_id))?
         && row.intent == *intent
         && row.executor == executor
         && row.completion == execution.map(|e| (e.actual, e.outcome))
@@ -554,11 +584,11 @@ fn validate_compensation(
     connection: &Connection,
     intent: &TransitionIntent,
 ) -> Result<(), LifecycleError> {
-    let Some(parent) = intent.compensates else {
+    let Some(parent) = &intent.compensates else {
         return Ok(());
     };
     let Some(TransitionStatus::Executed(original)) =
-        find(scope, connection, Index::Operation(parent.as_bytes()))?.map(Retained::status)
+        find(scope, connection, Index::Operation(parent))?.map(Retained::status)
     else {
         return Err(LifecycleError::Conflict);
     };
@@ -573,7 +603,7 @@ mod tests {
 
     #[test]
     fn retained_completion_survives_wire_release_after_refusal() {
-        let id = uuid::Uuid::new_v4();
+        let id = TransitionId::generate();
         let intent = TransitionIntent {
             operation_id: id,
             target: sesame_types::v1::ProfileId::new(),
@@ -583,33 +613,31 @@ mod tests {
             compensates: None,
         };
         let executor = DaemonId::new();
-        let mut wire = Wire {
-            operation: id.as_bytes(),
+        let execution = TransitionExecution {
+            intent: intent.clone(),
+            executor,
+            actual: ProfileAvailability::Active,
+            outcome: TransitionOutcome::Applied,
+        };
+        let mut row = Lent {
+            operation: key(&id),
             profile: b"other",
-            execution: Some(TransitionExecution {
-                intent: TransitionIntent::try_from(&intent).unwrap(),
-                executor,
-                actual: ProfileAvailability::Active,
-                outcome: TransitionOutcome::Applied,
-            }),
-            intent,
+            execution: Some(&execution),
+            intent: &intent,
             executor,
         };
         assert!(matches!(
-            Retained::retain(&wire, |_| panic!("invalid index acquired")),
+            Retained::retain(&row, |_| panic!("invalid index acquired")),
             Err(LifecycleError::Corrupt(_))
         ));
-        wire.profile = b"work";
-        let refused = Retained::retain(&wire, |_| {
+        row.profile = b"work";
+        let refused = Retained::retain(&row, |_| {
             Err(String::new().try_reserve(usize::MAX).unwrap_err())
         });
         assert!(matches!(refused, Err(LifecycleError::Storage(_))));
-        let retained = Retained::try_from(&wire).unwrap();
-        assert_ne!(
-            retained.intent.profile.as_ptr(),
-            wire.intent.profile.as_ptr()
-        );
-        drop(wire);
+        let retained = Retained::try_from(&row).unwrap();
+        assert_ne!(retained.intent.profile.as_ptr(), intent.profile.as_ptr());
+        drop((intent, execution));
         let TransitionStatus::Executed(execution) = retained.status() else {
             panic!("lost completion");
         };
@@ -619,40 +647,83 @@ mod tests {
         assert_eq!(execution.outcome, TransitionOutcome::Applied);
     }
 
+    /// A column holds exactly one record within its bound: one past the
+    /// bound is refused as such before it is read, a second value after the
+    /// first by its class, and neither is lent.
     #[test]
-    fn record_capacity_includes_json_delimiters() {
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct Text(String);
-        impl archive::Record for Text {
-            type Limits = LifecycleRecord;
-        }
-        impl sesame_types::v1::exact::Payload for Text {
-            type Storage = Vec<u8>;
-        }
+    fn a_column_is_one_record_within_its_bound() {
+        use exact::DecodeError;
         let owner = Governance::start();
         let scope = owner.scope::<LifecycleRecord>();
-        let mut storage = [0; LifecycleRecord::BYTES];
-        let text = Text("x".repeat(scope.bytes() - 2));
-        let record = sesame_types::v1::archive::encode_into(&text, &mut storage).unwrap();
-        assert_eq!(record.len(), scope.bytes());
-        assert_eq!(decode::<Text>(&scope, record).unwrap().0, text.0);
-        let mut oversized = record.to_vec();
-        oversized.push(b' ');
+        let intent = TransitionIntent {
+            operation_id: TransitionId::generate(),
+            target: sesame_types::v1::ProfileId::new(),
+            profile: TrustProfileName::try_from("work").unwrap(),
+            requested_by: DaemonId::new(),
+            desired: ProfileAvailability::Active,
+            compensates: None,
+        };
+        let record = exact::encode_bounded(&scope, &intent).unwrap();
+        lent(&scope, &record, |stored: &TransitionIntent| {
+            assert_eq!(*stored, intent);
+            Ok(())
+        })
+        .unwrap();
+
+        let refused = |bytes: &[u8]| {
+            lent(&scope, bytes, |_: &TransitionIntent| -> Result<(), _> {
+                panic!("lent a refused record")
+            })
+            .unwrap_err()
+        };
         assert!(matches!(
-            decode::<Text>(&scope, &oversized),
-            Err(LifecycleError::Corrupt("record exceeds its byte limit"))
+            refused(&vec![0; scope.bytes() + 1]),
+            LifecycleError::Corrupt("record exceeds its byte limit")
         ));
+        for (bytes, class) in [
+            ([&record[..], &[0x00]].concat(), DecodeError::Trailing),
+            (record[..record.len() - 1].to_vec(), DecodeError::Malformed),
+        ] {
+            let error = refused(&bytes);
+            assert!(matches!(error, LifecycleError::Encoding(_)));
+            assert_eq!(
+                sesame_types::v1::PrivateCause::decode_class(&error),
+                Some(class)
+            );
+        }
+        let short = scope.within_transport(record.len() - 1);
         assert!(matches!(
-            sesame_types::v1::archive::encode_into(
-                &Text("x".repeat(scope.bytes() - 1)),
-                &mut storage
-            )
-            .map_err(LifecycleError::from),
+            exact::encode_bounded(&short, &intent).map_err(LifecycleError::from),
             Err(LifecycleError::Encoding(_))
         ));
-        assert!(matches!(
-            decode::<Text>(&scope, br#""one" "two""#),
-            Err(LifecycleError::Encoding(_))
-        ));
+    }
+
+    /// A database that states another schema, or holds tables and states
+    /// none (schema 1), is refused as that schema and left byte for byte.
+    #[test]
+    fn another_schema_is_refused_and_left_as_it_is() {
+        let owner = Arc::new(Governance::start());
+        for (statement, version) in [
+            (
+                "CREATE TABLE lifecycle_operations(operation BLOB, intent BLOB);",
+                0,
+            ),
+            ("PRAGMA user_version=1;", 1),
+            ("PRAGMA user_version=3;", 3),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("transitions.db");
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(statement)
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert_ne!(before, b"");
+            assert!(matches!(
+                LifecycleStore::new(&owner, Connection::open(&path).unwrap()),
+                Err(LifecycleError::Schema(found)) if found == version
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 }

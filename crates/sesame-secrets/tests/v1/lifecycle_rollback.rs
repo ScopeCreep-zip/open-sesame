@@ -1,4 +1,5 @@
 use sesame_types::v1::exact::driver::{Governance, Stopped};
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::future::pending;
 use std::sync::Arc;
@@ -6,12 +7,17 @@ use std::sync::Arc;
 use rusqlite::{Connection, ffi};
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError, LifecycleStore};
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionIntent,
+    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionId, TransitionIntent,
     TransitionOutcome, TransitionStatus, TrustProfileName,
 };
-use uuid::Uuid;
 
-/// An `SQLite` authorizer that refuses `ROLLBACK` and permits everything else.
+thread_local! {
+    /// The write this thread's connection last asked the authorizer for.
+    static WRITE: Cell<Option<c_int>> = const { Cell::new(None) };
+}
+
+/// An `SQLite` authorizer that refuses `ROLLBACK`, permits everything else and
+/// notes each write in [`WRITE`].
 #[expect(
     unsafe_code,
     reason = "the C callback this test installs with sqlite3_set_authorizer"
@@ -24,6 +30,9 @@ unsafe extern "C" fn deny_rollback(
     _: *const c_char,
     _: *const c_char,
 ) -> c_int {
+    if [ffi::SQLITE_INSERT, ffi::SQLITE_UPDATE].contains(&action) {
+        WRITE.set(Some(action));
+    }
     if action == ffi::SQLITE_TRANSACTION && !operation.is_null()
         // SAFETY: for SQLITE_TRANSACTION, SQLite passes a NUL-terminated
         // operation name that is valid for the duration of the callback.
@@ -66,7 +75,7 @@ async fn assert_admission_closed(
     assert_same_failure(expected, store.lookup(intent, pending()).await.unwrap_err());
     assert_same_failure(expected, store.check_health().unwrap_err());
     let mut next = intent.clone();
-    next.operation_id = Uuid::new_v4();
+    next.operation_id = TransitionId::generate();
     next.profile = TrustProfileName::try_from("other").unwrap();
     let Err(error) = store.admit(&next, DaemonId::new(), pending()).await else {
         panic!("failed writer admitted another profile");
@@ -108,23 +117,28 @@ async fn statement_or_deadline_and_rollback_failures_survive_poisoning_and_reope
         let database = directory.path().join("operations.db");
         drop(LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap());
         let connection = Connection::open(&database).unwrap();
-        let mutation = if completing { "UPDATE" } else { "INSERT" };
+        let (mutation, write) = if completing {
+            ("UPDATE", ffi::SQLITE_UPDATE)
+        } else {
+            ("INSERT", ffi::SQLITE_INSERT)
+        };
+        WRITE.set(None);
         refuse_rollback(&connection, (!expire).then_some(mutation));
         let mut store = LifecycleStore::new(&owner, connection).unwrap();
         store.check_health().unwrap();
         let intent = TransitionIntent {
-            operation_id: Uuid::new_v4(),
-            target: ProfileId::from_uuid(Uuid::new_v4()),
+            operation_id: TransitionId::generate(),
+            target: ProfileId::new(),
             profile: TrustProfileName::try_from("work").unwrap(),
             requested_by: DaemonId::new(),
             desired: ProfileAvailability::Active,
             compensates: None,
         };
         let executor = DaemonId::new();
-        let mut polls = 0;
         let stop = std::future::poll_fn(|_| {
-            polls += 1;
-            if expire && polls == 4 {
+            // Between the write and its commit, however many turns the
+            // record's encoding took before the transaction opened.
+            if expire && WRITE.get() == Some(write) {
                 std::task::Poll::Ready(())
             } else {
                 std::task::Poll::Pending

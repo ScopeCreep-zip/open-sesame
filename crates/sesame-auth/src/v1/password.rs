@@ -9,13 +9,12 @@
 //! `unlock()` or `enroll()`.
 
 use crate::v1::AuthError;
-use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend};
+use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend, audit_metadata};
 use crate::v1::vault_meta::VaultKeying;
 use crate::v1::wrapped_key::WrappedKey;
 use sesame_crypto::v1::{EncryptionKey, SecureBytes, SecureVec};
 use sesame_layout::v1::{Layout, VaultFile};
 use sesame_types::v1::{AuthFactorId, TrustProfileName};
-use std::collections::BTreeMap;
 
 /// The vault file holding the password-wrapped master key.
 const FILE: VaultFile = VaultFile::PasswordWrap;
@@ -110,7 +109,7 @@ impl VaultAuthBackend for PasswordBackend {
             .unwrap(&kek)?;
         Ok(UnlockOutcome {
             master_key,
-            audit_metadata: BTreeMap::from([("backend".into(), "password".into())]),
+            audit_metadata: audit_metadata([("backend", self.backend_id())])?,
             factor_id: AuthFactorId::Password,
         })
     }

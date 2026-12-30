@@ -12,11 +12,12 @@ workspace = true
 
 [dependencies]
 sesame-types = { workspace = true }
+# The governed codec: the audit records' bindings are derived here.
+dcbor = { workspace = true }
 # The writer's and the custodian's signing keys; the records they sign and
 # verify are sesame-types'.
 ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
-serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }

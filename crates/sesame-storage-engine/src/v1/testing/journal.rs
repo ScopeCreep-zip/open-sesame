@@ -6,6 +6,7 @@ use crate::v1::journal::{
     JournalHeader, JournalRecord, RecordBody,
 };
 use crate::v1::traits::{JournalAppendError, JournalStore};
+use dcbor::TryClone;
 use sesame_storage_backend::v1::NativeIntent;
 use sesame_storage_types::v1::plan::OperationId;
 
@@ -36,11 +37,12 @@ pub(crate) struct FakeJournal<A: NativeIntent, C: NativeIntent> {
 }
 
 fn header() -> JournalHeader {
+    use sesame_types::v1::exact::identifier::{Build, ProductDomain};
     JournalHeader {
         schema_version: JOURNAL_SCHEMA_VERSION,
-        journal_id: uuid::Uuid::nil(),
-        product_domain: "io.example.test".into(),
-        helper_version: "test".into(),
+        journal_id: sesame_storage_types::v1::ids::JournalId::generate(),
+        product_domain: ProductDomain::new("io.example.test").expect("a fixed domain"),
+        helper_version: Build::new("test").expect("a fixed label"),
     }
 }
 
@@ -57,9 +59,7 @@ impl<A: NativeIntent, C: NativeIntent> FakeJournal<A, C> {
             ..FoldedJournal::default()
         };
         for event in &events {
-            folded
-                .apply(JournalEvent::try_from(event).unwrap())
-                .unwrap();
+            folded.apply(event.try_clone().unwrap()).unwrap();
             folded.next_sequence += 1;
         }
         Self {
@@ -79,13 +79,7 @@ impl<A: NativeIntent, C: NativeIntent> FakeJournal<A, C> {
 
     /// Persisted events (what a restart would reload).
     pub(crate) fn events(&self) -> Vec<JournalEvent<A, C>> {
-        let inner = self.inner.lock().unwrap();
-        let mut events = Vec::new();
-        events.try_reserve_exact(inner.events.len()).unwrap();
-        for event in &inner.events {
-            events.push(JournalEvent::try_from(event).unwrap());
-        }
-        events
+        self.inner.lock().unwrap().events.try_clone().unwrap()
     }
 
     /// A fresh store over the persisted events (helper restart).
@@ -102,10 +96,10 @@ impl<A: NativeIntent, C: NativeIntent> JournalStore<A, C> for FakeJournal<A, C> 
         }
         let inner = &mut *inner;
         inner.events.try_reserve(1)?;
-        let persisted = JournalEvent::try_from(&event)?;
+        let persisted = event.try_clone()?;
         let staged = inner
             .folded
-            .stage(JournalEvent::try_from(&event)?)
+            .stage(event.try_clone()?)
             .map_err(|detail| JournalAppendError::Rejected { detail })?;
         let index = inner.appends;
         inner.appends += 1;

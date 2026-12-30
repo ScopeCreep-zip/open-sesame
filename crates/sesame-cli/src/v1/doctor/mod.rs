@@ -50,7 +50,8 @@ use crate::v1::style::Paint as _;
 
 use crate::v1::cli::{DoctorCategory, StatusFormat};
 use crate::v1::ipc::Bus;
-use crate::v1::status::HubStatus;
+use sesame_types::v1::exact::Held;
+use sesame_types::v1::{HubStatus, Reply};
 
 /// Result of a single diagnostic check.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -237,14 +238,14 @@ pub async fn cmd_doctor(
 /// The hub's status, asked on the first call and kept in `held` for the
 /// categories after it: one report states one reading of the hub.
 async fn hub_once<'held>(
-    held: &'held mut Option<anyhow::Result<HubStatus>>,
+    held: &'held mut Option<anyhow::Result<Held<Reply, HubStatus>>>,
     bus: &mut Bus,
 ) -> Result<&'held HubStatus, &'held anyhow::Error> {
     let status = match held.take() {
         Some(status) => status,
         None => crate::v1::status::hub_status(bus).await,
     };
-    held.insert(status).as_ref()
+    held.insert(status).as_deref()
 }
 
 /// How many checks ended in each status.

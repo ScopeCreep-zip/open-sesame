@@ -16,10 +16,12 @@ use sesame_storage_types::v1::session::{LeaseState, SessionBootMismatch};
 /// bound decoding before constructing the response.
 pub trait StageConnection {
     type Error: std::error::Error + Send + Sync + 'static;
+    /// The acknowledgement, lent by the reply that carried it.
+    type Attached: std::ops::Deref<Target = AttachResponse>;
 
     /// # Errors
     /// Returns authenticated transport, protocol, or helper attachment failures.
-    fn attach(&mut self, request: AttachRequest) -> Result<AttachResponse, Self::Error>;
+    fn attach(&mut self, request: AttachRequest) -> Result<Self::Attached, Self::Error>;
 }
 
 #[derive(Debug, thiserror::Error)]

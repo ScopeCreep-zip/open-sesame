@@ -11,12 +11,13 @@
 
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
-    Confinement, Daemon, DaemonEnforcement, KernelEnforcement, TransportIo, UnitProtection,
+    Confinement, Daemon, DaemonEnforcement, HubStatus, KernelEnforcement, SandboxProtections,
+    TransportIo, UnitProtections,
 };
 
 use super::probe;
 use super::{Check, Status};
-use crate::v1::status::{HubStatus, enforcement_of};
+use crate::v1::status::enforcement_of;
 
 const CATEGORY: &str = "sandbox";
 
@@ -78,7 +79,7 @@ pub(crate) fn confinement_verdict(
         );
     }
     let (status, description) = match confinement {
-        Confinement::Sandboxed(enforcement) => kernel_verdict(&enforcement.kernel),
+        Confinement::Sandboxed(enforcement) => kernel_verdict(enforcement.kernel),
         Confinement::UnitOnly => (
             Status::Info,
             "Rationale: the launcher applies no in-process sandbox by design. The user service \
@@ -101,22 +102,23 @@ pub(crate) fn confinement_verdict(
 /// enforces every protection the daemon asked of it. What each protection
 /// that is not enforced requires, does when enforced, and the change that
 /// enforces it are stated once, by `platform.kernel`.
-fn kernel_verdict(kernel: &KernelEnforcement) -> (Status, String) {
-    match kernel.unenforced.as_slice() {
-        [] => (
+fn kernel_verdict(kernel: KernelEnforcement) -> (Status, String) {
+    if kernel.unenforced.is_empty() {
+        (
             Status::Pass,
             "Expected: the kernel enforces every sandbox protection. Warn: any sandbox \
              protection not enforced."
                 .to_owned(),
-        ),
-        unenforced => (
+        )
+    } else {
+        (
             Status::Warn,
             format!(
                 "Cause: the kernel does not enforce {}; Landlock is {}. See: platform.kernel.",
-                sesame_types::v1::names(unenforced),
+                sesame_types::v1::names(kernel.unenforced),
                 kernel.landlock
             ),
-        ),
+        )
     }
 }
 
@@ -146,27 +148,27 @@ pub(crate) fn floors(layout: &Layout) -> anyhow::Result<sesame_config::v1::Sandb
 ///
 /// A unit protection the service does not declare covers nothing: it is
 /// not enforced by declaration, which `Daemon::unit_protections` states.
-fn covers(daemon: Daemon, enforcement: &DaemonEnforcement) -> Vec<UnitProtection> {
+fn covers(daemon: Daemon, enforcement: &DaemonEnforcement) -> UnitProtections {
     use sesame_types::v1::Condition;
-    use sesame_types::v1::SandboxProtection::{self, IoUringOperations};
-    let unenforced: Vec<SandboxProtection> = match &enforcement.confinement {
+    use sesame_types::v1::SandboxProtection::IoUringOperations;
+    let unenforced: SandboxProtections = match &enforcement.confinement {
         Confinement::Sandboxed(sandbox) => sandbox
             .kernel
             .unenforced
-            .iter()
-            .copied()
+            .members()
             .filter(|protection| {
                 *protection != IoUringOperations
                     || enforcement.process.transport_io == TransportIo::Ring
             })
             .collect(),
-        Confinement::UnitOnly | Confinement::Unsupported => SandboxProtection::ALL.to_vec(),
+        Confinement::UnitOnly | Confinement::Unsupported => SandboxProtections::ALL,
     };
     unenforced
-        .iter()
-        .flat_map(|protection| protection.covered_by().iter().copied())
-        .filter(|cover| daemon.unit_protections().contains(cover))
-        .collect()
+        .members()
+        .fold(UnitProtections::EMPTY, |covers, protection| {
+            covers.union(protection.covered_by())
+        })
+        .intersection(daemon.unit_protections())
 }
 
 /// What a process with no finding states: what is expected of it, and
@@ -195,7 +197,7 @@ pub(crate) fn process_verdict(
     enforcement: &DaemonEnforcement,
     floors: &sesame_config::v1::SandboxConfig,
 ) -> (Status, String, String) {
-    use sesame_types::v1::{Floor, describe, names};
+    use sesame_types::v1::{describe, names};
     let process = &enforcement.process;
     let mut status = Status::Pass;
     let mut notes = Vec::new();
@@ -207,7 +209,7 @@ pub(crate) fn process_verdict(
     }
     if let Err(below) = floors
         .require_process
-        .hold(&process.process_unenforced, &process.namespace())
+        .hold(process.process_unenforced, &process.namespace())
     {
         status = Status::Fail;
         notes.push(below);
@@ -216,40 +218,41 @@ pub(crate) fn process_verdict(
         notes.push(format!(
             "Cause: {} {} See: platform.ptrace_scope.",
             process.namespace(),
-            describe(&process.process_unenforced)
+            describe(process.process_unenforced)
         ));
     }
     if let Err(below) = floors
         .require_unit
-        .hold(&process.unit_unenforced, process.manager())
+        .hold(process.unit_unenforced, process.manager())
     {
         status = Status::Fail;
         notes.push(below);
     }
     let helper_floor = floors
         .require_helper
-        .hold(&process.helper_unenforced, process.manager());
+        .hold(process.helper_unenforced, process.manager());
     if let Err(below) = &helper_floor {
         status = Status::Fail;
         notes.push(below.clone());
     }
-    let neither =
-        Floor::from(covers(daemon, enforcement).as_slice()).below(&process.unit_unenforced);
+    // The covers of what the kernel does not enforce that the unit does
+    // not enforce either.
+    let neither = covers(daemon, enforcement).intersection(process.unit_unenforced);
     if !neither.is_empty() {
         status = status.max(Status::Warn);
         notes.push(format!(
             "Cause: neither the kernel sandbox nor the unit enforces {}. {} {} See: \
              platform.storage_helper.",
-            names(&neither),
+            names(neither),
             process.manager(),
-            describe(&neither)
+            describe(neither)
         ));
     }
     if helper_floor.is_ok() && !process.helper_unenforced.is_empty() {
         status = status.max(Status::Info);
         notes.push(format!(
             "Cause: the storage helper does not enforce {}. {} See: platform.storage_helper.",
-            names(&process.helper_unenforced),
+            names(process.helper_unenforced),
             process.manager()
         ));
     }
@@ -507,11 +510,11 @@ mod tests {
             kernel: sesame_types::v1::KernelEnforcement {
                 landlock: enforcement,
                 unenforced: match enforcement {
-                    LandlockEnforcement::FullyEnforced => vec![],
-                    _ => vec![sesame_types::v1::SandboxProtection::Udp],
+                    LandlockEnforcement::FullyEnforced => SandboxProtections::EMPTY,
+                    _ => sesame_types::v1::SandboxProtection::Udp.into(),
                 },
             },
-            required: vec![],
+            required: SandboxProtections::EMPTY,
             allowed_calls: 1,
         })
     }
@@ -582,16 +585,19 @@ mod tests {
         );
     }
 
-    use sesame_types::v1::{Floor, HelperProtection, ProcessProtection, UserNamespace};
+    use sesame_types::v1::{
+        Floor, HelperProtection, HelperProtections, ProcessProtection, ProcessProtections,
+        UnitProtection, UserNamespace,
+    };
 
-    /// Floors of `unit` and `process`, no other set.
+    /// Floors of the sets `unit` and `process` name, no other set.
     fn floors(
         unit: &[UnitProtection],
         process: &[ProcessProtection],
     ) -> sesame_config::v1::SandboxConfig {
         sesame_config::v1::SandboxConfig {
-            require_unit: Floor::from(unit),
-            require_process: Floor::from(process),
+            require_unit: Floor::stated(UnitProtections::of(unit)),
+            require_process: Floor::stated(ProcessProtections::of(process)),
             ..sesame_config::v1::SandboxConfig::default()
         }
     }
@@ -614,18 +620,20 @@ mod tests {
                 .unwrap(),
                 kernel: sesame_types::v1::KernelEnforcement {
                     landlock: LandlockEnforcement::PartiallyEnforced,
-                    unenforced: unenforced.to_vec(),
+                    unenforced: SandboxProtections::of(unenforced),
                 },
-                required: vec![],
+                required: SandboxProtections::EMPTY,
                 allowed_calls: 1,
             }),
             process: sesame_types::v1::ProcessEnforcement {
                 transport_io: TransportIo::Ring,
                 user_namespace,
-                custody_home: Some("/home/alice".into()),
-                unit_unenforced: unit.to_vec(),
-                process_unenforced: process.to_vec(),
-                helper_unenforced: vec![],
+                custody_home: Some(
+                    sesame_types::v1::exact::NativePath::new("/home/alice").unwrap(),
+                ),
+                unit_unenforced: UnitProtections::of(unit),
+                process_unenforced: ProcessProtections::of(process),
+                helper_unenforced: HelperProtections::EMPTY,
             },
         }
     }
@@ -688,7 +696,7 @@ mod tests {
     #[test]
     fn a_process_the_users_manager_runs_is_a_condition_and_fails_below_the_helper_floor() {
         let mut users = enforcement(&[], UserNamespace::Initial, &UnitProtection::ALL, &[]);
-        users.process.helper_unenforced = HelperProtection::ALL.to_vec();
+        users.process.helper_unenforced = HelperProtections::ALL;
         let (status, value, description) = verdict(&users, &floors(&[], &[]));
         assert_eq!(status, Status::Info, "{description}");
         assert_eq!(
@@ -704,7 +712,7 @@ mod tests {
              daemon. See: platform.storage_helper."
         );
         let floored = sesame_config::v1::SandboxConfig {
-            require_helper: Floor::from([HelperProtection::Serving].as_slice()),
+            require_helper: Floor::stated(HelperProtection::Serving.into()),
             ..sesame_config::v1::SandboxConfig::default()
         };
         let (status, _, description) = verdict(&users, &floored);
@@ -758,7 +766,7 @@ mod tests {
         assert_eq!(status, Status::Fail);
         let floors_line = floors(&[], &[Untraceable])
             .require_process
-            .hold(&[Untraceable], &owned.process.namespace())
+            .hold(Untraceable.into(), &owned.process.namespace())
             .unwrap_err();
         assert!(
             floors_line.starts_with(
@@ -869,7 +877,7 @@ mod tests {
             "{description}"
         );
 
-        launcher.process.unit_unenforced = UnitProtection::ALL.to_vec();
+        launcher.process.unit_unenforced = UnitProtections::ALL;
         let (status, value, description) =
             process_verdict(Daemon::Launcher, &launcher, &floors(&[], &[]));
         assert_eq!(status, Status::Warn);
@@ -900,9 +908,9 @@ mod tests {
                 .unwrap(),
                 kernel: sesame_types::v1::KernelEnforcement {
                     landlock,
-                    unenforced: vec![sesame_types::v1::SandboxProtection::IoUringOperations],
+                    unenforced: sesame_types::v1::SandboxProtection::IoUringOperations.into(),
                 },
-                required: vec![],
+                required: SandboxProtections::EMPTY,
                 allowed_calls: 1,
             })
         };

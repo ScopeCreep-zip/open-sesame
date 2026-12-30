@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 use uuid::Uuid;
 
 // ============================================================================
@@ -176,16 +176,16 @@ pub const BOOT_MOUNT_POINT_DEADLINE: Duration = Duration::from_mins(2);
 // Timestamp
 // ============================================================================
 
-/// Wire keys: 0 `monotonic_ns`, 1 `wall_ms`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct Timestamp {
     /// Monotonic counter for ordering within a single daemon lifecycle.
     /// Nanoseconds since daemon start.
+    #[cbor(n = 0)]
     pub monotonic_ns: u64,
     /// Wall clock for cross-daemon and cross-restart ordering.
     /// Milliseconds since Unix epoch; `None` when the system clock reads
     /// before the epoch.
+    #[cbor(n = 1)]
     pub wall_ms: Option<u64>,
 }
 
@@ -248,5 +248,21 @@ mod tests {
         assert_eq!(Timestamp::at(epoch, before).wall_ms, None);
         let after = SystemTime::UNIX_EPOCH + Duration::from_millis(5);
         assert_eq!(Timestamp::at(epoch, after).wall_ms, Some(5));
+    }
+
+    #[test]
+    fn an_absent_wall_clock_is_an_absent_key() {
+        use crate::v1::exact::test_seams::{refuses, vector};
+        let mut time = Timestamp {
+            monotonic_ns: 5,
+            wall_ms: None,
+        };
+        vector(&time, &[0xa1, 0, 5]);
+        time.wall_ms = Some(7);
+        vector(&time, &[0xa2, 0, 5, 1, 7]);
+        // Null is no absence, the counter is required, and no key is unknown.
+        refuses::<Timestamp>(&[0xa2, 0, 5, 1, 0xf6]);
+        refuses::<Timestamp>(&[0xa1, 1, 7]);
+        refuses::<Timestamp>(&[0xa2, 0, 5, 2, 7]);
     }
 }

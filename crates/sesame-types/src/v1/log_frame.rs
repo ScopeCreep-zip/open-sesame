@@ -1,13 +1,24 @@
-//! Bounded LF framing for chained logs. Only the log owner can authenticate
-//! a payload, choose a committed prefix or authorize repair.
+//! Bounded binary framing for chained logs. Only the log owner can
+//! authenticate a payload, choose a committed prefix or authorize repair.
+//!
+//! A stored record is a header of eight bytes, its payload, and zeros to the
+//! next multiple of eight. The header is one little-endian word: its low 56
+//! bits are the payload's length, never zero, and its top byte the count of
+//! zeros after the payload, which the length alone determines. A payload may
+//! hold any byte, so no delimiter is searched for, and a length is checked
+//! against its consumer's limit and the bytes its file can still hold before
+//! anything is reserved for it.
 
-use std::io::{self, BufRead, Write};
+use dcbor::TryClone;
+use std::collections::TryReserveError;
+use std::io::{self, BufRead};
+use std::marker::PhantomData;
 
 /// The audit origin belongs only to the authenticated history. A storage
 /// journal starts at a zero predecessor and has no independent checkpoint.
 pub enum Link<'a> {
-    AuditV1 { origin: &'a [u8; 32] },
-    StorageV2,
+    AuditV2 { origin: &'a [u8; 32] },
+    StorageV3,
 }
 
 impl Link<'_> {
@@ -26,11 +37,11 @@ impl Link<'_> {
     ) -> Result<(), std::num::TryFromIntError> {
         let length = u64::try_from(body.len())?;
         match self {
-            Self::AuditV1 { origin } => {
-                update(b"sesame.audit.entry.v1\0");
+            Self::AuditV2 { origin } => {
+                update(b"sesame.audit.entry.v2\0");
                 update(origin);
             }
-            Self::StorageV2 => update(b"sesame.storage.journal.v2\0"),
+            Self::StorageV3 => update(b"sesame.storage.journal.v3\0"),
         }
         update(previous);
         update(&sequence.to_be_bytes());
@@ -48,138 +59,151 @@ pub fn end_position(start: u64, count: usize, limit: u64) -> Option<u64> {
         .filter(|end| *end <= limit)
 }
 
-/// A complete, nonempty record. The limit includes the delimiter.
+/// The bytes of a stored record's header.
+pub const HEADER: usize = 8;
+
+/// The header's low 56 bits: a payload's length.
+const LENGTH: u64 = (1 << 56) - 1;
+
+/// The zeros that follow a payload of `length` bytes.
+const fn padding(length: u64) -> u64 {
+    length.wrapping_neg() % 8
+}
+
+/// A header's payload length and its record's stored length, for a payload
+/// of at most `limit` bytes.
+fn layout(header: [u8; HEADER], limit: u64) -> Result<(usize, usize), Invalid> {
+    let word = u64::from_le_bytes(header);
+    let (length, zeros) = (word & LENGTH, word >> 56);
+    if length == 0 || length > limit || zeros != padding(length) {
+        return Err(Invalid);
+    }
+    let payload = usize::try_from(length).map_err(|_| Invalid)?;
+    let zeros = usize::try_from(zeros).map_err(|_| Invalid)?;
+    let stored = HEADER
+        .checked_add(payload)
+        .and_then(|bytes| bytes.checked_add(zeros))
+        .ok_or(Invalid)?;
+    Ok((payload, stored))
+}
+
+/// A complete, nonempty record as it is stored.
 ///
 /// ```compile_fail,E0599
 /// use sesame_types::v1::log_frame::Frame;
-/// let frame = Frame::parse(b"x\n".to_vec(), 2).unwrap();
+/// let frame = Frame::holding(b"x", 1).unwrap();
 /// let _ = frame.clone();
 /// ```
-pub struct Frame(Vec<u8>);
+pub struct Frame {
+    bytes: Vec<u8>,
+    payload: usize,
+}
 
-impl TryFrom<&Frame> for Frame {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(frame: &Frame) -> Result<Self, Self::Error> {
-        let bytes = frame.stored();
-        let mut retained = super::reserved(bytes.len())?;
-        retained.extend_from_slice(bytes);
-        Ok(Self(retained))
+impl TryClone for Frame {
+    fn try_clone(&self) -> Result<Self, TryReserveError> {
+        Ok(Self {
+            bytes: self.bytes.try_clone()?,
+            payload: self.payload,
+        })
     }
 }
 
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Frame")
-            .field("length", &self.0.len())
-            .finish()
+            .field("length", &self.payload)
+            .finish_non_exhaustive()
     }
 }
 
 impl Frame {
-    /// Admit exactly one stored record, including its LF.
+    /// Admit exactly one stored record: its header, its payload of at most
+    /// `limit` bytes and its zeros.
     /// # Errors
-    /// Refuses missing or embedded delimiters, empty payloads and excess bytes.
+    /// Refuses an empty or oversized payload, a header that disagrees with
+    /// its own length, padding that is not zero and any byte more or fewer.
     pub fn parse(bytes: Vec<u8>, limit: u64) -> Result<Self, Invalid> {
-        let Some((b'\n', payload)) = bytes.split_last() else {
-            return Err(Invalid);
-        };
-        if payload.is_empty()
-            || payload.contains(&b'\n')
-            || end_position(0, bytes.len(), limit).is_none()
-        {
+        let header = bytes.first_chunk::<HEADER>().ok_or(Invalid)?;
+        let (payload, stored) = layout(*header, limit)?;
+        let zeros = bytes.get(HEADER + payload..).ok_or(Invalid)?;
+        if bytes.len() != stored || zeros.iter().any(|byte| *byte != 0) {
             return Err(Invalid);
         }
-        Ok(Self(bytes))
+        Ok(Self { bytes, payload })
+    }
+
+    /// The record of a payload of `payload` bytes, which `write` fills in
+    /// place: the whole record is reserved once, before anything is written.
+    /// # Errors
+    /// Refuses an empty payload and one over `limit` as [`Invalid`], a
+    /// refused reservation, and whatever `write` refuses; nothing of a
+    /// refused record remains.
+    pub fn fill<E: From<Invalid> + From<TryReserveError>>(
+        payload: usize,
+        limit: u64,
+        write: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut frame = Self::zeroed::<E>(payload, limit)?;
+        write(frame.payload_mut())?;
+        Ok(frame)
+    }
+
+    /// A record whose payload is zeros, for the encoder that writes over
+    /// them before it publishes the record.
+    /// # Errors
+    /// As [`Self::fill`], before anything is written.
+    pub(super) fn zeroed<E: From<Invalid> + From<TryReserveError>>(
+        payload: usize,
+        limit: u64,
+    ) -> Result<Self, E> {
+        let length = u64::try_from(payload).map_err(|_| Invalid)?;
+        let header = (length | padding(length) << 56).to_le_bytes();
+        let (payload, stored) = layout(header, limit)?;
+        let mut bytes = super::reserved(stored)?;
+        bytes.extend_from_slice(&header);
+        bytes.resize(stored, 0);
+        Ok(Self { bytes, payload })
+    }
+
+    pub(super) fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[HEADER..HEADER + self.payload]
+    }
+
+    /// The record of `payload`, copied once.
+    /// # Errors
+    /// As [`Self::fill`].
+    pub fn holding(payload: &[u8], limit: u64) -> Result<Self, Failure> {
+        Self::fill(payload.len(), limit, |body| {
+            body.copy_from_slice(payload);
+            Ok::<_, Failure>(())
+        })
     }
 
     /// Exact bytes to persist or preserve.
     #[must_use]
     pub fn stored(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
-    /// Covered bytes, excluding only the delimiter.
+    /// Covered bytes: the payload alone.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
-        &self.0[..self.0.len() - 1]
+        &self.bytes[HEADER..HEADER + self.payload]
     }
 }
 
-/// An impossible frame, including a prefix with no room left for LF.
+/// An impossible record: a header no writer produces, or more than its
+/// consumer or its file admits.
 #[derive(Debug, thiserror::Error)]
 #[error("invalid log frame")]
 pub struct Invalid;
 
-/// A bounded encoder destination. One byte is always reserved for LF.
-pub struct Writer {
-    output: Option<super::BoundedOutput>,
-    limit: u64,
-}
-
-impl Writer {
-    #[must_use]
-    pub fn new(limit: u64) -> Self {
-        Self {
-            output: usize::try_from(limit)
-                .ok()
-                .and_then(|size| super::BoundedOutput::with_suffix(size, 1).ok()),
-            limit,
-        }
-    }
-
-    // Taking custody first retires the entire prefix on error or unwind.
-    pub(super) fn append<E: From<super::OutputError>>(
-        &mut self,
-        encode: impl FnOnce(&mut super::BoundedOutput) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let output = self.output.take().ok_or(super::OutputError::TooLarge)?;
-        self.output = Some(output.produce(encode)?);
-        Ok(())
-    }
-
-    /// Allow a digest placeholder to be filled before closing the frame.
-    pub fn payload_mut(&mut self) -> &mut [u8] {
-        self.output
-            .as_mut()
-            .map_or(&mut [], super::BoundedOutput::written_mut)
-    }
-
-    /// Close and check the same representation replay accepts.
-    /// # Errors
-    /// Refuses an empty, multiline or partially written payload.
-    pub fn finish(self) -> Result<Frame, Invalid> {
-        let bytes = self
-            .output
-            .ok_or(Invalid)?
-            .finish(b"\n")
-            .map_err(|_| Invalid)?;
-        Frame::parse(bytes, self.limit)
-    }
-}
-
-impl Write for Writer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.output
-            .as_mut()
-            .ok_or(io::ErrorKind::WriteZero)?
-            .write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output
-            .as_mut()
-            .ok_or(io::ErrorKind::WriteZero)?
-            .flush()
-    }
-}
-
 /// A short suffix is evidence for the owner, never a complete record.
 #[derive(Debug)]
-pub enum Step {
+pub enum Step<T = Frame> {
     End,
     Incomplete(Vec<u8>),
-    Complete(Frame),
+    Complete(T),
 }
 
 /// Keep local I/O and allocation failures separate from malformed input.
@@ -191,34 +215,71 @@ pub enum Failure {
     Invalid(#[from] Invalid),
 }
 
-/// One frame under construction. Synchronous and asynchronous readers lend
-/// their buffered input and consume only the prefix accepted by `feed`.
+impl From<TryReserveError> for Failure {
+    fn from(error: TryReserveError) -> Self {
+        Self::Input(io::Error::other(error))
+    }
+}
+
+/// One record under construction. Synchronous and asynchronous readers lend
+/// their buffered input and consume only the prefix `feed` accepts.
+pub trait Pending: Sized {
+    /// What a complete record is admitted as.
+    type Record;
+
+    /// A record of at most `limit` bytes that starts at `position` of a
+    /// source holding at most `bound` bytes.
+    fn new(limit: u64, position: u64, bound: u64) -> Self;
+
+    /// Advance the slice by the consumed prefix. An empty slice signals EOF.
+    /// `None` requests another buffer. Discard the reader on error.
+    ///
+    /// # Errors
+    /// Refuses malformed records, excessive lengths and reservation failures.
+    fn feed(&mut self, input: &mut &[u8]) -> Result<Option<Step<Self::Record>>, Failure>;
+
+    /// Where the record ends in its source, once it is complete.
+    fn end(&self) -> u64;
+}
+
+/// One binary record under construction.
 pub struct PendingFrame {
     stopped: bool,
     bytes: Vec<u8>,
+    /// The record's stored length, once its header is read.
+    stored: Option<usize>,
     limit: u64,
     end: u64,
     bound: u64,
 }
 
 impl PendingFrame {
-    #[must_use]
-    pub const fn new(limit: u64, position: u64, bound: u64) -> Self {
+    /// Move as much of `input` as the record still lacks up to `target`
+    /// bytes. Whether it now holds that many.
+    fn take(&mut self, input: &mut &[u8], target: usize) -> bool {
+        let count = input.len().min(target - self.bytes.len());
+        let (taken, rest) = input.split_at(count);
+        self.bytes.extend_from_slice(taken);
+        *input = rest;
+        self.bytes.len() == target
+    }
+}
+
+impl Pending for PendingFrame {
+    type Record = Frame;
+
+    fn new(limit: u64, position: u64, bound: u64) -> Self {
         Self {
             stopped: false,
             bytes: Vec::new(),
+            stored: None,
             limit,
             end: position,
             bound,
         }
     }
 
-    /// Advance the slice by the consumed prefix. An empty slice signals EOF.
-    /// `None` requests another buffer. Discard the reader on error.
-    ///
-    /// # Errors
-    /// Refuses malformed frames, excessive lengths and reservation failures.
-    pub fn feed(&mut self, input: &mut &[u8]) -> Result<Option<Step>, Failure> {
+    fn feed(&mut self, input: &mut &[u8]) -> Result<Option<Step>, Failure> {
         if self.stopped {
             return Err(Invalid.into());
         }
@@ -230,48 +291,66 @@ impl PendingFrame {
                 Step::Incomplete(std::mem::take(&mut self.bytes))
             }));
         }
-        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
-        let room = limit.checked_sub(self.bytes.len()).ok_or(Invalid)?;
-        let chunk = &input[..input.len().min(room)];
-        let count = chunk
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(chunk.len(), |i| i + 1);
-        self.end = end_position(self.end, count, self.bound).ok_or(Invalid)?;
-        self.bytes.try_reserve(count).map_err(io::Error::other)?;
-        self.bytes.extend_from_slice(&chunk[..count]);
-        *input = &(*input)[count..];
-        if self.bytes.last() == Some(&b'\n') {
-            let frame = Frame::parse(std::mem::take(&mut self.bytes), self.limit)?;
-            return Ok(Some(Step::Complete(frame)));
+        let stored = if let Some(stored) = self.stored {
+            stored
+        } else {
+            self.bytes.try_reserve_exact(HEADER - self.bytes.len())?;
+            if !self.take(input, HEADER) {
+                self.stopped = false;
+                return Ok(None);
+            }
+            let header = self.bytes.first_chunk::<HEADER>().ok_or(Invalid)?;
+            // The length is held to its consumer's limit before the payload
+            // is reserved. A record its source cannot hold whole was cut
+            // short while it was written: its header is the evidence, and
+            // nothing is reserved or read for the rest.
+            let (_, stored) = layout(*header, self.limit)?;
+            let Some(end) = end_position(self.end, stored, self.bound) else {
+                return Ok(Some(Step::Incomplete(std::mem::take(&mut self.bytes))));
+            };
+            self.end = end;
+            self.bytes.try_reserve_exact(stored - HEADER)?;
+            self.stored = Some(stored);
+            stored
+        };
+        if !self.take(input, stored) {
+            self.stopped = false;
+            return Ok(None);
         }
-        if self.bytes.len() == limit {
-            return Err(Invalid.into());
-        }
-        self.stopped = false;
-        Ok(None)
+        let frame = Frame::parse(std::mem::take(&mut self.bytes), self.limit)?;
+        Ok(Some(Step::Complete(frame)))
+    }
+
+    fn end(&self) -> u64 {
+        self.end
     }
 }
 
-/// A forward-only cursor over complete records. Stop on an error or suffix.
-pub struct Replay<R> {
+/// A forward-only cursor over complete records of one framing. Stop on an
+/// error or suffix.
+pub struct Cursor<R, P> {
     input: R,
     position: u64,
     bound: u64,
     stopped: bool,
+    framing: PhantomData<fn() -> P>,
 }
 
-impl<R: BufRead> Replay<R> {
+/// The cursor over binary records.
+pub type Replay<R> = Cursor<R, PendingFrame>;
+
+impl<R: BufRead, P: Pending> Cursor<R, P> {
     pub const fn new(input: R, bound: u64) -> Self {
         Self {
             input,
             position: 0,
             bound,
             stopped: false,
+            framing: PhantomData,
         }
     }
 
-    /// End of the last complete frame, excluding an incomplete suffix.
+    /// End of the last complete record, excluding an incomplete suffix.
     #[must_use]
     pub const fn position(&self) -> u64 {
         self.position
@@ -284,30 +363,30 @@ impl<R: BufRead> Replay<R> {
         Ok(!self.input.fill_buf()?.is_empty())
     }
 
-    /// Read no further than one bounded frame. The caller may change the
+    /// Read no further than one bounded record. The caller may change the
     /// limit after authenticating a header.
     /// # Errors
     /// Reports invalid framing, exhausted positions and input failures.
-    pub fn read(&mut self, limit: u64) -> Result<Step, Failure> {
+    pub fn read(&mut self, limit: u64) -> Result<Step<P::Record>, Failure> {
         // A consumed prefix cannot be skipped by calling read again after
         // an input error, malformed record or incomplete suffix.
         if self.stopped {
             return Err(Invalid.into());
         }
         self.stopped = true;
-        let mut frame = PendingFrame::new(limit, self.position, self.bound);
+        let mut record = P::new(limit, self.position, self.bound);
         loop {
             let mut available = match self.input.fill_buf() {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,
             };
             let length = available.len();
-            let result = frame.feed(&mut available);
+            let result = record.feed(&mut available);
             let consumed = length - available.len();
             self.input.consume(consumed);
             if let Some(step) = result? {
                 if matches!(step, Step::Complete(_)) {
-                    self.position = frame.end;
+                    self.position = record.end();
                     self.stopped = false;
                 }
                 return Ok(step);
@@ -320,25 +399,62 @@ impl<R: BufRead> Replay<R> {
 mod tests {
     use super::*;
 
+    /// `abc`: length 3 and five zeros in the header, then the payload and
+    /// those zeros.
+    const ABC: &[u8] = b"\x03\0\0\0\0\0\0\x05abc\0\0\0\0\0";
+    /// Eight bytes that include a line feed: no zeros follow.
+    const EIGHT: &[u8] = b"\x08\0\0\0\0\0\0\0a\nb\xff\0cde";
+
     #[test]
-    fn partial_reads_stop_exactly_at_each_delimiter() {
-        let mut frame = PendingFrame::new(4, 7, 11);
-        let mut start = b"ab".as_slice();
-        assert!(frame.feed(&mut start).unwrap().is_none());
-        assert_eq!(start, b"");
-        let mut rest = b"c\nnext\n".as_slice();
-        let Some(Step::Complete(record)) = frame.feed(&mut rest).unwrap() else {
-            panic!("missing complete frame");
-        };
-        assert_eq!(record.stored(), b"abc\n");
-        assert_eq!(rest, b"next\n");
-        assert_eq!(frame.end, 11);
-        assert!(frame.feed(&mut rest).is_err());
-        assert_eq!(rest, b"next\n");
-        let mut refused = PendingFrame::new(3, 0, 10);
-        assert!(refused.feed(&mut rest).is_err());
-        assert!(refused.feed(&mut rest).is_err());
-        assert_eq!(rest, b"t\n");
+    fn a_record_is_its_header_its_payload_and_zeros_to_eight() {
+        for (payload, stored) in [(&b"abc"[..], ABC), (b"a\nb\xff\0cde", EIGHT)] {
+            let limit = u64::try_from(payload.len()).unwrap();
+            let frame = Frame::holding(payload, limit).unwrap();
+            assert_eq!(frame.stored(), stored);
+            assert_eq!(frame.payload(), payload);
+            let read = Frame::parse(stored.to_vec(), limit).unwrap();
+            assert_eq!(read.payload(), payload);
+            assert_eq!(
+                format!("{read:?}"),
+                format!("Frame {{ length: {limit}, .. }}")
+            );
+            // One byte over its consumer's limit.
+            assert!(Frame::parse(stored.to_vec(), limit - 1).is_err());
+            assert!(matches!(
+                Frame::holding(payload, limit - 1),
+                Err(Failure::Invalid(_))
+            ));
+            for end in 0..stored.len() {
+                assert!(Frame::parse(stored[..end].to_vec(), limit).is_err());
+            }
+            assert!(Frame::parse([stored, &[0]].concat(), limit).is_err());
+        }
+        assert!(matches!(Frame::holding(b"", 8), Err(Failure::Invalid(_))));
+        for invalid in [
+            // No payload, with and without padding stated.
+            &b"\0\0\0\0\0\0\0\0"[..],
+            b"\0\0\0\0\0\0\0\x08\0\0\0\0\0\0\0\0",
+            // A padding count the length does not give, and padding that
+            // is not zero.
+            b"\x03\0\0\0\0\0\0\x04abc\0\0\0\0",
+            b"\x03\0\0\0\0\0\0\x05abc\0\0\0\0\x01",
+        ] {
+            assert!(Frame::parse(invalid.to_vec(), 8).is_err(), "{invalid:02x?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_payload_leaves_no_record() {
+        let refused = Frame::fill(3, 3, |body| {
+            body.copy_from_slice(b"abc");
+            Err(Failure::Invalid(Invalid))
+        });
+        assert!(matches!(refused, Err(Failure::Invalid(_))));
+        crate::v1::REFUSE_VECTOR.set(true);
+        assert!(matches!(
+            Frame::fill(3, 3, |_| -> Result<(), Failure> { panic!("unreserved") }),
+            Err(Failure::Input(_))
+        ));
     }
 
     #[test]
@@ -347,14 +463,14 @@ mod tests {
         let previous = b"0123456789abcdef0123456789abcdef";
         for (purpose, expected) in [
             (
-                Link::AuditV1 { origin },
-                &b"sesame.audit.entry.v1\0abcdefghijklmnopqrstuvwxyz012345\
+                Link::AuditV2 { origin },
+                &b"sesame.audit.entry.v2\0abcdefghijklmnopqrstuvwxyz012345\
                    0123456789abcdef0123456789abcdef\
                    \x01\x02\x03\x04\x05\x06\x07\x08\0\0\0\0\0\0\0\x03a\n\xff"[..],
             ),
             (
-                Link::StorageV2,
-                &b"sesame.storage.journal.v2\0\
+                Link::StorageV3,
+                &b"sesame.storage.journal.v3\0\
                    0123456789abcdef0123456789abcdef\
                    \x01\x02\x03\x04\x05\x06\x07\x08\0\0\0\0\0\0\0\x03a\n\xff"[..],
             ),
@@ -370,34 +486,74 @@ mod tests {
     }
 
     #[test]
-    fn refused_retention_preserves_the_exact_source_frame() {
-        let source = Frame::parse(b" x \n".to_vec(), 4).unwrap();
-        crate::v1::REFUSE_VECTOR.set(true);
-        assert!(Frame::try_from(&source).is_err());
-        assert_eq!(source.stored(), b" x \n");
-        let retained = Frame::try_from(&source).unwrap();
+    fn a_frames_copy_is_the_exact_record_and_outlives_its_source() {
+        let source = Frame::parse(ABC.to_vec(), 3).unwrap();
+        let retained = source.try_clone().unwrap();
         assert_ne!(source.stored().as_ptr(), retained.stored().as_ptr());
         drop(source);
-        assert_eq!(retained.payload(), b" x ");
-        assert_eq!(retained.stored(), b" x \n");
+        assert_eq!(retained.payload(), b"abc");
+        assert_eq!(retained.stored(), ABC);
     }
 
     #[test]
-    fn split_frames_keep_offsets_and_original_bytes() {
-        for capacity in 1..=8 {
-            let mut log = Replay::new(io::BufReader::with_capacity(capacity, &b"x \ny\nzz"[..]), 7);
-            for (expected, end) in [("x ", 3), ("y", 5)] {
-                let Step::Complete(frame) = log.read(3).unwrap() else {
-                    panic!("missing frame")
+    fn split_records_keep_offsets_and_original_bytes() {
+        // Two records, then a header and one byte of a third.
+        let log = [ABC, EIGHT, &b"\x03\0\0\0\0\0\0\x05a"[..]].concat();
+        for capacity in 1..=log.len() {
+            let mut replay = Replay::new(io::BufReader::with_capacity(capacity, &log[..]), 64);
+            for (stored, end) in [(ABC, 16), (EIGHT, 32)] {
+                let Step::Complete(frame) = replay.read(8).unwrap() else {
+                    panic!("missing record")
                 };
-                assert_eq!(frame.payload(), expected.as_bytes());
-                assert_eq!(frame.stored(), format!("{expected}\n").as_bytes());
-                assert_eq!(log.position(), end);
+                assert_eq!(frame.stored(), stored);
+                assert_eq!(replay.position(), end);
             }
-            assert!(matches!(log.read(3), Ok(Step::Incomplete(bytes)) if bytes == b"zz"));
-            assert_eq!(log.position(), 5);
+            assert!(matches!(
+                replay.read(8),
+                Ok(Step::Incomplete(bytes)) if bytes == log[32..]
+            ));
+            assert_eq!(replay.position(), 32);
+            assert!(matches!(replay.read(8), Err(Failure::Invalid(_))));
         }
         assert!(matches!(Replay::new(&b""[..], 0).read(3), Ok(Step::End)));
+        // A header cut short is a suffix too.
+        assert!(matches!(
+            Replay::new(&ABC[..5], 16).read(3),
+            Ok(Step::Incomplete(bytes)) if bytes == ABC[..5]
+        ));
+    }
+
+    #[test]
+    fn a_length_is_refused_before_its_payload_is_read_or_reserved() {
+        struct Header(bool);
+        impl io::Read for Header {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                assert!(
+                    !std::mem::replace(&mut self.0, true),
+                    "read past the header"
+                );
+                // 2^56 - 8 bytes, with no padding.
+                bytes[..8].copy_from_slice(b"\xf8\xff\xff\xff\xff\xff\xff\0");
+                Ok(8)
+            }
+        }
+        // Admitted by a consumer with no limit, its reservation is refused
+        // and the source is not read again.
+        let mut replay = Replay::new(io::BufReader::with_capacity(8, Header(false)), u64::MAX);
+        assert!(replay.read(u64::MAX).is_err());
+        // Over its consumer's limit: no record of this log.
+        let mut replay = Replay::new(ABC, 16);
+        assert!(matches!(replay.read(2), Err(Failure::Invalid(_))));
+        assert_eq!(replay.position(), 0);
+        assert!(replay.read(3).is_err());
+        // Past what its file holds: cut short, its header the evidence.
+        let mut replay = Replay::new(ABC, 15);
+        assert!(matches!(
+            replay.read(3),
+            Ok(Step::Incomplete(bytes)) if bytes == ABC[..HEADER]
+        ));
+        assert_eq!(replay.position(), 0);
+        assert!(replay.read(3).is_err());
     }
 
     #[test]
@@ -409,47 +565,19 @@ mod tests {
                 match self.0 {
                     1 => Err(io::ErrorKind::Interrupted.into()),
                     2 => {
-                        bytes[..3].copy_from_slice(b"x\ny");
-                        Ok(3)
+                        bytes[..17].copy_from_slice(&[ABC, &[3]].concat());
+                        Ok(17)
                     }
                     3 => Err(io::Error::other("input failure")),
                     _ => panic!("read past failure"),
                 }
             }
         }
-        let mut log = Replay::new(io::BufReader::new(Input(0)), 10);
+        let mut log = Replay::new(io::BufReader::new(Input(0)), 64);
         assert!(matches!(log.read(3), Ok(Step::Complete(_))));
         assert!(matches!(log.read(3), Err(Failure::Input(_))));
-        assert_eq!(log.position(), 2);
+        assert_eq!(log.position(), 16);
         assert!(matches!(log.read(3), Err(Failure::Invalid(_))));
-        let mut log = Replay::new(&b"\nx\n"[..], 3);
-        assert!(log.read(2).is_err());
-        assert!(log.read(2).is_err());
-        assert_eq!(log.position(), 0);
-    }
-
-    #[test]
-    fn invalid_frames_never_advance_the_prefix() {
-        for (input, limit, bound) in [("\n", 3, 3), ("abc", 3, 3), ("ab\n", 3, 2), ("x", 0, 3)] {
-            let mut log = Replay::new(input.as_bytes(), bound);
-            assert!(matches!(log.read(limit), Err(Failure::Invalid(_))));
-            assert_eq!(log.position(), 0);
-        }
         assert_eq!(end_position(u64::MAX, 1, u64::MAX), None);
-        for input in ["a\nb\n", "a", "\n", "abc\n"] {
-            assert!(Frame::parse(input.as_bytes().to_vec(), 3).is_err());
-        }
-        let mut writer = Writer::new(3);
-        writer.write_all(b"ab").unwrap();
-        assert_eq!(writer.finish().unwrap().stored(), b"ab\n");
-        let mut writer = Writer::new(3);
-        writer.write_all(b"a").unwrap();
-        assert!(writer.write_all(b"bc").is_err());
-        assert!(writer.write_all(b"b").is_err());
-        assert!(writer.finish().is_err());
-        let mut writer = Writer::new(4);
-        writer.write_all(b"a\nb").unwrap();
-        assert!(writer.finish().is_err());
-        assert!(Writer::new(3).finish().is_err());
     }
 }

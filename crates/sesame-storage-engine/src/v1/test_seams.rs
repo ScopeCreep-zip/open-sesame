@@ -7,20 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::traits::{Clock, Entropy, EntropyError};
-use sesame_storage_backend::v1::{BackendError, NativeIntent, StorageBackend};
-use sesame_types::v1::exact::{DecodeOwned, Encode};
+use sesame_storage_backend::v1::{BackendError, StorageBackend};
 
 pub(crate) mod backend;
 
 /// A prepare/apply pair whose sole mutation fails with the supplied native
 /// cause. Both observations agree and the precondition survives the failure.
 #[must_use]
-pub fn failing_application(
-    cause: BackendError,
-) -> impl StorageBackend<
-    Action: NativeIntent<Durable: Encode + DecodeOwned>,
-    Condition: NativeIntent<Durable: Encode + DecodeOwned>,
-> {
+pub fn failing_application(cause: BackendError) -> impl StorageBackend {
     use sesame_storage_types::v1::plan::StorageEffect;
     use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
 

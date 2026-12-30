@@ -2,8 +2,7 @@
 //!
 //! Pure functions over `sesame_config::v1::Config`: no I/O, no state.
 
-use sesame_types::v1::Principal;
-use sesame_types::v1::{Daemon, DaemonId, TrustProfileName};
+use sesame_types::v1::{Daemon, DaemonId, Principal, TrustProfileName};
 
 /// What a secret request asks for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,12 +23,11 @@ impl std::fmt::Debug for Request<'_> {
     }
 }
 
-/// Whether `requester`, the name the hub admitted the asker under
-/// (`sesame_types::v1::Principal::name`: a daemon's, or `user`), may
+/// Whether `requester`, the principal the hub admitted the asker as, may
 /// make `request` within `profile`.
 ///
 /// Policy is `[profiles.<name>.secrets.access]`, a map from a principal's
-/// name to the keys it may use:
+/// name (`Principal::name`: a daemon's, or `user`) to the keys it may use:
 /// - No profile has a map: ALLOWED (there is no policy).
 /// - The profile is not in the configuration and another profile has a
 ///   map: DENIED. A request cannot step around a policy by naming a
@@ -43,7 +41,7 @@ impl std::fmt::Debug for Request<'_> {
 pub(crate) fn check_access(
     config: &sesame_config::v1::Config,
     profile: &TrustProfileName,
-    requester: &str,
+    requester: Principal,
     request: Request<'_>,
 ) -> bool {
     let Some(profile_config) = config.profiles.get(profile.as_ref()) else {
@@ -66,12 +64,12 @@ pub(crate) fn check_access(
         return true;
     }
 
-    let Some(allowed_keys) = profile_config.secrets.access.get(requester) else {
+    let Some(allowed_keys) = profile_config.secrets.access.get(requester.name()) else {
         tracing::warn!(
             audit = "access-denied",
             ?request,
             %profile,
-            requester,
+            requester = requester.name(),
             "the profile's access policy does not name the requester"
         );
         return false;
@@ -89,19 +87,18 @@ pub(crate) fn check_access(
 /// the launcher (`sesame_bus::v1::serve::askers`), and from no other end.
 /// One that arrives all the same is an anomaly of the hub's, recorded
 /// here; the gates that follow decide the request.
-pub(crate) fn check_secret_requester(requester: DaemonId, name: &str) {
-    match Principal::named(name) {
-        Some(Principal::User | Principal::Daemon(Daemon::Launcher)) => {}
-        unexpected => {
-            tracing::warn!(
-                audit = "anomaly",
-                anomaly_type = "unexpected-secret-requester",
-                %requester,
-                name,
-                principal = ?unexpected,
-                "an end not expected to request secrets"
-            );
-        }
+pub(crate) fn check_secret_requester(requester: DaemonId, principal: Principal) {
+    if !matches!(
+        principal,
+        Principal::User | Principal::Daemon(Daemon::Launcher)
+    ) {
+        tracing::warn!(
+            audit = "anomaly",
+            anomaly_type = "unexpected-secret-requester",
+            %requester,
+            principal = principal.name(),
+            "an end not expected to request secrets"
+        );
     }
 }
 
@@ -133,12 +130,12 @@ mod tests {
 
     /// A Config whose profile `work` has the access map `access`, each
     /// entry a principal and its allowed keys.
-    fn work_with_acl(access: &[(&str, &[&str])]) -> Config {
+    fn work_with_acl(access: &[(Principal, &[&str])]) -> Config {
         let access: BTreeMap<String, Vec<String>> = access
             .iter()
             .map(|(principal, keys)| {
                 (
-                    (*principal).to_owned(),
+                    principal.name().to_owned(),
                     keys.iter().map(|k| (*k).to_owned()).collect(),
                 )
             })
@@ -157,12 +154,12 @@ mod tests {
         }
     }
 
-    fn allowed(config: &Config, profile: &str, requester: &str, request: Request<'_>) -> bool {
+    fn allowed(config: &Config, profile: &str, requester: Principal, request: Request<'_>) -> bool {
         check_access(config, &profile_name(profile), requester, request)
     }
 
-    const LAUNCHER: &str = Daemon::Launcher.name();
-    const USER: &str = Principal::User.name();
+    const LAUNCHER: Principal = Principal::Daemon(Daemon::Launcher);
+    const USER: Principal = Principal::User;
 
     #[test]
     fn request_diagnostics_exclude_unchecked_key_names() {
@@ -201,7 +198,7 @@ mod tests {
         let config = work_with_acl(&[(LAUNCHER, &["key"])]);
         for request in [Request::Key("key"), Request::List] {
             assert!(!allowed(&config, "work", USER, request));
-            assert!(!allowed(&config, "work", Daemon::Wm.name(), request));
+            assert!(!allowed(&config, "work", Daemon::Wm.into(), request));
         }
     }
 

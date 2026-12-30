@@ -11,6 +11,7 @@
 //! cargo test -p sesame-daemon-launcher --test v1_service_start -- --ignored
 //! ```
 
+use dcbor::bounded::encoding::ByteSlice;
 use sesame_daemon_launcher::v1::environment::{self, Variables};
 use sesame_daemon_launcher::v1::spawn::{Start, Starter, Wrapper};
 use sesame_types::v1::{
@@ -70,7 +71,7 @@ fn argv(args: &[&str]) -> Vec<String> {
 fn variables<'a>(set: &[(&'a str, &'a str)]) -> Variables<'a> {
     let mut variables = Variables::default();
     for &(name, value) in set {
-        variables.set(name, value).unwrap();
+        variables.insert(name, ByteSlice(value.as_bytes())).unwrap();
     }
     variables
 }
@@ -138,11 +139,10 @@ async fn an_executed_program_runs_as_the_reported_process() {
         .start(&start(&argv, &set, dir.path()), soon())
         .await
         .expect("the program executes");
+    let unit = started.unit.as_str();
     assert!(
-        started.unit.starts_with("app-sesame-sesame\\x2dtest@")
-            && started.unit.ends_with(".service"),
-        "{}",
-        started.unit
+        unit.starts_with("app-sesame-sesame\\x2dtest@") && unit.ends_with(".service"),
+        "{unit}"
     );
     assert_eq!(
         started.state,
@@ -166,7 +166,7 @@ async fn an_executed_program_runs_as_the_reported_process() {
         "the test's environment is not the unit's"
     );
     assert!(
-        fields[6].contains("/app.slice/") && fields[6].contains(&started.unit),
+        fields[6].contains("/app.slice/") && fields[6].contains(unit),
         "{}",
         fields[6]
     );
@@ -201,7 +201,7 @@ async fn a_wrapped_program_is_the_reported_process() {
         ("XDG_ACTIVATION_TOKEN", "stale"),
     ] {
         profile
-            .set(name.into(), zeroize::Zeroizing::new(value.into()))
+            .insert(name.into(), value.try_into().unwrap())
             .unwrap();
     }
     let gpu = [("DESKTOP_STARTUP_ID".into(), "stale".into())];
@@ -286,7 +286,7 @@ async fn a_program_run_elsewhere_by_its_wrapper_is_confirmed() {
         "in the launch's working directory, not the other service's"
     );
     assert!(
-        !fields[6].contains(&started.unit),
+        !fields[6].contains(started.unit.as_str()),
         "it runs outside the launch's unit: {}",
         fields[6]
     );

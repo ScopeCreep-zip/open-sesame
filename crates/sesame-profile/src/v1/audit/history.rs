@@ -39,19 +39,18 @@ pub(super) fn invalid_history(error: &Error) -> bool {
     match error {
         Error::InvalidHistory(_) => true,
         Error::InvalidRecord { cause, .. } => cause
-            .inspect::<sesame_types::v1::archive::Error>()
-            .is_some_and(|error| {
-                error.codec_class() != sesame_types::v1::exact::DecodeError::LocalResource
-            }),
+            .inspect::<DecodeError>()
+            .is_some_and(|class| *class != DecodeError::LocalResource),
         _ => false,
     }
 }
 
 use crate::v1::AuditEntry;
+use sesame_types::v1::exact::{DecodeError, Held};
 use sesame_types::v1::{
-    AuditCheckpoint, AuditDigest, AuditFrame, AuditGenesis, Digester, Error, Result,
+    AuditCheckpoint, AuditDigest, AuditFrame, AuditGenesis, AuditLogId, Digester, Error,
+    InstallationUuid, PrivateCause, Result,
 };
-use uuid::Uuid;
 
 pub(super) fn frame_error(error: Failure) -> Error {
     match error {
@@ -60,36 +59,31 @@ pub(super) fn frame_error(error: Failure) -> Error {
     }
 }
 
-/// The only representation of a receipt's record. The typed view always
-/// comes from the retained frame, including on the writer's path.
+/// One record of a history: its stored frame, and the entry constructed
+/// from that frame's payload and held with its accounting owner. The typed
+/// view always comes from the retained bytes, including on the writer's
+/// path, and what is linked is the payload, never a re-encoding.
 #[derive(Debug)]
 pub(super) struct Record {
-    frame: AuditFrame,
-    entry: AuditEntry,
+    frame: Frame,
+    entry: Held<AuditEntry>,
 }
 
 impl AuditEntry {
-    /// Admit the original payload under the history's grant, excluding LF.
+    /// Construct the entry of a record's original payload under the
+    /// history's grant, and keep it.
     /// # Errors
-    /// Rejects excess bytes, malformed entries and failed independent retention.
-    pub fn decode(scope: &Scope<'_, AuditFrame>, frame: &AuditFrame) -> Result<Self> {
-        let wire: crate::v1::model::Wire =
-            sesame_types::v1::archive::decode_local(scope, frame.frame().payload()).map_err(
-                |error| Error::InvalidRecord {
-                    detail: "invalid audit record",
-                    cause: error.into(),
-                },
-            )?;
-        Self::try_from(&wire).map_err(Error::audit_storage("audit entry storage unavailable"))
+    /// Rejects excess bytes and malformed entries, and reports a local
+    /// refusal as one: its class is the retained cause.
+    pub fn held(scope: &Scope<'_, AuditFrame>, payload: &[u8]) -> Result<Held<Self>> {
+        scope.hold(payload).map_err(invalid_entry)
     }
 }
 
-impl Record {
-    fn admit_within(scope: &Scope<'_, AuditFrame>, frame: Frame) -> Result<Self> {
-        let frame = AuditFrame::try_from(frame)
-            .map_err(Error::audit_custody("invalid audit record framing"))?;
-        let entry = AuditEntry::decode(scope, &frame)?;
-        Ok(Self { frame, entry })
+fn invalid_entry(class: DecodeError) -> Error {
+    Error::InvalidRecord {
+        detail: "invalid audit record",
+        cause: PrivateCause::new(class),
     }
 }
 
@@ -99,20 +93,45 @@ impl Record {
     }
 
     pub(super) fn frame(&self) -> &Frame {
-        self.frame.frame()
+        &self.frame
     }
 
-    pub(super) fn into_parts(self) -> (AuditFrame, AuditEntry) {
-        (self.frame, self.entry)
+    /// The record with an independent copy of its payload for a receipt.
+    /// Made before the record is persisted: a refusal here stops an append
+    /// before anything is written, and none is possible after custody has
+    /// acknowledged it.
+    /// # Errors
+    /// The copy's storage was refused.
+    pub(super) fn receipted(self) -> Result<Receipted> {
+        let bytes = AuditFrame::try_from(&self.frame).map_err(frame_error)?;
+        Ok(Receipted {
+            record: self,
+            bytes,
+        })
+    }
+}
+
+/// A record and the copy of its payload a receipt carries: made only by
+/// [`Record::receipted`], so the two are always the same bytes.
+#[derive(Debug)]
+pub(super) struct Receipted {
+    record: Record,
+    bytes: AuditFrame,
+}
+
+impl Receipted {
+    pub(super) fn record(&self) -> &Record {
+        &self.record
     }
 
+    pub(super) fn into_parts(self) -> (AuditFrame, Held<AuditEntry>) {
+        (self.bytes, self.record.entry)
+    }
+}
+
+impl Record {
     pub(super) fn link(&self, origin: AuditDigest, previous: AuditDigest) -> Result<AuditDigest> {
-        link_digest(
-            origin,
-            previous,
-            self.entry.sequence,
-            self.frame().payload(),
-        )
+        link_digest(origin, previous, self.entry.sequence, self.frame.payload())
     }
 }
 
@@ -154,11 +173,13 @@ pub(super) async fn read_frame<R: BufRead + Send + 'static>(
 
 impl Record {
     pub(super) async fn admit(owner: &Governance, io: &impl AuditIo, frame: Frame) -> Result<Self> {
-        owner
+        let entry = owner
             .scope::<AuditFrame>()
-            .run(io.deadline(), |turn| Self::admit_within(turn, frame))
+            .hold_async::<AuditEntry>(frame.payload(), io.deadline())
             .await
             .map_err(Error::audit_custody("audit record admission stopped"))?
+            .map_err(invalid_entry)?;
+        Ok(Self { frame, entry })
     }
 }
 
@@ -182,8 +203,8 @@ pub struct AuditRecovery {
 #[derive(Clone, Copy)]
 pub struct HistoryIdentity<'a> {
     pub genesis: &'a AuditGenesis,
-    pub log_id: Uuid,
-    pub installation_id: Uuid,
+    pub log_id: AuditLogId,
+    pub installation_id: InstallationUuid,
     pub authority: &'a [u8; 32],
 }
 
@@ -291,20 +312,15 @@ impl AuthenticatedAuditHead {
         io: &impl Steps,
         identity: HistoryIdentity<'_>,
         checkpoint: &AuditCheckpoint,
-        contents: &str,
+        contents: &[u8],
     ) -> Result<Self> {
-        let recovery = Self::recover(
-            owner,
-            io,
-            identity,
-            checkpoint,
-            std::io::Cursor::new(
-                sesame_types::v1::own_text(contents)
-                    .map_err(Error::audit_storage("audit input storage unavailable"))?
-                    .into_bytes(),
-            ),
-        )
-        .await?;
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(contents.len())
+            .map_err(Error::audit_storage("audit input storage unavailable"))?;
+        input.extend_from_slice(contents);
+        let recovery =
+            Self::recover(owner, io, identity, checkpoint, std::io::Cursor::new(input)).await?;
         if recovery.has_uncommitted_tail {
             return Err(Error::InvalidHistory(
                 "audit history extends past retained checkpoint".into(),
@@ -346,12 +362,10 @@ impl AuthenticatedAuditHead {
                 entry.sequence
             )));
         }
-        let predecessor = crate::v1::AuditPredecessor::from(*self.head.as_bytes());
-        if entry.prev_hash != predecessor {
+        if entry.prev_hash.as_array() != self.head.as_bytes() {
             return Err(Error::InvalidHistory(format!(
-                "the audit record at position {next} names the predecessor {}; the history \
-                 before it is {predecessor}",
-                entry.prev_hash
+                "the audit record at position {next} names a predecessor other than the \
+                 history before it"
             )));
         }
         self.head = record.link(self.origin, self.head)?;
@@ -360,8 +374,8 @@ impl AuthenticatedAuditHead {
     }
 }
 
-/// Compute the versioned entry link over the exact stored payload, excluding
-/// the single required newline, under the origin's hash algorithm.
+/// Compute the versioned entry link over the exact stored payload, without
+/// its record's header or padding, under the origin's hash algorithm.
 ///
 /// # Errors
 ///
@@ -373,7 +387,7 @@ pub fn link_digest(
     payload: &[u8],
 ) -> Result<AuditDigest> {
     let mut digester = Digester::new(origin.hash());
-    Link::AuditV1 {
+    Link::AuditV2 {
         origin: origin.as_bytes(),
     }
     .feed(previous.as_bytes(), sequence, payload, |part| {

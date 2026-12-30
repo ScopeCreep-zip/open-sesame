@@ -30,7 +30,9 @@ sesame-profile = { workspace = true }
 # The target-independent Authorization Services ABI constants, used by the
 # validator and its recording-fake tests on every target.
 sesame-platform-macos = { workspace = true }
-serde = { workspace = true }
+# The records the helper keeps: the derived bindings of the custody
+# enrollment and of each lease.
+dcbor = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 sesame-logging = { workspace = true }
@@ -67,7 +69,6 @@ security-framework-sys = { workspace = true }
 
 [dev-dependencies]
 sesame-types = { workspace = true, features = ["test-seams"] }
-serde_json = { workspace = true }
 sesame-logging = { workspace = true, features = ["test-seams"] }
 tempfile = { workspace = true }
 # The engine's deterministic clock and entropy (`v1::test_seams`), which

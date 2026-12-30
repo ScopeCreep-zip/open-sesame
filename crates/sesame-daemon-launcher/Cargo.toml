@@ -32,10 +32,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
-zeroize = { workspace = true }
-freedesktop-desktop-entry = { workspace = true }
 # The launch spec the `exec` helper receives on its report socket.
-serde = { workspace = true }
+dcbor = { workspace = true }
+freedesktop-desktop-entry = { workspace = true }
 # The random instance of each application unit and report socket name.
 uuid = { workspace = true }
 

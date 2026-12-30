@@ -5,7 +5,8 @@
 //! directory's path, which undoes the anchoring to the held descriptor
 //! and fails `SQLITE_OPEN_NOFOLLOW`. This VFS is the Unix VFS with that
 //! one callback replaced: it accepts exactly
-//! `/proc/self/fd/<digits>/lifecycle.db` and returns it unchanged. Every
+//! `/proc/self/fd/<digits>/` and the record's database (`DATABASE`), and
+//! returns it unchanged. Every
 //! other callback, the open that applies `O_NOFOLLOW` to the database and
 //! its journal included, is the Unix VFS's own.
 
@@ -67,8 +68,8 @@ fn register_once() -> Result<(), String> {
 }
 
 /// `xFullPathname`: `path` copied to `output` unchanged when it is
-/// `/proc/self/fd/<digits>/lifecycle.db` and fits `capacity` with its
-/// terminator; `SQLITE_CANTOPEN` for any other path.
+/// `/proc/self/fd/<digits>/` and [`DATABASE`](super::DATABASE), and fits
+/// `capacity` with its terminator; `SQLITE_CANTOPEN` for any other path.
 #[expect(
     unsafe_code,
     reason = "an SQLite VFS callback: its signature is SQLite's C ABI, and it reads and writes the buffers SQLite passes"
@@ -89,7 +90,8 @@ unsafe extern "C" fn full_pathname(
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     let anchored = bytes
         .strip_prefix(b"/proc/self/fd/")
-        .and_then(|rest| rest.strip_suffix(b"/lifecycle.db"))
+        .and_then(|rest| rest.strip_suffix(super::DATABASE.as_bytes()))
+        .and_then(|rest| rest.strip_suffix(b"/"))
         .is_some_and(|fd| !fd.is_empty() && fd.iter().all(u8::is_ascii_digit));
     if !anchored || bytes.len() >= capacity {
         return ffi::SQLITE_CANTOPEN;

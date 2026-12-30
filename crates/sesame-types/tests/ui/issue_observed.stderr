@@ -12,7 +12,4 @@ note: if you're trying to build a new `Observed`, consider using `Observed::from
   |
 1 | sesame_types::v1_uuid_identifier!(Observed, allow, observed, bare);
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = help: items from traits can only be used if the trait is implemented and in scope
-  = note: the following trait defines an item `generate`, perhaps you need to implement it:
-          candidate #1: `rand_core::block::Generator`
   = note: this error originates in the macro `$crate::v1_uuid_identifier` which comes from the expansion of the macro `sesame_types::v1_uuid_identifier` (in Nightly builds, run with -Z macro-backtrace for more info)

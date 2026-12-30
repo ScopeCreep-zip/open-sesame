@@ -41,13 +41,15 @@ use sesame_storage_protocol::v1::session::{AttachRequest, AttachResponse};
 use sesame_storage_protocol::v1::session::{IssueLeaseResponse, ListLeasesResponse};
 use sesame_storage_protocol::v1::{
     ApplyRequest, ApplyResponse, AuthorizeRecoveryRequest, CancelRequest, CancelResponse,
-    ClientHello, HelperCapability, HelperError, HelperErrorCode, HelperHello, HelperOperation,
-    HelperRequest, HelperResponse, HelperResult, InspectRequest, InspectResponse, MAX_MESSAGE_SIZE,
-    Message, PROTOCOL_VERSION, PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse,
-    StatusRequest, StatusResponse, VerifyRequest, VerifyResponse,
+    ClientHello, HelperError, HelperErrorCode, HelperHello, HelperOperation, HelperRequest,
+    HelperResponse, HelperResult, InspectRequest, InspectResponse, MAX_MESSAGE_SIZE, Message,
+    PROTOCOL_VERSION, PrepareRequest, PrepareResponse, RecoveryAuthorizedResponse, StatusRequest,
+    StatusResponse, VerifyRequest, VerifyResponse,
 };
 use sesame_types::v1::exact::driver::{Governance, Scope};
-use sesame_types::v1::{GuardedRecord, HelperMeasured, HelperProtection};
+use sesame_types::v1::{
+    GuardedRecord, HelperCapabilities, HelperCapability, HelperMeasured, HelperProtections,
+};
 use std::os::fd::OwnedFd;
 
 use super::authentication::context::AuthenticatedClient;
@@ -59,15 +61,17 @@ use sesame_storage_engine::v1::plan_store::PlanStoreError;
 use sesame_storage_engine::v1::traits::JournalAppendError;
 
 /// Operations implemented by the installed reconciliation service.
-const RECONCILIATION_CAPABILITIES: [HelperCapability; 7] = [
-    HelperCapability::Inspect,
-    HelperCapability::Plan,
-    HelperCapability::Apply,
-    HelperCapability::Verify,
-    HelperCapability::Status,
-    HelperCapability::Cancel,
-    HelperCapability::AuthorizeRecovery,
-];
+fn reconciliation() -> HelperCapabilities {
+    HelperCapabilities::of(&[
+        HelperCapability::Inspect,
+        HelperCapability::Plan,
+        HelperCapability::Apply,
+        HelperCapability::Verify,
+        HelperCapability::Status,
+        HelperCapability::Cancel,
+        HelperCapability::AuthorizeRecovery,
+    ])
+}
 
 // ============================================================================
 // Service boundary
@@ -261,7 +265,7 @@ impl<B: StorageBackend> WorkspaceHelperService for Coordinator<B> {
 
 enum Negotiation {
     Pending,
-    Negotiated(Vec<HelperCapability>),
+    Negotiated(HelperCapabilities),
 }
 
 /// One admitted connection.
@@ -282,7 +286,7 @@ pub struct Session {
     reply_capacity: usize,
     /// The helper protections the transport reads as not in effect on
     /// this host, stated in the hello.
-    unenforced: Vec<HelperProtection>,
+    unenforced: HelperProtections,
     /// What the transport measures of itself, read at the hello.
     measures: Option<Measures>,
 }
@@ -323,7 +327,7 @@ impl Reserved<'_> {
         if response.result.descriptors() == usize::from(hold.is_some())
             && let Ok(record) = response.encode(&session.reply_scope())
         {
-            if let HelperResult::Negotiated(hello) = response.result {
+            if let HelperResult::Negotiated(hello) = &response.result {
                 session.negotiation = Negotiation::Negotiated(hello.capabilities);
             }
             return Reply { record, hold };
@@ -356,7 +360,7 @@ impl Session {
             #[cfg(target_os = "linux")]
             leases: None,
             reply_capacity: MAX_MESSAGE_SIZE,
-            unenforced: Vec::new(),
+            unenforced: HelperProtections::EMPTY,
             measures: None,
         }
     }
@@ -372,7 +376,7 @@ impl Session {
     /// State `unenforced`, the helper protections the transport reads as
     /// not in effect on this host, in this session's hello.
     #[must_use]
-    pub fn with_unenforced(mut self, unenforced: Vec<HelperProtection>) -> Self {
+    pub fn with_unenforced(mut self, unenforced: HelperProtections) -> Self {
         self.unenforced = unenforced;
         self
     }
@@ -422,21 +426,24 @@ impl Session {
         self
     }
 
-    fn capabilities(&self) -> Vec<HelperCapability> {
-        let mut capabilities = RECONCILIATION_CAPABILITIES.to_vec();
+    fn capabilities(&self) -> HelperCapabilities {
+        let mut capabilities = reconciliation();
+        let mut offer = |capability: HelperCapability| {
+            capabilities = capabilities.union(capability.into());
+        };
         if self.attachment.is_some() {
-            capabilities.push(HelperCapability::Attach);
+            offer(HelperCapability::Attach);
         }
         if self.services.is_some() {
-            capabilities.push(HelperCapability::Service);
+            offer(HelperCapability::Service);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.audit_custody.is_some() {
-            capabilities.push(HelperCapability::AuditCustody);
+            offer(HelperCapability::AuditCustody);
         }
         #[cfg(target_os = "linux")]
         if self.leases.is_some() {
-            capabilities.push(HelperCapability::Lease);
+            offer(HelperCapability::Lease);
         }
         capabilities
     }
@@ -465,7 +472,8 @@ impl Session {
             Err(error) => {
                 tracing::warn!(class = error.class(), "helper request decoding failed");
                 let code = error.request_refusal().ok_or(ReplyUnavailable)?;
-                let refusal = HelperResponse::refusal(String::new(), code);
+                // An unreadable request has no identifier to echo.
+                let refusal = HelperResponse::refusal(None, code);
                 return Ok(Reply {
                     record: refusal
                         .encode(&self.reply_scope())
@@ -501,7 +509,7 @@ impl Session {
                 (self.negotiate(hello), None)
             }
             (Negotiation::Pending, _) => (refused(HelperErrorCode::NotNegotiated), None),
-            (Negotiation::Negotiated(offered), operation) => self.dispatch(operation, offered),
+            (Negotiation::Negotiated(offered), operation) => self.dispatch(operation, *offered),
         }
     }
 
@@ -509,20 +517,24 @@ impl Session {
         if hello.protocol_version != PROTOCOL_VERSION {
             return refused(HelperErrorCode::ProtocolIncompatible);
         }
+        // This build's version is a package version, which the rule admits.
+        let Ok(offering) = HelperHello::offering(self.helper_version, self.capabilities()) else {
+            return refused(HelperErrorCode::Internal);
+        };
         HelperResult::Negotiated(HelperHello {
-            unenforced: self.unenforced.clone(),
+            unenforced: self.unenforced,
             measured: self.measures.as_ref().map(|measures| measures()),
-            ..HelperHello::offering(self.helper_version, self.capabilities())
+            ..offering
         })
     }
 
     fn dispatch(
         &self,
         operation: &HelperOperation,
-        offered: &[HelperCapability],
+        offered: HelperCapabilities,
     ) -> (HelperResult, Option<OwnedFd>) {
         if let Some(capability) = operation.required_capability()
-            && !offered.contains(&capability)
+            && !offered.contains(capability)
         {
             return (unavailable(), None);
         }
@@ -694,8 +706,9 @@ pub(crate) fn handle_custody_failure(
     error: &CustodyServiceError,
 ) -> HelperError {
     let answer = custody_error(error);
-    if let Some((class, line, column)) = sesame_types::v1::PrivateCause::decoder_position(error) {
-        tracing::error!(identity = %client.audit(), ?class, line, column, "audit custody record decoding failed");
+    // A stored record that does not decode states its class and no more.
+    if let Some(class) = sesame_types::v1::PrivateCause::decode_class(error) {
+        tracing::error!(identity = %client.audit(), %class, "audit custody record decoding failed");
     } else if answer.code == HelperErrorCode::PreconditionUnmet {
         tracing::info!(identity = %client.audit(), "audit custody holds no such history");
     } else {
@@ -716,17 +729,29 @@ fn unavailable() -> HelperResult {
 mod reply_capacity_tests {
     use super::*;
 
+    use sesame_types::v1::exact::identifier::Identifier;
+
+    fn refusal(id: &str, code: HelperErrorCode) -> HelperResponse {
+        HelperResponse::refusal(Some(Identifier::new(id).unwrap()), code)
+    }
+
     #[test]
     fn published_bytes_retain_the_wipe_guard() {
-        let response = HelperResponse::refusal("r".into(), HelperErrorCode::Internal);
+        let response = refusal("r", HelperErrorCode::Internal);
         let record = response.encode(&Governance::start().scope()).unwrap();
         let _: GuardedRecord = record;
     }
 
     #[test]
     fn exact_fit_is_whole_and_one_byte_short_publishes_nothing() {
-        let response = HelperResponse::refusal("r".repeat(100), HelperErrorCode::InvalidRequest);
-        let whole = serde_json::to_vec(&response).unwrap();
+        let response = refusal(&"r".repeat(100), HelperErrorCode::InvalidRequest);
+        // `{0: h'72' x 100, 1: [14, {0: 20}]}`.
+        let whole = [
+            &[0xa2, 0x00, 0x58, 0x64][..],
+            &[b'r'; 100],
+            &[0x01, 0x82, 0x0e, 0xa1, 0x00, 0x14],
+        ]
+        .concat();
         let owner = Governance::start();
         let scope = owner.scope::<Message<HelperResponse>>();
         assert_eq!(
@@ -772,6 +797,7 @@ pub fn helper_error(error: &CoordinatorError) -> HelperError {
         CoordinatorError::PlanStore(plan) => match plan {
             PlanStoreError::Storage(_)
             | PlanStoreError::Entropy(_)
+            | PlanStoreError::Clock
             | PlanStoreError::TokenCollision
             | PlanStoreError::PlanIdCollision
             | PlanStoreError::Poisoned => Code::Internal,

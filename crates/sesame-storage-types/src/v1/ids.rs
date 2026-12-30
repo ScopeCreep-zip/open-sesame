@@ -1,6 +1,6 @@
 //! Opaque correlation identifiers. Possession of an identifier is not authority.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
 pub use super::operation::ActionId;
 pub use super::plan::{OperationId, PlanId};
@@ -16,6 +16,10 @@ v1_uuid_identifier!(SessionId, reject(NilIdentifier), random_v4, bare);
 v1_uuid_identifier!(LeaseId, reject(NilIdentifier), random_v4, bare);
 v1_uuid_identifier!(BootId, reject(NilIdentifier), random_v4, bare);
 
+// One operation journal: made when its header is written and stated by that
+// header alone, so two journals of one product are told apart.
+v1_uuid_identifier!(JournalId, reject(NilIdentifier), ordered_v7, bare);
+
 /// A lease is named by the key it was issued under: one issuance per key
 /// (the caller's name for what it creates, CSI `CreateVolume`).
 impl From<IdempotencyKey> for LeaseId {
@@ -24,17 +28,29 @@ impl From<IdempotencyKey> for LeaseId {
     }
 }
 
-/// Monotonic generation within one explicitly identified owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+/// Monotonic generation within one explicitly identified owner: its number
+/// on the wire.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 pub struct Generation(u64);
 
 #[cfg(test)]
 const _: fn(u64) -> Generation = Generation;
 #[cfg(test)]
-const _: fn(uuid::Uuid) -> LeaseId = LeaseId;
+const _: fn(dcbor::FixedBytes<16, sesame_types::v1::NonNil>) -> LeaseId = LeaseId;
 #[cfg(test)]
-const _: fn(uuid::Uuid) -> IdempotencyKey = IdempotencyKey;
+const _: fn(dcbor::FixedBytes<16, sesame_types::v1::NonNil>) -> IdempotencyKey = IdempotencyKey;
 
 impl Generation {
     pub const INITIAL: Self = Self(0);

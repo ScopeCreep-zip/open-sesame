@@ -24,7 +24,7 @@ foundations, shared abstractions, platform bindings, daemon binaries, and the ex
 | Crate | Purpose |
 | --- | --- |
 | `core-config` | Configuration schema, validation, hot-reload, and policy override |
-| `core-ipc` | IPC bus protocol, postcard framing, BusServer/BusClient |
+| `sesame-bus` | IPC bus: the hub, the ends that dial it, their keys, and who may ask and publish what |
 | `core-fuzzy` | Tiered search over ranked fields (frizbee fuzzy matching, accent and case folding); with its `frecency` feature, per-profile frecency and query choices |
 | `core-secrets` | Secret storage abstraction over platform keystores and age-encrypted vaults |
 | `core-profile` | Profile schema, context-driven activation, isolation contracts, and atomic switching |
@@ -70,7 +70,7 @@ bare-metal servers, containers, VMs, and desktops alike.
 
 | Daemon | Role |
 | --- | --- |
-| **daemon-profile** | The IPC bus host. Manages trust profiles, evaluates context rules (WiFi network, connected hardware), performs atomic profile switching, and hosts the `BusServer` that all other daemons connect to. |
+| **daemon-profile** | The IPC bus host. Manages trust profiles, evaluates context rules (WiFi network, connected hardware), performs atomic profile switching, and holds the hub that all other daemons connect to. |
 | **daemon-secrets** | Secrets broker. Manages SQLCipher-encrypted vaults scoped to trust profiles. Delivers secrets just-in-time to authorized callers over the IPC bus. Enforces per-vault ACLs and rate limiting. |
 | **daemon-launcher** | Application launcher. Discovers `.desktop` entries, maintains frecency rankings per profile, and launches applications with optional secret injection as environment variables. |
 | **daemon-snippets** | Snippet store. Holds snippets in memory per profile and returns a trigger's template verbatim. |
@@ -100,28 +100,28 @@ history, and keyboard shortcuts layered on top of the same headless core.
 ## IPC Bus
 
 All inter-daemon communication flows through a Noise IK encrypted IPC bus
-implemented in `core-ipc`.
+implemented in `sesame-bus` over the `rekindle-transport-ipc` transport.
 
 ### Hub-and-Spoke Topology
 
-`daemon-profile` hosts the `BusServer`. Every other daemon and every `sesame` CLI
-invocation connects as a `BusClient`. There is no peer-to-peer communication between
+`daemon-profile` holds the hub. Every other daemon and every `sesame` CLI
+invocation dials it. There is no peer-to-peer communication between
 daemons; all messages route through the hub.
 
 ### Noise IK Transport
 
-The IPC bus uses the [Noise IK](https://noiseprotocol.org/) handshake pattern from
-the `snow` crate (`Cargo.toml:89`). In the IK pattern the initiator (client) knows
+The IPC bus uses the [Noise IK](https://noiseprotocol.org/) handshake pattern. In
+the IK pattern the initiator (client) knows
 the responder's (server's) static public key before the handshake begins. This provides
-mutual authentication and forward secrecy on every connection. Messages are framed with
-postcard (`Cargo.toml:65`) for compact binary serialization and deserialized into
-`core-types::EventKind` variants.
+mutual authentication and forward secrecy on every connection. Each message is one
+deterministic CBOR value: a `Request`, a `Reply` or an `Event`
+(see [Protocol Evolution](./protocol-evolution.md)).
 
 ### Ephemeral CLI Connections
 
 The `sesame` CLI binary does not maintain a long-lived connection. Each CLI invocation
-opens a Noise IK session to `daemon-profile`, sends one or more `EventKind` messages,
-receives the response, and disconnects. The CLI has no persistent state and can be
+opens a Noise IK session to `daemon-profile` under the user's key, asks one or more
+requests, receives the replies, and disconnects. The CLI has no persistent state and can be
 invoked from scripts, cron jobs, or CI pipelines without session management.
 
 ### Message Flow Example
@@ -158,19 +158,19 @@ graph TD
 
     CLI[sesame CLI<br/><i>ephemeral connections</i>]
 
-    DS -->|BusClient| DP
-    DL -->|BusClient| DP
-    DN -->|BusClient| DP
-    DW -->|BusClient| DP
-    DC -->|BusClient| DP
-    DI -->|BusClient| DP
-    CLI -.->|ephemeral BusClient| DP
+    DS -->|session| DP
+    DL -->|session| DP
+    DN -->|session| DP
+    DW -->|session| DP
+    DC -->|session| DP
+    DI -->|session| DP
+    CLI -.->|session per command| DP
 
     subgraph "Foundation Crates"
         CM[core-memory]
         CC[core-crypto]
         CT[core-types]
-        CI[core-ipc]
+        CI[sesame-bus]
         CF[core-config]
         CZ[core-fuzzy]
         CSE[core-secrets]
@@ -200,7 +200,6 @@ graph TD
     DC --> PL
     DI --> PL
     CI --> CT
-    CI --> CM
     CC --> CM
     CSE --> CC
     CA --> CC
@@ -209,10 +208,8 @@ graph TD
 
 ## Crate Dependency Highlights
 
-- Every daemon depends on `core-ipc` (for bus connectivity) and `core-types`
-  (for the `EventKind` protocol schema).
-- `core-ipc` depends on `core-memory` because Noise session keys are held
-  in `ProtectedAlloc`.
+- Every daemon depends on `sesame-bus` (for bus connectivity) and `core-types`
+  (for the `Request`, `Reply` and `Event` messages).
 - `core-crypto` depends on `core-memory` because `SecureBytes` wraps
   `ProtectedAlloc` for key material.
 - The three desktop daemons (`daemon-wm`, `daemon-clipboard`, `daemon-input`)
@@ -220,8 +217,8 @@ graph TD
   and compositor integration.
 - `core-secrets` depends on `core-crypto` for vault encryption and `core-auth`
   depends on `core-crypto` for key derivation during authentication.
-- The `extension-host` crate uses `wasmtime` (`Cargo.toml:164`) with the
-  component model and pooling allocator for sandboxed WASM extension execution.
+- The `extension-host` and `extension-sdk` crates are scaffolds with no
+  dependencies yet (see [Extension System](../extending/getting-started.md)).
 
 ## Security Boundaries
 

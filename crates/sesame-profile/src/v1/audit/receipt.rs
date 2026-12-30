@@ -1,5 +1,6 @@
 //! Operation receipts derived from the existing record/checkpoint transaction.
 
+use sesame_types::v1::exact::Held;
 use sesame_types::v1::exact::driver::Scope;
 use sesame_types::v1::{
     AuditCheckpoint, AuditDigest, AuditFrame, AuditReceipt, CustodyAcknowledgement, DaemonId,
@@ -7,7 +8,7 @@ use sesame_types::v1::{
 };
 use std::borrow::Borrow;
 
-use super::history::{HistoryIdentity, Record};
+use super::history::{HistoryIdentity, Receipted};
 use crate::v1::{AuditAction, AuditEntry};
 
 /// The existing log checkpoint and the custodian's response attest the same
@@ -16,7 +17,9 @@ use crate::v1::{AuditAction, AuditEntry};
 #[derive(Debug)]
 pub struct Receipt<R = AuditReceipt> {
     proof: R,
-    entry: AuditEntry,
+    /// Constructed from the proof's own record bytes, never supplied beside
+    /// them.
+    entry: Held<AuditEntry>,
 }
 
 /// Exact retained operation and executor expected by a historical receipt consumer.
@@ -33,7 +36,7 @@ impl<'a> Receipt<&'a AuditReceipt> {
     pub fn admit(scope: &Scope<'_, AuditFrame>, proof: &'a AuditReceipt) -> Result<Self> {
         Ok(Self {
             proof,
-            entry: AuditEntry::decode(scope, &proof.record)?,
+            entry: AuditEntry::held(scope, proof.record.payload())?,
         })
     }
 }
@@ -45,21 +48,20 @@ impl From<Receipt> for AuditReceipt {
 }
 
 impl Receipt {
-    /// Reconstruct a lost response from the original newline-terminated record and custody proof.
-    /// External trust is required here just as it is for a received wire receipt.
+    /// Reconstruct a lost response from a record's original bytes and its
+    /// custody proof. External trust is required here just as it is for a
+    /// received wire receipt.
     /// # Errors
     /// Rejects invalid record bindings, signatures, or independently provisioned trust.
     pub fn recover(
         scope: &Scope<'_, AuditFrame>,
-        frame: String,
+        record: AuditFrame,
         acknowledgement: CustodyAcknowledgement,
         identity: HistoryIdentity<'_>,
         custody_authority: &[u8; 32],
     ) -> Result<Self> {
-        let record = AuditFrame::try_from(frame)
-            .map_err(Error::audit_custody("invalid audit record framing"))?;
         let receipt = Self {
-            entry: AuditEntry::decode(scope, &record)?,
+            entry: AuditEntry::held(scope, record.payload())?,
             proof: AuditReceipt {
                 record,
                 acknowledgement,
@@ -69,7 +71,10 @@ impl Receipt {
         Ok(receipt)
     }
 
-    pub(super) fn committed(record: Record, acknowledgement: CustodyAcknowledgement) -> Self {
+    /// The receipt of a committed record. The record's bytes were copied
+    /// for it before the record was persisted ([`Record::receipted`]), so
+    /// nothing can be refused once custody has acknowledged it.
+    pub(super) fn committed(record: Receipted, acknowledgement: CustodyAcknowledgement) -> Self {
         let (record, entry) = record.into_parts();
         Self {
             proof: AuditReceipt {
@@ -118,7 +123,7 @@ impl<R: Borrow<AuditReceipt>> Receipt<R> {
                 "audit receipt has an invalid record position".into(),
             ));
         }
-        let previous = AuditDigest::from_bytes(origin.hash(), entry.prev_hash.into());
+        let previous = AuditDigest::from_bytes(origin.hash(), *entry.prev_hash.as_array());
         if entry.sequence == 1 && previous != origin {
             return Err(Error::Other(
                 "audit receipt has an invalid genesis predecessor".into(),
@@ -128,7 +133,7 @@ impl<R: Borrow<AuditReceipt>> Receipt<R> {
             origin,
             previous,
             entry.sequence,
-            self.proof().record.frame().payload(),
+            self.proof().record.payload(),
         )?;
         self.checkpoint()
             .verify(origin, authority, entry.sequence, head)?;

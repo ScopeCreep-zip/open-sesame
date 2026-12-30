@@ -19,10 +19,10 @@ sesame-storage-backend = { workspace = true }
 # The journal file under custody of its directory.
 sesame-platform-unix = { workspace = true }
 tracing = { workspace = true }
-serde = { workspace = true }
+# The encoding bindings of what the engine commits to and records.
+dcbor = { workspace = true }
 thiserror = { workspace = true }
 blake3 = { workspace = true }
-uuid = { workspace = true }
 # Plan tokens (traits::OsEntropy).
 getrandom = { workspace = true }
 
@@ -33,6 +33,9 @@ test-seams = []
 
 [dev-dependencies]
 trybuild = { workspace = true }
-serde_json = { workspace = true }
+# Checks of a record against bytes written by hand.
+sesame-types = { workspace = true, features = ["test-seams"] }
+# A journal's identity stated as a literal.
+uuid = { workspace = true }
 # A directory custody accepts, for the journal's tests.
 sesame-platform-unix = { workspace = true, features = ["test-seams"] }

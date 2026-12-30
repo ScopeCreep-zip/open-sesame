@@ -9,6 +9,7 @@
 //! through the held directory's descriptor, so a directory renamed into
 //! its path afterwards redirects nothing.
 
+use dcbor::TryClone;
 use sesame_layout::v1::Layout;
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError, LifecycleStore};
 use sesame_types::v1::exact::driver::Governance;
@@ -23,11 +24,12 @@ mod tests;
 #[cfg(target_os = "linux")]
 mod vfs;
 
-/// The record's database, in the operations directory.
-const DATABASE: &str = "lifecycle.db";
+/// The record's database, in the operations directory. The store holds it
+/// to its schema; a database of schema 1 has another name and is not opened.
+const DATABASE: &str = "transitions.db";
 /// The rollback journal `SQLite` keeps beside it during a write.
 #[cfg(unix)]
-const JOURNAL: &str = "lifecycle.db-journal";
+const JOURNAL: &str = "transitions.db-journal";
 /// The file whose lock admits one writer.
 const LOCK: &str = "lifecycle.lock";
 
@@ -178,7 +180,7 @@ impl OperationCustody {
         intent: &TransitionIntent,
         deadline: Instant,
     ) -> Result<TransitionStatus, LifecycleError> {
-        let intent = TransitionIntent::try_from(intent)?;
+        let intent = intent.try_clone()?;
         self.run(deadline, async move |store, stop| {
             store.lookup(&intent, stop).await
         })
@@ -190,7 +192,7 @@ impl OperationCustody {
         profile: &TrustProfileName,
         deadline: Instant,
     ) -> Result<Option<(TransitionIntent, DaemonId)>, LifecycleError> {
-        let profile = TrustProfileName::try_from(profile)?;
+        let profile = profile.try_clone()?;
         self.run(deadline, async move |store, stop| {
             store.pending(&profile, stop).await
         })
@@ -203,7 +205,7 @@ impl OperationCustody {
         executor: DaemonId,
         deadline: Instant,
     ) -> Result<Admission, LifecycleError> {
-        let intent = TransitionIntent::try_from(intent)?;
+        let intent = intent.try_clone()?;
         self.run(deadline, async move |store, stop| {
             store.admit(&intent, executor, stop).await
         })
@@ -215,7 +217,7 @@ impl OperationCustody {
         execution: &TransitionExecution,
         deadline: Instant,
     ) -> Result<(), LifecycleError> {
-        let execution = TransitionExecution::try_from(execution)?;
+        let execution = execution.try_clone()?;
         self.run(deadline, async move |store, stop| {
             store.complete(&execution, stop).await
         })
@@ -270,7 +272,9 @@ pub(crate) fn open(
 pub(crate) struct RegulationFile(Arc<Writer>);
 
 impl RegulationFile {
-    pub(crate) const NAME: &str = "unlock-regulation.json";
+    /// One binary record. The earlier table, a text, has another name and
+    /// is not read.
+    pub(crate) const NAME: &str = "unlock-regulation.record";
 
     /// The file's bytes, at most `most`; `None` when it does not exist.
     ///

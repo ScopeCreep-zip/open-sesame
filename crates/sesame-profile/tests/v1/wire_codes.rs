@@ -1,152 +1,324 @@
-use sesame_profile::v1::{AuditAction, IsolatedResource, Refused, transition::TransitionRecord};
-use sesame_types::v1::exact::test_seams::{inspect_cases, unit_cases};
-use sesame_types::v1::{ProfileAvailability, TransitionUncertainty};
+//! Every audit action by its number, against bytes written by hand. The
+//! tables of `IsolatedResource`, `Refused` and `TransitionRecord` are beside
+//! those types.
+
+use sesame_profile::v1::{
+    AuditAction as A, IsolatedResource, Refused, transition::TransitionRecord,
+};
+use sesame_types::v1::exact::identifier::{Identifier, Operation};
+use sesame_types::v1::exact::test_seams::{refuses, wire_cases};
+use sesame_types::v1::{
+    AgentDisconnect, AgentId, AgentType, AuthorizationDenial, AuthorizationRequestId,
+    CapabilitySet, Daemon, DaemonId, DelegationId, DelegationRevocation, FederationSessionId,
+    FederationTermination, InstallationId, InstallationUuid, KeyRevocation, Namespace, PerMille,
+    Principal, ProfileAvailability, ProfileId, SecretAction, SecretOutcome, TransitionExecution,
+    TransitionFailure, TransitionId, TransitionIntent, TransitionOutcome, TrustProfileName,
+};
 use uuid::Uuid;
 
-const ID: &[u8] = b"\x100123456789abcdef";
-const OTHER: &[u8] = b"\x10fedcba9876543210";
-const INTENT: &[u8] = b"\x100123456789abcdef\x10fedcba9876543210\x01p\x10abcdefghijklmnop\x00\x00";
+/// The identifier whose last byte is `n`, and its encoding: a byte string of
+/// sixteen bytes.
+fn id(n: u8) -> (Uuid, Vec<u8>) {
+    let mut wire = vec![0x50];
+    wire.extend_from_slice(&[0; 15]);
+    wire.push(n);
+    (Uuid::from_u128(n.into()), wire)
+}
 
-#[test]
-fn isolated_resource_codes() {
-    use IsolatedResource as R;
-    unit_cases(
-        &[
-            (&[0], R::Clipboard),
-            (&[1], R::Secrets),
-            (&[2], R::Frecency),
-            (&[3], R::Extensions),
-            (&[4], R::WindowList),
-        ],
-        |value| value as u8,
-    );
+/// Operation 7 on profile 8, asked by daemon 9:
+/// `{0: op, 1: target, 2: "work", 3: requester, 4: 0}`.
+fn intent() -> (TransitionIntent, Vec<u8>) {
+    let value = TransitionIntent {
+        operation_id: TransitionId::new(id(7).0).unwrap(),
+        target: ProfileId::from_uuid(id(8).0),
+        profile: TrustProfileName::try_from("work").unwrap(),
+        requested_by: DaemonId::from_uuid(id(9).0),
+        desired: ProfileAvailability::Active,
+        compensates: None,
+    };
+    let wire = [
+        &[0xa5, 0x00][..],
+        &id(7).1,
+        &[0x01],
+        &id(8).1,
+        b"\x02\x64work\x03",
+        &id(9).1,
+        &[0x04, 0x00],
+    ]
+    .concat();
+    (value, wire)
+}
+
+/// Installation 1 in namespace 2, with no organization and no binding:
+/// `{0: id, 2: namespace}`.
+fn installation() -> (InstallationId, Vec<u8>) {
+    let value = InstallationId {
+        id: InstallationUuid::from_uuid(id(1).0),
+        org_ns: None,
+        namespace: Namespace::from_uuid(id(2).0),
+        machine_binding: None,
+    };
+    let wire = [&[0xa2, 0x00][..], &id(1).1, &[0x02], &id(2).1].concat();
+    (value, wire)
+}
+
+/// `[number, {fields}]`: a variant with fields, `fields` its map whole.
+fn action(number: u8, fields: &[&[u8]]) -> Vec<u8> {
+    let head: &[u8] = if number < 24 {
+        &[0x82, number]
+    } else {
+        &[0x82, 0x18, number]
+    };
+    [head, &fields.concat()].concat()
 }
 
 #[test]
-fn refusal_codes() {
-    inspect_cases(
-        &[(b"\x00\x04Read", 0), (&[1, 7], 1)],
-        |value: Refused, &code| match value {
-            Refused::Operation { name } => assert_eq!((code, name.as_ref()), (0, "Read")),
-            Refused::SessionClosed { refusals } => assert_eq!((code, refusals), (1, 7)),
+#[expect(
+    clippy::too_many_lines,
+    reason = "one literal per audit action, in number order beside its value"
+)]
+fn every_audit_action_is_its_number_and_its_closed_fields() {
+    let (one, two, three) = (id(1), id(2), id(3));
+    let (intent, intent_wire) = intent();
+    let (installed, installed_wire) = installation();
+    let profile = || TrustProfileName::try_from("work").unwrap();
+    let work = b"\x64work";
+    let read = b"\x64Read";
+
+    // {0: intent, 1: executor, 2: 0, 3: 0}
+    let executed = [
+        &[0xa4, 0x00][..],
+        &intent_wire,
+        &[0x01],
+        &id(4).1,
+        &[0x02, 0x00, 0x03, 0x00],
+    ]
+    .concat();
+    // [0, intent]
+    let record = [&[0x82, 0x00][..], &intent_wire].concat();
+
+    let wires = [
+        action(0, &[&[0xa1, 0x00], &executed]),
+        action(1, &[&[0xa1, 0x00], &record]),
+        action(2, &[&[0xa2, 0x00], &one.1, &[0x01, 0x07]]),
+        action(3, &[&[0xa2, 0x00], &one.1, &[0x01, 0x08]]),
+        action(4, &[&[0xa2, 0x00], &one.1, &[0x01, 0x01]]),
+        action(5, &[&[0xa2, 0x00], &one.1, &[0x01, 0x02]]),
+        action(6, &[&[0xa2, 0x00], &one.1, &[0x01], &two.1]),
+        action(7, &[&[0xa2, 0x00], work, &[0x01, 0x02]]),
+        action(8, &[&[0xa2, 0x00], &one.1, b"\x01\x41k"]),
+        // The secrets daemon's key, then the user's.
+        action(9, &[&[0xa2, 0x00, 0x82, 0x00, 0x01, 0x01, 0x07]]),
+        action(10, &[&[0xa2, 0x00, 0x01, 0x01, 0x08]]),
+        action(11, &[&[0xa3, 0x00, 0x01, 0x01, 0x00, 0x02, 0x09]]),
+        // No key: it is not stated. The user asked.
+        action(
+            12,
+            &[
+                &[0xa5, 0x00, 0x03, 0x01],
+                work,
+                &[0x03],
+                &three.1,
+                &[0x04, 0x01, 0x05, 0x02],
+            ],
+        ),
+        // {0: sender, 2: [0, {0: "Read"}], 3: 1}
+        action(
+            13,
+            &[
+                &[0xa3, 0x00],
+                &three.1,
+                &[0x02, 0x82, 0x00, 0xa1, 0x00],
+                read,
+                &[0x03, 0x01],
+            ],
+        ),
+        action(14, &[&[0xa2, 0x00], &one.1, &[0x01, 0x00]]),
+        action(15, &[&[0xa2, 0x00], &one.1, &[0x01, 0x01]]),
+        action(16, &[&[0xa2, 0x00], &installed_wire, &[0x02, 0xf4]]),
+        action(17, &[&[0xa2, 0x00], &one.1, &[0x01], read]),
+        action(18, &[&[0xa3, 0x00], &one.1, &[0x01], &two.1, &[0x02, 0xa0]]),
+        action(19, &[&[0xa2, 0x00], &one.1, &[0x01, 0x01]]),
+        action(20, &[&[0xa1, 0x00], &one.1]),
+        action(21, &[&[0xa3, 0x00], &one.1, &[0x01], &two.1, &[0x02, 0x00]]),
+        action(22, &[&[0xa2, 0x00], &one.1, &[0x01], &two.1]),
+        action(23, &[&[0xa2, 0x00], &one.1, &[0x01], &installed_wire]),
+        action(24, &[&[0xa2, 0x00], &one.1, &[0x01, 0x01]]),
+        action(25, &[&[0xa1, 0x00, 0x19, 0x03, 0xe8]]),
+    ];
+
+    let target = ProfileId::from_uuid(one.0);
+    let agent = AgentId::from_uuid(one.0);
+    let other = AgentId::from_uuid(two.0);
+    let request = AuthorizationRequestId::from_uuid(one.0);
+    let delegation = DelegationId::from_uuid(one.0);
+    let session = FederationSessionId::from_uuid(one.0);
+    let values = [
+        A::ProfileTransitionExecuted {
+            execution: TransitionExecution {
+                intent: intent.clone(),
+                executor: DaemonId::from_uuid(id(4).0),
+                actual: ProfileAvailability::Active,
+                outcome: TransitionOutcome::Applied,
+            },
         },
-    );
-}
-
-#[test]
-fn transition_record_codes() {
-    let intent = [&[0], INTENT].concat();
-    let unresolved = [&[1], ID, &[3]].concat();
-    inspect_cases(
-        &[(&intent, 0), (&unresolved, 1)],
-        |value: TransitionRecord, &code| {
-            let id = Uuid::from_bytes(*b"0123456789abcdef");
-            match value {
-                TransitionRecord::Intent(intent) => {
-                    assert_eq!(code, 0);
-                    assert_eq!(intent.operation_id, id);
-                    assert_eq!(intent.profile.as_ref(), "p");
-                    assert_eq!(intent.desired, ProfileAvailability::Active);
-                    assert_eq!(intent.compensates, None);
-                }
-                TransitionRecord::Unresolved {
-                    operation_id,
-                    reason,
-                } => {
-                    assert_eq!(code, 1);
-                    assert_eq!(operation_id, id);
-                    assert_eq!(reason, TransitionUncertainty::Interrupted);
-                }
-            }
+        A::ProfileTransition {
+            record: TransitionRecord::Intent(intent),
         },
-    );
-}
+        A::ProfileActivated {
+            target,
+            duration_ms: 7,
+        },
+        A::ProfileDeactivated {
+            target,
+            duration_ms: 8,
+        },
+        A::ProfileActivationFailed {
+            target,
+            reason: TransitionFailure::Unauthorized,
+        },
+        A::ProfileDeactivationFailed {
+            target,
+            reason: TransitionFailure::InvalidIntent,
+        },
+        A::DefaultProfileChanged {
+            previous: target,
+            current: ProfileId::from_uuid(two.0),
+        },
+        A::IsolationViolationAttempt {
+            from_profile: profile(),
+            resource: IsolatedResource::Frecency,
+        },
+        A::SecretAccessed {
+            profile_id: target,
+            secret_ref: Identifier::new("k").unwrap(),
+        },
+        A::KeyRotationStarted {
+            principal: Principal::Daemon(Daemon::Secrets),
+            generation: 7,
+        },
+        A::KeyRotationCompleted {
+            principal: Principal::User,
+            generation: 8,
+        },
+        A::KeyRevoked {
+            daemon: Daemon::Secrets,
+            reason: KeyRevocation::DaemonRestarted,
+            generation: 9,
+        },
+        A::SecretOperationAudited {
+            action: SecretAction::List,
+            profile: profile(),
+            key: None,
+            requester: DaemonId::from_uuid(three.0),
+            requester_principal: Principal::User,
+            outcome: SecretOutcome::ProfileNotActive,
+        },
+        A::BusSendRefused {
+            sender: DaemonId::from_uuid(three.0),
+            sender_principal: None,
+            refused: Refused::Operation {
+                name: Operation::new("Read").unwrap(),
+            },
+            asked_of: Some(Daemon::Secrets),
+        },
+        A::AgentConnected {
+            agent_id: agent,
+            agent_type: AgentType::Human,
+        },
+        A::AgentDisconnected {
+            agent_id: agent,
+            reason: AgentDisconnect::ConnectionLost,
+        },
+        A::InstallationCreated {
+            id: installed.clone(),
+            org: None,
+            machine_binding_present: false,
+        },
+        A::AuthorizationRequired {
+            request_id: request,
+            operation: Operation::new("Read").unwrap(),
+        },
+        A::AuthorizationGranted {
+            request_id: request,
+            delegator: other,
+            scope: CapabilitySet::empty(),
+        },
+        A::AuthorizationDenied {
+            request_id: request,
+            reason: AuthorizationDenial::Policy,
+        },
+        A::AuthorizationTimeout {
+            request_id: request,
+        },
+        A::DelegationRevoked {
+            delegation_id: delegation,
+            revoker: other,
+            reason: DelegationRevocation::Expired,
+        },
+        A::HeartbeatRenewed {
+            delegation_id: delegation,
+            renewal_source: other,
+        },
+        A::FederationSessionEstablished {
+            session_id: session,
+            remote_installation: installed,
+        },
+        A::FederationSessionTerminated {
+            session_id: session,
+            reason: FederationTermination::LocallyClosed,
+        },
+        A::PostureEvaluated {
+            composite: PerMille::try_from(1000).unwrap(),
+        },
+    ];
 
-#[test]
-fn audit_security_fields_refuse_report_spellings() {
-    use sesame_types::v1::archive;
+    let cases: Vec<(&[u8], A)> = wires.iter().map(Vec::as_slice).zip(values).collect();
+    wire_cases(&cases);
 
-    let connected = r#"{"AgentConnected":{"agent_id":"00000000-0000-0000-0000-000000000001","agent_type":"Human"}}"#;
-    let granted = concat!(
-        r#"{"AuthorizationGranted":{"request_id":"00000000-0000-0000-0000-000000000002","#,
-        r#""delegator":"00000000-0000-0000-0000-000000000001","#,
-        r#""scope":{"capabilities":[{"Delegate":{"max_depth":1,"scope":{"capabilities":["Admin"]}}}]}}}"#
-    );
-    for (record, internal, report) in [
-        (connected, "Human", "human"),
-        (granted, "Delegate", "delegate"),
-        (granted, "Admin", "admin"),
+    for refused in [
+        // A report's spelling where a number is: an agent type, a
+        // capability, a denial and an operation that begins with a digit.
+        action(14, &[&[0xa2, 0x00], &one.1, b"\x01\x65human"]),
+        action(
+            18,
+            &[
+                &[0xa3, 0x00],
+                &one.1,
+                &[0x01],
+                &two.1,
+                b"\x02\xa1\x65admin\xf6",
+            ],
+        ),
+        action(19, &[&[0xa2, 0x00], &one.1, b"\x01\x66policy"]),
+        action(17, &[&[0xa2, 0x00], &one.1, b"\x01\x621x"]),
+        // A field no action has, a field missing, and a bare action that
+        // has fields.
+        action(20, &[&[0xa2, 0x00], &one.1, &[0x01, 0x00]]),
+        action(2, &[&[0xa1, 0x00], &one.1]),
+        vec![0x14],
+        // A secret operation that does not say who asked.
+        action(
+            12,
+            &[
+                &[0xa4, 0x00, 0x03, 0x01],
+                work,
+                &[0x03],
+                &three.1,
+                &[0x05, 0x02],
+            ],
+        ),
+        // A posture past the whole, and a nil operation in a transition.
+        action(25, &[&[0xa1, 0x00, 0x19, 0x03, 0xe9]]),
+        action(
+            1,
+            &[
+                &[0xa1, 0x00, 0x82, 0x01, 0xa2, 0x00],
+                &id(0).1,
+                &[0x01, 0x00],
+            ],
+        ),
     ] {
-        let action = archive::decode::<AuditAction>(record.as_bytes()).unwrap();
-        assert_eq!(serde_json::to_string(&action).unwrap(), record);
-        let invalid = record.replace(internal, report);
-        assert!(archive::decode::<AuditAction>(invalid.as_bytes()).is_err());
+        refuses::<A>(&refused);
     }
-}
-
-#[test]
-fn audit_action_codes() {
-    use AuditAction as A;
-    let installation = [ID, &[0], OTHER, &[0]].concat();
-    inspect_cases(
-        &[
-            (&[&[0], INTENT, OTHER, &[0, 0]].concat(), 0),
-            (&[&[1, 0], INTENT].concat(), 1),
-            (&[&[2], ID, &[7]].concat(), 2),
-            (&[&[3], ID, &[8]].concat(), 3),
-            (&[&[4], ID, &[1]].concat(), 4),
-            (&[&[5], ID, &[2]].concat(), 5),
-            (&[&[6], ID, OTHER].concat(), 6),
-            (b"\x07\x01p\x02", 7),
-            (&[&[8], ID, b"\x01k"].concat(), 8),
-            (&[9, 0, 1, 7], 9),
-            (&[10, 0, 1, 8], 10),
-            (&[11, 1, 0, 9], 11),
-            (&[&[12, 0, 1, b'p', 0][..], ID, &[0, 0]].concat(), 12),
-            (&[&[13], ID, &[0, 1, 7, 0]].concat(), 13),
-            (&[&[14], ID, &[0]].concat(), 14),
-            (&[&[15], ID, &[1]].concat(), 15),
-            (&[&[16][..], &installation, &[0, 0]].concat(), 16),
-            (&[&[17], ID, b"\x04Read"].concat(), 17),
-            (&[&[18], ID, OTHER, &[0]].concat(), 18),
-            (&[&[19], ID, &[1]].concat(), 19),
-            (&[&[20], ID].concat(), 20),
-            (&[&[21], ID, OTHER, &[0]].concat(), 21),
-            (&[&[22], ID, OTHER].concat(), 22),
-            (&[&[23], ID, &installation].concat(), 23),
-            (&[&[24], ID, &[1]].concat(), 24),
-            (&[25, 0xe8, 7], 25),
-        ],
-        |action: A, &code| {
-            let observed = match action {
-                A::ProfileTransitionExecuted { .. } => 0,
-                A::ProfileTransition { .. } => 1,
-                A::ProfileActivated { .. } => 2,
-                A::ProfileDeactivated { .. } => 3,
-                A::ProfileActivationFailed { .. } => 4,
-                A::ProfileDeactivationFailed { .. } => 5,
-                A::DefaultProfileChanged { .. } => 6,
-                A::IsolationViolationAttempt { .. } => 7,
-                A::SecretAccessed { .. } => 8,
-                A::KeyRotationStarted { .. } => 9,
-                A::KeyRotationCompleted { .. } => 10,
-                A::KeyRevoked { .. } => 11,
-                A::SecretOperationAudited { .. } => 12,
-                A::BusSendRefused { .. } => 13,
-                A::AgentConnected { .. } => 14,
-                A::AgentDisconnected { .. } => 15,
-                A::InstallationCreated { .. } => 16,
-                A::AuthorizationRequired { .. } => 17,
-                A::AuthorizationGranted { .. } => 18,
-                A::AuthorizationDenied { .. } => 19,
-                A::AuthorizationTimeout { .. } => 20,
-                A::DelegationRevoked { .. } => 21,
-                A::HeartbeatRenewed { .. } => 22,
-                A::FederationSessionEstablished { .. } => 23,
-                A::FederationSessionTerminated { .. } => 24,
-                A::PostureEvaluated { .. } => 25,
-            };
-            assert_eq!(observed, code);
-        },
-    );
 }

@@ -137,24 +137,24 @@ fn fix_process(
     let sandbox = &config.global.sandbox;
     sandbox
         .require_process
-        .hold(&process.process_unenforced, &process.namespace())
+        .hold(process.process_unenforced, &process.namespace())
         .and_then(|()| {
             sandbox
                 .require_unit
-                .hold(&process.unit_unenforced, process.manager())
+                .hold(process.unit_unenforced, process.manager())
         })
         .and_then(|()| {
             sandbox
                 .require_helper
-                .hold(&process.helper_unenforced, process.manager())
+                .hold(process.helper_unenforced, process.manager())
         })
         .map_err(|below| anyhow::anyhow!("Failed to start {daemon}. {below}"))?;
     if !process.process_unenforced.is_empty() {
         tracing::warn!(
             %daemon,
-            unenforced = %sesame_types::v1::names(&process.process_unenforced),
+            unenforced = %sesame_types::v1::names(process.process_unenforced),
             namespace = %process.namespace(),
-            detail = %sesame_types::v1::describe(&process.process_unenforced),
+            detail = %sesame_types::v1::describe(process.process_unenforced),
             "process protections not enforced"
         );
     }

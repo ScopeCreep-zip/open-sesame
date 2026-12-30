@@ -252,8 +252,7 @@ not end the process.
 ### SecureBytes (`crates/sesame-crypto/src/v1/secure_bytes.rs`)
 
 `SecureBytes` carries cryptographic key material: master keys, vault keys, derived keys, and KEKs.
-It wraps a `ProtectedAlloc` with an `actual_len`, so an empty value is held (as a 1-byte sentinel
-allocation that is never exposed).
+It wraps an optional `ProtectedAlloc`; a value of no bytes holds no protected memory.
 
 - **`try_from_slice(&[u8])`**: copies directly into protected memory with no intermediate heap
   allocation. The preferred constructor.
@@ -262,8 +261,8 @@ allocation that is never exposed).
   succeeds. The secret is on the unprotected heap until then.
 - **`try_clone()`**: a second, independent allocation with its own guard pages and canary. There
   is no `Clone`: a copy is an allocation, which may be refused.
-- **`into_protected_alloc()`**: moves the `ProtectedAlloc` and the length to a new owner without
-  copying or remapping.
+- **`into_protected_alloc()`**: moves the `ProtectedAlloc` to a new owner without copying or
+  remapping; `None` for a value of no bytes.
 - **`Debug`**: the byte count alone (`SecureBytes([REDACTED; 32 bytes])`).
 
 `SecureBytes` implements neither `Serialize` nor `Deserialize`. A secret is converted to
@@ -288,18 +287,20 @@ known in advance.
 
 ### SensitiveBytes (`crates/sesame-types/src/v1/sensitive.rs`)
 
-`SensitiveBytes` is the wire type for secret values in bus requests and replies. It wraps a
-`ProtectedAlloc` and implements `Serialize` and `Deserialize`.
+`SensitiveBytes` is the wire type for secret values in bus requests and replies. It is the codec's
+`Protected<ProtectedAlloc>`, a CBOR byte string held in protected memory, and has no serde
+implementation.
 
 - **`try_from_slice(&[u8])`**: copies into protected memory.
-- **Deserialization** (`SensitiveBytesVisitor`): `visit_bytes` copies a borrowed slice from the
-  decoder's input straight into a `ProtectedAlloc`, the path postcard takes for in-memory
-  decoding. `visit_byte_buf` and `visit_seq` handle decoders that produce owned bytes: the `Vec`
-  is zeroized whether or not the copy succeeds. An allocation the limit refuses is a decode
-  error: the message is refused and the process that decoded it goes on.
-- **`from_protected(alloc, len)`**: takes a `ProtectedAlloc` by move, the transfer from
+- **Decoding**: the codec reserves a `ProtectedAlloc` of the string's length
+  (`ProtectedStorage::reserve`) and copies the secret into it from the received frame. No other
+  buffer holds it. A decode that fails or is cancelled erases what it copied before the pages are
+  released. An allocation the limit refuses is a decode error: the message is refused and the
+  process that decoded it goes on.
+- **`From<ProtectedAlloc>`**: takes the allocation by move, the transfer from
   `SecureBytes::into_protected_alloc()`.
-- **Serialization**: `serialize_bytes` over the protected slice.
+- **Encoding**: a byte string read from the protected pages. The codec erases its own copy of the
+  encoded bytes before freeing it.
 - **Equality**: reads every byte of equal lengths, so its time does not depend on where two
   secrets differ.
 - **Not `Clone`**: a secret has one holder. A second reader borrows it or is given it by move.
@@ -309,12 +310,14 @@ known in advance.
 
 1. A vault key is derived by `sesame-crypto` and held as `SecureBytes`.
 2. To cross the bus, `SecureBytes::into_protected_alloc()` moves the `ProtectedAlloc` to
-   `SensitiveBytes::from_protected()`: no heap copy, no remapping.
-3. `SensitiveBytes` serializes from the `ProtectedAlloc` pages into the Noise-encrypted frame.
-4. The receiver's `visit_bytes` decodes into a new `ProtectedAlloc`.
+   `SensitiveBytes`: no heap copy, no remapping.
+3. `SensitiveBytes` encodes from the `ProtectedAlloc` pages into the message, which is held in
+   wipe-guarded storage until the session encrypts it.
+4. The receiver decodes from the decrypted frame into a new `ProtectedAlloc`.
 
-Plaintext key material is on the unprotected heap only where an API hands back an owned `Vec`
-(`SecureBytes::try_new`).
+Plaintext key material is on the unprotected heap where an API hands back an owned `Vec`
+(`SecureBytes::try_new`), and in the encoder's plan and the message buffers, each erased before it
+is freed.
 
 ## Initialization Before the Sandbox
 

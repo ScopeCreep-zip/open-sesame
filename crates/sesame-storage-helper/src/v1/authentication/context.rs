@@ -193,25 +193,25 @@ pub enum PlatformPrincipal {
 /// ```
 /// use sesame_storage_helper::v1::authentication::context::AuthenticatedClient;
 /// use sesame_storage_types::v1::authorization::principal::RecoveryPrincipal;
-/// fn durable<T: sesame_types::v1::exact::Encode + sesame_types::v1::exact::DecodeOwned>() {}
+/// fn durable<T: sesame_types::v1::exact::Encode + sesame_types::v1::exact::Decode>() {}
 /// durable::<RecoveryPrincipal>();
 /// let _: fn(&AuthenticatedClient) -> RecoveryPrincipal = AuthenticatedClient::recovery_principal;
 /// ```
 ///
-/// A generated record cannot serialize live authority, even under an alias:
+/// A derived record cannot encode live authority, even under an alias:
 ///
 /// ```compile_fail,E0277
 /// use sesame_storage_helper::v1::authentication::context::AuthenticatedClient as Owner;
-/// #[derive(serde::Serialize)]
-/// struct Record { owner: Owner }
+/// #[derive(dcbor::CBORBoundedEncodable)]
+/// struct Record { #[cbor(n = 0)] owner: Owner }
 /// ```
 ///
 /// Decoding a record cannot create an admitted principal either:
 ///
 /// ```compile_fail,E0277
 /// use sesame_storage_helper::v1::authentication::context::AuthenticatedClient as Owner;
-/// #[derive(serde::Deserialize)]
-/// struct Record { owner: Owner }
+/// #[derive(dcbor::CBORBoundedDecodable)]
+/// struct Record { #[cbor(n = 0)] owner: Owner }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedClient {
@@ -228,7 +228,7 @@ const _: () = {
     struct Decodable;
     impl<T> LiveOnly<()> for T {}
     impl<T: sesame_types::v1::exact::Encode> LiveOnly<Encodable> for T {}
-    impl<T: sesame_types::v1::exact::Decode<'static>> LiveOnly<Decodable> for T {}
+    impl<T: sesame_types::v1::exact::Decode> LiveOnly<Decodable> for T {}
 
     const _: () = <AuthenticatedClient as LiveOnly<_>>::CHECK;
 };
@@ -679,14 +679,21 @@ mod tests {
 
     #[test]
     fn recovery_principal_persists_no_ephemeral_binding() {
-        let json = serde_json::to_string(
+        // `[1, {0: 1000}]`: the uid, and neither the groups nor the process.
+        sesame_types::v1::exact::test_seams::vector(
             &AuthenticatedClient::unix_peer(1000, 1000, &[27], 41).recovery_principal(),
-        )
-        .unwrap();
-        assert_eq!(json, r#"{"Linux":{"effective_uid":1000}}"#);
-        let mac =
-            serde_json::to_value(AuthenticatedClient::test_default().recovery_principal()).unwrap();
-        assert!(mac["MacOs"].get("audit_session").is_none());
+            &[0x82, 0x01, 0xa1, 0x00, 0x19, 0x03, 0xe8],
+        );
+        // A macOS principal's durable fields are these two: no audit session
+        // is among them.
+        let RecoveryPrincipal::MacOs {
+            code: _,
+            effective_uid,
+        } = AuthenticatedClient::test_default().recovery_principal()
+        else {
+            panic!("a macOS admission's durable identity is macOS's");
+        };
+        assert_eq!(effective_uid, UserId::new(501));
     }
 
     #[test]
@@ -735,8 +742,9 @@ mod tests {
         assert!(SigningIdentifier::new("").is_err());
         assert!(SigningIdentifier::new("a\0b.c").is_err());
         assert!(TeamIdentifier::new("short").is_err());
-        let json = r#"{"MacOs":{"code":{"team_identifier":"TESTTEAM01","signing_identifier":"bad..id"},"effective_uid":1}}"#;
-        assert!(sesame_types::v1::archive::decode::<RecoveryPrincipal>(json.as_bytes()).is_err());
+        // One rule is held at construction and at decoding, where its
+        // refusals are pinned beside the type.
+        assert!(SigningIdentifier::new("bad..id").is_err());
     }
 
     #[test]

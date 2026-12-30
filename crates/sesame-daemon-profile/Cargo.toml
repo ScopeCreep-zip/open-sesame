@@ -29,12 +29,12 @@ sesame-layout = { workspace = true }
 sesame-logging = { workspace = true, features = ["clap"] }
 sesame-bus = { workspace = true }
 sesame-profile = { workspace = true }
+dcbor = { workspace = true }
 # rt-multi-thread: the hub's sessions run on the multi-threaded runtime.
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
-serde = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 

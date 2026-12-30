@@ -16,11 +16,10 @@
 //! options from), the mount, ownership on the mounted volume, the boot
 //! service. Purging runs the other way and removes each of them.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use sesame_storage_backend::v1::{BackendError, DerivedPlan, NativeAction};
-use sesame_storage_types::v1::identity::StorageIdentity;
+use sesame_storage_types::v1::identity::ResourceUuid;
 use sesame_storage_types::v1::operation::ActionId;
 use sesame_storage_types::v1::plan::{
     InterruptionRequirement, OperationId, PlanRisk, StorageEffect,
@@ -29,26 +28,29 @@ use sesame_storage_types::v1::policy::{
     AvailabilityPolicy, DestructionPolicy, WorkspaceStorageSpec,
 };
 use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
+use sesame_storage_types::v1::specification::PermissionMode;
+use sesame_types::v1::exact::identifier::Build;
 use sesame_types::v1::{
     CONVERGENCE_POLL_INTERVAL, MOUNT_CONVERGENCE_DEADLINE, MOUNTER_LAUNCHD_LABEL,
     SYNTHETIC_CONVERGENCE_DEADLINE, VOLUME_CONVERGENCE_DEADLINE,
 };
-use uuid::Uuid;
 
 use super::action::MacOsAction;
-use super::condition::{MacOsCondition, VolumeRef};
+use super::condition::{self, MacOsCondition, Name, Target, VolumeRef};
 use super::evidence::{
-    FstabEvidence, MacOsEvidence, MountEvidence, RootNode, SyntheticEvidence, TargetConflict,
+    FstabEvidence, MacOsEvidence, MountEvidence, SyntheticEvidence, TargetConflict,
     TargetResolution, VolumeEvidence,
 };
 
-/// Helper-private plan: what to do and the facts it was derived from.
+/// Helper-private plan: what to do and the facts it was derived from. Every
+/// name, path, identity and mode in it is in the domain of the actions it
+/// becomes, so materializing them refuses nothing the plan admitted.
 #[derive(Debug, Clone)]
 pub struct MacOsNativePlan {
     steps: Vec<Step>,
-    mount_point: PathBuf,
-    mount_name: String,
-    label: String,
+    mount_point: Target,
+    mount_name: Name,
+    label: Name,
     case_sensitive: bool,
 }
 
@@ -69,7 +71,7 @@ enum Named {
     /// The name reserved for the operation that creates it.
     Reserved,
     /// The name the evidence shows.
-    As(String),
+    As(Name),
     /// The evidence shows no name.
     Nothing,
 }
@@ -79,8 +81,8 @@ enum Named {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Create {
-        container: Uuid,
-        container_reference: String,
+        container: ResourceUuid,
+        container_reference: Name,
     },
     Rename {
         volume: VolumeRef,
@@ -94,9 +96,9 @@ enum Step {
         volume: VolumeRef,
     },
     UnmountAutomount {
-        container: Uuid,
-        volume: Uuid,
-        path: PathBuf,
+        container: ResourceUuid,
+        volume: ResourceUuid,
+        path: Target,
     },
     Mount {
         volume: VolumeRef,
@@ -108,24 +110,24 @@ enum Step {
         volume: VolumeRef,
         uid: u32,
         gid: u32,
-        mode: u32,
+        mode: PermissionMode,
     },
     BootService,
     RemoveBootService,
     RemoveFstab {
-        volume: Uuid,
+        volume: ResourceUuid,
     },
     UnmountForRemoval {
-        container: Uuid,
-        volume: Uuid,
-        path: PathBuf,
+        container: ResourceUuid,
+        volume: ResourceUuid,
+        path: Target,
     },
     Delete {
-        volume: Uuid,
+        volume: ResourceUuid,
     },
     Forget {
-        container: Uuid,
-        volume: Uuid,
+        container: ResourceUuid,
+        volume: ResourceUuid,
     },
     RemoveSynthetic,
 }
@@ -171,7 +173,8 @@ fn refused(detail: String) -> BackendError {
 /// # Errors
 ///
 /// Conflicts (never planned against), a host with no startup container
-/// to create in, and a purge of storage this host is not enrolled to.
+/// to create in, a purge of storage this host is not enrolled to, and a
+/// label, mount point or listed name that no action can be stated over.
 pub(super) fn derive(
     spec: &WorkspaceStorageSpec,
     evidence: &MacOsEvidence,
@@ -193,11 +196,14 @@ pub(super) fn derive(
     let known = target.map(|volume| volume.volume);
 
     if let Some(volume) = target
-        && volume.name.as_deref() != Some(spec.volume_name.as_str())
+        && volume.name() != Some(spec.volume_name.as_str())
     {
         steps.push(Step::Rename {
             volume: subject,
-            from: volume.name.clone().map_or(Named::Nothing, Named::As),
+            from: match volume.name() {
+                Some(listed) => Named::As(condition::name(listed)?),
+                None => Named::Nothing,
+            },
         });
     }
 
@@ -215,14 +221,8 @@ pub(super) fn derive(
         steps.push(Step::EnableOwnership { volume: subject });
     }
 
-    let ownership_correct = matches!(
-        (&evidence.root, &evidence.mount),
-        (RootNode::Directory { uid, gid, mode }, MountEvidence::Volume { volume, .. })
-            if Some(*volume) == known
-                && *uid == evidence.owner.uid
-                && *gid == evidence.owner.gid
-                && *mode == evidence.requested_mode
-    );
+    let ownership_correct = evidence.root == evidence.requested_root()
+        && known.is_some_and(|volume| evidence.mount.is(volume));
     if !ownership_correct {
         steps.push(Step::Ownership {
             volume: subject,
@@ -236,15 +236,7 @@ pub(super) fn derive(
         steps.push(Step::BootService);
     }
 
-    let identity = evidence.identity()?;
-    Ok(finish(
-        spec,
-        evidence,
-        steps,
-        risks,
-        backend_version,
-        identity,
-    ))
+    finish(spec, evidence, steps, risks, backend_version)
 }
 
 /// The volume the plan acts on: the resolved `target`, or one created in
@@ -263,10 +255,7 @@ fn subject(
             volume: volume.volume,
         });
     }
-    let (Some(container), Some(reference)) = (
-        evidence.startup_container,
-        evidence.startup_container_reference.clone(),
-    ) else {
+    let Some(startup) = &evidence.startup else {
         return Err(refused(format!(
             "no APFS container holds a volume with the System role, so there is no startup \
              container to create the workspace volume {:?} in",
@@ -274,8 +263,8 @@ fn subject(
         )));
     };
     steps.push(Step::Create {
-        container,
-        container_reference: reference,
+        container: startup.container,
+        container_reference: startup.reference.clone(),
     });
     risks.push(PlanRisk::CreateStartupVolume);
     steps.push(Step::Rename {
@@ -302,9 +291,11 @@ fn mount_point_steps(
         SyntheticEvidence::Missing => steps.push(Step::Synthetic),
         SyntheticEvidence::Conflicting { line } => {
             return Err(refused(format!(
-                "synthetic.conf holds an entry for {:?} that is not a plain directory ({line:?}); \
+                "synthetic.conf holds an entry for {:?} that is not a plain directory ({:?}); \
                  the workspace mount point takes the line {:?} alone; remove the other entry",
-                evidence.mount_name, evidence.mount_name
+                evidence.mount_name.as_str(),
+                line.as_str(),
+                evidence.mount_name.as_str()
             )));
         }
     }
@@ -316,9 +307,10 @@ fn mount_point_steps(
         | FstabEvidence::Missing => steps.push(Step::Fstab { volume: subject }),
         FstabEvidence::Conflicting { line } => {
             return Err(refused(format!(
-                "fstab holds an entry for {} that does not name a volume by UUID ({line:?}); \
+                "fstab holds an entry for {} that does not name a volume by UUID ({:?}); \
                  the workspace volume is named by UUID alone; remove the other entry",
-                spec.mount_point
+                spec.mount_point,
+                line.as_str()
             )));
         }
     }
@@ -327,8 +319,9 @@ fn mount_point_steps(
         MountEvidence::Volume { volume, .. } if Some(*volume) == known => {}
         MountEvidence::Volume { volume, .. } => {
             return Err(refused(format!(
-                "volume {volume} is mounted at {}, which is not the workspace volume; nothing \
+                "volume {} is mounted at {}, which is not the workspace volume; nothing \
                  is unmounted; unmount it or enroll it",
+                volume.as_uuid(),
                 spec.mount_point
             )));
         }
@@ -357,34 +350,45 @@ fn conflict_refusal(spec: &WorkspaceStorageSpec, conflict: &TargetConflict) -> B
     let label = spec.volume_name.as_str();
     refused(match conflict {
         TargetConflict::EnrolledVolumeMissing { container, volume } => format!(
-            "this host is enrolled to APFS volume {volume} of container {container}, and no \
+            "this host is enrolled to APFS volume {} of container {}, and no \
              such volume is listed; nothing is created in its place; attach the volume, or \
-             plan with destruction = PurgeAll to remove the enrollment and its configuration"
+             plan with destruction = PurgeAll to remove the enrollment and its configuration",
+            volume.as_uuid(),
+            container.as_uuid()
         ),
         TargetConflict::EnrolledVolumeMoved {
             expected_container,
             actual_container,
             volume,
         } => format!(
-            "this host is enrolled to APFS volume {volume} of container {expected_container}, \
-             and the volume is listed in container {actual_container}; a volume that changes \
-             container is not the enrolled one; nothing is changed"
+            "this host is enrolled to APFS volume {} of container {}, \
+             and the volume is listed in container {}; a volume that changes \
+             container is not the enrolled one; nothing is changed",
+            volume.as_uuid(),
+            expected_container.as_uuid(),
+            actual_container.as_uuid()
         ),
-        TargetConflict::DuplicateLabel { name, volumes } => format!(
-            "{} APFS volumes are named {name:?} ({volumes:?}) and this host is enrolled to \
+        TargetConflict::DuplicateLabel { volumes } => format!(
+            "{} APFS volumes are named {label:?} ({:?}) and this host is enrolled to \
              none; a label does not select one of several; rename or remove all but one, then \
              plan with conflict_resolution = AdoptIfValid",
-            volumes.len()
+            volumes.len(),
+            volumes
+                .iter()
+                .map(ResourceUuid::as_uuid)
+                .collect::<Vec<_>>()
         ),
-        TargetConflict::UnenrolledLabel { name, volume } => format!(
-            "APFS volume {volume} is named {name:?} and this host is not enrolled to it; the \
+        TargetConflict::UnenrolledLabel { volume } => format!(
+            "APFS volume {} is named {label:?} and this host is not enrolled to it; the \
              specification says conflict_resolution = Reject, so it is not taken; plan with \
-             conflict_resolution = AdoptIfValid to use it, or rename it"
+             conflict_resolution = AdoptIfValid to use it, or rename it",
+            volume.as_uuid()
         ),
         TargetConflict::MalformedIdentity { device_identifier } => format!(
-            "diskutil lists {device_identifier} without a volume UUID or without its \
+            "diskutil lists {} without a volume UUID or without its \
              container's UUID; a volume with no identity is never taken as the workspace \
-             volume {label:?}"
+             volume {label:?}",
+            device_identifier.as_str()
         ),
         TargetConflict::EnrollmentNotApfs => format!(
             "this host's enrollment names storage that is not an APFS volume; the APFS backend \
@@ -405,10 +409,11 @@ fn purge(
     evidence: &MacOsEvidence,
     backend_version: &str,
 ) -> Result<DerivedPlan<MacOsNativePlan>, BackendError> {
-    let identity = evidence.identity()?;
     // The enrolled identity, and the volume when it is listed.
-    let (enrolled, volume): (Option<(Uuid, Uuid)>, Option<&VolumeEvidence>) = match &evidence.target
-    {
+    let (enrolled, volume): (
+        Option<(ResourceUuid, ResourceUuid)>,
+        Option<&VolumeEvidence>,
+    ) = match &evidence.target {
         TargetResolution::Absent => (None, None),
         TargetResolution::Enrolled(volume) => {
             (Some((volume.container, volume.volume)), Some(volume))
@@ -418,10 +423,10 @@ fn purge(
         }
         TargetResolution::Adoptable(volume) => {
             return Err(refused(format!(
-                "APFS volume {} is named {:?} and this host is not enrolled to it; destruction \
-                 = PurgeAll deletes the enrolled volume alone, so nothing is deleted; delete \
-                 it with diskutil, or adopt it first",
-                volume.volume,
+                "APFS volume {} is named {:?} and this host is not enrolled to it; \
+                     destruction = PurgeAll deletes the enrolled volume alone, so nothing is \
+                     deleted; delete it with diskutil, or adopt it first",
+                volume.volume.as_uuid(),
                 spec.volume_name.as_str()
             )));
         }
@@ -434,26 +439,15 @@ fn purge(
         steps.push(Step::RemoveBootService);
     }
     if let Some((_, enrolled_volume)) = enrolled
-        && matches!(
-            &evidence.fstab,
-            FstabEvidence::Present { volume } | FstabEvidence::OtherOptions { volume }
-                if *volume == enrolled_volume
-        )
+        && evidence.fstab.names() == Some(enrolled_volume)
     {
         steps.push(Step::RemoveFstab {
             volume: enrolled_volume,
         });
     }
     if let Some(volume) = volume {
-        let Some(StorageIdentity::Apfs { volume_uuid, .. }) = &identity else {
-            return Err(refused("enrolled target lacks an APFS identity".into()));
-        };
-        let mounted_here = matches!(
-            &evidence.mount,
-            MountEvidence::Volume { volume: mounted, .. } if *mounted == volume.volume
-        );
-        let mounted_at = if mounted_here {
-            Some(spec.mount_point.as_path().to_path_buf())
+        let mounted_at = if evidence.mount.is(volume.volume) {
+            Some(condition::target(spec.mount_point.as_path())?)
         } else {
             evidence.automounted_at.clone()
         };
@@ -468,7 +462,7 @@ fn purge(
             volume: volume.volume,
         });
         risks.push(PlanRisk::DeleteVolume {
-            volume: *volume_uuid,
+            volume: volume.volume,
         });
     }
     if let Some((container, volume)) = enrolled {
@@ -478,41 +472,39 @@ fn purge(
         steps.push(Step::RemoveSynthetic);
     }
 
-    Ok(finish(
-        spec,
-        evidence,
-        steps,
-        risks,
-        backend_version,
-        identity,
-    ))
+    finish(spec, evidence, steps, risks, backend_version)
 }
 
+/// The derived plan over `steps`: the specification's mount point and
+/// label held as the path and the name its actions are stated over.
 fn finish(
     spec: &WorkspaceStorageSpec,
     evidence: &MacOsEvidence,
     steps: Vec<Step>,
     risks: Vec<PlanRisk>,
     backend_version: &str,
-    identity: Option<StorageIdentity>,
-) -> DerivedPlan<MacOsNativePlan> {
+) -> Result<DerivedPlan<MacOsNativePlan>, BackendError> {
     // `apfs.util -t` materializes a synthetic entry without a reboot; the
     // executor reports `RebootRequired` as a deferral only if it does not,
     // so no interruption is promised at planning time.
-    DerivedPlan {
+    Ok(DerivedPlan {
         effects: steps.iter().map(Step::effect).collect(),
         risks,
         interruption: InterruptionRequirement::None,
         native_plan: MacOsNativePlan {
             steps,
-            mount_point: spec.mount_point.as_path().to_path_buf(),
+            mount_point: condition::target(spec.mount_point.as_path())?,
             mount_name: evidence.mount_name.clone(),
-            label: spec.volume_name.as_str().to_owned(),
+            label: condition::name(spec.volume_name.as_str())?,
             case_sensitive: spec.case_sensitive,
         },
-        storage_identity: identity,
-        backend_version: backend_version.to_owned(),
-    }
+        storage_identity: evidence.identity(),
+        backend_version: Build::new(backend_version).map_err(|_| {
+            refused(format!(
+                "backend version {backend_version:?} is no build label"
+            ))
+        })?,
+    })
 }
 
 /// The reserved creation name for `operation`: display label plus the
@@ -532,7 +524,8 @@ pub fn reserved_name(label: &str, operation: &OperationId) -> String {
 /// # Errors
 ///
 /// Invalid action identifiers or convergence policies (programming
-/// errors surfaced as typed failures).
+/// errors surfaced as typed failures), and a label whose reserved name is
+/// longer than a volume's name may be.
 #[expect(
     clippy::too_many_lines,
     reason = "one exhaustive match, an arm per step: each is the exact action, conditions and \
@@ -542,9 +535,10 @@ pub(super) fn actions(
     plan: &MacOsNativePlan,
     operation: &OperationId,
 ) -> Result<Vec<NativeAction<MacOsAction, MacOsCondition>>, BackendError> {
-    let reserved = reserved_name(&plan.label, operation);
+    let reserved = condition::name(&reserved_name(plan.label.as_str(), operation))?;
     let mount_point = plan.mount_point.clone();
-    let label = || MOUNTER_LAUNCHD_LABEL.to_owned();
+    let service = condition::name(MOUNTER_LAUNCHD_LABEL)?;
+    let label = || service.clone();
     let retry = RecoveryPolicy::RetryIfPreconditionsUnchanged;
     let mut out = Vec::with_capacity(plan.steps.len());
     for (index, step) in plan.steps.iter().enumerate() {
@@ -878,18 +872,12 @@ pub(super) fn actions(
 
 #[cfg(test)]
 mod tests {
-    use sesame_storage_backend::v1::specification::OwnerAccount;
-    use sesame_storage_types::v1::identity::ResourceUuid;
+    use super::super::condition::literals::{CONTAINER, VOLUME, at, id, known, named};
+    use super::super::evidence::samples::{CURRENT, bits, established, host, volume};
+    use sesame_storage_backend::v1::specification::Node;
 
-    use super::super::evidence::{BootServiceEvidence, PlistEvidence, VolumeEncryptionEvidence};
+    use super::super::evidence::{BootServiceEvidence, PlistEvidence};
     use super::*;
-
-    const CONTAINER: &str = "C621463F-3A0E-4B83-B07C-3E3F1A12B7D9";
-    const VOLUME: &str = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
-
-    fn uuid(text: &str) -> Uuid {
-        Uuid::parse_str(text).unwrap()
-    }
 
     fn spec() -> WorkspaceStorageSpec {
         WorkspaceStorageSpec::default_for_user(
@@ -903,68 +891,6 @@ mod tests {
         spec
     }
 
-    fn volume() -> VolumeEvidence {
-        VolumeEvidence {
-            container: uuid(CONTAINER),
-            volume: uuid(VOLUME),
-            container_reference: "disk3".into(),
-            device_identifier: "disk3s7".into(),
-            name: Some("Workspace".into()),
-            encryption: VolumeEncryptionEvidence::Unencrypted,
-        }
-    }
-
-    const NOT_INSTALLED: BootServiceEvidence = BootServiceEvidence {
-        loaded: false,
-        plist: PlistEvidence::Absent,
-    };
-    const CURRENT: BootServiceEvidence = BootServiceEvidence {
-        loaded: true,
-        plist: PlistEvidence::Current,
-    };
-
-    /// A host with nothing of the workspace on it but `target`.
-    fn evidence(target: TargetResolution) -> MacOsEvidence {
-        MacOsEvidence {
-            target,
-            enrollment: None,
-            startup_container: Some(uuid(CONTAINER)),
-            startup_container_reference: Some("disk3".into()),
-            synthetic: SyntheticEvidence::Missing,
-            fstab: FstabEvidence::Missing,
-            mount: MountEvidence::MountPointAbsent,
-            automounted_at: None,
-            root: RootNode::Absent,
-            ownership_enabled: None,
-            boot_service: NOT_INSTALLED,
-            owner: OwnerAccount { uid: 501, gid: 20 },
-            requested_mode: 0o755,
-            mount_name: "workspace".into(),
-        }
-    }
-
-    /// A host on which the enrolled volume is fully established.
-    fn established() -> MacOsEvidence {
-        let mut healthy = evidence(TargetResolution::Enrolled(volume()));
-        healthy.enrollment = Some(StorageIdentity::apfs(uuid(CONTAINER), uuid(VOLUME)).unwrap());
-        healthy.synthetic = SyntheticEvidence::Present;
-        healthy.fstab = FstabEvidence::Present {
-            volume: uuid(VOLUME),
-        };
-        healthy.mount = MountEvidence::Volume {
-            volume: uuid(VOLUME),
-            container: Some(uuid(CONTAINER)),
-        };
-        healthy.root = RootNode::Directory {
-            uid: 501,
-            gid: 20,
-            mode: 0o755,
-        };
-        healthy.ownership_enabled = Some(true);
-        healthy.boot_service = CURRENT;
-        healthy
-    }
-
     fn ids(plan: &MacOsNativePlan) -> Vec<String> {
         actions(plan, &OperationId::generate())
             .unwrap()
@@ -975,7 +901,7 @@ mod tests {
 
     #[test]
     fn a_host_with_no_volume_plans_the_whole_establishment_in_order() {
-        let derived = derive(&spec(), &evidence(TargetResolution::Absent), "test").unwrap();
+        let derived = derive(&spec(), &host(TargetResolution::Absent), "test").unwrap();
         assert_eq!(
             ids(&derived.native_plan),
             [
@@ -1002,13 +928,13 @@ mod tests {
         let reserved = reserved_name("Workspace", &operation);
         assert!(matches!(
             actions[0].action.as_ref(),
-            MacOsAction::CreateVolume { reserved_name, .. } if *reserved_name == reserved
+            MacOsAction::CreateVolume { reserved_name, .. } if reserved_name.as_str() == reserved
         ));
         assert_eq!(
             actions[1].precondition.as_ref(),
             &MacOsCondition::VolumeNamed {
                 volume: VolumeRef::Established,
-                name: reserved,
+                name: named(&reserved),
             }
         );
         assert_eq!(
@@ -1021,20 +947,35 @@ mod tests {
         );
     }
 
+    /// An identity is never nil, so a plan that creates its volume has no
+    /// identity to state: every action after the creation names the volume
+    /// the operation establishes.
     #[test]
     fn no_action_of_a_plan_that_creates_names_a_volume_before_it_exists() {
-        let derived = derive(&spec(), &evidence(TargetResolution::Absent), "test").unwrap();
-        let journaled = serde_json::to_string(
-            &actions(&derived.native_plan, &OperationId::generate()).unwrap(),
-        )
-        .unwrap();
-        assert!(!journaled.contains(&Uuid::nil().to_string()), "{journaled}");
-        assert!(journaled.contains("\"Established\""));
+        let derived = derive(&spec(), &host(TargetResolution::Absent), "test").unwrap();
+        let planned = actions(&derived.native_plan, &OperationId::generate()).unwrap();
+        for (index, action) in planned.iter().enumerate() {
+            match action.action.as_ref() {
+                MacOsAction::CreateVolume { container, .. } => {
+                    assert_eq!((index, *container), (0, id(CONTAINER)));
+                }
+                MacOsAction::RenameVolume { volume, .. }
+                | MacOsAction::RecordEnrollment { volume, .. }
+                | MacOsAction::WriteFstabEntry { volume, .. }
+                | MacOsAction::Mount { volume, .. }
+                | MacOsAction::EnableOwnership { volume }
+                | MacOsAction::SetRootOwnership { volume, .. } => {
+                    assert_eq!(*volume, VolumeRef::Established, "{index}");
+                }
+                MacOsAction::WriteSyntheticEntry { .. } | MacOsAction::EnsureBootService => {}
+                other => panic!("an establishment plans no {other:?}"),
+            }
+        }
     }
 
     #[test]
     fn the_fstab_entry_precedes_the_mount_and_ownership_follows_it() {
-        let derived = derive(&spec(), &evidence(TargetResolution::Absent), "test").unwrap();
+        let derived = derive(&spec(), &host(TargetResolution::Absent), "test").unwrap();
         let ids = ids(&derived.native_plan);
         let at = |kind: &str| ids.iter().position(|id| id.ends_with(kind)).unwrap();
         assert!(at("fstab-entry") < at("mount"));
@@ -1059,10 +1000,13 @@ mod tests {
         let derived = derive(&spec(), &established(), "test").unwrap();
         assert_eq!(derived.effects, []);
         assert_eq!(ids(&derived.native_plan), Vec::<String>::new());
-        assert_eq!(
-            derived.storage_identity,
-            Some(StorageIdentity::apfs(uuid(CONTAINER), uuid(VOLUME)).unwrap())
-        );
+        assert_eq!(derived.storage_identity, Some(volume().identity()));
+        assert_eq!(derived.backend_version.as_ref(), "test");
+        // A version that is no build label is no plan.
+        let error = derive(&spec(), &established(), "not a label")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no build label"), "{error}");
     }
 
     /// A part of an established host made not as asked: its name, the
@@ -1071,10 +1015,6 @@ mod tests {
 
     #[test]
     fn each_part_that_is_not_as_asked_plans_its_own_action_and_no_other() {
-        let known = VolumeRef::Known {
-            container: uuid(CONTAINER),
-            volume: uuid(VOLUME),
-        };
         let cases: [Departure; 6] = [
             (
                 "label",
@@ -1088,9 +1028,7 @@ mod tests {
             (
                 "fstab options",
                 |e| {
-                    e.fstab = FstabEvidence::OtherOptions {
-                        volume: uuid(VOLUME),
-                    };
+                    e.fstab = FstabEvidence::OtherOptions { volume: id(VOLUME) };
                 },
                 "00-fstab-entry",
             ),
@@ -1102,10 +1040,10 @@ mod tests {
             (
                 "root mode",
                 |e| {
-                    e.root = RootNode::Directory {
+                    e.root = Node::Directory {
                         uid: 501,
                         gid: 20,
-                        mode: 0o700,
+                        mode: bits(0o700),
                     };
                 },
                 "00-root-ownership",
@@ -1148,16 +1086,24 @@ mod tests {
         assert_eq!(
             rename.precondition.as_ref(),
             &MacOsCondition::VolumeNamed {
-                volume: known,
-                name: "Other".into()
+                volume: known(),
+                name: named("Other"),
             }
         );
+        // A listed name that is no single name has no condition to be
+        // stated under, so the rename is not planned at all.
+        let mut evidence = established();
+        let mut unnameable = volume();
+        unnameable.name = Some("Work/space".into());
+        evidence.target = TargetResolution::Enrolled(unnameable);
+        let error = derive(&spec(), &evidence, "test").unwrap_err().to_string();
+        assert!(error.contains("is not one name"), "{error}");
     }
 
     #[test]
     fn an_adopted_volume_is_enrolled_and_unmounted_from_where_it_is_automounted() {
-        let mut found = evidence(TargetResolution::Adoptable(volume()));
-        found.automounted_at = Some(PathBuf::from("/Volumes/Workspace"));
+        let mut found = host(TargetResolution::Adoptable(volume()));
+        found.automounted_at = Some(at("/Volumes/Workspace"));
         found.ownership_enabled = Some(true);
         let derived = derive(&spec(), &found, "test").unwrap();
         assert_eq!(
@@ -1176,9 +1122,8 @@ mod tests {
 
     #[test]
     fn conflicts_are_never_planned_against_and_say_what_resolves_them() {
-        let duplicate = evidence(TargetResolution::Conflict(TargetConflict::DuplicateLabel {
-            name: "Workspace".into(),
-            volumes: vec![uuid(VOLUME), uuid(CONTAINER)],
+        let duplicate = host(TargetResolution::Conflict(TargetConflict::DuplicateLabel {
+            volumes: vec![id(VOLUME), id(CONTAINER)],
         }));
         let error = derive(&spec(), &duplicate, "test").unwrap_err().to_string();
         assert!(
@@ -1187,38 +1132,13 @@ mod tests {
         );
         assert!(error.contains("AdoptIfValid"), "{error}");
 
-        let mut occupied = evidence(TargetResolution::Enrolled(volume()));
+        let mut occupied = host(TargetResolution::Enrolled(volume()));
         occupied.mount = MountEvidence::Volume {
-            volume: uuid(CONTAINER),
+            volume: id(CONTAINER),
             container: None,
         };
         let error = derive(&spec(), &occupied, "test").unwrap_err().to_string();
         assert!(error.contains("nothing is unmounted"), "{error}");
-    }
-
-    #[test]
-    fn nil_target_components_are_malformed_evidence_before_planning() {
-        for target in [
-            VolumeEvidence {
-                volume: Uuid::nil(),
-                ..volume()
-            },
-            VolumeEvidence {
-                container: Uuid::nil(),
-                ..volume()
-            },
-        ] {
-            let observed = evidence(TargetResolution::Enrolled(target));
-            for request in [spec(), purging()] {
-                assert!(matches!(
-                    derive(&request, &observed, "test"),
-                    Err(BackendError::MalformedEvidence {
-                        tool: "diskutil",
-                        ..
-                    })
-                ));
-            }
-        }
     }
 
     #[test]
@@ -1238,16 +1158,20 @@ mod tests {
         assert_eq!(derived.risks.len(), 1);
         assert_eq!(
             derived.risks[0],
-            PlanRisk::DeleteVolume {
-                volume: ResourceUuid::new(uuid(VOLUME)).unwrap(),
-            }
+            PlanRisk::DeleteVolume { volume: id(VOLUME) }
         );
         let actions = actions(&derived.native_plan, &OperationId::generate()).unwrap();
         assert_eq!(
-            actions[2].postcondition.as_ref(),
-            &MacOsCondition::VolumeNotMounted {
-                volume: uuid(VOLUME)
+            actions[2].action.as_ref(),
+            &MacOsAction::Unmount {
+                volume: id(VOLUME),
+                path: at("/workspace"),
+                force: true,
             }
+        );
+        assert_eq!(
+            actions[2].postcondition.as_ref(),
+            &MacOsCondition::VolumeNotMounted { volume: id(VOLUME) }
         );
         assert_eq!(actions[2].postcondition, actions[3].precondition);
         assert_eq!(
@@ -1260,7 +1184,7 @@ mod tests {
     fn a_purge_deletes_the_enrolled_volume_and_no_volume_that_only_carries_the_label() {
         let error = derive(
             &purging(),
-            &evidence(TargetResolution::Adoptable(volume())),
+            &host(TargetResolution::Adoptable(volume())),
             "test",
         )
         .unwrap_err()
@@ -1270,17 +1194,15 @@ mod tests {
 
     #[test]
     fn a_purge_of_an_enrollment_whose_volume_is_gone_removes_what_is_left() {
-        let mut gone = evidence(TargetResolution::Conflict(
+        let mut gone = host(TargetResolution::Conflict(
             TargetConflict::EnrolledVolumeMissing {
-                container: uuid(CONTAINER),
-                volume: uuid(VOLUME),
+                container: id(CONTAINER),
+                volume: id(VOLUME),
             },
         ));
-        gone.enrollment = Some(StorageIdentity::apfs(uuid(CONTAINER), uuid(VOLUME)).unwrap());
+        gone.enrollment = Some(volume().identity());
         gone.synthetic = SyntheticEvidence::Present;
-        gone.fstab = FstabEvidence::Present {
-            volume: uuid(VOLUME),
-        };
+        gone.fstab = FstabEvidence::Present { volume: id(VOLUME) };
         gone.boot_service = CURRENT;
         let derived = derive(&purging(), &gone, "test").unwrap();
         assert_eq!(
@@ -1301,15 +1223,15 @@ mod tests {
 
     #[test]
     fn a_purged_host_plans_nothing() {
-        let derived = derive(&purging(), &evidence(TargetResolution::Absent), "test").unwrap();
+        let derived = derive(&purging(), &host(TargetResolution::Absent), "test").unwrap();
         assert_eq!(derived.effects, []);
         assert_eq!(ids(&derived.native_plan), Vec::<String>::new());
     }
 
     #[test]
     fn a_host_with_no_startup_container_cannot_create() {
-        let mut no_container = evidence(TargetResolution::Absent);
-        no_container.startup_container = None;
+        let mut no_container = host(TargetResolution::Absent);
+        no_container.startup = None;
         let error = derive(&spec(), &no_container, "test")
             .unwrap_err()
             .to_string();
@@ -1320,7 +1242,7 @@ mod tests {
     fn no_boot_service_when_on_demand() {
         let mut spec = spec();
         spec.availability = AvailabilityPolicy::OnDemand;
-        let derived = derive(&spec, &evidence(TargetResolution::Absent), "test").unwrap();
+        let derived = derive(&spec, &host(TargetResolution::Absent), "test").unwrap();
         assert!(
             !derived
                 .effects
@@ -1330,7 +1252,7 @@ mod tests {
 
     #[test]
     fn the_effects_a_plan_declares_are_the_effects_of_its_actions() {
-        for evidence in [evidence(TargetResolution::Absent), established()] {
+        for evidence in [host(TargetResolution::Absent), established()] {
             for spec in [spec(), purging()] {
                 let derived = derive(&spec, &evidence, "test").unwrap();
                 let actual: Vec<_> = actions(&derived.native_plan, &OperationId::generate())

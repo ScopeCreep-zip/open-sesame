@@ -3,7 +3,8 @@
 //! Consumed by the window manager and the launcher.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use sesame_types::v1::{AppRole, ResolvedApps};
+use sesame_types::v1::exact::identifier::{Identifier, Text};
+use sesame_types::v1::{AppRole, LaunchTag, ResolvedApps};
 use std::collections::BTreeMap;
 
 /// Per-key app binding for hint assignment and launch-or-focus.
@@ -21,7 +22,7 @@ pub struct WmKeyBinding {
     /// Command to launch if no matching window exists (launch-or-focus);
     /// `""` in configuration names none (focus only).
     #[serde(default, with = "launch_field")]
-    pub launch: Option<String>,
+    pub launch: Option<Identifier>,
     /// The desktop role this key follows: the application the desktop's
     /// default for the role names joins `apps`, and launches when `launch`
     /// is unset (see [`WmConfig::with_resolved`]); `"none"` in
@@ -30,11 +31,11 @@ pub struct WmKeyBinding {
     pub role: Option<AppRole>,
     /// Launch profile tags to compose at launch time.
     /// Supports qualified cross-profile references: `"work:corp"`.
-    #[serde(default)]
-    pub tags: Vec<String>,
+    #[serde(default, with = "tags_field")]
+    pub tags: Vec<LaunchTag>,
     /// Additional CLI arguments to pass to the launched command.
-    #[serde(default)]
-    pub launch_args: Vec<String>,
+    #[serde(default, with = "args_field")]
+    pub launch_args: Vec<Text>,
     /// Whether the key is bound: `false` turns it off, so it neither
     /// focuses nor launches and is free for application initials.
     #[serde(default = "enabled")]
@@ -54,6 +55,14 @@ impl Default for WmKeyBinding {
     }
 }
 
+impl WmKeyBinding {
+    /// The name the key launches, when it launches one.
+    #[must_use]
+    pub fn launch_name(&self) -> Option<&str> {
+        self.launch.as_ref().map(Identifier::as_str)
+    }
+}
+
 /// A binding's `enabled` when the configuration leaves it out.
 const fn enabled() -> bool {
     true
@@ -62,18 +71,56 @@ const fn enabled() -> bool {
 /// `launch` in configuration: a command, or `""` for none.
 mod launch_field {
     use serde::{Deserialize, Deserializer, Serializer};
+    use sesame_types::v1::exact::identifier::Identifier;
 
     #[expect(
         clippy::ref_option,
         reason = "serde's `with` passes the field by reference"
     )]
-    pub fn serialize<S: Serializer>(launch: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(launch.as_deref().unwrap_or_default())
+    pub fn serialize<S: Serializer>(launch: &Option<Identifier>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(launch.as_ref().map_or("", Identifier::as_str))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Identifier>, D::Error> {
         let command = String::deserialize(d)?;
-        Ok((!command.is_empty()).then_some(command))
+        if command.is_empty() {
+            return Ok(None);
+        }
+        Identifier::new(command)
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("launch must hold no control character"))
+    }
+}
+
+/// `tags` in configuration: each `"name"` or `"profile:name"`.
+mod tags_field {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use sesame_types::v1::LaunchTag;
+
+    pub fn serialize<S: Serializer>(tags: &[LaunchTag], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(tags.iter().map(ToString::to_string))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<LaunchTag>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|tag| tag.parse().map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
+/// `launch_args` in configuration: strings, each passed on as written.
+mod args_field {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use sesame_types::v1::exact::identifier::Text;
+
+    pub fn serialize<S: Serializer>(args: &[Text], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(args.iter().map(Text::as_str))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Text>, D::Error> {
+        let args = Vec::<String>::deserialize(d)?;
+        Ok(args.into_iter().map(Text::from).collect())
     }
 }
 
@@ -139,19 +186,27 @@ struct BindingLayer {
     #[serde(default)]
     apps: Option<Vec<String>>,
     #[serde(default, deserialize_with = "set_launch")]
-    launch: Option<Setting<String>>,
+    launch: Option<Setting<Identifier>>,
     #[serde(default, deserialize_with = "set_role")]
     role: Option<Setting<AppRole>>,
-    #[serde(default)]
-    tags: Option<Vec<String>>,
-    #[serde(default)]
-    launch_args: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "set_tags")]
+    tags: Option<Vec<LaunchTag>>,
+    #[serde(default, deserialize_with = "set_args")]
+    launch_args: Option<Vec<Text>>,
     #[serde(default)]
     enabled: Option<bool>,
 }
 
-fn set_launch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Setting<String>>, D::Error> {
+fn set_launch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Setting<Identifier>>, D::Error> {
     launch_field::deserialize(d).map(|launch| Some(launch.into()))
+}
+
+fn set_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<LaunchTag>>, D::Error> {
+    tags_field::deserialize(d).map(Some)
+}
+
+fn set_args<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Text>>, D::Error> {
+    args_field::deserialize(d).map(Some)
 }
 
 fn set_role<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Setting<AppRole>>, D::Error> {
@@ -257,7 +312,8 @@ pub(crate) fn default_key_bindings() -> BTreeMap<String, WmKeyBinding> {
     };
     let app = |apps: &[&str], launch: Option<&str>| WmKeyBinding {
         apps: apps.iter().map(|&app| app.to_owned()).collect(),
-        launch: launch.map(str::to_owned),
+        launch: launch
+            .map(|name| Identifier::new(name).expect("a compiled launch name is an identifier")),
         ..WmKeyBinding::default()
     };
     [
@@ -323,8 +379,8 @@ impl WmConfig {
     /// The launch names of the enabled bindings, each once, in key order:
     /// what the launcher is asked to resolve (`LaunchDefaultApps`).
     #[must_use]
-    pub fn launch_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
+    pub fn launch_names(&self) -> Vec<Identifier> {
+        let mut names: Vec<Identifier> = Vec::new();
         for binding in self.key_bindings.values().filter(|b| b.enabled) {
             if let Some(name) = &binding.launch
                 && !names.contains(name)
@@ -369,9 +425,9 @@ impl WmConfig {
                 if !binding
                     .apps
                     .iter()
-                    .any(|pattern| pattern.eq_ignore_ascii_case(id))
+                    .any(|pattern| pattern.eq_ignore_ascii_case(id.as_str()))
                 {
-                    binding.apps.push(id.clone());
+                    binding.apps.push(id.as_str().to_owned());
                 }
             }
             if let (None, Some(app)) = (&binding.launch, role_app) {
@@ -405,6 +461,15 @@ impl Default for WmConfig {
 mod tests {
     use super::*;
     use sesame_types::v1::{DefaultApp, LaunchApp};
+
+    fn identifiers(names: &[&str]) -> Vec<Identifier> {
+        names.iter().map(|name| name.parse().unwrap()).collect()
+    }
+
+    /// `tags` as the configuration spells them.
+    fn spelled(tags: &[LaunchTag]) -> Vec<String> {
+        tags.iter().map(ToString::to_string).collect()
+    }
 
     /// `config` completed from the given role and launch resolutions.
     fn completed(config: &WmConfig, roles: &[DefaultApp], launches: &[LaunchApp]) -> WmConfig {
@@ -440,10 +505,33 @@ mod tests {
         let toml_str = r#"
             apps = ["ghostty"]
             launch = "ghostty"
-            tags = ["dev-rust", "ai-tools"]
+            tags = ["dev-rust", "work:ai-tools"]
         "#;
         let kb: WmKeyBinding = toml::from_str(toml_str).unwrap();
-        assert_eq!(kb.tags, vec!["dev-rust", "ai-tools"]);
+        assert_eq!(spelled(&kb.tags), ["dev-rust", "work:ai-tools"]);
+        assert_eq!(kb.tags[1].profile.as_deref(), Some("work"));
+        let written = toml::to_string(&kb).unwrap();
+        assert_eq!(toml::from_str::<WmKeyBinding>(&written).unwrap(), kb);
+    }
+
+    /// A launch name and a tag are refused where the file is read, in a
+    /// whole binding and in a layer, and what they hold is not repeated.
+    #[test]
+    fn a_launch_name_and_a_tag_are_checked_where_they_are_read() {
+        for field in [
+            "launch = \"private\\nmarker\"",
+            "tags = [\"\"]",
+            "tags = [\"dev\", \"-private:marker\"]",
+            "tags = [\"private:\"]",
+        ] {
+            let layer = format!("[key_bindings.g]\n{field}\n");
+            for error in [
+                toml::from_str::<WmKeyBinding>(field).unwrap_err(),
+                toml::from_str::<WmConfig>(&layer).unwrap_err(),
+            ] {
+                assert!(!error.message().contains("private"), "{}", error.message());
+            }
+        }
     }
 
     #[test]
@@ -453,7 +541,7 @@ mod tests {
             launch = "firefox"
         "#;
         let kb: WmKeyBinding = toml::from_str(toml_str).unwrap();
-        assert_eq!(kb.tags, Vec::<String>::new());
+        assert_eq!(kb.tags, Vec::<LaunchTag>::new());
         assert_eq!(kb.role, None);
         assert!(kb.enabled, "a binding is enabled unless it says otherwise");
     }
@@ -468,7 +556,9 @@ mod tests {
         let kb: WmKeyBinding = toml::from_str(toml_str).unwrap();
         assert_eq!(
             kb.launch_args,
-            vec!["--working-directory=/workspace/user/github.com/org/repo"]
+            [Text::from(
+                "--working-directory=/workspace/user/github.com/org/repo"
+            )]
         );
     }
 
@@ -499,7 +589,7 @@ mod tests {
     fn none_and_an_empty_launch_clear_and_round_trip() {
         let kb: WmKeyBinding =
             toml::from_str("apps = [\"foot\"]\nrole = \"none\"\nlaunch = \"\"\n").unwrap();
-        assert_eq!((kb.role, kb.launch.as_deref()), (None, None));
+        assert_eq!((kb.role, kb.launch_name()), (None, None));
         let written = toml::to_string(&kb).unwrap();
         assert!(
             written.contains("role = \"none\"") && written.contains("launch = \"\""),
@@ -548,7 +638,7 @@ mod tests {
         let configured = bindings("[key_bindings.v]\napps = [\"vivaldi\"]\nlaunch = \"vivaldi\"\n");
         assert_eq!(configured.len(), defaults.len());
         assert_eq!(configured["v"].apps, ["vivaldi"]);
-        assert_eq!(configured["v"].launch.as_deref(), Some("vivaldi"));
+        assert_eq!(configured["v"].launch_name(), Some("vivaldi"));
         assert_eq!(configured["t"], defaults["t"]);
     }
 
@@ -558,11 +648,11 @@ mod tests {
     fn a_configured_binding_keeps_the_compiled_fields_it_leaves_out() {
         let w = &bindings("[key_bindings.w]\nlaunch = \"firefox\"\n")["w"];
         assert_eq!(w.role, Some(AppRole::WebBrowser));
-        assert_eq!(w.launch.as_deref(), Some("firefox"));
+        assert_eq!(w.launch_name(), Some("firefox"));
         let g = &bindings("[key_bindings.g]\ntags = [\"dev\"]\n")["g"];
         assert_eq!(g.apps, ["ghostty", "com.mitchellh.ghostty"]);
-        assert_eq!(g.launch.as_deref(), Some("ghostty"));
-        assert_eq!(g.tags, ["dev"]);
+        assert_eq!(g.launch_name(), Some("ghostty"));
+        assert_eq!(spelled(&g.tags), ["dev"]);
         assert_eq!(
             bindings("[key_bindings.t]\n")["t"],
             default_key_bindings()["t"],
@@ -584,14 +674,14 @@ mod tests {
         assert_eq!(configured["p"].role, Some(AppRole::Video));
         let z = &configured["z"];
         assert!(z.enabled, "a new key starts from an enabled empty binding");
-        assert_eq!((z.role, z.launch.as_deref()), (None, Some("zed-editor")));
+        assert_eq!((z.role, z.launch_name()), (None, Some("zed-editor")));
     }
 
     fn app(role: AppRole, entry_id: &str, window_app_ids: &[&str]) -> DefaultApp {
         DefaultApp {
             role,
-            entry_id: entry_id.to_owned(),
-            window_app_ids: window_app_ids.iter().map(|&id| id.to_owned()).collect(),
+            entry_id: entry_id.parse().unwrap(),
+            window_app_ids: identifiers(window_app_ids),
         }
     }
 
@@ -615,10 +705,10 @@ mod tests {
         );
         let browser = &config.key_bindings["w"];
         assert_eq!(browser.apps, ["com.microsoft.Edge", "microsoft-edge"]);
-        assert_eq!(browser.launch.as_deref(), Some("com.microsoft.Edge"));
+        assert_eq!(browser.launch_name(), Some("com.microsoft.Edge"));
         let music = &config.key_bindings["u"];
         assert_eq!(music.apps, ["spotify", "com.system76.CosmicPlayer"]);
-        assert_eq!(music.launch.as_deref(), Some("com.system76.CosmicPlayer"));
+        assert_eq!(music.launch_name(), Some("com.system76.CosmicPlayer"));
         assert_eq!(
             config.key_bindings["t"],
             WmConfig::default().key_bindings["t"],
@@ -633,7 +723,7 @@ mod tests {
             "t".into(),
             WmKeyBinding {
                 apps: vec!["Com.Mitchellh.Ghostty".into()],
-                launch: Some("ghostty".into()),
+                launch: Some("ghostty".parse().unwrap()),
                 role: Some(AppRole::Terminal),
                 ..WmKeyBinding::default()
             },
@@ -648,7 +738,7 @@ mod tests {
             &[],
         );
         let terminal = &config.key_bindings["t"];
-        assert_eq!(terminal.launch.as_deref(), Some("ghostty"));
+        assert_eq!(terminal.launch_name(), Some("ghostty"));
         assert_eq!(
             terminal.apps,
             ["Com.Mitchellh.Ghostty"],
@@ -678,9 +768,9 @@ mod tests {
 
     fn launched(name: &str, entry_id: &str, window_app_ids: &[&str]) -> LaunchApp {
         LaunchApp {
-            name: name.to_owned(),
-            entry_id: entry_id.to_owned(),
-            window_app_ids: window_app_ids.iter().map(|&id| id.to_owned()).collect(),
+            name: name.parse().unwrap(),
+            entry_id: entry_id.parse().unwrap(),
+            window_app_ids: identifiers(window_app_ids),
         }
     }
 
@@ -696,16 +786,16 @@ mod tests {
             "c".into(),
             WmKeyBinding {
                 apps: vec!["Chromium".into()],
-                launch: Some("chromium".into()),
+                launch: Some("chromium".parse().unwrap()),
                 ..WmKeyBinding::default()
             },
         );
         config.key_bindings.get_mut("s").unwrap().enabled = false;
         let names = config.launch_names();
-        assert!(names.contains(&"chromium".to_owned()), "{names:?}");
-        assert!(!names.contains(&"slack".to_owned()), "s is off: {names:?}");
+        let names: Vec<&str> = names.iter().map(Identifier::as_str).collect();
+        assert!(!names.contains(&"slack"), "s is off: {names:?}");
         assert_eq!(
-            names.iter().filter(|name| *name == "chromium").count(),
+            names.iter().filter(|&&name| name == "chromium").count(),
             1,
             "each name once"
         );
@@ -727,7 +817,7 @@ mod tests {
             "the class is already a pattern, ignoring case; the snap's ID joins"
         );
         assert_eq!(
-            completed.key_bindings["c"].launch.as_deref(),
+            completed.key_bindings["c"].launch_name(),
             Some("chromium"),
             "the launch name stays as configured"
         );
@@ -741,6 +831,6 @@ mod tests {
     /// The compiled `v` names VS Code through its ID, class, or program.
     #[test]
     fn the_compiled_code_binding_launches_by_program_name() {
-        assert_eq!(default_key_bindings()["v"].launch.as_deref(), Some("code"));
+        assert_eq!(default_key_bindings()["v"].launch_name(), Some("code"));
     }
 }

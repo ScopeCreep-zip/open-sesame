@@ -1,6 +1,7 @@
 //! Recovery preserves unresolved ownership; credential consumption is not
 //! evidence that native membership was established or has ended.
 
+use dcbor::TryClone;
 use sesame_storage_types::v1::identity::WorkloadScope;
 use sesame_storage_types::v1::session::{
     LeaseReference, LeaseState, SessionStatus, SuspensionReason,
@@ -75,7 +76,7 @@ impl LeaseCustody {
             // in-memory evidence cannot be retained.
             let backup = durability
                 .reserve_evidence()
-                .and_then(|()| observed.map(WorkloadScope::try_from).transpose());
+                .and_then(|()| observed.map(WorkloadScope::try_clone).transpose());
             let Ok(scope) = backup else {
                 return Err(self.stop_keeper(&mut durability));
             };
@@ -100,7 +101,7 @@ impl LeaseCustody {
         let next = match state {
             LeaseState::Pending => LeaseState::FifoSuspended { reason },
             LeaseState::Attaching | LeaseState::Attached { .. } => LeaseState::Suspended {
-                scope: state.scope().map(WorkloadScope::try_from).transpose()?,
+                scope: state.scope().map(WorkloadScope::try_clone).transpose()?,
                 reason,
             },
             LeaseState::FifoSuspended { .. }
@@ -155,7 +156,7 @@ impl LeaseCustody {
             return self.end(durability, retained, LeaseState::InvalidatedByBoot);
         }
         self.check_scope(retained)?;
-        if record.status.state.unconsumed() && self.clock.wall_now() > record.attach_deadline {
+        if record.status.state.unconsumed() && self.past_deadline(record) {
             return self.end(durability, retained, LeaseState::Expired);
         }
         let evidence = durability.unobserved(retained);

@@ -7,19 +7,20 @@ use sesame_storage_protocol::v1::service::{
     ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse,
 };
 use sesame_storage_protocol::v1::{
-    AuthorizeRecoveryRequest, ClientHello, HelperCapability, HelperErrorCode, HelperOperation,
-    HelperRequest, HelperResponse, HelperResult, InspectRequest, MAX_MESSAGE_SIZE,
-    PROTOCOL_VERSION,
+    AuthorizeRecoveryRequest, HelperCall, HelperErrorCode, HelperRequest, HelperResponse,
+    HelperResult, InspectRequest, MAX_MESSAGE_SIZE, PROTOCOL_VERSION,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::plan::OperationId;
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
-use sesame_types::v1::Daemon;
+use sesame_types::v1::exact::Held;
 use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::identifier::ServiceUnit;
+use sesame_types::v1::{Daemon, HelperCapability};
 
 use super::{ServiceRunner, Session, helper_error, refusal_code};
 use crate::v1::authentication::context::AuthenticatedClient;
-use crate::v1::testing::RecordingService;
+use crate::v1::testing::{RecordingService, current_hello, frame_as, held, hello};
 use crate::v1::transport::frame::AuthenticatedFrame;
 use sesame_storage_backend::v1::BackendError;
 use sesame_storage_engine::v1::authentication::{AuthorizationError, AuthorizationRefusal};
@@ -35,40 +36,47 @@ fn session() -> (Arc<RecordingService>, Session) {
     (service, session)
 }
 
-fn frame(operation: HelperOperation) -> Vec<u8> {
-    serde_json::to_vec(&HelperRequest {
-        request_id: "req-1".into(),
-        operation,
-    })
-    .unwrap()
+fn frame<R: HelperCall>(request: R) -> Vec<u8> {
+    frame_as("req-1", request)
 }
 
 fn negotiate_frame() -> Vec<u8> {
-    frame(HelperOperation::Negotiate(ClientHello {
-        protocol_version: PROTOCOL_VERSION,
-        client_version: "test".into(),
-    }))
+    frame(current_hello())
 }
 
 fn inspect_frame() -> Vec<u8> {
-    frame(HelperOperation::Inspect(InspectRequest {
+    frame(InspectRequest {
         spec: WorkspaceStorageSpec::default_for_user(
             sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
         ),
-    }))
+    })
 }
 
 fn authenticated(bytes: &[u8]) -> AuthenticatedFrame<'_> {
     AuthenticatedFrame::for_test(bytes)
 }
 
-fn reply(session: &mut Session, bytes: &[u8]) -> HelperResponse {
+/// Whether `response` echoes the identifier every [`frame`] is sent under.
+fn correlated(response: &HelperResponse) -> bool {
+    response.answers("req-1")
+}
+
+fn reply(session: &mut Session, bytes: &[u8]) -> Held<HelperResponse> {
     let reply = session.handle(&authenticated(bytes)).unwrap();
     assert!(
         reply.hold.is_none(),
         "no reply of these operations carries a hold"
     );
-    sesame_types::v1::archive::decode(reply.record.as_ref()).unwrap()
+    held(reply.record.as_ref())
+}
+
+/// Negotiate, and what the session's hello offers.
+fn offered(session: &mut Session) -> sesame_types::v1::HelperCapabilities {
+    let negotiation = reply(session, &negotiate_frame());
+    let HelperResult::Negotiated(hello) = &negotiation.result else {
+        panic!("negotiation failed")
+    };
+    hello.capabilities
 }
 
 fn error_code(response: &HelperResponse) -> Option<HelperErrorCode> {
@@ -98,7 +106,7 @@ fn operations_before_negotiation_are_rejected_without_dispatch() {
     let (service, mut session) = session();
     let response = reply(&mut session, &inspect_frame());
     assert_eq!(error_code(&response), Some(HelperErrorCode::NotNegotiated));
-    assert_eq!(response.request_id, "req-1");
+    assert!(correlated(&response));
     assert!(service.principals.lock().unwrap().is_empty());
 }
 
@@ -141,33 +149,42 @@ fn linux_principal_is_passed_unchanged_to_every_dispatch() {
 #[test]
 fn incompatible_version_does_not_negotiate() {
     let (_, mut session) = session();
-    for protocol_version in [5, PROTOCOL_VERSION + 1] {
+    for protocol_version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let response = reply(
             &mut session,
-            &frame(HelperOperation::Negotiate(ClientHello {
-                protocol_version,
-                client_version: "private-marker".into(),
-            })),
+            &frame(hello(protocol_version, "private-marker")),
         );
         assert_eq!(
             error_code(&response),
             Some(HelperErrorCode::ProtocolIncompatible)
         );
-        assert_eq!(response.request_id, "req-1");
+        assert!(correlated(&response));
         assert!(!session.is_negotiated());
     }
 }
 
+/// A reply too large for its connection is replaced by the refusal reserved
+/// for it, which echoes the whole identifier in its own spelling.
 #[test]
-fn replacement_correlates_the_entire_escaped_id() {
+fn replacement_correlates_the_entire_identifier() {
     let (_, mut session) = session();
     reply(&mut session, &negotiate_frame());
-    let mut request = HelperRequest::decode(&session.owner.scope(), &inspect_frame()).unwrap();
-    request.request_id = "é\"".repeat(100);
-    let mut session = session.with_reply_capacity(580);
-    let response = reply(&mut session, &serde_json::to_vec(&request).unwrap());
+    let id = "é\"".repeat(100);
+    let request = frame_as(
+        &id,
+        InspectRequest {
+            spec: WorkspaceStorageSpec::default_for_user(
+                sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
+            ),
+        },
+    );
+    // `{0: h'..', 1: [14, {0: 19}]}`: the refusal is its identifier's 300
+    // bytes and eleven more, and the inspection it replaces is longer.
+    let refusal = 5 + id.len() + 6;
+    let mut session = session.with_reply_capacity(refusal);
+    let response = reply(&mut session, &request);
     assert_eq!(error_code(&response), Some(HelperErrorCode::Internal));
-    assert_eq!(response.request_id, request.request_id);
+    assert!(response.answers(&id));
 }
 
 #[test]
@@ -184,7 +201,9 @@ fn impossible_reply_capacity_refuses_before_effect() {
 #[test]
 fn replaced_hello_does_not_authorize_dispatch() {
     let (service, session) = session();
-    let mut session = session.with_reply_capacity(180);
+    // Room for the refusal, `{0: h'req-1', 1: [14, {0: 19}]}`, and not for
+    // a hello, which states four keys more.
+    let mut session = session.with_reply_capacity(16);
     let response = reply(&mut session, &negotiate_frame());
     assert_eq!(error_code(&response), Some(HelperErrorCode::Internal));
     assert!(!session.is_negotiated());
@@ -196,18 +215,17 @@ fn replaced_hello_does_not_authorize_dispatch() {
 #[test]
 fn malformed_input_never_reflects_unknown_field_names() {
     let (_, mut session) = session();
-    let bytes = br#"{"private-field-marker":1}"#;
+    // `{"private-field-marker": 1}`: a key no request states.
+    let bytes = b"\xa1\x74private-field-marker\x01";
     let answer = session.handle(&authenticated(bytes)).unwrap();
+    // `{1: [14, {0: 20}]}`: the refusal alone, with no identifier to echo.
     assert_eq!(
         answer.record.as_ref(),
-        br#"{"request_id":"","result":{"Error":{"code":"InvalidRequest"}}}"#
+        [0xa1, 0x01, 0x82, 0x0e, 0xa1, 0x00, 0x14]
     );
-    let response: HelperResponse =
-        sesame_types::v1::archive::decode(answer.record.as_ref()).unwrap();
-    let HelperResult::Error(error) = response.result else {
-        panic!("malformed request accepted")
-    };
-    assert_eq!(error.code, HelperErrorCode::InvalidRequest);
+    let response = held(answer.record.as_ref());
+    assert!(response.request_id.is_none());
+    assert_eq!(error_code(&response), Some(HelperErrorCode::InvalidRequest));
     assert!(answer.hold.is_none());
 }
 
@@ -219,7 +237,7 @@ fn adding_a_runner_cannot_expand_a_negotiated_session() {
     let mut session = session.with_services(runner.clone());
     let result = session.handle(&authenticated(&run_frame())).unwrap();
     assert!(result.hold.is_none());
-    let response = sesame_types::v1::archive::decode(result.record.as_ref()).expect("reply");
+    let response = held(result.record.as_ref());
     assert_eq!(
         error_code(&response),
         Some(HelperErrorCode::CapabilityUnavailable)
@@ -241,7 +259,7 @@ fn double_negotiation_is_rejected() {
 fn oversized_frame_is_rejected_before_decode() {
     let (service, mut session) = session();
     reply(&mut session, &negotiate_frame());
-    let oversized = vec![b' '; MAX_MESSAGE_SIZE + 1];
+    let oversized = vec![0; MAX_MESSAGE_SIZE + 1];
     let response = reply(&mut session, &oversized);
     assert_eq!(error_code(&response), Some(HelperErrorCode::InvalidRequest));
     assert!(service.principals.lock().unwrap().is_empty());
@@ -251,8 +269,9 @@ fn oversized_frame_is_rejected_before_decode() {
 fn trailing_data_is_rejected() {
     let (service, mut session) = session();
     reply(&mut session, &negotiate_frame());
+    // The request, then an empty map.
     let mut bytes = inspect_frame();
-    bytes.extend_from_slice(b"{\"extra\":1}");
+    bytes.push(0xa0);
     assert_eq!(
         error_code(&reply(&mut session, &bytes)),
         Some(HelperErrorCode::InvalidRequest)
@@ -263,9 +282,8 @@ fn trailing_data_is_rejected() {
 #[test]
 fn malformed_frame_gets_exactly_one_error_reply() {
     let (_, mut session) = session();
-    let reply = session.handle(&authenticated(b"not json")).unwrap();
-    let response: HelperResponse =
-        sesame_types::v1::archive::decode(reply.record.as_ref()).unwrap();
+    let reply = session.handle(&authenticated(b"not a record")).unwrap();
+    let response = held(reply.record.as_ref());
     assert_eq!(error_code(&response), Some(HelperErrorCode::InvalidRequest));
 }
 
@@ -275,12 +293,10 @@ fn authorize_recovery_is_dispatched() {
     reply(&mut session, &negotiate_frame());
     let response = reply(
         &mut session,
-        &frame(HelperOperation::AuthorizeRecovery(
-            AuthorizeRecoveryRequest {
-                operation_id: OperationId::generate(),
-                authorization: AuthorizationEvidence::default(),
-            },
-        )),
+        &frame(AuthorizeRecoveryRequest {
+            operation_id: OperationId::generate(),
+            authorization: AuthorizationEvidence::default(),
+        }),
     );
     assert_eq!(
         error_code(&response),
@@ -309,20 +325,23 @@ fn failed_application_is_reported_once_without_native_text() {
         }
     }
 
+    use sesame_types::v1::exact::identifier::{Build, ProductDomain};
+
     let root = CustodyRoot::new();
+    let owner = Arc::new(Governance::start());
     let journal = Arc::new(
         FileJournal::open(
+            Arc::clone(&owner),
             root.path(),
             CustodyPolicy::user_private(),
             "journal",
             &JournalIdentity {
-                product_domain: "io.example.test".into(),
-                helper_version: "test".into(),
+                product_domain: ProductDomain::new("io.example.test").unwrap(),
+                helper_version: Build::new("test").unwrap(),
             },
         )
         .unwrap(),
     );
-    let owner = Arc::new(Governance::start());
     let backend = failing_application(BackendError::Inaccessible {
         subject: "private-native-subject".into(),
         source: Box::new(std::io::Error::from_raw_os_error(13)),
@@ -342,20 +361,22 @@ fn failed_application_is_reported_once_without_native_text() {
         AuthenticatedClient::test_default(),
     );
     assert_eq!(error_code(&reply(&mut session, &negotiate_frame())), None);
-    let prepare = frame(HelperOperation::Prepare(PrepareRequest {
+    let prepare = frame(PrepareRequest {
         spec: WorkspaceStorageSpec::default_for_user(
             sesame_storage_types::v1::scope::AccountName::new("test").unwrap(),
         ),
-    }));
-    let HelperResult::Prepared(prepared) = reply(&mut session, &prepare).result else {
+    });
+    let planned = reply(&mut session, &prepare);
+    let HelperResult::Prepared(prepared) = &planned.result else {
         panic!("expected a prepared plan");
     };
     let (plan_id, token, _) = prepared.plan.approve().into_parts();
-    let apply = frame(HelperOperation::Apply(ApplyRequest {
+    drop(planned);
+    let apply = frame(ApplyRequest {
         plan_id,
         token,
         authorization: AuthorizationEvidence::default(),
-    }));
+    });
     // Include warnings so a second report by the session fails this test.
     let (response, log) =
         sesame_logging::v1::capture_log(tracing::Level::WARN, || reply(&mut session, &apply));
@@ -462,7 +483,7 @@ fn only_a_history_not_enrolled_is_answered_precondition_unmet() {
     use crate::v1::audit_custody::CustodyServiceError;
 
     let unenrolled = CustodyServiceError::NotEnrolled {
-        installation: uuid::Uuid::new_v4(),
+        installation: sesame_types::v1::InstallationUuid::from_uuid(uuid::Uuid::new_v4()),
     };
     assert_eq!(
         custody_error(&unenrolled).code,
@@ -490,19 +511,13 @@ fn only_a_history_not_enrolled_is_answered_precondition_unmet() {
 #[test]
 fn unavailable_audit_custody_is_not_advertised_or_dispatched() {
     let (service, mut session) = session();
-    let negotiation = reply(&mut session, &negotiate_frame());
-    let HelperResult::Negotiated(hello) = negotiation.result else {
-        panic!("negotiation failed")
-    };
-    assert!(!hello.capabilities.contains(&HelperCapability::AuditCustody));
+    assert!(!offered(&mut session).contains(HelperCapability::AuditCustody));
     let response = reply(
         &mut session,
-        &frame(HelperOperation::AuditCustody(Box::new(
-            sesame_storage_protocol::v1::AuditCustodyRequest {
-                installation_id: uuid::Uuid::new_v4(),
-                operation: sesame_storage_protocol::v1::CustodyOperation::Retained,
-            },
-        ))),
+        &frame(sesame_storage_protocol::v1::AuditCustodyRequest {
+            installation_id: sesame_types::v1::InstallationUuid::from_uuid(uuid::Uuid::new_v4()),
+            operation: sesame_storage_protocol::v1::CustodyOperation::Retained,
+        }),
     );
     assert_eq!(
         error_code(&response),
@@ -521,42 +536,36 @@ fn backend_detail_does_not_leave_the_helper() {
             stderr: "secret native detail".into(),
         },
     };
-    assert_eq!(
-        serde_json::to_string(&helper_error(&error)).unwrap(),
-        r#"{"code":"IoError"}"#
-    );
+    // A refusal is its code, and the record has no field for more.
+    let HelperError { code } = helper_error(&error);
+    assert_eq!(code, HelperErrorCode::IoError);
     let conflict = CoordinatorError::Conflict {
         diagnostic: Some(sesame_storage_types::v1::StorageDiagnostic::DuplicateLabel),
     };
-    assert_eq!(
-        serde_json::to_string(&helper_error(&conflict)).unwrap(),
-        r#"{"code":"Conflict"}"#
-    );
+    let HelperError { code } = helper_error(&conflict);
+    assert_eq!(code, HelperErrorCode::Conflict);
 }
 
 #[test]
 fn unavailable_attachment_is_not_advertised_or_dispatched() {
     use sesame_storage_protocol::v1::session::{AttachRequest, AttachToken};
+    use sesame_storage_types::v1::ids::{Generation, LeaseId};
+    use sesame_storage_types::v1::session::LeaseReference;
     let (service, mut session) = session();
-    let request = HelperOperation::Attach(AttachRequest {
-        lease: sesame_types::v1::archive::decode(
-            br#"{"lease_id":"0190a5d8-0000-7000-8000-000000000001","generation":0}"#,
-        )
-        .unwrap(),
+    let bytes = frame(AttachRequest {
+        lease: LeaseReference {
+            lease_id: LeaseId::new(uuid::Uuid::from_u128(1)).unwrap(),
+            generation: Generation::INITIAL,
+        },
         token: AttachToken::from_entropy([19; 32]),
     });
-    let bytes = frame(request);
     assert_eq!(
         error_code(&reply(&mut session, &bytes)),
         Some(HelperErrorCode::NotNegotiated)
     );
-    let negotiation = reply(&mut session, &negotiate_frame());
-    let HelperResult::Negotiated(hello) = negotiation.result else {
-        panic!("negotiation failed")
-    };
-    assert!(!hello.capabilities.contains(&HelperCapability::Attach));
+    assert!(!offered(&mut session).contains(HelperCapability::Attach));
     let response = reply(&mut session, &bytes);
-    assert_eq!(response.request_id, "req-1");
+    assert!(correlated(&response));
     assert_eq!(
         error_code(&response),
         Some(HelperErrorCode::CapabilityUnavailable)
@@ -570,7 +579,12 @@ fn unavailable_attachment_is_not_advertised_or_dispatched() {
 struct RecordingRunner {
     asked: Mutex<Vec<(AuthenticatedClient, Daemon)>>,
     kept: Mutex<Option<std::os::unix::net::UnixStream>>,
+    /// The unit it states, in place of the daemon's own.
     unit: Option<String>,
+}
+
+fn unit(name: &str) -> ServiceUnit {
+    ServiceUnit::new(name).unwrap()
 }
 
 impl ServiceRunner for RecordingRunner {
@@ -587,10 +601,12 @@ impl ServiceRunner for RecordingRunner {
         *self.kept.lock().unwrap() = Some(kept);
         Ok((
             RunServiceResponse {
-                unit: self
-                    .unit
-                    .clone()
-                    .unwrap_or_else(|| request.daemon.account_unit(1000)),
+                unit: unit(
+                    &self
+                        .unit
+                        .clone()
+                        .unwrap_or_else(|| request.daemon.account_unit(1000)),
+                ),
             },
             given.into(),
         ))
@@ -608,10 +624,10 @@ impl ServiceRunner for RecordingRunner {
 }
 
 fn run_frame() -> Vec<u8> {
-    frame(HelperOperation::RunService(RunServiceRequest {
+    frame(RunServiceRequest {
         daemon: Daemon::Secrets,
         authorization: AuthorizationEvidence::default(),
-    }))
+    })
 }
 
 #[test]
@@ -619,10 +635,10 @@ fn abandoning_a_reserved_call_releases_the_frame_and_session_without_dispatch() 
     use std::io::Read;
     use std::os::unix::net::UnixStream;
 
-    let (mut peer, held) = UnixStream::pair().unwrap();
+    let (mut peer, socket) = UnixStream::pair().unwrap();
     peer.set_nonblocking(true).unwrap();
     let runner = Arc::new(RecordingRunner {
-        kept: Mutex::new(Some(held)),
+        kept: Mutex::new(Some(socket)),
         ..RecordingRunner::default()
     });
     let owner = Arc::downgrade(&runner);
@@ -635,10 +651,10 @@ fn abandoning_a_reserved_call_releases_the_frame_and_session_without_dispatch() 
         reserved.operation,
         &raw const request.operation
     ));
-    let refusal: HelperResponse =
-        sesame_types::v1::archive::decode(reserved.refusal.as_ref()).unwrap();
-    assert_eq!(refusal.request_id, "req-1");
+    let refusal = held(reserved.refusal.as_ref());
+    assert!(correlated(&refusal));
     assert_eq!(error_code(&refusal), Some(HelperErrorCode::Internal));
+    drop(refusal);
     assert!(owner.upgrade().unwrap().asked.lock().unwrap().is_empty());
     let mut byte = [0];
     assert_eq!(
@@ -680,7 +696,9 @@ fn replaced_or_undelivered_service_reply_closes_the_hold_without_redispatch() {
         let mut session = session.with_services(runner.clone());
         reply(&mut session, &negotiate_frame());
         assert!(session.is_negotiated());
-        let mut session = session.with_reply_capacity(256);
+        // Room for a unit of the daemon's own name, and not for one of the
+        // longest a unit's name may be.
+        let mut session = session.with_reply_capacity(128);
         let request = HelperRequest::decode(&session.owner.scope(), &run_frame()).unwrap();
         let mut reserved = session.reserve(&request).unwrap();
         let length = reserved.refusal.as_ref().len();
@@ -694,9 +712,8 @@ fn replaced_or_undelivered_service_reply_closes_the_hold_without_redispatch() {
         } else {
             assert_eq!(released.try_recv(), Ok((length, true)));
         }
-        let response: HelperResponse =
-            sesame_types::v1::archive::decode(answer.record.as_ref()).unwrap();
-        assert_eq!(response.request_id, "req-1");
+        let response = held(answer.record.as_ref());
+        assert!(correlated(&response));
         let mut kept = runner.kept.lock().unwrap().take().unwrap();
         kept.set_nonblocking(true).unwrap();
         let mut byte = [0];
@@ -729,10 +746,7 @@ fn replaced_or_undelivered_service_reply_closes_the_hold_without_redispatch() {
 #[test]
 fn unavailable_services_are_not_advertised_or_dispatched() {
     let (service, mut session) = session();
-    let HelperResult::Negotiated(hello) = reply(&mut session, &negotiate_frame()).result else {
-        panic!("negotiation failed")
-    };
-    assert!(!hello.capabilities.contains(&HelperCapability::Service));
+    assert!(!offered(&mut session).contains(HelperCapability::Service));
     assert_eq!(
         error_code(&reply(&mut session, &run_frame())),
         Some(HelperErrorCode::CapabilityUnavailable)
@@ -748,32 +762,27 @@ fn a_run_is_asked_of_the_runner_and_its_reply_carries_the_hold() {
     let runner = Arc::new(RecordingRunner::default());
     let (_, session) = session();
     let mut session = session.with_services(Arc::clone(&runner) as Arc<_>);
-    let HelperResult::Negotiated(hello) = reply(&mut session, &negotiate_frame()).result else {
-        panic!("negotiation failed")
-    };
-    assert!(hello.capabilities.contains(&HelperCapability::Service));
+    assert!(offered(&mut session).contains(HelperCapability::Service));
 
     let answered = session.handle(&authenticated(&run_frame())).unwrap();
     assert!(answered.hold.is_some(), "a run's reply carries its hold");
-    let response: HelperResponse =
-        sesame_types::v1::archive::decode(answered.record.as_ref()).unwrap();
-    let HelperResult::ServiceRunning(running) = response.result else {
+    let response = held(answered.record.as_ref());
+    let HelperResult::ServiceRunning(running) = &response.result else {
         panic!("a run was answered {:?}", response.result)
     };
-    assert_eq!(running.unit, Daemon::Secrets.account_unit(1000));
+    assert_eq!(running.unit, unit(&Daemon::Secrets.account_unit(1000)));
     let asked = runner.asked.lock().unwrap();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].0, *session.client());
     assert_eq!(asked[0].1, Daemon::Secrets);
     drop(asked);
 
-    let reload = frame(HelperOperation::ReloadService(ReloadServiceRequest {
+    let reload = frame(ReloadServiceRequest {
         daemon: Daemon::Profile,
-    }));
+    });
     let refused = session.handle(&authenticated(&reload)).unwrap();
     assert!(refused.hold.is_none());
-    let response: HelperResponse =
-        sesame_types::v1::archive::decode(refused.record.as_ref()).unwrap();
+    let response = held(refused.record.as_ref());
     assert_eq!(
         error_code(&response),
         Some(HelperErrorCode::PreconditionUnmet)

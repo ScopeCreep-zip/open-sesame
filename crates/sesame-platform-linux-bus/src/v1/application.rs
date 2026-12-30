@@ -5,6 +5,7 @@
 
 use super::dbus::Session;
 use sesame_types::v1::PrivateCause;
+use sesame_types::v1::exact::identifier::Text;
 use std::collections::HashMap;
 use zbus::DBusError as _;
 use zbus::Variant;
@@ -23,7 +24,7 @@ pub enum Activation<'a> {
     /// Start, or present its main window (`Activate`).
     Activate,
     /// Open these files or URLs (`Open`).
-    Open(&'a [String]),
+    Open(&'a [Text]),
     /// Run desktop action `action` (`ActivateAction`).
     Action(&'a str),
 }
@@ -137,7 +138,10 @@ pub async fn activate(
     let data = platform_data(token);
     let called = match activation {
         Activation::Activate => proxy.call_method("Activate", &(data,)).await,
-        Activation::Open(uris) => proxy.call_method("Open", &(uris, data)).await,
+        Activation::Open(uris) => {
+            let uris: Vec<&str> = uris.iter().map(Text::as_str).collect();
+            proxy.call_method("Open", &(uris, data)).await
+        }
         Activation::Action(action) => {
             let parameters: Vec<Variant<'_>> = Vec::new();
             proxy

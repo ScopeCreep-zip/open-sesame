@@ -43,11 +43,13 @@ use sesame_platform_linux_bus::v1::systemd::{
 use sesame_platform_unix::v1::account;
 use sesame_storage_protocol::v1::HelperError;
 use sesame_storage_protocol::v1::service::{
-    ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest, RunServiceResponse, ServiceEnd,
+    FailureStatus, ReloadServiceRequest, ReloadServiceResponse, RunServiceRequest,
+    RunServiceResponse, ServiceEnd,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_types::v1::exact::driver::{Governance, Scope};
-use sesame_types::v1::{Daemon, HelperProtection, ServiceManagerMeasured, WritableDirectory};
+use sesame_types::v1::exact::identifier::{ServiceUnit, Text};
+use sesame_types::v1::{Daemon, HelperProtections, ServiceManagerMeasured, WritableDirectory};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::attachment::Units;
@@ -66,7 +68,7 @@ pub struct LinuxServices {
     /// The helper protections that are not in effect, as the helper reads
     /// them of itself: stated to each service it starts, which holds them
     /// to its floor.
-    unenforced: Vec<HelperProtection>,
+    unenforced: HelperProtections,
 }
 
 impl LinuxServices {
@@ -75,7 +77,7 @@ impl LinuxServices {
         identity: PeerIdentity,
         units: Arc<Units>,
         authorizer: Arc<dyn OperationAuthorizer>,
-        unenforced: Vec<HelperProtection>,
+        unenforced: HelperProtections,
         owner: Arc<Governance>,
     ) -> Self {
         Self {
@@ -109,8 +111,10 @@ impl LinuxServices {
 
     fn started(&self, daemon: Daemon) -> Result<(RunServiceResponse, OwnedFd), ServiceError> {
         let uid = self.identity.effective_uid();
-        let plan = Plan::of(daemon, uid, &installation_directory()?, &self.unenforced)?;
+        let plan = Plan::of(daemon, uid, &installation_directory()?, self.unenforced)?;
         let name = daemon.account_unit(uid);
+        // Held to the reply's rule before the manager is asked anything.
+        let stated = stated(&name)?;
         let unit = Arc::<str>::from(name.as_str());
         let (kept, given) =
             start_with_hold(|| hold(&self.units.runtime), || self.replace(&plan, &name))?;
@@ -127,7 +131,7 @@ impl LinuxServices {
                 report_end(&unit, &mut hold, owner.scope(), end).await;
             }
         });
-        Ok((RunServiceResponse { unit: name }, given))
+        Ok((RunServiceResponse { unit: stated }, given))
     }
 
     fn replace(&self, plan: &Plan, name: &str) -> Result<(), ServiceError> {
@@ -177,7 +181,8 @@ impl ServiceRunner for LinuxServices {
                 if let Ok(mut refusals) = REFUSALS.lock() {
                     refusals.served((client.effective_uid().as_raw(), daemon));
                 }
-                tracing::info!(identity = %client.audit(), unit = %running.unit, "service running");
+                let unit: &str = running.unit.as_ref();
+                tracing::info!(identity = %client.audit(), unit, "service running");
             })
             .map_err(|error| refused(client, daemon, &error))
     }
@@ -192,7 +197,8 @@ impl ServiceRunner for LinuxServices {
         // A reload is asked of the authority as a run is, with no
         // interaction: the running service was authorized with it.
         self.authorize(client, daemon, &AuthorizationEvidence::default())
-            .and_then(|()| {
+            .and_then(|()| stated(&name))
+            .and_then(|unit| {
                 self.units
                     .runtime
                     .block_on(self.units.manager.reload_unit(&name))
@@ -206,10 +212,19 @@ impl ServiceRunner for LinuxServices {
                             }
                         }
                     })
+                    .map(|()| ReloadServiceResponse { unit })
             })
-            .map(|()| ReloadServiceResponse { unit: name })
             .map_err(|error| refused(client, daemon, &error))
     }
+}
+
+/// `name` as a reply states it: a concrete service of the manager, which
+/// every unit this module names is.
+fn stated(name: &str) -> Result<ServiceUnit, ServiceError> {
+    ServiceUnit::new(name).map_err(|_| ServiceError::Location {
+        what: "service unit",
+        detail: format!("{name} is not a concrete service's name"),
+    })
 }
 
 /// How long one account's daemon is refused with one error before that
@@ -369,7 +384,7 @@ impl Plan {
         daemon: Daemon,
         uid: u32,
         installation: &Path,
-        unenforced: &[HelperProtection],
+        unenforced: HelperProtections,
     ) -> Result<Self, ServiceError> {
         if uid == 0 {
             return Err(ServiceError::Root);
@@ -402,7 +417,7 @@ impl Plan {
         uid: u32,
         executable: &Path,
         layout: &Layout,
-        unenforced: &[HelperProtection],
+        unenforced: HelperProtections,
     ) -> Result<Self, ServiceError> {
         let located = |what: &'static str, path: sesame_layout::v1::Result<PathBuf>| {
             let path = path.map_err(|error| ServiceError::Location {
@@ -548,7 +563,7 @@ async fn watch(
         ended = manager.service_end(&name) => match ended {
             Ok(ended) => {
                 tracing::info!(unit = %name, result = %ended.result, status = ended.exit_status, "service ended");
-                Some((hold, service_end(ended)))
+                Some((hold, service_end(&ended)))
             }
             // Its state is not known: the asker reads the hold closed with
             // no record, and its next run stops the unit.
@@ -576,10 +591,8 @@ async fn report_end(
     end: ServiceEnd,
 ) {
     let deadline = tokio::time::Instant::now() + super::SEND_TIMEOUT;
-    match scope
-        .run(tokio::time::sleep_until(deadline), |turn| end.encode(turn))
-        .await
-    {
+    let expiry = tokio::time::sleep_until(deadline);
+    match end.encode_async(&scope, expiry).await {
         Ok(Ok(record)) => match tokio::time::timeout_at(deadline, hold.write_all(&record)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -593,12 +606,16 @@ async fn report_end(
 }
 
 /// How a unit ended, as the protocol states it.
-fn service_end(ended: ServiceEnded) -> ServiceEnd {
-    match (ended.result.as_str(), u8::try_from(ended.exit_status)) {
+fn service_end(ended: &ServiceEnded) -> ServiceEnd {
+    // A status of zero or past a byte is no exit status of a failure.
+    let status = u8::try_from(ended.exit_status)
+        .ok()
+        .and_then(FailureStatus::new);
+    match (ended.result.as_str(), status) {
         ("success", _) => ServiceEnd::Success,
-        ("exit-code", Ok(status)) if status != 0 => ServiceEnd::Exited { status },
-        _ => ServiceEnd::Failed {
-            result: ended.result,
+        ("exit-code", Some(status)) => ServiceEnd::Exited { status },
+        (result, _) => ServiceEnd::Failed {
+            result: Text::from(result),
         },
     }
 }
@@ -606,6 +623,7 @@ fn service_end(ended: ServiceEnded) -> ServiceEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::HelperProtection;
 
     #[test]
     fn repeated_manager_failures_log_each_native_identity_once_without_the_message() {
@@ -632,14 +650,10 @@ mod tests {
                 };
                 for _ in 0..2 {
                     let answer = refused(&client, daemon, &error);
-                    assert_eq!(
-                        answer.code,
-                        sesame_storage_protocol::v1::HelperErrorCode::IoError
-                    );
-                    assert_eq!(
-                        serde_json::to_string(&answer).unwrap(),
-                        r#"{"code":"IoError"}"#
-                    );
+                    // A refusal is its code, and the record has no field
+                    // for more.
+                    let HelperError { code } = answer;
+                    assert_eq!(code, sesame_storage_protocol::v1::HelperErrorCode::IoError);
                 }
             }
         });
@@ -655,13 +669,13 @@ mod tests {
         Layout::of_account(Path::new("/home/alice"), 1000)
     }
 
-    fn told(daemon: Daemon, unenforced: &[HelperProtection]) -> Plan {
+    fn told(daemon: Daemon, unenforced: HelperProtections) -> Plan {
         let executable = PathBuf::from("/usr/bin").join(daemon.name());
         Plan::at(daemon, 1000, &executable, &layout(), unenforced).unwrap()
     }
 
     fn plan(daemon: Daemon) -> Plan {
-        told(daemon, &[])
+        told(daemon, HelperProtections::EMPTY)
     }
 
     /// A unit names the account's default locations, the daemon's own
@@ -682,13 +696,12 @@ mod tests {
                 "SESAME_HELPER_UNENFORCED=none".to_owned(),
             ]
         );
-        let lacking = told(
-            Daemon::Secrets,
-            &[
-                HelperProtection::ListenerOptions,
-                HelperProtection::DescriptorRefusal,
-            ],
-        );
+        // Stated in any order, written in the kind's.
+        let stated = HelperProtections::of(&[
+            HelperProtection::DescriptorRefusal,
+            HelperProtection::ListenerOptions,
+        ]);
+        let lacking = told(Daemon::Secrets, stated);
         assert_eq!(
             lacking.environment.last().map(String::as_str),
             Some("SESAME_HELPER_UNENFORCED=listener-options,descriptor-refusal")
@@ -696,10 +709,7 @@ mod tests {
         // What the unit states is what its service reads back.
         assert_eq!(
             sesame_types::v1::named::<HelperProtection>("listener-options,descriptor-refusal"),
-            Ok(vec![
-                HelperProtection::ListenerOptions,
-                HelperProtection::DescriptorRefusal
-            ])
+            Ok(stated)
         );
         assert_eq!(secrets.session_bus, "/run/user/1000/bus");
         assert_eq!(
@@ -730,21 +740,22 @@ mod tests {
     #[test]
     fn root_an_unknown_account_and_another_installations_daemon_are_not_served() {
         let installation = tempfile::tempdir().unwrap();
+        let none = HelperProtections::EMPTY;
         assert!(matches!(
-            Plan::of(Daemon::Secrets, 0, installation.path(), &[]),
+            Plan::of(Daemon::Secrets, 0, installation.path(), none),
             Err(ServiceError::Root)
         ));
         let uid = sesame_platform_unix::v1::process::effective_uid();
         if uid != 0 && account::home_for_uid(uid).unwrap().is_some() {
             assert!(matches!(
-                Plan::of(Daemon::Secrets, uid, installation.path(), &[]),
+                Plan::of(Daemon::Secrets, uid, installation.path(), none),
                 Err(ServiceError::NotInstalled {
                     daemon: Daemon::Secrets,
                     ..
                 })
             ));
             std::fs::write(installation.path().join(Daemon::Secrets.name()), b"").unwrap();
-            let served = Plan::of(Daemon::Secrets, uid, installation.path(), &[]).unwrap();
+            let served = Plan::of(Daemon::Secrets, uid, installation.path(), none).unwrap();
             assert_eq!(
                 Path::new(&served.executable),
                 installation.path().join(Daemon::Secrets.name())
@@ -756,15 +767,15 @@ mod tests {
     /// status that is not zero, or the manager's own name for any other.
     #[test]
     fn a_units_end_is_told_as_the_manager_states_it() {
-        let ended = |result: &str, exit_status| ServiceEnded {
-            result: result.to_owned(),
-            exit_status,
+        let told = |result: &str, exit_status| {
+            service_end(&ServiceEnded {
+                result: result.to_owned(),
+                exit_status,
+            })
         };
-        assert_eq!(service_end(ended("success", 0)), ServiceEnd::Success);
-        assert_eq!(
-            service_end(ended("exit-code", 3)),
-            ServiceEnd::Exited { status: 3 }
-        );
+        assert_eq!(told("success", 0), ServiceEnd::Success);
+        assert_eq!(told("exit-code", 3), exited(3));
+        assert_eq!(told("exit-code", 255), exited(255));
         for (result, status) in [
             ("signal", 15),
             ("watchdog", 6),
@@ -772,11 +783,23 @@ mod tests {
             ("exit-code", 256),
         ] {
             assert_eq!(
-                service_end(ended(result, status)),
+                told(result, status),
                 ServiceEnd::Failed {
-                    result: result.to_owned()
+                    result: Text::from(result)
                 }
             );
+        }
+        // A unit of this module is a concrete service; a template is not.
+        assert!(stated(&Daemon::Secrets.account_unit(1000)).is_ok());
+        assert!(matches!(
+            stated("sesame@.service"),
+            Err(ServiceError::Location { .. })
+        ));
+    }
+
+    fn exited(status: u8) -> ServiceEnd {
+        ServiceEnd::Exited {
+            status: FailureStatus::new(status).unwrap(),
         }
     }
 
@@ -884,18 +907,12 @@ mod tests {
     async fn only_a_complete_service_end_is_published() {
         use std::io::Read;
         let owner = Governance::start();
+        // `[1, {0: 7}]` is written whole; an end past the hold's bound is
+        // not written at all. A failure of status zero cannot be stated.
+        let over = Text::from("x".repeat(1024).as_str());
         for (end, expected) in [
-            (
-                ServiceEnd::Exited { status: 7 },
-                &br#"{"Exited":{"status":7}}"#[..],
-            ),
-            (ServiceEnd::Exited { status: 0 }, b""),
-            (
-                ServiceEnd::Failed {
-                    result: "x".repeat(1024),
-                },
-                b"",
-            ),
+            (exited(7), &[0x82, 0x01, 0xa1, 0x00, 0x07][..]),
+            (ServiceEnd::Failed { result: over }, b""),
         ] {
             let (mut kept, given) = hold(&tokio::runtime::Handle::current()).unwrap();
             report_end("test.service", &mut kept, owner.scope(), end).await;

@@ -70,7 +70,7 @@ fn prepare(h: &Harness) -> WorkspaceStoragePlan {
 fn apply(
     h: &Harness,
     who: &AuthenticatedClient,
-    plan: WorkspaceStoragePlan,
+    plan: &WorkspaceStoragePlan,
 ) -> Result<WorkspaceStorageOutcome, CoordinatorError> {
     let (plan_id, token, _) = plan.approve().into_parts();
     h.coordinator
@@ -130,7 +130,10 @@ fn prepare_derives_requirement_and_uses_injected_wall_clock() {
         plan.authorization(),
         AuthorizationRequirement::Administrative
     );
-    assert_eq!(plan.expires_at(), h.clock.wall_now() + PLAN_LIFETIME);
+    assert_eq!(
+        plan.expires_at().get(),
+        Some(h.clock.wall_now() + PLAN_LIFETIME)
+    );
     assert_eq!(plan.effects(), &[StorageEffect::CreateStorage]);
 }
 
@@ -155,30 +158,39 @@ fn prepare_rejects_conflicting_state() {
     no_intent_or_mutation(&h);
 }
 
-#[test]
-fn evidence_limit_includes_both_string_delimiters() {
-    #[derive(serde::Serialize)]
-    #[serde(transparent)]
-    struct Transcript(String);
-    impl sesame_types::v1::exact::Payload for Transcript {
-        type Storage = Vec<u8>;
+/// A transcript's ceiling: 4 MiB, of which a string or a list of this size
+/// spends five bytes on its head (`0x7a`, `0x5a` or `0x9a`, then a length
+/// of four bytes).
+const TRANSCRIPT: usize = 4 * 1024 * 1024;
+
+/// The four bytes a head states `length` in.
+fn stated(length: usize) -> [u8; 4] {
+    u32::try_from(length).unwrap().to_be_bytes()
+}
+
+/// The digest of `parts` fed one after another, by no codec of ours.
+fn digest_of(parts: &[&[u8]]) -> super::Digest {
+    let mut expected = blake3::Hasher::new();
+    for part in parts {
+        expected.update(part);
     }
+    super::Digest::from_bytes(*expected.finalize().as_bytes())
+}
+
+#[test]
+fn evidence_limit_includes_the_texts_head() {
+    use super::{NativeEvidence, plan_digest};
 
     let owner = sesame_types::v1::exact::driver::Governance::start();
-    let mut input = Transcript("x".repeat(4 * 1024 * 1024 - 2));
-    let mut expected = blake3::Hasher::new();
-    expected.update(b"\"");
-    expected.update(input.0.as_bytes());
-    expected.update(b"\"");
+    let digest = |evidence: &String| plan_digest::<NativeEvidence<String>, _>(&owner, evidence);
+    let length = TRANSCRIPT - 5;
+    let mut input = "x".repeat(length);
     assert_eq!(
-        super::plan_digest(&owner, &super::NativeEvidence(&input)).unwrap(),
-        super::Digest::from_bytes(*expected.finalize().as_bytes())
+        digest(&input).unwrap(),
+        digest_of(&[&[0x7a], &stated(length), input.as_bytes()])
     );
-    input.0.push('x');
-    assert!(matches!(
-        super::plan_digest(&owner, &super::NativeEvidence(&input)),
-        Err(CoordinatorError::Digest)
-    ));
+    input.push('x');
+    assert!(matches!(digest(&input), Err(CoordinatorError::Digest)));
 }
 
 #[test]
@@ -187,58 +199,55 @@ fn specification_limit_includes_the_complete_policy() {
     use sesame_storage_types::v1::WorkspaceMountPoint;
 
     let owner = sesame_types::v1::exact::driver::Governance::start();
-    let prefix = br#"{"mount_point":{"path":[47"#;
-    let suffix = br#"]},"owner":"test","encryption":{"enforcement":"Preferred","scope":"PlatformManaged"},"availability":"AtBoot","volume_name":"Workspace","case_sensitive":false,"root_mode":493,"conflict_resolution":"Reject","destruction":"PreserveData"}"#;
-    let remaining = owner.scope::<Specification<'_>>().bytes() - prefix.len() - suffix.len();
-    // Each 'a' contributes ",97"; each 'x' contributes ",120".
-    let wide = remaining % 3;
-    let narrow = (remaining - 4 * wide) / 3;
-    let mut name = "x".repeat(wide);
-    name.push_str(&"a".repeat(narrow));
-    let mut expected = blake3::Hasher::new();
-    expected
-        .update(prefix)
-        .update(",120".repeat(wide).as_bytes())
-        .update(",97".repeat(narrow).as_bytes())
-        .update(suffix);
+    let digest = |policy: &WorkspaceStorageSpec| plan_digest::<Specification, _>(&owner, policy);
+    // `{0: h'/aaa..', 1: h'test', 2: {0: 1, 1: 0}, 3: 0, 4: h'Workspace',
+    //   5: false, 6: 0o755, 7: 0, 8: 0}`: the mount point fills what the
+    // other fields leave.
+    let prefix = [0xa9, 0x00, 0x5a];
+    let suffix = b"\x01\x44test\x02\xa2\x00\x01\x01\x00\x03\x00\x04\x49Workspace\x05\xf4\
+        \x06\x19\x01\xed\x07\x00\x08\x00";
+    let length = owner.scope::<Specification>().bytes() - prefix.len() - 4 - suffix.len();
+    let mut path = format!("/{}", "a".repeat(length - 1));
     let mut policy = spec();
-    policy.mount_point = WorkspaceMountPoint::new(format!("/{name}")).unwrap();
+    policy.mount_point = WorkspaceMountPoint::new(path.as_str()).unwrap();
     assert_eq!(
-        plan_digest(&owner, &Specification(&policy)).unwrap(),
-        super::Digest::from_bytes(*expected.finalize().as_bytes())
+        digest(&policy).unwrap(),
+        digest_of(&[&prefix, &stated(length), path.as_bytes(), suffix])
     );
-    name.replace_range(wide..=wide, "x");
-    policy.mount_point = WorkspaceMountPoint::new(format!("/{name}")).unwrap();
-    assert!(matches!(
-        plan_digest(&owner, &Specification(&policy)),
-        Err(CoordinatorError::Digest)
-    ));
+    path.push('a');
+    policy.mount_point = WorkspaceMountPoint::new(path.as_str()).unwrap();
+    assert!(matches!(digest(&policy), Err(CoordinatorError::Digest)));
 }
 
 #[test]
-fn ordered_effect_limit_includes_separators_and_preserves_order() {
+fn ordered_effect_limit_includes_the_lists_head_and_preserves_order() {
     use super::{OrderedEffects, plan_digest};
 
     let owner = sesame_types::v1::exact::driver::Governance::start();
-    // Opening bracket, 524283 eight-byte entries, then 17 and 22 bytes.
-    let mut effects = vec![StorageEffect::Mount; 524_283];
+    let digest = |effects: &[StorageEffect]| plan_digest::<OrderedEffects, _>(&owner, effects);
+    // Each effect is its number, one byte: mount is 4, destroy 13 and
+    // configure-mount-point 1.
+    let count = TRANSCRIPT - 5;
+    let mut effects = vec![StorageEffect::Mount; count - 2];
     effects.extend([
         StorageEffect::DestroyStorage,
         StorageEffect::ConfigureMountPoint,
     ]);
-    let mut bytes = String::from("[");
-    bytes.push_str(&"\"Mount\",".repeat(524_283));
-    bytes.push_str(r#""DestroyStorage","ConfigureMountPoint"]"#);
-    assert_eq!(bytes.len(), 4 * 1024 * 1024);
+    let committed = digest(&effects).unwrap();
     assert_eq!(
-        plan_digest(&owner, &OrderedEffects(&effects)).unwrap(),
-        super::Digest::from_bytes(*blake3::hash(bytes.as_bytes()).as_bytes())
+        committed,
+        digest_of(&[
+            &[0x9a],
+            &stated(count),
+            &vec![0x04; count - 2],
+            &[0x0d, 0x01]
+        ])
     );
-    effects[524_283] = StorageEffect::RepairOwnership;
-    assert!(matches!(
-        plan_digest(&owner, &OrderedEffects(&effects)),
-        Err(CoordinatorError::Digest)
-    ));
+    // The same effects in another order are another commitment.
+    effects.swap(count - 2, count - 1);
+    assert_ne!(digest(&effects).unwrap(), committed);
+    effects.push(StorageEffect::Mount);
+    assert!(matches!(digest(&effects), Err(CoordinatorError::Digest)));
 }
 
 #[test]
@@ -258,7 +267,7 @@ fn partial_evidence_encoding_cannot_publish_a_plan() {
     let plan = prepare(&h);
     h.authorizer.grant();
     queue_successful_apply(&h);
-    apply(&h, &client(), plan).unwrap();
+    apply(&h, &client(), &plan).unwrap();
     assert_eq!(h.backend.applied(), ["create"]);
 }
 
@@ -274,7 +283,7 @@ fn apply_orders_gates_intent_and_mutation() {
     h.authorizer.grant();
     queue_successful_apply(&h);
 
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
 
     assert_eq!(outcome.completed().len(), 1);
     assert_eq!(plan_state(&h, &plan_id), PlanState::Consumed);
@@ -317,18 +326,34 @@ fn established_intent_persists_only_the_recovery_principal() {
     let plan = prepare(&h);
     h.authorizer.grant();
     queue_successful_apply(&h);
-    apply(&h, &client(), plan).unwrap();
+    apply(&h, &client(), &plan).unwrap();
     let Some(JournalEvent::Established { intent }) = h.journal.events().into_iter().next() else {
         panic!("first event must be Established");
     };
     assert_eq!(intent.recovery_principal, client().recovery_principal());
-    let json = serde_json::to_value(&intent).unwrap();
-    assert!(json.get("principal").is_none());
-    assert!(
-        json["recovery_principal"]["MacOs"]
-            .get("audit_session")
-            .is_none()
-    );
+    // Every field of an intent, named: none is the live principal, and the
+    // durable one has no audit session among its own.
+    let crate::v1::journal::OperationIntent {
+        operation_id: _,
+        plan_id: _,
+        recovery_principal,
+        canonical_spec: _,
+        spec_digest: _,
+        evidence_digest: _,
+        effect_digest: _,
+        effects: _,
+        storage_identity: _,
+        protocol_version: _,
+        backend_version: _,
+        actions: _,
+    } = intent;
+    assert!(matches!(
+        recovery_principal,
+        sesame_storage_types::v1::authorization::principal::RecoveryPrincipal::MacOs {
+            code: _,
+            effective_uid: _,
+        }
+    ));
 }
 
 #[test]
@@ -339,7 +364,7 @@ fn replay_after_consumption_is_rejected() {
     let token = PlanToken::from_entropy([1; 32]);
     h.authorizer.grant();
     queue_successful_apply(&h);
-    apply(&h, &client(), plan).unwrap();
+    apply(&h, &client(), &plan).unwrap();
     assert!(matches!(
         h.coordinator.apply(
             &client(),
@@ -397,7 +422,7 @@ fn wrong_principal_or_session_is_rejected_before_authorization() {
     let h = harness();
     let plan = prepare(&h);
     let other_session = client().with_session(9);
-    assert!(apply(&h, &other_session, plan).is_err());
+    assert!(apply(&h, &other_session, &plan).is_err());
     stopped_before_authorization(&h);
 }
 
@@ -408,7 +433,7 @@ fn concurrent_mutation_is_busy() {
     let plan_id = *plan.plan_id();
     let _held = h.coordinator.exclusive().unwrap();
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::MutationBusy)
     ));
     stopped_before_authorization(&h);
@@ -428,7 +453,7 @@ fn poisoned_lock_is_not_busy() {
             .join();
     });
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::MutationLockPoisoned)
     ));
     stopped_before_authorization(&h);
@@ -448,7 +473,7 @@ fn every_authorization_refusal_releases_without_further_work() {
             refusal,
             source: Box::new(std::io::Error::other("injected native refusal")),
         });
-        match apply(&h, &client(), plan) {
+        match apply(&h, &client(), &plan) {
             Err(CoordinatorError::Authorization(error)) => {
                 assert_eq!(error.refusal, refusal);
                 assert_eq!(error.source.to_string(), "injected native refusal");
@@ -471,7 +496,7 @@ fn classification_drift_cancels_before_authorization() {
         .plan_store
         .tamper_authorization_for_test(&plan_id, AuthorizationRequirement::None);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::AuthorizationClassificationDrift { .. })
     ));
     stopped_before_authorization(&h);
@@ -498,7 +523,7 @@ fn expiry_during_authorization_cancels() {
     let plan = prepare(&h);
     let plan_id = *plan.plan_id();
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::ExpiredAfterAuthorization)
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
@@ -516,15 +541,15 @@ fn plan_and_durable_intent_commit_the_same_evidence_transcript() {
     h.backend.queue_inspection(&[0, 42, 255]);
     h.backend.queue_plan(derived(create_actions()));
     let plan = h.coordinator.prepare(&client(), &spec()).unwrap();
-    let expected =
-        sesame_storage_types::v1::plan::Digest::from_bytes(*blake3::hash(b"[0,42,255]").as_bytes());
+    // The fake's evidence is committed to as one byte string: `h'002aff'`.
+    let expected = digest_of(&[&[0x43, 0x00, 0x2a, 0xff]]);
     assert_eq!(plan.evidence_digest(), &expected);
     h.authorizer.grant();
     h.backend.queue_inspection(&[0, 42, 255]);
     h.backend.queue_plan(derived(create_actions()));
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
-    apply(&h, &client(), plan).unwrap();
+    apply(&h, &client(), &plan).unwrap();
     assert!(matches!(
         h.journal.events().first(),
         Some(JournalEvent::Established { intent }) if intent.evidence_digest == expected
@@ -540,7 +565,7 @@ fn equal_transcripts_cannot_hide_different_observations() {
     h.backend
         .queue_evidence(FakeEvidence::omitted_field(b"evidence-1"));
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::EvidenceDrift)
     ));
     assert_eq!(plan_state(&h, &id), PlanState::Cancelled);
@@ -576,7 +601,7 @@ fn evidence_drift_cancels_without_intent() {
     h.authorizer.grant();
     h.backend.queue_inspection(b"evidence-2");
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::EvidenceDrift)
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
@@ -596,7 +621,7 @@ fn effect_drift_cancels_without_intent() {
         RecoveryPolicy::RequiresFreshAuthorization,
     )]));
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::EffectDrift)
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Cancelled);
@@ -612,7 +637,7 @@ fn conflict_on_reinspection_cancels_even_with_unchanged_evidence() {
     h.backend
         .queue_inspection_state(state(StorageAvailability::Conflicting), b"evidence-1");
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::Conflict { .. })
     ));
     assert_eq!(calls_after_prepare(&h), [BackendCall::Inspect]);
@@ -630,7 +655,7 @@ fn expiry_during_materialization_prevents_establishment() {
     h.backend
         .delay_materialization(h.clock.clone(), PLAN_LIFETIME);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::ExpiredAfterAuthorization)
     ));
     assert!(matches!(
@@ -657,7 +682,7 @@ fn materialized_actions_must_match_the_authorized_effects() {
     h.authorizer.grant();
     queue_successful_apply(&h);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::EffectSemanticDrift)
     ));
     assert!(matches!(
@@ -680,7 +705,7 @@ fn identity_drift_cancels_without_intent() {
         Some(StorageIdentity::apfs(uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2)).unwrap());
     h.backend.queue_plan(changed);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::StorageIdentityChanged)
     ));
     no_intent_or_mutation(&h);
@@ -731,17 +756,18 @@ fn reinspection_cannot_substitute_native_actions_or_backend_attribution() {
         StorageEffect::CreateStorage,
         RecoveryPolicy::RetryIfPreconditionsUnchanged,
     )]);
-    replacement.backend_version = "replacement-2".into();
+    replacement.backend_version =
+        sesame_types::v1::exact::identifier::Build::new("replacement-2").unwrap();
     h.backend.queue_plan(replacement);
     queue_converging_creation(&h);
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     let restored = h
         .journal
         .reload()
         .operation(*outcome.operation_id())
         .unwrap()
         .unwrap();
-    assert_eq!(restored.intent.backend_version, "fake-1");
+    assert_eq!(restored.intent.backend_version.as_ref(), "fake-1");
     assert_eq!(restored.intent.actions, create_actions());
     assert_eq!(h.backend.applied(), ["create"]);
 }
@@ -760,7 +786,7 @@ fn intent_not_written_releases_and_never_mutates() {
     h.backend.queue_plan(derived(create_actions()));
     h.journal.fail_append(0, InjectedFailure::NotWritten);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::Journal(_))
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Ready);
@@ -778,7 +804,7 @@ fn indeterminate_intent_quarantines_and_never_mutates() {
     h.journal
         .fail_append(0, InjectedFailure::IndeterminateAfterWrite);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::Journal(_))
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Reserved);
@@ -800,7 +826,7 @@ fn indeterminate_before_write_quarantines_without_persisting_event() {
     h.journal
         .fail_append(0, InjectedFailure::IndeterminateBeforeWrite);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::Journal(_))
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Reserved);
@@ -817,7 +843,7 @@ fn started_record_failure_prevents_mutation() {
     h.backend.queue_condition("create.post", false);
     h.backend.queue_condition("create.pre", true);
     h.journal.fail_append(1, InjectedFailure::NotWritten);
-    assert!(apply(&h, &client(), plan).is_err());
+    assert!(apply(&h, &client(), &plan).is_err());
     assert_eq!(h.backend.applied(), Vec::<String>::new());
     assert!(matches!(
         h.journal.events().as_slice(),
@@ -846,7 +872,7 @@ fn unconverged_action_requires_recovery_after_consumption() {
     }
     h.backend.queue_condition("create.pre", true);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::RecoveryRequired { .. })
     ));
     assert_eq!(plan_state(&h, &plan_id), PlanState::Consumed);
@@ -880,7 +906,7 @@ fn pre_satisfied_postcondition_is_already_satisfied_not_completed() {
     h.backend.queue_plan(derived(create_actions()));
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     assert_eq!(outcome.already_satisfied(), &[StorageEffect::CreateStorage]);
     assert_eq!(outcome.completed().len(), 0);
     assert_eq!(outcome.deferred().len(), 0);
@@ -902,7 +928,7 @@ fn approval_deferral_is_not_reported_as_reboot() {
     );
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     assert_eq!(outcome.interruption(), InterruptionRequirement::Approval);
 }
 
@@ -929,13 +955,15 @@ fn file_journal(
 ) -> crate::v1::journal::FileJournal<FakeAction, FakeCondition> {
     use crate::v1::journal::{FileJournal, JournalIdentity};
     use sesame_platform_unix::v1::custody::CustodyPolicy;
+    use sesame_types::v1::exact::identifier::{Build, ProductDomain};
     FileJournal::open(
+        Arc::new(sesame_types::v1::exact::driver::Governance::start()),
         path,
         CustodyPolicy::user_private(),
         "journal",
         &JournalIdentity {
-            product_domain: "io.example.test".into(),
-            helper_version: "test".into(),
+            product_domain: ProductDomain::new("io.example.test").unwrap(),
+            helper_version: Build::new("test").unwrap(),
         },
     )
     .unwrap()
@@ -949,7 +977,7 @@ fn escaped_device_identity() -> StorageIdentity {
         luks_uuid: None,
         backing: BackingIdentity::Device {
             persistent_id: DeviceIdentifier::new("\"".repeat(255)).unwrap(),
-            size_bytes: std::num::NonZeroU64::new(4096).unwrap(),
+            size_bytes: sesame_types::v1::exact::Positive::new(4096).unwrap(),
         },
     }
 }
@@ -997,7 +1025,7 @@ fn reserved_outcomes_survive_identity_admission_and_reopen() {
         if matches!(case, Case::RefusedIdentity) {
             crate::v1::journal::REFUSE_IDENTITY.set(true);
         }
-        let result = apply(&h, &client(), plan);
+        let result = apply(&h, &client(), &plan);
         assert!(!crate::v1::journal::REFUSE_IDENTITY.get());
         assert_eq!(h.backend.applied(), ["create"]);
         let (id, failure) = match result {
@@ -1049,7 +1077,7 @@ fn failed_outcome_write_leaves_started_for_recovery_without_repeating_the_effect
     // No postcondition result: the executor must record Indeterminate.
     h.journal.fail_append(2, InjectedFailure::NotWritten);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::Journal(
             crate::v1::traits::JournalAppendError::NotWritten { .. }
         ))
@@ -1082,7 +1110,7 @@ fn late_completion_during_backoff_prevents_a_second_application() {
     h.backend.queue_condition("create.pre", true);
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     assert_eq!(
         outcome.completed()[0].completion,
         Completion::ConvergedAfterError
@@ -1107,7 +1135,7 @@ fn precondition_lost_during_backoff_allows_only_observation() {
         }
         h.backend.queue_condition("create.pre", false);
         h.backend.queue_final(true);
-        let result = apply(&h, &client(), plan);
+        let result = apply(&h, &client(), &plan);
         assert_eq!(h.backend.applied(), ["create"]);
         if converges {
             assert_eq!(result.unwrap().completed().len(), 1);
@@ -1144,7 +1172,7 @@ fn a_failed_command_is_applied_again_while_its_precondition_holds() {
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(true);
 
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     assert_eq!(h.backend.applied(), ["create", "create"]);
     assert_eq!(h.clock.sleeps(), [Duration::from_millis(500)]);
     assert_eq!(outcome.completed().len(), 1);
@@ -1166,7 +1194,7 @@ fn a_failed_command_is_not_applied_again_once_its_precondition_is_gone() {
     h.backend.queue_condition("create.pre", false);
 
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::RecoveryRequired { .. })
     ));
     assert_eq!(h.backend.applied(), ["create"]);
@@ -1207,7 +1235,7 @@ fn final_verification_refuses_every_incomplete_action_without_publishing_success
     h.backend.queue_condition("create.post", true);
     h.backend.queue_condition("mount.post", true);
     h.backend.queue_final(true);
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     let id = *outcome.operation_id();
     for prior in [
         None,
@@ -1272,7 +1300,7 @@ fn applications_of_a_failing_command_end_at_the_actions_deadline() {
     let Err(CoordinatorError::RecoveryRequired {
         operation_id,
         failure: super::OperationFailure::Application,
-    }) = apply(&h, &client(), plan)
+    }) = apply(&h, &client(), &plan)
     else {
         panic!("expected a verified application failure");
     };
@@ -1329,7 +1357,7 @@ fn the_identity_an_action_observes_is_given_to_the_actions_after_it() {
         .queue_execution("mount", Ok(ActionOutcome::Executed));
     h.backend.queue_condition("mount.post", true);
     h.backend.queue_final(true);
-    apply(&h, &client(), plan).unwrap();
+    apply(&h, &client(), &plan).unwrap();
 
     // Nothing is established while the creation runs; everything after
     // it is given what the creation's postcondition observed.
@@ -1357,7 +1385,7 @@ fn final_verification_failure_requires_recovery() {
     h.backend.queue_condition("create.post", true);
     h.backend.queue_final(false);
     assert!(matches!(
-        apply(&h, &client(), plan),
+        apply(&h, &client(), &plan),
         Err(CoordinatorError::RecoveryRequired { .. })
     ));
 }
@@ -1391,7 +1419,7 @@ fn status_is_restricted_to_the_recovery_principal() {
     let plan = prepare(&h);
     h.authorizer.grant();
     queue_successful_apply(&h);
-    let outcome = apply(&h, &client(), plan).unwrap();
+    let outcome = apply(&h, &client(), &plan).unwrap();
     let status = h
         .coordinator
         .status(&client().with_session(77), *outcome.operation_id())

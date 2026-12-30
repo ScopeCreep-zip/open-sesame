@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
-use sesame_types::v1::UnitProtection;
+use sesame_types::v1::{UnitProtection, UnitProtections};
 
 /// Where each protection's effect is read.
 #[derive(Debug, Clone, Copy)]
@@ -134,14 +134,13 @@ pub fn in_effect(protection: UnitProtection, places: &Places<'_>) -> Result<bool
     }
 }
 
-/// The protections of `stated` that are not in effect in this process, in
-/// `stated`'s order. One whose effect is not read is not in effect, and
-/// is logged as a warning with why.
+/// The protections of `stated` that are not in effect in this process. One
+/// whose effect is not read is not in effect, and is logged as a warning
+/// with why.
 #[must_use]
-pub fn unenforced(stated: &[UnitProtection], places: &Places<'_>) -> Vec<UnitProtection> {
+pub fn unenforced(stated: UnitProtections, places: &Places<'_>) -> UnitProtections {
     stated
-        .iter()
-        .copied()
+        .members()
         .filter(|protection| match in_effect(*protection, places) {
             Ok(in_effect) => !in_effect,
             Err(error) => {
@@ -235,8 +234,13 @@ mod tests {
         assert!(!in_effect(System, &places).unwrap());
         assert!(!in_effect(Home, &places).unwrap());
         assert_eq!(
-            unenforced(&[System, Home, SessionBus, Network], &places),
-            [System, Home, Network]
+            unenforced(UnitProtections::ALL, &places),
+            UnitProtections::of(&[System, Home, Network])
+        );
+        // Only what is asked about is reported.
+        assert_eq!(
+            unenforced(UnitProtections::of(&[SessionBus, Network]), &places),
+            UnitProtections::from(Network)
         );
         let absent = root.path().join("absent");
         let not_there = Places {
@@ -270,8 +274,8 @@ mod tests {
             );
         }
         assert_eq!(
-            unenforced(&[System, Home, SessionBus, Network], &unnamed),
-            [System, Home, SessionBus, Network]
+            unenforced(UnitProtections::ALL, &unnamed),
+            UnitProtections::ALL
         );
     }
 }

@@ -11,8 +11,6 @@
 
 use std::fmt;
 
-use serde::Serialize;
-
 use crate::v1::error::{LeadingDotPolicy, ValidationError, validate_component};
 
 /// A validated namespace path of one or more segments in remote spelling.
@@ -20,27 +18,9 @@ use crate::v1::error::{LeadingDotPolicy, ValidationError, validate_component};
 /// Represents the organizational hierarchy between server and
 /// repository. GitHub uses a single segment (organization or user).
 /// GitLab uses one or more segments (group/subgroup/...).
-/// Deserialization goes through the validating constructor.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NamespacePath {
     segments: Vec<String>,
-}
-
-impl From<NamespacePath> for String {
-    fn from(ns: NamespacePath) -> String {
-        ns.to_string()
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for NamespacePath {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        NamespacePath::new(&s).map_err(serde::de::Error::custom)
-    }
 }
 
 impl NamespacePath {
@@ -235,26 +215,5 @@ mod tests {
     fn accepts_embedded_dots_in_segment() {
         let ns = NamespacePath::new("foo..bar").unwrap();
         assert_eq!(ns.root_segment(), "foo..bar");
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let original = NamespacePath::new("Group/SubGroup").unwrap();
-        let json = serde_json::to_string(&original).unwrap();
-        assert_eq!(json, "\"Group/SubGroup\"");
-        let parsed: NamespacePath = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-        assert_eq!(original, parsed);
-    }
-
-    #[test]
-    fn serde_rejects_invalid() {
-        let result: Result<NamespacePath, _> = sesame_types::v1::archive::decode(br#""""#);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn serde_rejects_double_slash() {
-        let result: Result<NamespacePath, _> = sesame_types::v1::archive::decode(br#""org//sub""#);
-        assert!(result.is_err());
     }
 }

@@ -28,6 +28,8 @@ sesame-crypto = { workspace = true }
 sesame-auth = { workspace = true }
 # The picker search's window matching (no frecency: no SQLite).
 sesame-fuzzy = { workspace = true }
+# The fallible copies of what a reply lends.
+dcbor = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true }

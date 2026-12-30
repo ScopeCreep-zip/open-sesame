@@ -1,9 +1,10 @@
 use rusqlite::Connection;
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError, LifecycleStore};
+use sesame_types::v1::exact::DecodeError;
 use sesame_types::v1::exact::driver::{Governance, Stopped};
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionFailure,
-    TransitionIntent, TransitionOutcome, TransitionStatus, TrustProfileName,
+    DaemonId, PrivateCause, ProfileAvailability, ProfileId, TransitionExecution, TransitionFailure,
+    TransitionId, TransitionIntent, TransitionOutcome, TransitionStatus, TrustProfileName,
 };
 use std::future::pending;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 
 fn intent() -> TransitionIntent {
     TransitionIntent {
-        operation_id: Uuid::new_v4(),
+        operation_id: TransitionId::generate(),
         target: ProfileId::new(),
         profile: TrustProfileName::try_from("work").unwrap(),
         requested_by: DaemonId::new(),
@@ -31,7 +32,9 @@ fn store_for(connection: Connection) -> Result<LifecycleStore, LifecycleError> {
 #[tokio::test]
 async fn expiry_before_commit_rolls_back_the_confirmed_row() {
     use std::task::Poll;
-    for expire_at in 1..=4 {
+    // Admission and publication of the record's preparation, of its write and
+    // of the transaction.
+    for expire_at in 1..=6 {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("operations.db");
         let mut store = open(&path);
@@ -104,7 +107,7 @@ async fn restart_retains_interrupted_admission_and_blocks_duplicate_mutation() {
         Admission::Retained(status) if status == expected)
     );
     let mut competing = request.clone();
-    competing.operation_id = Uuid::new_v4();
+    competing.operation_id = TransitionId::generate();
     assert!(matches!(
         restarted.admit(&competing, executor, pending()).await,
         Err(LifecycleError::Conflict)
@@ -276,7 +279,7 @@ async fn malformed_retained_evidence_is_failure_not_absence() {
             "UPDATE lifecycle_operations SET intent=?1 WHERE operation=?2",
             rusqlite::params![
                 br#"{"private-marker":true}"#.as_slice(),
-                request.operation_id.as_bytes().as_slice()
+                request.operation_id.as_uuid().as_bytes().as_slice()
             ],
         )
         .unwrap();
@@ -291,19 +294,16 @@ async fn malformed_retained_evidence_is_failure_not_absence() {
     let retained = error.clone();
     let private = std::error::Error::source(&retained).unwrap();
     assert!(private.source().is_none());
-    let shared = private
-        .downcast_ref::<sesame_types::v1::PrivateCause>()
-        .unwrap();
+    let shared = private.downcast_ref::<PrivateCause>().unwrap();
+    // One retained cause, shared by every clone, and it is the class alone.
     assert!(std::ptr::eq(
-        cause.inspect::<sesame_types::v1::archive::Error>().unwrap(),
-        shared
-            .inspect::<sesame_types::v1::archive::Error>()
-            .unwrap()
+        cause.inspect::<DecodeError>().unwrap(),
+        shared.inspect::<DecodeError>().unwrap()
     ));
-    let (class, line, column) = cause.position().unwrap();
-    assert_eq!(class, sesame_types::v1::archive::Class::Data);
-    assert_eq!(line, 1);
-    assert!(column > 0);
+    assert_eq!(
+        PrivateCause::decode_class(&retained),
+        Some(DecodeError::Malformed)
+    );
     assert!(!format!("{error} {error:?}").contains("private-marker"));
 }
 
@@ -348,7 +348,9 @@ async fn invalid_callers_do_not_poison_the_writer() {
         store.admit(&request, executor, pending()).await,
         Err(LifecycleError::Invalid)
     ));
-    request.operation_id = Uuid::nil();
+    // A nil operation cannot be stated; an intent that compensates itself
+    // can, and is no intent.
+    request.compensates = Some(request.operation_id);
     assert_eq!(
         store
             .lookup(&request, pending())
@@ -472,7 +474,7 @@ async fn compensation_requires_retained_applied_execution_of_exact_parent() {
     let original = intent();
     let executor = DaemonId::new();
     let mut compensation = original.clone();
-    compensation.operation_id = Uuid::new_v4();
+    compensation.operation_id = TransitionId::generate();
     compensation.compensates = Some(original.operation_id);
     compensation.desired = ProfileAvailability::Inactive;
     assert!(matches!(
@@ -531,7 +533,7 @@ async fn rejected_operation_cannot_authorize_compensation() {
         .await
         .unwrap();
     let mut compensation = original.clone();
-    compensation.operation_id = Uuid::new_v4();
+    compensation.operation_id = TransitionId::generate();
     compensation.compensates = Some(original.operation_id);
     compensation.desired = ProfileAvailability::Inactive;
     assert!(matches!(

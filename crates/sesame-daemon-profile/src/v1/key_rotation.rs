@@ -101,8 +101,8 @@ impl Orchestrator {
             // Admitted before it is announced, so the dial under the new
             // key is recognised.
             self.announce(&Event::KeyRotationPending {
-                daemon_name: name.into(),
-                new_pubkey,
+                principal,
+                new_pubkey: new_pubkey.into(),
                 grace_period_s: KEY_ROTATION_GRACE,
             })
             .await;
@@ -173,10 +173,8 @@ impl Orchestrator {
                 generation,
                 "key rotation finalized"
             );
-            self.announce(&Event::KeyRotationComplete {
-                daemon_name: name.into(),
-            })
-            .await;
+            self.announce(&Event::KeyRotationComplete { principal })
+                .await;
         }
         Ok(())
     }

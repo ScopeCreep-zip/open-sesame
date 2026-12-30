@@ -2,18 +2,25 @@
 //! or peer-provided display string enters the reply.
 
 use super::Daemon;
-use serde::{Deserialize, Serialize};
+use dcbor::deranged::RangedU8;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 use std::fmt;
 
-/// Nonempty set of principals. Bits 0–5 follow `Daemon::ALL` excluding
-/// the hub (Secrets, Wm, Launcher, Clipboard, Input, Snippets); bit 6 is
-/// the user. Additional bits require a new contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct Unrotated(u8);
+/// Every principal's bit: the six daemons with a client key, and the user.
+const EVERY: u8 = 0x7f;
+
+/// Nonempty set of principals, the integer of their bits. Bits 0–5 follow
+/// `Daemon::ALL` excluding the hub (Secrets, Wm, Launcher, Clipboard, Input,
+/// Snippets); bit 6 is the user. Additional bits require a new contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct Unrotated(RangedU8<1, EVERY>);
 
 impl Unrotated {
-    const USER: u8 = 1 << (Daemon::ALL.len() - 1);
+    const USER: u8 = {
+        let user = 1 << (Daemon::ALL.len() - 1);
+        assert!(user | (user - 1) == EVERY, "one bit per principal");
+        user
+    };
 
     fn daemons() -> impl Iterator<Item = (Daemon, u8)> {
         Daemon::ALL
@@ -23,37 +30,25 @@ impl Unrotated {
             .map(|(index, daemon)| (daemon, 1 << index))
     }
 
+    /// The principals of `bits`, each one of [`EVERY`]'s and at least one.
+    fn of(bits: u8) -> Self {
+        Self(RangedU8::new(bits).expect("a principal's bit is one of the declared seven"))
+    }
+
     #[must_use]
-    pub const fn user() -> Self {
-        Self(Self::USER)
+    pub fn user() -> Self {
+        Self::of(Self::USER)
     }
 
     /// The hub has no client key to rotate.
     #[must_use]
     pub fn daemon(target: Daemon) -> Option<Self> {
-        Self::daemons().find_map(|(daemon, bit)| (daemon == target).then_some(Self(bit)))
+        Self::daemons().find_map(|(daemon, bit)| (daemon == target).then(|| Self::of(bit)))
     }
 
     #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
-
-impl TryFrom<u8> for Unrotated {
-    type Error = &'static str;
-
-    fn try_from(bits: u8) -> Result<Self, Self::Error> {
-        if bits == 0 || bits & !(Self::USER | (Self::USER - 1)) != 0 {
-            return Err("invalid rotation principals");
-        }
-        Ok(Self(bits))
-    }
-}
-
-impl From<Unrotated> for u8 {
-    fn from(value: Unrotated) -> Self {
-        value.0
+    pub fn union(self, other: Self) -> Self {
+        Self::of(self.0.get() | other.0.get())
     }
 }
 
@@ -64,7 +59,7 @@ impl fmt::Display for Unrotated {
             .map(|(daemon, bit)| (daemon.name(), bit))
             .chain([("user", Self::USER)])
         {
-            if self.0 & bit != 0 {
+            if self.0.get() & bit != 0 {
                 f.write_str(separator)?;
                 f.write_str(name)?;
                 separator = ", ";
@@ -74,55 +69,51 @@ impl fmt::Display for Unrotated {
     }
 }
 
-/// Wire variants: 0 `InProgress`, 1 `NotIssued` (0 `principals`), 2 `Storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, thiserror::Error,
+)]
 #[repr(u8)]
 pub enum RotationFailure {
     #[error("a key rotation is between its phases; the next begins after its grace period")]
-    InProgress = 0,
+    #[cbor(n = 0)]
+    InProgress,
     #[error("the keys of {principals} are not rotated; each keeps the key it has")]
-    NotIssued { principals: Unrotated } = 1,
+    #[cbor(n = 1)]
+    NotIssued {
+        #[cbor(n = 0)]
+        principals: Unrotated,
+    },
     #[error("key rotation storage unavailable")]
-    Storage = 2,
+    #[cbor(n = 2)]
+    Storage,
 }
 
-#[test]
-fn rotation_reports_only_nonempty_known_principals() {
-    use super::super::{BorrowedReply, MessageStorage, Reply, exact};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::exact::test_seams::{refuses, vector, wire_cases};
 
-    assert_eq!(Unrotated::daemon(Daemon::Profile), None);
-    let principals = Unrotated::user().union(Unrotated::daemon(Daemon::Wm).unwrap());
-    assert_eq!(principals.to_string(), "sesame-daemon-wm, user");
-    for (error, bytes) in [
-        (None, b"\x22\0".as_slice()),
-        (Some(RotationFailure::InProgress), b"\x22\x01\0"),
-        (
-            Some(RotationFailure::NotIssued { principals }),
-            b"\x22\x01\x01\x42",
-        ),
-        (Some(RotationFailure::Storage), b"\x22\x01\x02"),
-    ] {
-        let reply = Reply::KeyRotation { error };
-        let MessageStorage::Public(body) = reply.storage() else {
-            panic!("rotation status is public")
-        };
-        assert_eq!(exact::encode(&body).unwrap(), bytes);
-        let BorrowedReply::KeyRotation { error: actual } = BorrowedReply::inspect(bytes).unwrap()
-        else {
-            panic!("wrong response")
-        };
-        assert_eq!(actual, error);
-    }
-    for bytes in [
-        b"\x22\x01\x01\0".as_slice(),
-        b"\x22\x01\x01\x80",
-        b"\x22\x01\x03",
-        b"\x22\x01\x07private",
-    ] {
-        assert_eq!(
-            BorrowedReply::inspect(bytes).unwrap_err(),
-            exact::DecodeError::Malformed
-        );
+    #[test]
+    fn rotation_reports_only_nonempty_known_principals() {
+        assert_eq!(Unrotated::daemon(Daemon::Profile), None);
+        let principals = Unrotated::user().union(Unrotated::daemon(Daemon::Wm).unwrap());
+        assert_eq!(principals.to_string(), "sesame-daemon-wm, user");
+        // The user's bit and the window manager's: 0x40 | 0x02.
+        vector(&principals, &[0x18, 0x42]);
+        vector(&Unrotated::daemon(Daemon::Secrets).unwrap(), &[0x01]);
+        wire_cases(&[
+            (&[0x00][..], RotationFailure::InProgress),
+            (
+                &[0x82, 0x01, 0xa1, 0x00, 0x18, 0x42],
+                RotationFailure::NotIssued { principals },
+            ),
+            (&[0x02], RotationFailure::Storage),
+        ]);
+        // No principal, a bit no principal has, and a text in their place.
+        refuses::<Unrotated>(&[0x00]);
+        refuses::<Unrotated>(&[0x18, 0x80]);
+        refuses::<RotationFailure>(&[0x82, 0x01, 0xa1, 0x00, 0x00]);
+        refuses::<RotationFailure>(b"\x82\x01\xa1\x00\x67private");
+        refuses::<RotationFailure>(&[0x82, 0x01, 0xa0]);
     }
 }

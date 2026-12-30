@@ -10,14 +10,13 @@ use std::path::Path;
 
 use sesame_platform_linux::v1::boot;
 use sesame_platform_linux::v1::seqpacket::{self, ClientError, Connection};
-use sesame_storage_protocol::v1::session::{AttachRequest, AttachResponse};
+use sesame_storage_protocol::v1::session::AttachRequest;
 use sesame_storage_protocol::v1::{
-    self as helper, CallError, HelperCall, HelperCapability, HelperErrorCode, Incompatible,
-    NegotiationError,
+    self as helper, CallError, HelperCall, HelperErrorCode, Incompatible, NegotiationError,
 };
 use sesame_storage_types::v1::ids::BootId;
 use sesame_types::v1::exact::driver::Governance;
-use sesame_types::v1::{LINUX_HELPER_SOCKET_PATH, STAGE_EXCHANGE_TIMEOUT};
+use sesame_types::v1::{HelperCapability, LINUX_HELPER_SOCKET_PATH, STAGE_EXCHANGE_TIMEOUT};
 
 use super::StageConnection;
 
@@ -101,7 +100,7 @@ impl LinuxConnection {
             |record| connection.exchange(record),
             "stage-negotiate",
             env!("CARGO_PKG_VERSION"),
-            &[HelperCapability::Attach],
+            HelperCapability::Attach.into(),
         )
         .map_err(|error| match error {
             NegotiationError::Call(call) => ConnectionError::from(call),
@@ -118,7 +117,7 @@ impl LinuxConnection {
         &mut self,
         request_id: &str,
         request: R,
-    ) -> Result<R::Response, ConnectionError> {
+    ) -> Result<helper::Reply<R>, ConnectionError> {
         Ok(helper::call(
             &helper::HelperRpc::new(&self.owner).with_send_capacity(self.connection.capacity()),
             |record| self.connection.exchange(record),
@@ -130,8 +129,9 @@ impl LinuxConnection {
 
 impl StageConnection for LinuxConnection {
     type Error = ConnectionError;
+    type Attached = helper::Reply<AttachRequest>;
 
-    fn attach(&mut self, attach: AttachRequest) -> Result<AttachResponse, Self::Error> {
+    fn attach(&mut self, attach: AttachRequest) -> Result<Self::Attached, Self::Error> {
         let response = self.call("stage-attach", attach)?;
         if response.status.boot_id == self.boot_id {
             Ok(response)

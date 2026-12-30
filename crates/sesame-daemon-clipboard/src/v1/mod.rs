@@ -28,14 +28,16 @@
 
 use anyhow::Context;
 use clap::Parser;
+use dcbor::TryClone;
 use rusqlite::Connection;
 use sesame_bus::v1::dialler::{Dialler, Events};
 use sesame_config::v1::{ClipboardConfig, Config};
 use sesame_daemon::v1::{DaemonIdentity, EventLoop, Refusal, Shutdown, Wake};
+use sesame_types::v1::exact::identifier::Text;
 use sesame_types::v1::{
-    ClipboardEntry, ClipboardEntryId, ClipboardRequest, Daemon, Event, GuardedText, HubRequest,
-    ProfileId, ProtectedAllocError, REPLY_TIMEOUT, Reply, SecurityLevel, SensitiveBytes,
-    SensitivityClass, TrustProfileName,
+    ClipboardContent, ClipboardEntry, ClipboardEntryId, ClipboardRequest, Daemon, Event,
+    GuardedText, HubRequest, ProfileId, ProtectedAllocError, REPLY_TIMEOUT, Reply, SecurityLevel,
+    SensitiveBytes, SensitivityClass, TrustProfileName, own_text,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -141,7 +143,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> Result<ClipboardEntry, RecordError
     Ok(ClipboardEntry {
         entry_id: ClipboardEntryId::from_uuid(uuid_column(row, 0)?),
         profile_id: ProfileId::from_uuid(uuid_column(row, 1)?),
-        content_type: row.get(2)?,
+        content_type: owned(text_column(row, 2)?)?,
         sensitivity,
         preview: guarded_column(row, 4)?,
         timestamp_ms,
@@ -168,7 +170,19 @@ fn text_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Re
 }
 
 fn guarded_column(row: &rusqlite::Row<'_>, index: usize) -> Result<GuardedText, RecordError> {
-    GuardedText::try_from(text_column(row, index)?).map_err(RecordError::Capacity)
+    guarded(text_column(row, index)?)
+}
+
+/// `text` in guarded storage of its own.
+fn guarded(text: &str) -> Result<GuardedText, RecordError> {
+    GuardedText::try_from(text).map_err(RecordError::Capacity)
+}
+
+/// Public `text` in storage of its own.
+fn owned(text: &str) -> Result<Text, RecordError> {
+    own_text(text)
+        .map(Text::from)
+        .map_err(RecordError::Capacity)
 }
 
 /// Milliseconds since the Unix epoch.
@@ -180,9 +194,29 @@ fn now_ms() -> u64 {
 
 /// An entry held in memory as a secret until `expires`.
 struct Held {
-    entry: ClipboardEntry<&'static str>,
+    entry_id: ClipboardEntryId,
+    profile_id: ProfileId,
+    content_type: Text,
+    timestamp_ms: u64,
     content: SensitiveBytes,
     expires: Instant,
+}
+
+impl Held {
+    /// The entry as a listing shows it: what it is, and none of its content.
+    fn entry(&self) -> Result<ClipboardEntry, RecordError> {
+        Ok(ClipboardEntry {
+            entry_id: self.entry_id,
+            content_type: self
+                .content_type
+                .try_clone()
+                .map_err(RecordError::Capacity)?,
+            sensitivity: SensitivityClass::Secret,
+            profile_id: self.profile_id,
+            preview: guarded(SECRET_PREVIEW)?,
+            timestamp_ms: self.timestamp_ms,
+        })
+    }
 }
 
 /// Why a selection was not recorded.
@@ -241,25 +275,6 @@ struct Selection<'a> {
     secret_hint: bool,
 }
 
-impl Selection<'_> {
-    fn entry<T>(
-        &self,
-        profile_id: ProfileId,
-        timestamp_ms: u64,
-        sensitivity: SensitivityClass,
-        preview: T,
-    ) -> ClipboardEntry<T> {
-        ClipboardEntry {
-            entry_id: ClipboardEntryId::new(),
-            content_type: self.content_type.to_owned(),
-            sensitivity,
-            profile_id,
-            preview,
-            timestamp_ms,
-        }
-    }
-}
-
 /// The clipboard history: the database of persisted entries and the
 /// secrets held in memory.
 struct History {
@@ -301,32 +316,30 @@ impl History {
                 return Ok(None);
             }
             self.held.try_reserve(1).map_err(RecordError::Capacity)?;
-            let entry = selection.entry(
-                profile,
+            let held = Held {
+                entry_id: ClipboardEntryId::new(),
+                profile_id: profile,
+                content_type: owned(selection.content_type)?,
                 timestamp_ms,
-                SensitivityClass::Secret,
-                SECRET_PREVIEW,
-            );
-            let summary = entry
-                .try_map_preview(GuardedText::try_from)
-                .map_err(RecordError::Capacity)?;
-            self.held.push(Held {
-                entry,
                 content: SensitiveBytes::try_from_slice(selection.text.as_bytes())
                     .map_err(RecordError::Memory)?,
                 expires,
-            });
-            return Ok(Some(summary));
+            };
+            let entry = held.entry()?;
+            self.held.push(held);
+            return Ok(Some(entry));
         }
         if config.max_history == 0 || self.repeats_newest(profile, selection)? {
             return Ok(None);
         }
-        let entry = selection.entry(
-            profile,
+        let entry = ClipboardEntry {
+            entry_id: ClipboardEntryId::new(),
+            content_type: owned(selection.content_type)?,
+            sensitivity: SensitivityClass::Public,
+            profile_id: profile,
+            preview: preview(selection.text)?,
             timestamp_ms,
-            SensitivityClass::Public,
-            preview(selection.text)?,
-        );
+        };
         let label = sensitivity_label(entry.sensitivity).ok_or_else(|| {
             rusqlite::Error::ToSqlConversionFailure(
                 format!("no stored label for {:?}", entry.sensitivity).into(),
@@ -343,7 +356,7 @@ impl History {
                 entry.entry_id.as_uuid().to_string(),
                 profile_text,
                 selection.text,
-                entry.content_type,
+                selection.content_type,
                 label,
                 entry.preview.as_ref(),
                 timestamp
@@ -409,16 +422,9 @@ impl History {
                 entry_from_row,
             )?
             .collect::<Result<_, RecordError>>()?;
-        for held in self
-            .live(now)
-            .filter(|held| held.entry.profile_id == profile)
-        {
+        for held in self.live(now).filter(|held| held.profile_id == profile) {
             entries.try_reserve(1).map_err(RecordError::Capacity)?;
-            entries.push(
-                held.entry
-                    .try_map_preview(GuardedText::try_from)
-                    .map_err(RecordError::Capacity)?,
-            );
+            entries.push(held.entry()?);
         }
         entries.sort_by(|a, b| {
             b.timestamp_ms
@@ -434,7 +440,7 @@ impl History {
     fn content(
         &self,
         entry_id: &ClipboardEntryId,
-    ) -> Result<Option<(GuardedText, String)>, RecordError> {
+    ) -> Result<Option<ClipboardContent>, RecordError> {
         self.content_at(entry_id, Instant::now())
     }
 
@@ -442,22 +448,29 @@ impl History {
         &self,
         entry_id: &ClipboardEntryId,
         now: Instant,
-    ) -> Result<Option<(GuardedText, String)>, RecordError> {
-        if let Some(held) = self.live(now).find(|held| held.entry.entry_id == *entry_id) {
-            return Ok(Some((
-                GuardedText::try_from(
-                    std::str::from_utf8(held.content.as_bytes()).map_err(RecordError::HeldText)?,
-                )
-                .map_err(RecordError::Capacity)?,
-                held.entry.content_type.clone(),
-            )));
+    ) -> Result<Option<ClipboardContent>, RecordError> {
+        if let Some(held) = self.live(now).find(|held| held.entry_id == *entry_id) {
+            let text =
+                std::str::from_utf8(held.content.as_bytes()).map_err(RecordError::HeldText)?;
+            return Ok(Some(ClipboardContent {
+                content: guarded(text)?,
+                content_type: held
+                    .content_type
+                    .try_clone()
+                    .map_err(RecordError::Capacity)?,
+            }));
         }
         let mut statement = self
             .db
             .prepare("SELECT content, content_type FROM clipboard_entries WHERE entry_id = ?1")?;
         let mut rows = statement.query(rusqlite::params![entry_id.as_uuid().to_string()])?;
         rows.next()?
-            .map(|row| Ok((guarded_column(row, 0)?, row.get(1)?)))
+            .map(|row| {
+                Ok(ClipboardContent {
+                    content: guarded_column(row, 0)?,
+                    content_type: owned(text_column(row, 1)?)?,
+                })
+            })
             .transpose()
     }
 
@@ -467,9 +480,9 @@ impl History {
             "DELETE FROM clipboard_entries WHERE profile_id = ?1",
             rusqlite::params![profile.as_uuid().to_string()],
         )?;
-        let held = self.held.len();
-        self.held.retain(|entry| entry.entry.profile_id != profile);
-        Ok(deleted + held - self.held.len())
+        let before = self.held.len();
+        self.held.retain(|held| held.profile_id != profile);
+        Ok(deleted + before - self.held.len())
     }
 
     /// When the next held secret expires.
@@ -483,10 +496,7 @@ impl History {
             .into_iter()
             .partition(|held| held.expires <= now);
         self.held = kept;
-        expired
-            .into_iter()
-            .map(|held| held.entry.entry_id)
-            .collect()
+        expired.into_iter().map(|held| held.entry_id).collect()
     }
 }
 
@@ -587,13 +597,9 @@ fn serve(
             };
             Reply::ClipboardClear { success }
         }
-        ClipboardRequest::ClipboardGet { entry_id } => {
-            let (content, content_type) = history.content(entry_id)?.unzip();
-            Reply::ClipboardGet {
-                content,
-                content_type,
-            }
-        }
+        ClipboardRequest::ClipboardGet { entry_id } => Reply::ClipboardGet {
+            entry: history.content(entry_id)?,
+        },
     })
 }
 
@@ -689,8 +695,8 @@ enum Source {
 async fn next_default(defaults: &mut Events<'_>) -> Option<ProfileId> {
     loop {
         match defaults.next().await? {
-            Ok(read) => match read.event {
-                Event::DefaultProfileChanged { current, .. } => {
+            Ok(read) => match &*read.event {
+                &Event::DefaultProfileChanged { current, .. } => {
                     if read.missed > 0 {
                         tracing::debug!(
                             missed = read.missed,
@@ -919,29 +925,31 @@ async fn record(
 /// configured default stands) when it gives none. The hub serves the
 /// request itself, so the answer is the hub's.
 async fn reported_default(client: &Dialler) -> Option<TrustProfileName> {
-    match client
+    let status = client
         .ask(
             &HubRequest::Status.into(),
             SecurityLevel::Internal,
             REPLY_TIMEOUT,
         )
         .await
-    {
-        Ok(Reply::Status {
-            default_profile, ..
-        }) => Some(default_profile),
-        Ok(other) => {
-            tracing::warn!(
-                reply = other.name(),
-                "the hub answered a status request with another reply; the configured default stands"
-            );
-            None
-        }
-        Err(error) => {
+        .inspect_err(|error| {
             tracing::warn!(%error, "default profile not reported; the configured default stands");
-            None
-        }
-    }
+        })
+        .ok()?;
+    let Reply::Status(stated) = &*status else {
+        tracing::warn!(
+            reply = status.name(),
+            "the hub answered a status request with another reply; the configured default stands"
+        );
+        return None;
+    };
+    stated
+        .default_profile
+        .try_clone()
+        .inspect_err(|error| {
+            tracing::warn!(%error, "default profile not retained; the configured default stands");
+        })
+        .ok()
 }
 
 #[cfg(test)]
@@ -1133,29 +1141,18 @@ mod tests {
         let get = ClipboardRequest::ClipboardGet {
             entry_id: entry.entry_id,
         };
-        let Reply::ClipboardGet {
-            content,
-            content_type,
-        } = serve(&mut history, &scope, &get).unwrap()
+        let Reply::ClipboardGet { entry: Some(got) } = serve(&mut history, &scope, &get).unwrap()
         else {
             panic!("wrong reply");
         };
-        assert_eq!(
-            (content, content_type.as_deref()),
-            (
-                Some(GuardedText::try_from("copied").unwrap()),
-                Some("text/plain;charset=utf-8")
-            )
-        );
+        assert_eq!(got.content, "copied");
+        assert_eq!(got.content_type.as_str(), "text/plain;charset=utf-8");
         let absent = ClipboardRequest::ClipboardGet {
             entry_id: ClipboardEntryId::new(),
         };
         assert!(matches!(
             serve(&mut history, &scope, &absent),
-            Ok(Reply::ClipboardGet {
-                content: None,
-                content_type: None
-            })
+            Ok(Reply::ClipboardGet { entry: None })
         ));
     }
 
@@ -1285,7 +1282,7 @@ mod tests {
             .unwrap()
             .unwrap();
         history.held[0].content = SensitiveBytes::try_from_slice(b"private\xff").unwrap();
-        let error = history.content_at(&entry.entry_id, now).unwrap_err();
+        let error = history.content_at(&entry.entry_id, now).err().unwrap();
         assert!(matches!(error, RecordError::HeldText(_)));
         assert!(error.source().unwrap().is::<std::str::Utf8Error>());
         assert_eq!(error.to_string(), "invalid protected clipboard text");
@@ -1328,15 +1325,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(persisted, 0, "a secret is never written to the database");
-        let (content, mime) = history.content(&entry.entry_id).unwrap().unwrap();
-        assert_eq!(
-            (content, mime.as_str()),
-            (
-                GuardedText::try_from("hunter2").unwrap(),
-                "text/plain;charset=utf-8"
-            )
-        );
-        assert_eq!(history.history(work, 10).unwrap().len(), 1);
+        let got = history.content(&entry.entry_id).unwrap().unwrap();
+        assert_eq!(got.content, "hunter2");
+        assert_eq!(got.content_type.as_str(), "text/plain;charset=utf-8");
+        // The listing states the entry as its recording announced it.
+        let listed = history.history(work, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].entry_id, entry.entry_id);
+        assert_eq!(listed[0].preview, SECRET_PREVIEW);
+        assert_eq!(listed[0].timestamp_ms, 7);
 
         assert_eq!(history.next_expiry(), Some(now + Duration::from_secs(30)));
         assert_eq!(history.expire(now), Vec::<ClipboardEntryId>::new());

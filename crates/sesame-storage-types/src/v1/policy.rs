@@ -20,29 +20,30 @@ use std::path::PathBuf;
 
 use super::scope::AccountName;
 use super::specification::{PermissionMode, VolumeName};
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, State, ValueRule};
+use sesame_types::v1::exact::{NativePath, path_symbols, path_symbols_from};
 
 /// Desired workspace storage specification.
 ///
 /// Constructed by the application from validated configuration.
 /// Passed to `WorkspaceStorage::inspect` and `WorkspaceStorage::plan`
 /// to drive reconciliation.
-/// Wire keys: 0 `mount_point`, 1 `owner`, 2 `encryption`, 3 `availability`,
-/// 4 `volume_name`, 5 `case_sensitive`, 6 `root_mode`, 7 `conflict_resolution`,
-/// 8 `destruction`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct WorkspaceStorageSpec {
     /// The canonical mount point for the workspace volume.
+    #[cbor(n = 0)]
     pub mount_point: WorkspaceMountPoint,
 
     /// The principal who should own the workspace storage.
+    #[cbor(n = 1)]
     pub owner: AccountName,
 
     /// Encryption requirements.
+    #[cbor(n = 2)]
     pub encryption: EncryptionPolicy,
 
     /// When the workspace volume should be available.
+    #[cbor(n = 3)]
     pub availability: AvailabilityPolicy,
 
     /// Display name for the workspace volume.
@@ -50,6 +51,7 @@ pub struct WorkspaceStorageSpec {
     /// Used as the APFS volume label, LUKS label, or VHDX
     /// filename. Not used as stable identity — UUID is the
     /// stable identity after creation.
+    #[cbor(n = 4)]
     pub volume_name: VolumeName,
 
     /// Whether the filesystem should be case-sensitive.
@@ -58,39 +60,29 @@ pub struct WorkspaceStorageSpec {
     /// case-insensitive volumes. Linux filesystems are typically
     /// case-sensitive. Windows NTFS is case-insensitive by
     /// default but supports case-sensitive directories.
+    #[cbor(n = 5)]
     pub case_sensitive: bool,
 
     /// Permission mode for the workspace root directory.
     ///
     /// Expressed as a POSIX-style octal mode. On Windows this is
     /// translated to an equivalent ACL.
+    #[cbor(n = 6)]
     pub root_mode: PermissionMode,
 
     /// How to handle an existing volume that matches by name but
     /// has no recorded receipt or has a different UUID than
     /// expected.
+    #[cbor(n = 7)]
     pub conflict_resolution: ConflictResolution,
 
     /// What happens to data when the workspace is uninstalled.
+    #[cbor(n = 8)]
     pub destruction: DestructionPolicy,
 }
 
-#[cfg(unix)]
 impl sesame_types::v1::exact::Payload for WorkspaceStorageSpec {
     type Storage = Vec<u8>;
-}
-
-impl TryFrom<&Self> for WorkspaceStorageSpec {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(spec: &Self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            mount_point: WorkspaceMountPoint::try_from(&spec.mount_point)?,
-            owner: AccountName::try_from(&spec.owner)?,
-            volume_name: VolumeName::try_from(&spec.volume_name)?,
-            ..*spec
-        })
-    }
 }
 
 impl WorkspaceStorageSpec {
@@ -122,48 +114,44 @@ impl WorkspaceStorageSpec {
     }
 }
 
-/// Validated mount point for the workspace volume.
-/// Wire key: 0 `path` (native OS string).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    unix,
-    derive(Serialize, Deserialize),
-    serde(try_from = "MountPointRepresentation")
-)]
-pub struct WorkspaceMountPoint {
-    #[cfg_attr(
-        unix,
-        serde(serialize_with = "sesame_types::v1::exact::native_path::serialize")
-    )]
-    path: PathBuf,
-}
+/// Validated mount point for the workspace volume, in its exact spelling.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct WorkspaceMountPoint(NativePath<MountPointRule>);
 
-impl TryFrom<&Self> for WorkspaceMountPoint {
-    type Error = std::collections::TryReserveError;
+/// An absolute path without NUL and without a `..` component. Decoding and
+/// construction check this one statement.
+pub enum MountPointRule {}
 
-    fn try_from(point: &Self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            path: sesame_types::v1::own_path(&point.path)?,
-        })
-    }
-}
-
-#[cfg(unix)]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MountPointRepresentation {
-    #[serde(deserialize_with = "sesame_types::v1::exact::native_path::deserialize")]
-    path: PathBuf,
-}
-
-#[cfg(unix)]
-impl TryFrom<MountPointRepresentation> for WorkspaceMountPoint {
-    type Error = MountPointError;
-
-    fn try_from(value: MountPointRepresentation) -> Result<Self, Self::Error> {
-        let MountPointRepresentation { path } = value;
-        Self::new(path)
-    }
+impl ValueRule for MountPointRule {
+    const RULE: Rule = {
+        // After a separator, after `.` and `..` as whole components so far,
+        // and within any other component.
+        const COMPONENT: u16 = 1;
+        const DOT: u16 = 2;
+        const DOTS: u16 = 3;
+        const NAME: u16 = 4;
+        Rule::new(&[
+            State::open(&[path_symbols(b'/', b'/', COMPONENT)]),
+            State::ending(&[
+                path_symbols(1, b'-', NAME),
+                path_symbols(b'.', b'.', DOT),
+                path_symbols(b'/', b'/', COMPONENT),
+                path_symbols_from(b'0', NAME),
+            ]),
+            State::ending(&[
+                path_symbols(1, b'-', NAME),
+                path_symbols(b'.', b'.', DOTS),
+                path_symbols(b'/', b'/', COMPONENT),
+                path_symbols_from(b'0', NAME),
+            ]),
+            State::open(&[path_symbols(1, b'.', NAME), path_symbols_from(b'0', NAME)]),
+            State::ending(&[
+                path_symbols(1, b'.', NAME),
+                path_symbols(b'/', b'/', COMPONENT),
+                path_symbols_from(b'0', NAME),
+            ]),
+        ])
+    };
 }
 
 impl WorkspaceMountPoint {
@@ -175,30 +163,28 @@ impl WorkspaceMountPoint {
     /// bytes, or contains traversal components.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, MountPointError> {
         let path = path.into();
-        if !path.is_absolute() {
-            return Err(MountPointError::NotAbsolute(path));
-        }
-        if path.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(MountPointError::NullByte(path));
-        }
-        for component in path.components() {
-            if matches!(component, std::path::Component::ParentDir) {
-                return Err(MountPointError::Traversal(path));
+        match NativePath::new(path.clone()) {
+            Ok(point) => Ok(Self(point)),
+            Err(dcbor::Error::OutsideRule(0)) => Err(MountPointError::NullByte(path)),
+            // `..` is the one component that neither a separator nor the
+            // end of the path may follow.
+            Err(dcbor::Error::OutsideRule(0x2F) | dcbor::Error::Unfinished) => {
+                Err(MountPointError::Traversal(path))
             }
+            Err(_) => Err(MountPointError::NotAbsolute(path)),
         }
-        Ok(Self { path })
     }
 
     /// The validated path.
     #[must_use]
     pub fn as_path(&self) -> &std::path::Path {
-        &self.path
+        self.0.as_path()
     }
 }
 
 impl std::fmt::Display for WorkspaceMountPoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.path.display())
+        write!(f, "{}", self.as_path().display())
     }
 }
 
@@ -214,125 +200,153 @@ pub enum MountPointError {
 }
 
 /// Encryption requirements for workspace storage.
-/// Wire keys: 0 `enforcement`, 1 `scope`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 pub struct EncryptionPolicy {
     /// How strongly encryption is required.
+    #[cbor(n = 0)]
     pub enforcement: EncryptionEnforcement,
     /// What kind of encryption is expected.
+    #[cbor(n = 1)]
     pub scope: EncryptionScope,
 }
 
 /// Selection of unlock custody is independent of protection enforcement.
 /// A requested method is not evidence that a native credential is available.
-/// Wire variants: 0 `PlatformManaged`, 1 `ManagedCredential`, 2 `InteractiveCredential`,
-/// 3 `AdministratorProvisionedToken`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum UnlockPolicy {
-    PlatformManaged = 0,
-    ManagedCredential = 1,
-    InteractiveCredential = 2,
-    AdministratorProvisionedToken = 3,
+    #[cbor(n = 0)]
+    PlatformManaged,
+    #[cbor(n = 1)]
+    ManagedCredential,
+    #[cbor(n = 2)]
+    InteractiveCredential,
+    #[cbor(n = 3)]
+    AdministratorProvisionedToken,
 }
 
 /// Conditions under which existing storage may become managed. This policy
 /// contains no destructive alternative; replacement is explicit lifecycle intent.
-/// Wire variants: 0 `RejectUnmanaged`, 1 `AdoptAfterValidation`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum AdoptionPolicy {
-    RejectUnmanaged = 0,
-    AdoptAfterValidation = 1,
+    #[cbor(n = 0)]
+    RejectUnmanaged,
+    #[cbor(n = 1)]
+    AdoptAfterValidation,
 }
 
 /// How strongly encryption is required.
-/// Wire variants: 0 `Required`, 1 `Preferred`, 2 `Permitted`, 3 `Disabled`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum EncryptionEnforcement {
     /// Planning fails unless the adapter can establish the
     /// requested protection.
-    Required = 0,
+    #[cbor(n = 0)]
+    Required,
     /// Enable encryption where safely possible. If unavailable,
     /// proceed with a warning diagnostic.
-    Preferred = 1,
+    #[cbor(n = 1)]
+    Preferred,
     /// Report encryption state but do not attempt to change it.
-    Permitted = 2,
+    #[cbor(n = 2)]
+    Permitted,
     /// Explicitly require unencrypted storage.
-    Disabled = 3,
+    #[cbor(n = 3)]
+    Disabled,
 }
 
 /// What kind of encryption is expected.
-/// Wire variants: 0 `PlatformManaged`, 1 `DedicatedWorkspaceStorage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum EncryptionScope {
     /// Protection inherited from the platform's storage manager.
     /// APFS volume inherits `FileVault`. `BitLocker` protects the
     /// volume through the OS. Mobile containers inherit device
     /// encryption.
-    PlatformManaged = 0,
+    #[cbor(n = 0)]
+    PlatformManaged,
     /// Explicitly managed encryption on the workspace storage
     /// itself. LUKS2 on a dedicated partition. A separately
     /// encrypted APFS volume. A BitLocker-protected VHDX.
-    DedicatedWorkspaceStorage = 1,
+    #[cbor(n = 1)]
+    DedicatedWorkspaceStorage,
 }
 
 /// When the workspace volume should be available.
-/// Wire variants: 0 `AtBoot`, 1 `OnDemand`, 2 `ApplicationLifecycle`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum AvailabilityPolicy {
     /// Mounted automatically at system boot before user login.
-    AtBoot = 0,
+    #[cbor(n = 0)]
+    AtBoot,
     /// Mounted on demand when a workspace command needs it.
-    OnDemand = 1,
+    #[cbor(n = 1)]
+    OnDemand,
     /// Tied to application lifecycle (mobile platforms).
-    ApplicationLifecycle = 2,
+    #[cbor(n = 2)]
+    ApplicationLifecycle,
 }
 
 /// How to handle an existing volume that matches by name but
 /// cannot be positively identified as the expected workspace.
-/// Wire variants: 0 `Reject`, 1 `AdoptIfValid`, 2 `PurgeAndRecreate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ConflictResolution {
     /// Refuse to proceed. Report the conflict as a diagnostic
     /// and require explicit user intervention.
-    Reject = 0,
+    #[cbor(n = 0)]
+    Reject,
     /// Adopt the existing volume if it passes validation checks
     /// (correct filesystem type, acceptable state). Record a
     /// receipt binding the adopted UUID.
-    AdoptIfValid = 1,
+    #[cbor(n = 1)]
+    AdoptIfValid,
     /// Purge the conflicting volume and create a fresh one.
     /// Requires fresh destructive authorization and names the
     /// exact UUID being destroyed.
-    PurgeAndRecreate = 2,
+    #[cbor(n = 2)]
+    PurgeAndRecreate,
 }
 
 /// What happens to data when the workspace is uninstalled.
-/// Wire variants: 0 `PreserveData`, 1 `PurgeAll`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum DestructionPolicy {
     /// Remove managed integration (boot service, synthetic entry,
     /// fstab) but preserve the volume and its data. The volume
     /// remains accessible through platform-native tools.
-    PreserveData = 0,
+    #[cbor(n = 0)]
+    PreserveData,
     /// Delete the volume and all contained data permanently.
     /// Requires fresh destructive authorization and names the
     /// exact UUID.
-    PurgeAll = 1,
+    #[cbor(n = 1)]
+    PurgeAll,
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use dcbor::bounded::{Ceilings, governance::Governor};
 
-    const _: fn(WorkspaceMountPoint) -> PathBuf = |WorkspaceMountPoint { path }| path;
-    const _: fn(MountPointRepresentation) -> PathBuf = |MountPointRepresentation { path }| path;
+    const _: fn(NativePath<MountPointRule>) -> WorkspaceMountPoint = WorkspaceMountPoint;
 
     #[test]
     fn valid_mount_point() {
@@ -356,68 +370,114 @@ mod tests {
         assert_eq!(mp.to_string(), "/workspace");
     }
 
-    #[test]
-    fn volume_label_checks_both_wire_directions_without_normalization() {
-        use sesame_types::v1::archive;
-        let mut spec = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
-        let document = |label: &str| {
-            format!(
-                r#"{{"mount_point":{{"path":[47,119,111,114,107,115,112,97,99,101]}},"owner":"alice","encryption":{{"enforcement":"Preferred","scope":"PlatformManaged"}},"availability":"AtBoot","volume_name":"{label}","case_sensitive":false,"root_mode":493,"conflict_resolution":"Reject","destruction":"PreserveData"}}"#
-            )
-        };
-        let over = "é".repeat(128);
-        let full = format!("{}e", "é".repeat(127));
-        for label in ["", "a\\u0000", "\\u007f", &"x".repeat(256), &over] {
-            assert!(archive::decode::<WorkspaceStorageSpec>(document(label).as_bytes()).is_err());
-            assert!(archive::decode::<VolumeName>(format!("\"{label}\"").as_bytes()).is_err());
-        }
-        for invalid in [String::new(), "a\n".into(), "x".repeat(256)] {
-            assert!(VolumeName::new(invalid).is_err());
-        }
-        for label in ["e\u{301}", "é", &"x".repeat(255), &full] {
-            spec.volume_name = VolumeName::new(label).unwrap();
-            let bytes = serde_json::to_vec(&spec.volume_name).unwrap();
-            assert_eq!(
-                archive::decode::<VolumeName>(&bytes).unwrap(),
-                spec.volume_name
-            );
-            assert_eq!(spec.volume_name.as_str(), label);
-            let input = document(label);
-            assert_eq!(
-                archive::decode::<WorkspaceStorageSpec>(input.as_bytes()).unwrap(),
-                spec
-            );
-            assert_eq!(serde_json::to_string(&spec).unwrap(), input);
-        }
+    /// A specification's fields as they are written: each key, then its value.
+    const FIELDS: [&[u8]; 9] = [
+        b"\x00\x4a/workspace",
+        b"\x01\x45alice",
+        b"\x02\xa2\x00\x01\x01\x00",
+        b"\x03\x00",
+        b"\x04\x43e\xcc\x81",
+        b"\x05\xf4",
+        b"\x06\x19\x01\xed",
+        b"\x07\x00",
+        b"\x08\x00",
+    ];
+
+    fn document(fields: &[&[u8]]) -> Vec<u8> {
+        let count = u8::try_from(fields.len()).unwrap();
+        [&[0xa0 | count][..], &fields.concat()].concat()
     }
 
     #[test]
-    fn binary_policy_checks_each_field_before_publication() {
-        use sesame_types::v1::exact;
-        struct PolicyVector;
-        impl exact::driver::Contract for PolicyVector {
-            const BYTES: usize = 29;
-        }
-        impl exact::driver::Carries<WorkspaceStorageSpec> for PolicyVector {}
-        let owner = exact::driver::Governance::start();
-        let scope = owner.scope::<PolicyVector>();
-        let input = b"\x0a/workspace\x05alice\x01\x00\x00\x03e\xcc\x81\x00\xed\x03\x00\x00";
+    fn a_specification_has_one_wire_form_and_checks_each_field() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
         let mut spec = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
+        // Not NFC: a label and an account keep their spelling.
         spec.volume_name = VolumeName::new("e\u{301}").unwrap();
-        assert_eq!(exact::encode_bounded(&scope, &spec).unwrap(), input);
-        assert_eq!(exact::decode::<WorkspaceStorageSpec>(input).unwrap(), spec);
-        for (index, byte) in [(12, 0), (21, 0x7f), (22, 0xff), (26, 32)] {
-            let mut invalid = *input;
-            invalid[index] = byte;
-            assert_eq!(
-                exact::decode::<WorkspaceStorageSpec>(&invalid),
-                Err(exact::DecodeError::Malformed)
+        let wire = document(&FIELDS);
+        assert_eq!(scope.encode(&spec).unwrap().as_ref(), wire);
+        assert_eq!(
+            scope.decode::<WorkspaceStorageSpec>(&wire).unwrap().value(),
+            &spec
+        );
+        for (field, value) in [
+            (0, &b"\x00\x40"[..]),
+            (0, b"\x00\x41a"),
+            (0, b"\x00\x44/a/\0"),
+            (0, b"\x00\x43/.."),
+            (0, b"\x00\x6a/workspace"),
+            (1, b"\x01\x40"),
+            (1, b"\x01\x42a\0"),
+            (2, b"\x02\xa1\x00\x01"),
+            (2, b"\x02\xa2\x00\x04\x01\x00"),
+            (3, b"\x03\x03"),
+            (4, b"\x04\x40"),
+            (4, b"\x04\x41\x7f"),
+            (4, b"\x04\x41\xff"),
+            (4, b"\x04\x63abc"),
+            (5, b"\x05\x00"),
+            (6, b"\x06\x19\x10\x00"),
+            (6, b"\x06\x20"),
+            (7, b"\x07\x03"),
+            (8, b"\x08\x02"),
+            (8, b"\x08\x00\x09\x00"),
+        ] {
+            let mut fields = FIELDS;
+            fields[field] = value;
+            let mut invalid = document(&fields);
+            // The last row adds a tenth key, which no field names.
+            invalid[0] += u8::from(value.len() == 4 && field == 8);
+            assert!(
+                scope.decode::<WorkspaceStorageSpec>(&invalid).is_err(),
+                "{value:02x?}"
+            );
+        }
+        for missing in 0..FIELDS.len() {
+            let mut fields = FIELDS.to_vec();
+            fields.remove(missing);
+            assert!(
+                scope
+                    .decode::<WorkspaceStorageSpec>(&document(&fields))
+                    .is_err()
             );
         }
         assert!(PermissionMode::new(0o10000).is_err());
-        assert!(sesame_types::v1::archive::decode::<PermissionMode>(b"4096").is_err());
-        spec.root_mode = PermissionMode::new(0o7777).unwrap();
-        assert!(exact::encode_bounded(&scope, &spec).is_ok());
+        let widest = PermissionMode::new(0o7777).unwrap();
+        assert_eq!(scope.encode(&widest).unwrap().as_ref(), b"\x19\x0f\xff");
+    }
+
+    #[test]
+    fn a_volume_label_counts_bytes_and_keeps_its_spelling() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let full = format!("{}e", "é".repeat(127));
+        for (label, valid) in [
+            ("e\u{301}", true),
+            ("é", true),
+            (&*"x".repeat(255), true),
+            (&*full, true),
+            ("", false),
+            ("a\n", false),
+            ("a\0", false),
+            ("\u{7f}", false),
+            (&*"x".repeat(256), false),
+            (&*"é".repeat(128), false),
+        ] {
+            let mut wire = match u8::try_from(label.len()) {
+                Ok(length @ 0..24) => vec![0x40 | length],
+                Ok(length) => vec![0x58, length],
+                Err(_) => vec![0x59, 1, 0],
+            };
+            wire.extend_from_slice(label.as_bytes());
+            assert_eq!(scope.decode::<VolumeName>(&wire).is_ok(), valid);
+            let built = VolumeName::new(label);
+            assert_eq!(built.is_ok(), valid);
+            if let Ok(name) = built {
+                assert_eq!(name.as_str(), label);
+                assert_eq!(scope.encode(&name).unwrap().as_ref(), wire);
+            }
+        }
     }
 
     #[test]
@@ -445,6 +505,7 @@ mod tests {
 
     #[test]
     fn native_mount_retention_preserves_bytes_and_rejects_embedded_nul() {
+        use dcbor::TryClone;
         use std::os::unix::ffi::OsStrExt;
         let native = std::ffi::OsStr::from_bytes;
         assert!(matches!(
@@ -453,25 +514,16 @@ mod tests {
         ));
         let mut source = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
         source.mount_point = WorkspaceMountPoint::new(native(b"/\xff//e\xcc\x81/")).unwrap();
-        let json = br#"{"path":[47,255,47,47,101,204,129,47]}"#;
-        assert_eq!(serde_json::to_vec(&source.mount_point).unwrap(), json);
-        for point in [
-            sesame_types::v1::archive::decode::<WorkspaceMountPoint>(json).unwrap(),
-            sesame_types::v1::exact::decode::<WorkspaceMountPoint>(b"\x08/\xff//e\xcc\x81/")
-                .unwrap(),
-        ] {
-            assert_eq!(point.as_path().as_os_str().as_bytes(), b"/\xff//e\xcc\x81/");
-        }
-        for invalid in [
-            br#"{"path":"/a"}"#.as_slice(),
-            br#"{"path":[47,255,0]}"#,
-            br#"{"path":[47,255,47,46,46]}"#,
-            br#"{"path":[255]}"#,
-            br#"{"path":[47,256]}"#,
-        ] {
-            assert!(sesame_types::v1::archive::decode::<WorkspaceMountPoint>(invalid).is_err());
-        }
-        let retained = WorkspaceStorageSpec::try_from(&source).unwrap();
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let wire = b"\x48/\xff//e\xcc\x81/";
+        assert_eq!(scope.encode(&source.mount_point).unwrap().as_ref(), wire);
+        let decoded = scope.decode::<WorkspaceMountPoint>(wire).unwrap();
+        assert_eq!(
+            decoded.value().as_path().as_os_str().as_bytes(),
+            b"/\xff//e\xcc\x81/"
+        );
+        let retained = source.try_clone().unwrap();
         assert_ne!(
             retained.owner.as_str().as_ptr(),
             source.owner.as_str().as_ptr()
@@ -480,39 +532,55 @@ mod tests {
             retained.volume_name.as_str().as_ptr(),
             source.volume_name.as_str().as_ptr()
         );
-        let bytes =
-            |spec: &WorkspaceStorageSpec| spec.mount_point.path.as_os_str().as_bytes().as_ptr();
+        let bytes = |spec: &WorkspaceStorageSpec| {
+            spec.mount_point.as_path().as_os_str().as_bytes().as_ptr()
+        };
         assert_ne!(bytes(&retained), bytes(&source));
         drop(source);
         assert_eq!(
-            retained.mount_point.path.as_os_str().as_bytes(),
+            retained.mount_point.as_path().as_os_str().as_bytes(),
             b"/\xff//e\xcc\x81/"
         );
     }
 
+    /// Construction and decoding agree on every component that is or only
+    /// resembles a traversal, and construction names the reason.
     #[test]
-    fn deserialization_cannot_bypass_mount_point_validation() {
-        for input in [
-            r#"{"path":[97]}"#,
-            r#"{"path":[47,46,46]}"#,
-            r#"{"path":[47,0]}"#,
-            r#"{"path":[47,97],"unchecked":true}"#,
-            r#"{"path":"/workspace"}"#,
+    fn decoding_cannot_bypass_mount_point_validation() {
+        use MountPointError::{NotAbsolute, NullByte, Traversal};
+        type Refusal = fn(&MountPointError) -> bool;
+        let traversal: Refusal = |error| matches!(error, Traversal(_));
+        let relative: Refusal = |error| matches!(error, NotAbsolute(_));
+        let nul: Refusal = |error| matches!(error, NullByte(_));
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        for (path, refusal) in [
+            ("/", None),
+            ("/a/./b/", None),
+            ("/...", None),
+            ("/..a/b..", None),
+            ("/.a/a.", None),
+            ("", Some(relative)),
+            ("a", Some(relative)),
+            ("../a", Some(relative)),
+            ("/..", Some(traversal)),
+            ("/../a", Some(traversal)),
+            ("/a/../b", Some(traversal)),
+            ("/a/..", Some(traversal)),
+            ("/a\0", Some(nul)),
         ] {
-            assert!(
-                sesame_types::v1::archive::decode::<WorkspaceMountPoint>(input.as_bytes()).is_err()
-            );
+            let mut wire = vec![0x40 | u8::try_from(path.len()).unwrap()];
+            wire.extend_from_slice(path.as_bytes());
+            let decoded = scope.decode::<WorkspaceMountPoint>(&wire);
+            assert_eq!(decoded.is_ok(), refusal.is_none(), "{path:?}");
+            match (WorkspaceMountPoint::new(path), refusal) {
+                (Ok(point), None) => {
+                    assert_eq!(point.as_path(), std::path::Path::new(path));
+                }
+                (Err(error), Some(refusal)) => assert!(refusal(&error), "{path:?}: {error:?}"),
+                (built, _) => panic!("{path:?}: {built:?}"),
+            }
         }
-        let point = WorkspaceMountPoint::new("/workspace").unwrap();
-        let encoded = serde_json::to_string(&point).unwrap();
-        assert_eq!(
-            encoded,
-            r#"{"path":[47,119,111,114,107,115,112,97,99,101]}"#
-        );
-        assert_eq!(
-            sesame_types::v1::archive::decode::<WorkspaceMountPoint>(encoded.as_bytes()).unwrap(),
-            point,
-        );
     }
 
     #[test]

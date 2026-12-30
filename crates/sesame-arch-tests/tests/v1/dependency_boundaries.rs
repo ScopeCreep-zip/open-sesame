@@ -206,31 +206,37 @@ fn format_edges_follow_package_identity_and_dependency_kind() {
             "sesame-daemon-secrets",
             "sesame-storage-engine",
         ] {
-            let mut manifest = package(source, &[("serde_json", kind)]);
-            manifest.dependencies[0].alias = "renamed".into();
-            manifest.dependencies[0].target = Some("cfg(unix)".into());
-            let findings = dependency_graph::check(&[manifest]);
-            assert_eq!(
-                findings.is_empty(),
-                kind == "dev-dependencies",
-                "{source} {kind}"
-            );
-            for finding in findings {
-                assert_eq!(finding.rule, "format-dependency");
-                assert!(finding.detail.contains("serde_json via renamed"));
+            for format in ["serde_json", "serde"] {
+                let mut manifest = package(source, &[(format, kind)]);
+                manifest.dependencies[0].alias = "renamed".into();
+                manifest.dependencies[0].target = Some("cfg(unix)".into());
+                let findings = dependency_graph::check(&[manifest]);
+                assert_eq!(
+                    findings.is_empty(),
+                    kind == "dev-dependencies",
+                    "{source} {format} {kind}"
+                );
+                for finding in findings {
+                    assert_eq!(finding.rule, "format-dependency");
+                    assert!(finding.detail.contains(&format!("{format} via renamed")));
+                }
             }
         }
         assert_eq!(
             dependency_graph::check(&[package(
                 "sesame-types",
-                &[("serde_json", kind), ("postcard", kind)]
+                &[("serde_json", kind), ("serde", kind), ("dcbor", kind)]
             )]),
             []
         );
-        assert_eq!(
-            dependency_graph::check(&[package("sesame-bus", &[("postcard", kind)])])[0].rule,
-            "format-dependency"
-        );
+        // A second binary codec has no owner, the shared types included.
+        for source in ["sesame-types", "sesame-bus", "sesame-cli"] {
+            for codec in ["postcard", "bincode", "ciborium", "rmp-serde", "serde_cbor"] {
+                let findings = dependency_graph::check(&[package(source, &[(codec, kind)])]);
+                assert_eq!(findings.len(), 1, "{source} {codec} {kind}");
+                assert_eq!(findings[0].rule, "format-dependency");
+            }
+        }
     }
 }
 

@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use dcbor::Verbatim;
+use sesame_types::v1::exact::identifier::Component;
 use uuid::Uuid;
 
 use super::diskutil::{DiskUtilError, DiskUtilInfo, mutate, path_argument};
@@ -33,16 +35,6 @@ pub enum AutomountError {
     Inspection(#[from] DiskUtilError),
 }
 
-pub(super) fn component(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
-}
-
-pub(super) fn absolute_target(path: &Path) -> bool {
-    path.to_str()
-        .and_then(|text| text.strip_prefix('/'))
-        .is_some_and(|tail| tail.split('/').all(component))
-}
-
 /// Resolve a single volume name under `/Volumes` and check the mounted identity.
 ///
 /// # Errors
@@ -55,7 +47,9 @@ pub fn automount(
     let Some(name) = name else {
         return Ok(None);
     };
-    if !component(name) {
+    // One name, by the rule every recorded name is under (the backend's
+    // `condition::Name`): nothing else selects a path beneath `/Volumes`.
+    if Verbatim::<String, Component>::check(name).is_err() {
         return Err(AutomountError::InvalidName);
     }
     let path = Path::new("/Volumes").join(name);

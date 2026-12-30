@@ -46,14 +46,19 @@ type InstalledJournal = FileJournal<
     sesame_storage_macos::v1::condition::MacOsCondition,
 >;
 
-fn journal() -> Result<InstalledJournal, JournalOpenError> {
+/// The installed journal, read and written under the binary's `owner`.
+fn journal(owner: &Arc<Governance>) -> Result<InstalledJournal, JournalOpenError> {
+    use sesame_types::v1::exact::identifier::{Build, ProductDomain};
+    // Both are fixed at build time; one outside its rule names no journal.
+    let unidentified = |_| JournalOpenError::Encoding("journal identity is outside its rule");
     InstalledJournal::open(
+        Arc::clone(owner),
         Path::new(STATE_DIR),
         CustodyPolicy::ROOT_PRIVATE,
         JOURNAL_FILENAME,
         &JournalIdentity {
-            product_domain: PRODUCT_DOMAIN.to_owned(),
-            helper_version: env!("CARGO_PKG_VERSION").to_owned(),
+            product_domain: ProductDomain::new(PRODUCT_DOMAIN).map_err(unidentified)?,
+            helper_version: Build::new(env!("CARGO_PKG_VERSION")).map_err(unidentified)?,
         },
     )
 }

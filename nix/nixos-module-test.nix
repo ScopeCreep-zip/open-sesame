@@ -195,6 +195,7 @@ testers.runNixOSTest {
   };
 
   testScript = ''
+    import base64
     import json
     import re
     import shlex
@@ -352,6 +353,20 @@ testers.runNixOSTest {
         checks = [check for check in doctor["checks"] if check["id"] == "audit.custody"]
         assert len(checks) == 1, doctor
         return checks[0]
+
+    # Where the last record of a file of the audit log's stored records
+    # begins. A record is one little-endian word, its low 56 bits the
+    # payload's length and its top byte the count of zero bytes after the
+    # payload, then both (sesame_types::v1::log_frame).
+    def last_record(machine, path):
+        stored = base64.b64decode(machine.succeed(f"base64 --wrap=0 {path}"))
+        assert stored, f"{path} holds no record"
+        begins = at = 0
+        while at < len(stored):
+            header = int.from_bytes(stored[at:at + 8], "little")
+            begins, at = at, at + 8 + (header & ((1 << 56) - 1)) + (header >> 56)
+        assert at == len(stored), f"{path} does not end at a record"
+        return begins
 
     # The doctor's connection checks, by id.
     def connections(machine):
@@ -573,7 +588,7 @@ testers.runNixOSTest {
         check = custody(machine)
         assert check["status"] == "warn", check
         assert check["value"] == "holder=account witness=journal floor=prefer", check
-        for file, mode in [("audit.custody.seed", "600"), ("audit.checkpoints.jsonl", "600")]:
+        for file, mode in [("audit.custody.seed", "600"), ("audit.checkpoints", "600")]:
             owner_mode = machine.succeed(f"stat -c '%U %a' /home/{user}/.config/pds/{file}").strip()
             assert owner_mode == f"{user} {mode}", f"{file} is {owner_mode}"
 
@@ -603,9 +618,9 @@ testers.runNixOSTest {
     # not detect. The system journal holds that checkpoint, so the history
     # no longer holds to its witness.
     with subtest("helperless: a history rolled back in the account's own files does not hold to the journal's witness"):
-        journal = f"/home/{user}/.config/pds/audit.checkpoints.jsonl"
+        journal = f"/home/{user}/.config/pds/audit.checkpoints"
         machine.succeed(as_user("stop ${shipped.target} " + " ".join(services)))
-        machine.succeed(f"sed -i '$ d' {journal}")
+        machine.succeed(f"truncate --size={last_record(machine, journal)} {journal}")
         machine.wait_until_fails(run("audit verify", "/tmp/rolled-back.out"), timeout=30)
         said = machine.succeed("cat /tmp/rolled-back.out")
         assert "the history was rolled back" in said, said
@@ -614,7 +629,7 @@ testers.runNixOSTest {
     # daemon removes nothing on its own word, and the recovery command
     # refuses a history its witness contradicts.
     with subtest("helperless: neither the daemon nor the recovery command truncates a rolled-back history"):
-        audit_log = f"/home/{user}/.config/pds/audit.jsonl"
+        audit_log = f"/home/{user}/.config/pds/audit.log"
         before = machine.succeed(f"sha256sum {audit_log}")
         said = said_by(machine, "audit recover", "/tmp/recover.out", succeeds=False)
         assert "the history was rolled back" in said, said
@@ -647,7 +662,7 @@ testers.runNixOSTest {
         ))
         assert "the storage helper did not enroll this installation's audit history" in said, said
         assert "Audit trust recorded" not in said, said
-        machine.fail(f"test -e /home/{user}/.config/pds/audit.installation.json")
+        machine.fail(f"test -e /home/{user}/.config/pds/audit.installation")
         machine.fail(f"test -e /home/{user}/.config/pds/audit.custody.seed")
         check = custody(machine)
         assert check["status"] == "warn", check
@@ -762,7 +777,7 @@ testers.runNixOSTest {
     # the helper kept on the failed unit would have the manager refuse that
     # start with UnitExists until the helper was restarted.
     with subtest("keyring: a daemon whose start failed starts again once its cause is gone"):
-        trust = f"/home/{user}/.config/pds/audit.installation.json"
+        trust = f"/home/{user}/.config/pds/audit.installation"
         served = account_unit("sesame-daemon-profile")
         machine.succeed(as_user("stop ${shipped.target} " + " ".join(services)))
         machine.wait_until_fails(f"systemctl is-active {served}", timeout=30)
@@ -798,7 +813,7 @@ testers.runNixOSTest {
         said = said_by(machine, "init --no-keybinding", "/tmp/init.out", stdin="/tmp/password", succeeds=False)
         assert f"Policy: [global.audit] custody=require. Source: {policy_file}." in said, said
         assert "sesame audit adopt-helper" in said, said
-        machine.fail(f"test -e /home/{user}/.config/pds/audit.installation.json")
+        machine.fail(f"test -e /home/{user}/.config/pds/audit.installation")
         machine.fail(f"test -e /home/{user}/.config/pds/audit.custody.seed")
   '';
 }

@@ -4,7 +4,7 @@
 use crate::v1::child::Probe;
 use anyhow::Context;
 use sesame_layout::v1::Layout;
-use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::exact::driver::{Contract, Governance, Scope, Stopped};
 use sesame_types::v1::{BoundedOutput, Daemon};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,7 +111,7 @@ async fn expected_daemons(
     let mut child = Probe::start(&mut command, "systemctl list-units")
         .context("failed to list daemon units")?;
     let bytes = list_units(&scope, &mut child, deadline).await?;
-    decode_units(&scope, &bytes, sleep_until(deadline)).await
+    decode_units(&scope, bytes, sleep_until(deadline)).await
 }
 
 async fn list_units(
@@ -139,22 +139,28 @@ async fn read_units(
     bytes.into_bytes().context("systemctl listing unavailable")
 }
 
+/// The listing may be long and its reader cannot pause, so it is read on a
+/// blocking thread.
 async fn decode_units(
     scope: &Scope<'_, UnitListing>,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     deadline: impl Future<Output = ()>,
 ) -> anyhow::Result<Vec<Daemon>> {
-    scope
-        .run(deadline, |turn| {
-            let input = turn
-                .admit(bytes)
-                .context("systemctl listing exceeds its byte limit")?;
-            let units: UnitListing = sesame_types::v1::archive::decode(input)
-                .context("systemctl list-units returned invalid JSON")?;
-            expected_from_units(&units.0)
-        })
-        .await
-        .context("systemctl listing decoder stopped")?
+    anyhow::ensure!(
+        scope.admit(&bytes).is_some(),
+        "systemctl listing exceeds its byte limit"
+    );
+    let reading = tokio::task::spawn_blocking(move || {
+        let units: UnitListing = sesame_types::v1::archive::decode(&bytes)
+            .context("systemctl list-units returned invalid JSON")?;
+        expected_from_units(&units.0)
+    });
+    tokio::select! {
+        biased;
+        () = deadline => Err(anyhow::Error::new(Stopped::Deadline)
+            .context("systemctl listing decoder stopped")),
+        read = reading => read.context("systemctl listing decoder interrupted")?,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -387,7 +393,7 @@ mod tests {
         input.resize(scope.bytes(), b' ');
         assert_eq!(read_units(&scope, input.as_slice()).await.unwrap(), input);
         assert_eq!(
-            decode_units(&scope, &input, std::future::pending())
+            decode_units(&scope, input.clone(), std::future::pending())
                 .await
                 .unwrap(),
             sesame_types::v1::Daemon::ALL
@@ -403,18 +409,15 @@ mod tests {
             b"[]{}",
             br#"[{"unit":"private","unit":"x","active":"active"}]"#,
         ] {
-            let error = decode_units(&scope, invalid, std::future::pending())
+            let error = decode_units(&scope, invalid.to_vec(), std::future::pending())
                 .await
                 .unwrap_err();
             assert!(!format!("{error:#}").contains("private"));
         }
-        let stopped = decode_units(&scope, b"[]", std::future::ready(()))
+        let stopped = decode_units(&scope, b"[]".to_vec(), std::future::ready(()))
             .await
             .unwrap_err();
-        assert_eq!(
-            stopped.downcast_ref::<sesame_types::v1::exact::driver::Stopped>(),
-            Some(&sesame_types::v1::exact::driver::Stopped::Deadline)
-        );
+        assert_eq!(stopped.downcast_ref::<Stopped>(), Some(&Stopped::Deadline));
         assert_eq!(owner.active(), 0);
     }
 

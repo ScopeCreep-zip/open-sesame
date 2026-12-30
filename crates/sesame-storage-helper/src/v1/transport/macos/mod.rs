@@ -64,8 +64,11 @@ pub fn run(owner: sesame_types::v1::exact::driver::Governance) -> Result<(), Ser
     let coordinator = super::recover(
         &owner,
         &authorizer,
-        super::journal()?,
-        MacOsBackend::canonical(EnrollmentStore::installed(), SystemAccounts)?,
+        super::journal(&owner)?,
+        MacOsBackend::canonical(
+            EnrollmentStore::installed(Arc::clone(&owner)),
+            SystemAccounts,
+        )?,
     )?;
     run_workspace_helper_listener(owner, coordinator, authorizer)
 }

@@ -2,10 +2,14 @@
 
 use crate::v1::AuthError;
 use crate::v1::vault_meta::VaultKeying;
+use dcbor::TryClone;
 use sesame_crypto::v1::{KeyContext, SecureBytes};
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{AuthFactorId, HkdfAlgorithm, SecretsRequest, TrustProfileName};
-use std::collections::BTreeMap;
+use sesame_types::v1::exact::identifier::{Identifier, Text};
+use sesame_types::v1::{
+    AuthFactorId, FactorMetadata, HkdfAlgorithm, SecretsRequest, SensitiveBytes, TrustProfileName,
+    own_text,
+};
 
 /// What kind of user interaction a backend requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +90,35 @@ fn factor_transcript<'a>(
 pub struct UnlockOutcome {
     /// The unwrapped 32-byte master key.
     pub master_key: SecureBytes,
-    /// Backend-specific metadata for audit logging.
-    pub audit_metadata: BTreeMap<String, String>,
+    /// What the backend states of the unlock for the audit record, each fact
+    /// under the backend's own key.
+    pub audit_metadata: FactorMetadata,
     /// Which factor this outcome represents.
     pub factor_id: AuthFactorId,
+}
+
+/// What a backend states of its unlock for the audit record: each fact under
+/// the backend's own key, a key stated twice keeping its last value.
+///
+/// # Errors
+/// `Error::GuardedAllocation` when a fact has no storage: a local refusal,
+/// which says nothing of the factor.
+///
+/// # Panics
+/// When a backend declares a key that is no identifier.
+pub(crate) fn audit_metadata<const N: usize>(
+    facts: [(&'static str, &str); N],
+) -> sesame_types::v1::Result<FactorMetadata> {
+    use sesame_types::v1::Error::GuardedAllocation;
+    let mut metadata = FactorMetadata::default();
+    metadata.try_reserve(N).map_err(GuardedAllocation)?;
+    for (key, value) in facts {
+        let key = own_text(key).map_err(GuardedAllocation)?;
+        let key = Identifier::new(key).expect("a backend's keys are identifiers");
+        let value = Text::from(own_text(value).map_err(GuardedAllocation)?);
+        metadata.insert(key, value).map_err(GuardedAllocation)?;
+    }
+    Ok(metadata)
 }
 
 impl UnlockOutcome {
@@ -98,19 +127,21 @@ impl UnlockOutcome {
     /// allocation without a heap copy.
     ///
     /// # Errors
-    /// Refuses unavailable profile or metadata storage before releasing key custody.
+    /// Refuses unavailable profile storage before releasing key custody.
     pub fn into_factor_submit(
         self,
         profile: &TrustProfileName,
     ) -> Result<SecretsRequest, std::collections::TryReserveError> {
-        let profile = TrustProfileName::try_from(profile)?;
-        let audit_metadata = self.audit_metadata.try_into()?;
-        let (alloc, len) = self.master_key.into_protected_alloc();
+        let profile = profile.try_clone()?;
+        let key_material = self
+            .master_key
+            .into_protected_alloc()
+            .map_or_else(SensitiveBytes::empty, SensitiveBytes::from);
         Ok(SecretsRequest::FactorSubmit {
             factor_id: self.factor_id,
-            key_material: sesame_types::v1::SensitiveBytes::from_protected(alloc, len),
+            key_material,
             profile,
-            audit_metadata,
+            audit_metadata: self.audit_metadata,
         })
     }
 }
@@ -196,7 +227,12 @@ mod tests {
     fn outcome_becomes_the_factor_submission() {
         let outcome = UnlockOutcome {
             master_key: SecureBytes::try_new(vec![5; 32]).unwrap(),
-            audit_metadata: BTreeMap::from([("backend".into(), "ssh-agent".into())]),
+            audit_metadata: audit_metadata([
+                ("backend", "ssh-agent"),
+                // A fingerprint's spelling is kept, whatever characters it has.
+                ("ssh_fingerprint", "SHA256:e\u{301}"),
+            ])
+            .unwrap(),
             factor_id: AuthFactorId::SshAgent,
         };
         let name = profile("work");
@@ -210,8 +246,11 @@ mod tests {
                 assert_eq!(factor_id, AuthFactorId::SshAgent);
                 assert_eq!(key_material.as_bytes(), &[5; 32]);
                 assert_eq!(submitted.as_ref(), "work");
-                assert_ne!(submitted.as_ptr(), name.as_ptr());
-                assert_eq!(audit_metadata.get("backend"), Some("ssh-agent"));
+                assert_ne!(submitted.as_ref().as_ptr(), name.as_ref().as_ptr());
+                let stated = |key| audit_metadata.get(key).map(Text::as_str);
+                assert_eq!(audit_metadata.len(), 2);
+                assert_eq!(stated("backend"), Some("ssh-agent"));
+                assert_eq!(stated("ssh_fingerprint"), Some("SHA256:e\u{301}"));
             }
             other => panic!("expected FactorSubmit, got {other:?}"),
         }

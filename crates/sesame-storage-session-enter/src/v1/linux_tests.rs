@@ -14,6 +14,10 @@ use sesame_storage_protocol::v1::{
     PROTOCOL_VERSION,
 };
 
+use sesame_storage_types::v1::ids::{Generation, LeaseId, SessionId};
+use sesame_storage_types::v1::session::{LaunchOutcome, LeaseReference, LeaseState, SessionStatus};
+use sesame_types::v1::exact::identifier::Identifier;
+
 use super::*;
 
 use sesame_platform_linux::v1::seqpacket::listening;
@@ -51,21 +55,32 @@ fn connect_with_capacity(
 /// What a helper answers a request with: its reply's bytes.
 type Answer = Box<dyn FnOnce(&HelperRequest) -> Vec<u8> + Send>;
 
+/// `result` under `request_id`, as the helper writes it.
+fn reply(request_id: Identifier, result: HelperResult) -> Vec<u8> {
+    HelperResponse {
+        request_id: Some(request_id),
+        result,
+    }
+    .encode(&Governance::start().scope())
+    .expect("encoded")
+    .as_ref()
+    .to_vec()
+}
+
 fn answering(result: HelperResult) -> Answer {
-    Box::new(move |request| {
-        serde_json::to_vec(&HelperResponse {
-            request_id: request.request_id.clone(),
-            result,
-        })
-        .expect("encoded")
+    Box::new(move |request| reply(request.request_id.clone(), result))
+}
+
+/// A hello of the build `version` that offers `capability`.
+fn hello_of(version: &str, protocol_version: u32, capability: HelperCapability) -> HelperResult {
+    HelperResult::Negotiated(HelperHello {
+        protocol_version,
+        ..HelperHello::offering(version, capability.into()).expect("a build")
     })
 }
 
-fn hello(protocol_version: u32, capabilities: &[HelperCapability]) -> HelperResult {
-    HelperResult::Negotiated(HelperHello {
-        protocol_version,
-        ..HelperHello::offering("test", capabilities.to_vec())
-    })
+fn hello(protocol_version: u32, capability: HelperCapability) -> HelperResult {
+    hello_of("test", protocol_version, capability)
 }
 
 /// A helper of this user's that admits one connection, gives its answers
@@ -95,10 +110,10 @@ impl Helper {
                 if length == 0 {
                     break;
                 }
-                let request: HelperRequest =
-                    HelperRequest::decode(&Governance::start().scope(), &buffer[..length])
-                        .expect("the helper's envelope");
-                asked.push(match request.operation {
+                let owner = Governance::start();
+                let request = HelperRequest::decode(&owner.scope(), &buffer[..length])
+                    .expect("the helper's envelope");
+                asked.push(match &request.operation {
                     HelperOperation::Negotiate(_) => "Negotiate",
                     HelperOperation::Attach(_) => "Attach",
                     _ => "another operation",
@@ -137,7 +152,7 @@ fn against(answers: Vec<Answer>) -> (Result<LinuxConnection, ConnectionError>, V
 fn a_helper_of_this_protocol_that_attaches_is_connected_to() {
     let (connection, asked) = against(vec![answering(hello(
         PROTOCOL_VERSION,
-        &[HelperCapability::Attach],
+        HelperCapability::Attach,
     ))]);
     connection.expect("connected");
     assert_eq!(asked, ["Negotiate"]);
@@ -148,9 +163,12 @@ fn helper_replies_are_independent_of_the_private_handoff_limit() {
     use sesame_storage_protocol::v1::session::StageRequest;
     use sesame_types::v1::exact::driver::Contract;
 
-    let (connection, asked) = against(vec![Box::new(|request| {
-        let mut reply = answering(hello(PROTOCOL_VERSION, &[HelperCapability::Attach]))(request);
-        reply.resize(StageRequest::BYTES + 1, b' ');
+    // A hello whose build label alone is as long as the handoff's bound.
+    let version = "v".repeat(StageRequest::BYTES);
+    let (connection, asked) = against(vec![Box::new(move |request| {
+        let long = hello_of(&version, PROTOCOL_VERSION, HelperCapability::Attach);
+        let reply = answering(long)(request);
+        assert!(reply.len() > StageRequest::BYTES);
         reply
     })]);
     connection.expect("a complete helper reply fits the helper contract");
@@ -161,7 +179,7 @@ fn helper_replies_are_independent_of_the_private_handoff_limit() {
 fn a_helper_that_does_not_attach_or_speaks_another_protocol_is_not_used() {
     let (without, _) = against(vec![answering(hello(
         PROTOCOL_VERSION,
-        &[HelperCapability::Inspect],
+        HelperCapability::Inspect,
     ))]);
     assert!(matches!(
         without,
@@ -171,7 +189,7 @@ fn a_helper_that_does_not_attach_or_speaks_another_protocol_is_not_used() {
     ));
     let (another, _) = against(vec![answering(hello(
         PROTOCOL_VERSION + 1,
-        &[HelperCapability::Attach],
+        HelperCapability::Attach,
     ))]);
     assert!(matches!(
         another,
@@ -195,17 +213,17 @@ fn a_listener_of_another_user_is_sent_nothing() {
 #[test]
 fn each_failure_of_a_call_is_told_as_what_it_is() {
     let (unrelated, _) = against(vec![Box::new(|_| {
-        serde_json::to_vec(&HelperResponse {
-            request_id: "another-request".to_owned(),
-            result: hello(PROTOCOL_VERSION, &[HelperCapability::Attach]),
-        })
-        .expect("encoded")
+        reply(
+            Identifier::new("another-request").expect("an identifier"),
+            hello(PROTOCOL_VERSION, HelperCapability::Attach),
+        )
     })]);
     assert!(matches!(unrelated, Err(ConnectionError::Correlation)));
 
+    // The response, then an empty map.
     let (trailing, _) = against(vec![Box::new(|request| {
-        let mut reply = answering(hello(PROTOCOL_VERSION, &[HelperCapability::Attach]))(request);
-        reply.extend_from_slice(b" {}");
+        let mut reply = answering(hello(PROTOCOL_VERSION, HelperCapability::Attach))(request);
+        reply.push(0xa0);
         reply
     })]);
     assert!(matches!(
@@ -216,7 +234,7 @@ fn each_failure_of_a_call_is_told_as_what_it_is() {
     ));
 
     // Exercise truncation without requiring the host to grant a 1 MiB send buffer.
-    let helper = Helper::giving(vec![Box::new(|_| vec![b' '; 4097])]);
+    let helper = Helper::giving(vec![Box::new(|_| vec![0; 4097])]);
     let oversized = connect_with_capacity(&helper.path, me(), 4096);
     assert_eq!(helper.asked(), ["Negotiate"]);
     assert!(matches!(
@@ -236,7 +254,12 @@ fn each_failure_of_a_call_is_told_as_what_it_is() {
     );
 }
 
-const LEASE: &str = "0190a5d8-0000-7000-8000-000000000001";
+fn lease() -> LeaseReference {
+    LeaseReference {
+        lease_id: LeaseId::new(uuid::Uuid::from_u128(1)).expect("a lease"),
+        generation: Generation::INITIAL,
+    }
+}
 
 #[test]
 fn negotiation_uses_the_connected_sockets_record_grant() {
@@ -250,48 +273,35 @@ fn negotiation_uses_the_connected_sockets_record_grant() {
 
 fn attachment() -> AttachRequest {
     AttachRequest {
-        lease: sesame_types::v1::archive::decode(
-            serde_json::json!({"lease_id": LEASE, "generation": 0})
-                .to_string()
-                .as_bytes(),
-        )
-        .expect("a lease"),
+        lease: lease(),
         token: sesame_storage_protocol::v1::session::AttachToken::from_entropy([7; 32]),
     }
 }
 
 /// The helper's acknowledgement of [`attachment`], stated for `boot`.
-fn attached(boot: &serde_json::Value) -> HelperResult {
-    HelperResult::Attached(
-        sesame_types::v1::archive::decode(
-            serde_json::json!({
-                "lease": { "lease_id": LEASE, "generation": 0 },
-                "status": {
-                    "session_id": "0190a5d8-0000-7000-8000-000000000002",
-                    "lease_id": LEASE,
-                    "boot_id": boot,
-                    "state": "Pending",
-                    "launch": "NotAttempted",
-                    "exit": null
-                }
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .expect("an attachment response"),
-    )
+fn attached(boot_id: BootId) -> HelperResult {
+    HelperResult::Attached(sesame_storage_protocol::v1::session::AttachResponse {
+        lease: lease(),
+        status: SessionStatus {
+            session_id: SessionId::new(uuid::Uuid::from_u128(2)).expect("a session"),
+            lease_id: lease().lease_id,
+            boot_id,
+            state: LeaseState::Pending,
+            launch: LaunchOutcome::NotAttempted,
+            exit: None,
+        },
+    })
 }
 
 #[test]
 fn an_acknowledgement_is_taken_only_for_this_boot() {
-    let negotiated = || answering(hello(PROTOCOL_VERSION, &[HelperCapability::Attach]));
-    let this_boot =
-        serde_json::to_value(current_boot().expect("native boot identity")).expect("encoded");
-    let another_boot = serde_json::json!("0190a5d8-0000-7000-8000-000000000003");
+    let negotiated = || answering(hello(PROTOCOL_VERSION, HelperCapability::Attach));
+    let this_boot = current_boot().expect("native boot identity");
+    let another_boot = BootId::new(uuid::Uuid::from_u128(3)).expect("a boot");
     assert_ne!(this_boot, another_boot);
 
     for (boot, taken) in [(this_boot, true), (another_boot, false)] {
-        let helper = Helper::giving(vec![negotiated(), answering(attached(&boot))]);
+        let helper = Helper::giving(vec![negotiated(), answering(attached(boot))]);
         let mut connection = connect(&helper.path, me()).expect("connected");
         let outcome = connection.attach(attachment());
         assert_eq!(helper.asked(), ["Negotiate", "Attach"]);

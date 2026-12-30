@@ -12,15 +12,18 @@ use crate::v1::mru::MruStore;
 use crate::v1::search::{LaunchMatches, QueryError};
 use crate::v1::surface::wayland::{OverlayCmd, OverlayEvent};
 use crate::v1::winlist::{Opened, Refresh, Windows};
+use dcbor::{TryClone, TryReserveError};
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AskError, Dialler};
 use sesame_config::v1::WmConfig;
 use sesame_crypto::v1::SecureVec;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::identifier::{Identifier, Text};
 use sesame_types::v1::{
-    ForgetResult, ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure,
-    LaunchFault, LaunchOutcome, LaunchTarget, LaunchUnconfirmed, LauncherRequest, REPLY_TIMEOUT,
-    Reply, SecurityLevel, TrustProfileName, Window,
+    ForgetResult, ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchChoice, LaunchExecuteRequest,
+    LaunchFailure, LaunchFault, LaunchForget, LaunchOutcome, LaunchQuery, LaunchTarget,
+    LaunchUnconfirmed, LauncherRequest, REPLY_TIMEOUT, Reply, SecurityLevel, TrustProfileName,
+    Window,
 };
 use std::sync::Arc;
 
@@ -350,7 +353,11 @@ impl Runtime {
             .config_state
             .snapshot()
             .map_err(|_| LaunchFault::Configuration)?;
-        TrustProfileName::try_from(&snapshot.config.global.default_profile)
+        snapshot
+            .config
+            .global
+            .default_profile
+            .try_clone()
             .map_err(|_| LaunchFault::Storage)
     }
 
@@ -365,7 +372,7 @@ impl Runtime {
         serial: u64,
         query: String,
         max_results: u32,
-        window_app_ids: Vec<String>,
+        window_app_ids: Vec<Identifier>,
     ) {
         let client = self.client.clone();
         let profile = self.default_profile();
@@ -376,18 +383,18 @@ impl Runtime {
                     matches: None,
                 };
             };
-            let request = LauncherRequest::LaunchQuery {
-                query,
+            let request = LauncherRequest::LaunchQuery(LaunchQuery {
+                query: query.into(),
                 max_results,
                 profile: Some(profile),
                 window_app_ids,
-            }
+            })
             .into();
             let matches = match client
                 .ask(&request, SecurityLevel::Internal, REPLY_TIMEOUT)
                 .await
             {
-                Ok(reply) => match LaunchMatches::try_from(reply) {
+                Ok(reply) => match LaunchMatches::try_from(&*reply) {
                     Ok(matches) => Some(matches),
                     Err(QueryError::WrongReply) => {
                         tracing::warn!("invalid launcher answer to LaunchQuery");
@@ -411,30 +418,32 @@ impl Runtime {
     /// search for `query` (`LaunchChoice`), under the configured default
     /// profile. The record is advisory: it runs as a task of its own, and
     /// a failure is logged.
-    fn record_choice(&self, app_id: String, query: String) {
+    fn record_choice(&self, app_id: Identifier, query: String) {
         let client = self.client.clone();
         let Ok(profile) = self.default_profile() else {
             tracing::warn!("window choice profile unavailable");
             return;
         };
         tokio::spawn(async move {
-            let request = LauncherRequest::LaunchChoice {
+            let request = LauncherRequest::LaunchChoice(LaunchChoice {
                 app_id,
-                query,
+                query: query.into(),
                 profile: Some(profile),
-            }
+            })
             .into();
             match client
                 .ask(&request, SecurityLevel::Internal, REPLY_TIMEOUT)
                 .await
             {
-                Ok(Reply::LaunchChoice { recorded }) => {
-                    tracing::info!(recorded, "window choice sent");
-                }
-                Ok(other) => tracing::warn!(
-                    reply = other.name(),
-                    "the launcher answered LaunchChoice with another reply"
-                ),
+                Ok(reply) => match &*reply {
+                    Reply::LaunchChoice { recorded } => {
+                        tracing::info!(recorded, "window choice sent");
+                    }
+                    other => tracing::warn!(
+                        reply = other.name(),
+                        "the launcher answered LaunchChoice with another reply"
+                    ),
+                },
                 Err(error) => tracing::warn!(%error, "window choice not recorded"),
             }
         });
@@ -444,43 +453,39 @@ impl Runtime {
     /// for `query` (`LaunchForget`) under the configured default profile,
     /// waiting for the answer, so the query asked next is ranked without
     /// them. The outcome is logged, counts only.
-    async fn forget_choice(&self, name: String, query: String) {
+    async fn forget_choice(&self, name: Identifier, query: String) {
         let Ok(profile) = self.default_profile() else {
             tracing::warn!("choice deletion profile unavailable");
             return;
         };
-        let request = LauncherRequest::LaunchForget {
+        let request = LauncherRequest::LaunchForget(LaunchForget {
             profile: Some(profile),
             target: ForgetTarget::App {
                 name,
-                query: Some(query),
+                query: Some(query.into()),
             },
-        }
+        })
         .into();
         match self
             .client
             .ask(&request, SecurityLevel::Internal, REPLY_TIMEOUT)
             .await
         {
-            Ok(Reply::LaunchForget {
-                forgotten: ForgetResult::Forgotten(count),
-                ..
-            }) => tracing::info!(count, "choice forgotten"),
-            Ok(Reply::LaunchForget {
-                forgotten: ForgetResult::Unconfirmed,
-                ..
-            }) => tracing::warn!("choice deletion unconfirmed"),
-            Ok(Reply::LaunchForget {
-                forgotten:
-                    reason @ (ForgetResult::InvalidProfile
+            Ok(reply) => match &*reply {
+                Reply::LaunchForget { forgotten, .. } => match forgotten {
+                    ForgetResult::Forgotten(count) => tracing::info!(count, "choice forgotten"),
+                    ForgetResult::Unconfirmed => tracing::warn!("choice deletion unconfirmed"),
+                    ForgetResult::InvalidProfile
                     | ForgetResult::Unresolved
-                    | ForgetResult::Unavailable),
-                ..
-            }) => tracing::warn!(?reason, "choice not forgotten"),
-            Ok(other) => tracing::warn!(
-                reply = other.name(),
-                "the launcher answered LaunchForget with another reply"
-            ),
+                    | ForgetResult::Unavailable => {
+                        tracing::warn!(reason = ?forgotten, "choice not forgotten");
+                    }
+                },
+                other => tracing::warn!(
+                    reply = other.name(),
+                    "the launcher answered LaunchForget with another reply"
+                ),
+            },
             Err(error) => tracing::warn!(%error, "choice deletion unconfirmed"),
         }
     }
@@ -520,9 +525,32 @@ impl Runtime {
     }
 }
 
+/// What the launcher is asked for `request`, which stays the controller's to
+/// match the outcome with.
+fn execution(
+    request: &LaunchRequest,
+    profile: TrustProfileName,
+    activation_token: Option<String>,
+) -> Result<LaunchExecuteRequest, TryReserveError> {
+    Ok(LaunchExecuteRequest {
+        target: LaunchTarget::Entry {
+            id: request.command.try_clone()?,
+        },
+        profile: Some(profile),
+        tags: request.tags.try_clone()?,
+        launch_args: request.launch_args.try_clone()?,
+        uris: Vec::new(),
+        activation_token: activation_token.map(Text::from),
+        // The query of a search's launch; `None` for a key's.
+        query: request.query.try_clone()?.map(Text::from),
+    })
+}
+
 /// Ask the launcher, on `client`'s session, to launch `request` under
 /// `profile`, its first window presented with `activation_token`, within
-/// [`LAUNCH_REPLY_TIMEOUT`]. Without a `profile` nothing is sent: `Failed`.
+/// [`LAUNCH_REPLY_TIMEOUT`]. Without a `profile`, or the storage of the
+/// request, nothing is sent: `Failed`. An outcome read and not kept for want
+/// of storage is unconfirmed, as an answer that cannot be read is.
 async fn launch(
     client: &Dialler,
     request: &LaunchRequest,
@@ -533,29 +561,21 @@ async fn launch(
         Ok(profile) => profile,
         Err(reason) => return LaunchOutcome::NotLaunched(LaunchFailure::Failed(reason)),
     };
-    let ask = LauncherRequest::LaunchExecute {
-        request: LaunchExecuteRequest {
-            target: LaunchTarget::Entry {
-                id: request.command.clone(),
-            },
-            profile: Some(profile),
-            tags: request.tags.clone(),
-            launch_args: request.launch_args.clone(),
-            uris: Vec::new(),
-            activation_token,
-            // The query of a search's launch; `None` for a key's.
-            query: request.query.clone(),
-        },
-    }
-    .into();
+    let Ok(execution) = execution(request, profile, activation_token) else {
+        return LaunchOutcome::NotLaunched(LaunchFailure::Failed(LaunchFault::Storage));
+    };
+    let ask = LauncherRequest::LaunchExecute(execution).into();
+    let unread = LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
+        LaunchUnconfirmed::UnexpectedReply,
+    ));
     match client
         .ask(&ask, SecurityLevel::Internal, LAUNCH_REPLY_TIMEOUT)
         .await
     {
-        Ok(Reply::LaunchExecute { outcome }) => outcome,
-        Ok(_) => LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
-            LaunchUnconfirmed::UnexpectedReply,
-        )),
+        Ok(reply) => match &*reply {
+            Reply::LaunchExecute { outcome } => outcome.try_clone().unwrap_or(unread),
+            _ => unread,
+        },
         Err(error) => LaunchOutcome::NotLaunched(launch_failure(&error)),
     }
 }

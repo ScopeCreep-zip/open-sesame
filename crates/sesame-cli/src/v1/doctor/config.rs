@@ -114,14 +114,17 @@ pub(super) async fn checks(
         )
         .await;
         checks.push(match response {
-            Ok(Reply::ConfigStatus {
-                daemon: responder,
-                status,
-            }) if responder == daemon => {
-                let (status, value, description) = convergence(&status, expected, &daemon.unit());
-                Check::new(id, CATEGORY, status, value, description)
-            }
-            Ok(other) => Check::probe_failed(id, CATEGORY, &crate::v1::helpers::unexpected(&other)),
+            Ok(reply) => match &*reply {
+                Reply::ConfigStatus {
+                    daemon: responder,
+                    status,
+                } if *responder == daemon => {
+                    let (status, value, description) =
+                        convergence(status, expected, &daemon.unit());
+                    Check::new(id, CATEGORY, status, value, description)
+                }
+                other => Check::probe_failed(id, CATEGORY, &crate::v1::helpers::unexpected(other)),
+            },
             Err(error) if server_absent(&error) => Check::new(
                 id,
                 CATEGORY,
@@ -160,7 +163,7 @@ mod tests {
     };
 
     fn current() -> ConfigConsumerStatus {
-        let revision = ConfigRevision([1; 32]);
+        let revision = ConfigRevision::new([1; 32]);
         ConfigConsumerStatus {
             accepted: Some(revision),
             applied: Some(revision),
@@ -201,7 +204,7 @@ mod tests {
                  reconciliation."
             )
         );
-        let (stale, value, description) = convergence(&status, ConfigRevision([2; 32]), UNIT);
+        let (stale, value, description) = convergence(&status, ConfigRevision::new([2; 32]), UNIT);
         assert_eq!((stale, value.as_str()), (Status::Fail, "state=stale"));
         assert!(
             description.ends_with(&format!("Remediation: `systemctl --user restart {UNIT}`.")),
@@ -227,7 +230,7 @@ mod tests {
 
     #[test]
     fn observation_and_application_failures_never_report_convergence() {
-        let revision = ConfigRevision([1; 32]);
+        let revision = ConfigRevision::new([1; 32]);
         for observation in [
             ReconcileStatus::Pending,
             ReconcileStatus::Rejected,
@@ -245,7 +248,7 @@ mod tests {
             ConfigApplication::Pending,
             ConfigApplication::Applying {
                 revision,
-                attempt: uuid::Uuid::new_v4(),
+                attempt: sesame_types::v1::ConfigAttempt::new(),
             },
             ConfigApplication::Rejected {
                 revision,

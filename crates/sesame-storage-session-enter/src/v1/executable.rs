@@ -139,14 +139,19 @@ mod tests {
 
         let owner = Governance::start();
         let scope = owner.scope();
-        let payload = |version| {
-            format!(
-                r#"{{"protocol_version":{version},"attach":{{"lease":{{"lease_id":"0190a5d8-0000-7000-8000-000000000001","generation":0}},"token":[{}]}}}}"#,
-                ["7"; 32].join(",")
-            )
+        // `{0: version, 1: {0: {0: h'lease', 1: 0}, 1: h'token'}}`.
+        let payload = |version: u32| {
+            [
+                &[0xa2, 0x00, u8::try_from(version).unwrap()][..],
+                &[0x01, 0xa2, 0x00, 0xa2, 0x00, 0x50],
+                &[0x11; 16],
+                &[0x01, 0x00, 0x01, 0x58, 0x20],
+                &[7; 32],
+            ]
+            .concat()
         };
         let valid = payload(PROTOCOL_VERSION);
-        let bytes = frame(valid.as_bytes());
+        let bytes = frame(&valid);
         for end in 0..bytes.len() {
             assert!(matches!(
                 read_handoff(&scope, &bytes[..end]),
@@ -155,21 +160,22 @@ mod tests {
         }
         for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
             assert!(matches!(
-                read_handoff(&scope, frame(payload(version).as_bytes()).as_slice()),
+                read_handoff(&scope, frame(&payload(version)).as_slice()),
                 Err(HandoffError::Record(error)) if error.codec_class() == DecodeError::Unsupported
             ));
         }
         for (invalid, expected) in [
+            // The handoff, then an empty map; and a text cut short.
             (
-                format!("{valid}{{}}"),
+                [&valid[..], &[0xa0]].concat(),
                 "invalid stage handoff: trailing data after record",
             ),
             (
-                "private-marker".into(),
+                b"private-marker".to_vec(),
                 "invalid stage handoff: malformed record",
             ),
         ] {
-            let error = read_handoff(&scope, frame(invalid.as_bytes()).as_slice()).unwrap_err();
+            let error = read_handoff(&scope, frame(&invalid).as_slice()).unwrap_err();
             assert_eq!(sesame_types::v1::Diagnostic(&error).to_string(), expected);
         }
         let refused = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
@@ -179,9 +185,8 @@ mod tests {
                 .unwrap()
                 .is::<std::collections::TryReserveError>()
         );
-        let mut exact = valid.into_bytes();
-        exact.resize(16_384, b' ');
-        let request = read_handoff(&scope, frame(&exact).as_slice()).unwrap();
+        let request = read_handoff(&scope, bytes.as_slice()).unwrap();
         assert_eq!(request.token.as_bytes(), &[7; 32]);
+        assert_eq!(request.lease.lease_id.as_uuid().as_bytes(), &[0x11; 16]);
     }
 }

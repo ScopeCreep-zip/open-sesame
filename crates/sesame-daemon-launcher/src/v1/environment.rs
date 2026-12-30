@@ -23,15 +23,19 @@
 //! inside it none. Neither GPU nor profile settings supply a token when
 //! the launch has none for that process.
 
-use sesame_types::v1::exact::Ordered;
+use dcbor::bounded::decode::construction::in_place::CanonicalMap;
+use dcbor::bounded::encoding::ByteSlice;
+use sesame_types::v1::GuardedText;
 use sesame_types::v1::secret_env::ACTIVATION_VARIABLES;
 use std::collections::TryReserveError;
-use zeroize::Zeroizing;
 
-/// Only the composition owns the secret bytes. Both helper projections borrow them.
-pub type Variables<'a> = Ordered<&'a str, &'a str>;
+/// Only the composition owns the secret bytes. Both helper projections borrow
+/// them, in the order and the form the launch document has: a value shows its
+/// length alone.
+pub type Variables<'a> = CanonicalMap<&'a str, ByteSlice<'a>>;
 
-pub type ProfileEnv = Ordered<String, Zeroizing<String>>;
+/// The launch profiles' variables, a secret among them.
+pub type ProfileEnv = CanonicalMap<String, GuardedText>;
 
 /// Variables removed by name prefix.
 pub const REMOVED_PREFIXES: &[&str] = &["GIO_LAUNCHED_DESKTOP_FILE"];
@@ -94,7 +98,7 @@ fn bind_activation<'a>(
     if let Some(token) = token {
         variables.try_reserve(crate::v1::reservation(ACTIVATION_VARIABLES.len()))?;
         for name in ACTIVATION_VARIABLES {
-            variables.set(name, token)?;
+            variables.insert(name, ByteSlice(token.as_bytes()))?;
         }
     } else {
         for name in ACTIVATION_VARIABLES {
@@ -108,11 +112,12 @@ fn set<'a>(launch: &Launch<'a>) -> Result<Variables<'a>, TryReserveError> {
     let mut set = Variables::default();
     set.try_reserve(crate::v1::reservation(launch.gpu.len()))?;
     for (name, value) in launch.gpu {
-        set.set(name, value)?;
+        set.insert(name, ByteSlice(value.as_bytes()))?;
     }
-    set.try_reserve(crate::v1::reservation(launch.profile_env.iter().len()))?;
+    set.try_reserve(crate::v1::reservation(launch.profile_env.len()))?;
     for (name, value) in launch.profile_env.iter() {
-        set.set(name, value)?;
+        let value: &str = value.as_ref();
+        set.insert(name, ByteSlice(value.as_bytes()))?;
     }
     bind_activation(&mut set, launch.activation_token)?;
     let fixed = [
@@ -123,7 +128,7 @@ fn set<'a>(launch: &Launch<'a>) -> Result<Variables<'a>, TryReserveError> {
     ];
     set.try_reserve(crate::v1::reservation(fixed.len()))?;
     for (name, value) in fixed {
-        set.set(name, value)?;
+        set.insert(name, ByteSlice(value.as_bytes()))?;
     }
     Ok(set)
 }
@@ -131,6 +136,28 @@ fn set<'a>(launch: &Launch<'a>) -> Result<Variables<'a>, TryReserveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The value a launch sets `name` to.
+    fn value<'a>(variables: &Variables<'a>, name: &str) -> Option<&'a str> {
+        let ByteSlice(value) = variables.get(name)?;
+        Some(std::str::from_utf8(value).unwrap())
+    }
+
+    #[test]
+    fn diagnostics_never_show_a_variables_value() {
+        let mut profile = ProfileEnv::default();
+        profile
+            .insert("API_TOKEN".into(), "private".try_into().unwrap())
+            .unwrap();
+        let mut variables = Variables::default();
+        variables
+            .insert("API_TOKEN", ByteSlice(b"private"))
+            .unwrap();
+        for shown in [format!("{profile:#?}"), format!("{variables:#?}")] {
+            assert!(!shown.contains("private"), "{shown}");
+            assert!(!shown.contains(&b'p'.to_string()), "{shown}");
+        }
+    }
 
     #[test]
     fn only_another_launchs_activation_is_removed() {
@@ -151,10 +178,7 @@ mod tests {
     fn absent_activation_clears_both_lower_layers_without_changing_the_profile() {
         let mut profile = ProfileEnv::default();
         profile
-            .set(
-                "XDG_ACTIVATION_TOKEN".into(),
-                Zeroizing::new("stale".into()),
-            )
+            .insert("XDG_ACTIVATION_TOKEN".into(), "stale".try_into().unwrap())
             .unwrap();
         let gpu = [("DESKTOP_STARTUP_ID".into(), "stale".into())];
         let mut launch = Launch {
@@ -171,14 +195,11 @@ mod tests {
         launch.activation_token = Some("terminal");
         let projected = project(launch, true).unwrap();
         for name in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
-            assert_eq!(projected.application.get(name), None);
-            assert_eq!(projected.wrapper.get(name), Some(&"terminal"));
-            assert_eq!(direct.get(name), Some(&"direct"));
+            assert_eq!(value(&projected.application, name), None);
+            assert_eq!(value(&projected.wrapper, name), Some("terminal"));
+            assert_eq!(value(&direct, name), Some("direct"));
         }
-        assert_eq!(
-            profile.get("XDG_ACTIVATION_TOKEN").unwrap().as_str(),
-            "stale"
-        );
+        assert_eq!(*profile.get("XDG_ACTIVATION_TOKEN").unwrap(), "stale");
     }
 
     #[test]
@@ -191,7 +212,7 @@ mod tests {
             ("XDG_ACTIVATION_TOKEN", "spoofed"),
         ] {
             profile
-                .set(key.into(), Zeroizing::new(value.into()))
+                .insert(key.into(), value.try_into().unwrap())
                 .unwrap();
         }
         let gpu = [("DRI_PRIME".to_owned(), "1".to_owned())];
@@ -204,19 +225,20 @@ mod tests {
             sesame_app_id: "steam",
             sesame_socket: "/run/bus.sock",
         };
-        let original = profile.get("EDITOR").unwrap().as_ptr();
+        let editor = || {
+            let held: &str = profile.get("EDITOR").unwrap().as_ref();
+            held.as_ptr()
+        };
+        let original = editor();
         for before in 0..4 {
             crate::v1::REFUSE_AFTER.set(Some(before));
             assert!(set(&launch).is_err());
             assert_eq!(crate::v1::REFUSE_AFTER.get(), None);
-            assert_eq!(profile.get("EDITOR").unwrap().as_ptr(), original);
+            assert_eq!(editor(), original);
         }
         let set = set(&launch).unwrap();
-        let get = |name: &str| set.get(name).copied();
-        assert_eq!(
-            get("EDITOR").unwrap().as_ptr(),
-            profile.get("EDITOR").unwrap().as_ptr()
-        );
+        let get = |name: &str| value(&set, name);
+        assert_eq!(get("EDITOR").unwrap().as_ptr(), original);
         let mut wrapper = Variables::default();
         crate::v1::REFUSE_AFTER.set(Some(0));
         assert!(bind_activation(&mut wrapper, Some("outer")).is_err());

@@ -84,7 +84,10 @@ use crate::v1::search::{
 };
 use crate::v1::surface::wayland::{InputLine, PickerRow, PickerView};
 use sesame_config::v1::WmConfig;
-use sesame_types::v1::{LaunchDenial, LaunchFailure, LaunchOutcome, TrustProfileName, Window};
+use sesame_types::v1::exact::identifier::{Identifier, Text};
+use sesame_types::v1::{
+    LaunchDenial, LaunchFailure, LaunchOutcome, LaunchTag, TrustProfileName, Window,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -116,16 +119,16 @@ pub enum Command {
         serial: u64,
         query: String,
         max_results: u32,
-        window_app_ids: Vec<String>,
+        window_app_ids: Vec<Identifier>,
     },
     /// Tell the launcher (`LaunchChoice`) that the window of `app_id`
     /// was chosen from a search for `query`, so its application ranks
     /// first for the query, as a launch chosen from it does.
-    RecordChoice { app_id: String, query: String },
+    RecordChoice { app_id: Identifier, query: String },
     /// Tell the launcher (`LaunchForget`) to forget the choices of the
     /// application `name` (an app id or entry id) for `query`; the
     /// commands after it run once it is answered.
-    ForgetChoice { name: String, query: String },
+    ForgetChoice { name: Identifier, query: String },
     /// Send `OverlayCmd::HideAndSync`, wait for the `SurfaceUnmapped` ack.
     HideAndSync,
     /// Send `OverlayCmd::Hide` (no sync needed).
@@ -377,12 +380,12 @@ impl Snapshot {
         let (app, title, launch) = if let Some(window) = self.windows.get(entry) {
             (
                 hints::display_name(window.app_id.as_str()),
-                window.title.clone(),
+                window.title.as_str().to_owned(),
                 false,
             )
         } else {
             let launch = self.launches.get(entry - self.windows.len())?;
-            let name = hints::display_name(&launch.command);
+            let name = hints::display_name(launch.command.as_str());
             (name.clone(), name, true)
         };
         Some(PickerRow {
@@ -471,12 +474,12 @@ impl Snapshot {
     /// second launch does: one that opens windows (a browser, a terminal)
     /// opens another, a single-instance one brings its window forward.
     fn new_instance(&self, index: usize, query: Option<String>) -> Option<LaunchRequest> {
-        let app_id = self.windows.get(index)?.app_id.as_str();
-        let binding = hints::launch_binding(&[app_id], &self.key_bindings);
+        let app_id = &self.windows.get(index)?.app_id;
+        let binding = hints::launch_binding(&[app_id.as_str()], &self.key_bindings);
         let command = binding
             .and_then(|binding| binding.launch.clone())
-            .unwrap_or_else(|| app_id.to_owned());
-        let hint = hints::badge(&[app_id], &self.key_bindings);
+            .unwrap_or_else(|| app_id.clone().into());
+        let hint = hints::badge(&[app_id.as_str()], &self.key_bindings);
         Some(launch_request(command, binding, query, hint))
     }
 
@@ -605,9 +608,13 @@ pub fn hint_listing(
         .into_iter()
         .filter_map(|entry| snap.entry_row(entry))
         .map(|row| sesame_types::v1::HintEntry {
-            keys: row.hint,
-            app: row.app,
-            title: if row.launch { String::new() } else { row.title },
+            keys: row.hint.into(),
+            app: row.app.into(),
+            title: if row.launch {
+                Text::default()
+            } else {
+                row.title.into()
+            },
             open: !row.launch,
         })
         .collect()
@@ -681,7 +688,7 @@ fn help_view() -> PickerView {
 /// its row's badge `hint`. The one constructor of a launch, a key's and a
 /// search's alike.
 fn launch_request(
-    command: String,
+    command: Identifier,
     binding: Option<&sesame_config::v1::WmKeyBinding>,
     query: Option<String>,
     hint: String,
@@ -711,7 +718,7 @@ fn staged_launch(
 /// The card of a launch in progress: the launched application's row, its
 /// badge and name, marked launching.
 fn launching_view(launch: &LaunchRequest) -> PickerView {
-    let name = hints::display_name(&launch.command);
+    let name = hints::display_name(launch.command.as_str());
     PickerView {
         rows: vec![PickerRow {
             hint: launch.hint.clone(),
@@ -730,7 +737,11 @@ fn launching_view(launch: &LaunchRequest) -> PickerView {
 
 /// The app ids of the windows of an application a search found.
 fn found_ids(found: &search::Launch) -> Vec<&str> {
-    found.window_app_ids.iter().map(String::as_str).collect()
+    found
+        .window_app_ids
+        .iter()
+        .map(Identifier::as_str)
+        .collect()
 }
 
 /// The launch of `found`, an application a search for `query` matched: its
@@ -770,7 +781,7 @@ fn search_view(snap: &Snapshot, search: &Search) -> PickerView {
                 let found = search.launch(at)?;
                 Some(PickerRow {
                     hint: hints::badge(&found_ids(found), &snap.key_bindings),
-                    app: hints::display_name(&found.entry_id),
+                    app: hints::display_name(found.entry_id.as_str()),
                     title: found.name().to_owned(),
                     app_matches: Vec::new(),
                     title_matches: found.name_matches().to_vec(),
@@ -900,9 +911,9 @@ impl Direction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub hint: String,
-    pub command: String,
-    pub tags: Vec<String>,
-    pub launch_args: Vec<String>,
+    pub command: Identifier,
+    pub tags: Vec<LaunchTag>,
+    pub launch_args: Vec<Text>,
     pub query: Option<String>,
 }
 
@@ -1796,7 +1807,7 @@ impl OverlayController {
             .filter_map(|(index, window)| {
                 let row = snap.entry_row(index)?;
                 Some(SearchWindow {
-                    app_id: window.app_id.as_str().to_owned(),
+                    app_id: window.app_id.clone().into(),
                     app: row.app,
                     title: row.title,
                 })
@@ -1910,7 +1921,7 @@ impl OverlayController {
                 search
                     .window_app_id(*index)
                     .map(|app_id| Command::RecordChoice {
-                        app_id: app_id.to_owned(),
+                        app_id: app_id.clone(),
                         query: search.query().to_owned(),
                     })
             }
@@ -1960,7 +1971,7 @@ impl OverlayController {
         if search.is_blank() {
             return Vec::new();
         }
-        let Some(name) = search.selected_app().map(str::to_owned) else {
+        let Some(name) = search.selected_app().cloned() else {
             return Vec::new();
         };
         let query = search.query().to_owned();
@@ -2383,6 +2394,7 @@ impl OverlayController {
 mod tests {
     use super::*;
     use sesame_config::v1::WmKeyBinding;
+    use sesame_types::v1::exact::identifier::{BusName, ServiceUnit};
 
     /// A controller whose MRU stack lives in a temporary directory; the
     /// directory lives as long as the returned guard.
@@ -2399,8 +2411,8 @@ mod tests {
     fn desktop_config(apps: &[&str]) -> WmConfig {
         let app = |role, id: &str, windows: &[&str]| sesame_types::v1::DefaultApp {
             role,
-            entry_id: id.to_owned(),
-            window_app_ids: windows.iter().map(|&id| id.to_owned()).collect(),
+            entry_id: id.parse().unwrap(),
+            window_app_ids: windows.iter().map(|id| id.parse().unwrap()).collect(),
         };
         let mut config = WmConfig::default().with_resolved(&sesame_types::v1::ResolvedApps {
             roles: vec![
@@ -2438,7 +2450,7 @@ mod tests {
             .map(|(index, &app)| {
                 Window::new(
                     sesame_types::v1::WindowId::new(),
-                    sesame_types::v1::AppId::new(app),
+                    sesame_types::v1::AppId::new(app).unwrap(),
                     format!("{app} {index}"),
                     index + 1 == apps.len(),
                 )
@@ -2642,7 +2654,7 @@ mod tests {
                     k.to_string(),
                     WmKeyBinding {
                         apps: apps.into_iter().map(String::from).collect(),
-                        launch: launch.map(String::from),
+                        launch: launch.map(|name| name.parse().unwrap()),
                         ..WmKeyBinding::default()
                     },
                 )
@@ -2662,8 +2674,8 @@ mod tests {
         .map(|(app_id, title, focused)| {
             Window::new(
                 sesame_types::v1::WindowId::new(),
-                sesame_types::v1::AppId::new(app_id),
-                title.into(),
+                sesame_types::v1::AppId::new(app_id).unwrap(),
+                title,
                 focused,
             )
         })
@@ -2713,7 +2725,9 @@ mod tests {
     /// The window app ids whose standings `cmds` ask of the launcher.
     fn asked_windows(cmds: &[Command]) -> Option<Vec<String>> {
         cmds.iter().find_map(|c| match c {
-            Command::SearchLaunches { window_app_ids, .. } => Some(window_app_ids.clone()),
+            Command::SearchLaunches { window_app_ids, .. } => {
+                Some(window_app_ids.iter().map(ToString::to_string).collect())
+            }
             _ => None,
         })
     }
@@ -2721,7 +2735,7 @@ mod tests {
     /// The window choice `cmds` record, as (app id, query).
     fn recorded_choice(cmds: &[Command]) -> Option<(String, String)> {
         cmds.iter().find_map(|c| match c {
-            Command::RecordChoice { app_id, query } => Some((app_id.clone(), query.clone())),
+            Command::RecordChoice { app_id, query } => Some((app_id.to_string(), query.clone())),
             _ => None,
         })
     }
@@ -2743,13 +2757,13 @@ mod tests {
 
     fn found(id: &str, name: &str) -> sesame_types::v1::LaunchResult {
         sesame_types::v1::LaunchResult {
-            entry_id: id.into(),
+            entry_id: id.parse().unwrap(),
             name: name.into(),
             generic_name: None,
             comment: None,
             icon: None,
             actions: Vec::new(),
-            window_app_ids: vec![id.into()],
+            window_app_ids: vec![id.parse().unwrap()],
             name_matches: vec![sesame_types::v1::NameMatch::try_from(0..2).unwrap()],
             rank: sesame_types::v1::MatchRank {
                 tier: sesame_fuzzy::v1::Tier::Prefix.number(),
@@ -2771,7 +2785,7 @@ mod tests {
         };
         Event::LaunchMatches {
             serial,
-            matches: Some(LaunchMatches::try_from(reply).unwrap()),
+            matches: Some(LaunchMatches::try_from(&reply).unwrap()),
         }
     }
 
@@ -2977,7 +2991,7 @@ mod tests {
     fn stale_answers_are_dropped_and_enter_launches_with_the_query() {
         let (_mru, mut ctrl) = test_controller();
         let (windows, mut config) = (without_firefox(), test_config());
-        config.key_bindings.get_mut("f").unwrap().tags = vec!["web".into()];
+        config.key_bindings.get_mut("f").unwrap().tags = vec!["web".parse().unwrap()];
         ctrl.handle(Event::Activate, &windows, &config);
         ctrl.handle(Event::Char('/'), &windows, &config);
         let first = asked(&type_text(&mut ctrl, "s", &windows, &config))
@@ -2994,7 +3008,7 @@ mod tests {
         );
         assert!(stale.is_empty(), "the stale answer changes nothing");
         let firefox = sesame_types::v1::LaunchResult {
-            window_app_ids: vec!["firefox".into()],
+            window_app_ids: vec!["firefox".parse().unwrap()],
             ..found("org.mozilla.firefox", "Slack Firefox")
         };
         let cmds = ctrl.handle(
@@ -3030,8 +3044,8 @@ mod tests {
             *request,
             LaunchRequest {
                 hint: "f".into(),
-                command: "org.mozilla.firefox".into(),
-                tags: vec!["web".into()],
+                command: "org.mozilla.firefox".parse().unwrap(),
+                tags: vec!["web".parse().unwrap()],
                 launch_args: Vec::new(),
                 query: Some("sl".into()),
             },
@@ -3261,7 +3275,7 @@ mod tests {
         let cmds = ctrl.handle(Event::ModifierReleased, &[], &config);
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "ghostty"))
+                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "ghostty"))
         );
     }
 
@@ -3431,7 +3445,7 @@ mod tests {
         let cmds = ctrl.handle(Event::Char('f'), &windows, &config);
         assert!(
             cmds.iter().any(
-                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox")
             ),
             "{cmds:?}"
         );
@@ -3486,7 +3500,7 @@ mod tests {
         let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         assert!(
             cmds.iter().any(
-                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox")
             ),
             "{cmds:?}"
         );
@@ -3510,7 +3524,7 @@ mod tests {
         let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         assert!(
             cmds.iter().any(
-                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox")
             ),
             "{cmds:?}"
         );
@@ -3561,7 +3575,7 @@ mod tests {
         );
         let cmds = ctrl.handle(Event::Confirm, &windows, &config);
         assert!(cmds.iter().any(
-            |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+            |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox")
         ));
     }
 
@@ -3607,7 +3621,7 @@ mod tests {
         let cmds = ctrl.handle(Event::Confirm, &[], &config);
         assert!(
             cmds.iter().any(
-                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox")
             ),
             "{cmds:?}"
         );
@@ -3673,7 +3687,7 @@ mod tests {
         let cmds = ctrl.handle(Event::ModifierReleased, &windows, &test_config());
         assert!(
             cmds.iter().any(
-                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "microsoft-edge")
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "microsoft-edge")
             ),
             "Alt release must execute staged launch"
         );
@@ -3721,7 +3735,7 @@ mod tests {
         let cmds = ctrl.handle(Event::ModifierReleased, &windows, &test_config());
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox"))
+                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox"))
         );
     }
 
@@ -3796,8 +3810,8 @@ mod tests {
         .map(|(app_id, title, focused)| {
             Window::new(
                 sesame_types::v1::WindowId::new(),
-                sesame_types::v1::AppId::new(app_id),
-                title.into(),
+                sesame_types::v1::AppId::new(app_id).unwrap(),
+                title,
                 focused,
             )
         })
@@ -4246,7 +4260,7 @@ mod tests {
         let cmds = ctrl.handle(Event::Confirm, &windows, &test_config());
         assert!(
             cmds.iter().any(
-                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "firefox")
+                |c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "firefox")
             ),
             "{cmds:?}"
         );
@@ -4626,8 +4640,8 @@ mod tests {
     fn ghostty_request() -> LaunchRequest {
         LaunchRequest {
             hint: hints::UNKEYED.into(),
-            command: "ghostty".into(),
-            tags: vec!["dev".into()],
+            command: "ghostty".parse().unwrap(),
+            tags: vec!["dev".parse().unwrap()],
             launch_args: vec![],
             query: None,
         }
@@ -4793,7 +4807,7 @@ mod tests {
         );
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "ghostty")),
+                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "ghostty")),
             "successful unlock must retry original launch, got: {cmds:?}"
         );
         assert!(matches!(ctrl.phase, Phase::Launching));
@@ -4845,7 +4859,7 @@ mod tests {
         );
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "ghostty")),
+                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "ghostty")),
             "all profiles unlocked must retry launch, got: {cmds:?}"
         );
         assert!(matches!(ctrl.phase, Phase::Launching));
@@ -5011,7 +5025,7 @@ mod tests {
     fn ghostty_process() -> sesame_types::v1::LaunchedProcess {
         sesame_types::v1::LaunchedProcess {
             pid: Some(42),
-            unit: "app-sesame-com.mitchellh.ghostty@1a.service".into(),
+            unit: ServiceUnit::new("app-sesame-com.mitchellh.ghostty@1a.service").unwrap(),
             uris: Vec::new(),
             state: sesame_types::v1::ProcessState::Running,
         }
@@ -5036,7 +5050,7 @@ mod tests {
             (
                 LaunchOutcome::NotLaunched(LaunchFailure::Unconfirmed(
                     sesame_types::v1::LaunchUnconfirmed::Stopped {
-                        unit: "app.service".into(),
+                        unit: ServiceUnit::new("app.service").unwrap(),
                         reason: sesame_types::v1::ReportFailure::Deadline,
                     },
                 )),
@@ -5073,7 +5087,7 @@ mod tests {
                 processes: vec![ghostty_process()],
             },
             LaunchOutcome::Activated {
-                bus_name: "com.mitchellh.ghostty".into(),
+                bus_name: BusName::new("com.mitchellh.ghostty").unwrap(),
             },
         ] {
             let (_mru, mut ctrl) = test_controller();
@@ -5253,7 +5267,7 @@ mod tests {
         let cmds = ctrl.handle(Event::ModifierReleased, &[], &test_config());
         assert!(
             cmds.iter()
-                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command == "ghostty")),
+                .any(|c| matches!(c, Command::LaunchApp(LaunchRequest { command, .. }) if command.as_str() == "ghostty")),
             "Alt release with staged launch should execute it, got: {cmds:?}"
         );
     }
@@ -5344,7 +5358,8 @@ mod tests {
             assert!(matches!(ctrl.phase, Phase::Picking { held: false, .. }));
             let cmds = ctrl.handle(Event::Char(key), &windows, &config);
             assert_eq!(activated(&cmds).as_deref(), focused);
-            assert_eq!(launched(&cmds).map(|l| l.command).as_deref(), launch);
+            let command = launched(&cmds).map(|l| l.command);
+            assert_eq!(command.as_ref().map(Identifier::as_str), launch);
             assert!(
                 ctrl.handle(Event::ModifierReleased, &windows, &config)
                     .iter()
@@ -5436,7 +5451,7 @@ mod tests {
             launched(&cmds),
             Some(LaunchRequest {
                 hint: "f".into(),
-                command: "firefox".into(),
+                command: "firefox".parse().unwrap(),
                 tags: Vec::new(),
                 launch_args: Vec::new(),
                 query: None,
@@ -5484,7 +5499,8 @@ mod tests {
         let cmds = ctrl.handle(Event::Forget, &windows, &config);
         assert!(matches!(
             &cmds[0],
-            Command::ForgetChoice { name, query } if name == "microsoft-edge" && query == "edg"
+            Command::ForgetChoice { name, query }
+                if name.as_str() == "microsoft-edge" && query == "edg"
         ));
         assert_eq!(
             asked(&cmds).map(|(_, query, _)| query).as_deref(),
@@ -5561,7 +5577,11 @@ mod tests {
                 ("f", "Firefox", false),
             ]
         );
-        assert_eq!(listing[2].title, "", "an app not open has no title");
+        assert_eq!(
+            listing[2].title.as_str(),
+            "",
+            "an app not open has no title"
+        );
     }
 
     /// `pinned_first` pins the apps the keys launch; without it nothing is

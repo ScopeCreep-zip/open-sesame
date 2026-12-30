@@ -32,11 +32,11 @@
 //! the floors of `[global.sandbox]` hold. A helper that serves the daemon
 //! and does not run it is an error: the daemon does not start.
 
-use sesame_types::v1::{Daemon, HelperProtection};
+use sesame_types::v1::{Daemon, HelperProtections};
 
 /// Run `daemon` as this module states. Returns for the process that is to
-/// run the daemon itself, with the helper protections that are not in
-/// effect for it, which the floor `[global.sandbox] require_helper` is
+/// run the daemon itself, with the set of helper protections that are not
+/// in effect for it, which the floor `[global.sandbox] require_helper` is
 /// held to: every one for a process the user's service manager runs, and
 /// for the service the helper started, those the helper stated to it. Does
 /// not return for the process that stands for a service.
@@ -49,7 +49,7 @@ use sesame_types::v1::{Daemon, HelperProtection};
 pub fn enter(
     daemon: Daemon,
     owner: &std::sync::Arc<sesame_types::v1::exact::driver::Governance>,
-) -> anyhow::Result<Vec<HelperProtection>> {
+) -> anyhow::Result<HelperProtections> {
     #[cfg(target_os = "linux")]
     {
         linux::enter(daemon, owner)
@@ -57,7 +57,7 @@ pub fn enter(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (daemon, owner);
-        Ok(HelperProtection::ALL.to_vec())
+        Ok(HelperProtections::ALL)
     }
 }
 
@@ -79,12 +79,15 @@ mod linux {
         ReloadServiceRequest, RunServiceRequest, ServiceEnd,
     };
     use sesame_storage_protocol::v1::{
-        self as helper, CallError, HelperCapability, HelperErrorCode, MAX_MESSAGE_SIZE,
-        NegotiationError,
+        self as helper, CallError, HelperErrorCode, MAX_MESSAGE_SIZE, NegotiationError,
     };
     use sesame_storage_types::v1::authorization::AuthorizationEvidence;
+    use sesame_types::v1::exact::Held;
     use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
-    use sesame_types::v1::{Daemon, HelperProtection, PrivateCause, SERVICE_EXCHANGE_TIMEOUT};
+    use sesame_types::v1::{
+        Daemon, HelperCapability, HelperProtection, HelperProtections, PrivateCause,
+        SERVICE_EXCHANGE_TIMEOUT,
+    };
     use tokio::io::AsyncReadExt;
 
     use crate::v1::{Shutdown, Watchdog};
@@ -92,7 +95,7 @@ mod linux {
     pub(super) fn enter(
         daemon: Daemon,
         owner: &Arc<Governance>,
-    ) -> anyhow::Result<Vec<HelperProtection>> {
+    ) -> anyhow::Result<HelperProtections> {
         let layout = Layout::from_process();
         if is_the_service() {
             take_session(&layout, daemon)?;
@@ -100,7 +103,7 @@ mod linux {
         }
         // The user's service manager runs this process: no helper
         // protection is in effect for it.
-        let unserved = || Ok(HelperProtection::ALL.to_vec());
+        let unserved = || Ok(HelperProtections::ALL);
         let Some(connection) = offered(owner, &layout, daemon)? else {
             return unserved();
         };
@@ -119,9 +122,9 @@ mod linux {
         clippy::disallowed_methods,
         reason = "Daemon::HELPER_UNENFORCED_VARIABLE is the storage helper's statement to the service's process, not a location"
     )]
-    fn stated_unenforced() -> anyhow::Result<Vec<HelperProtection>> {
+    fn stated_unenforced() -> anyhow::Result<HelperProtections> {
         match std::env::var(Daemon::HELPER_UNENFORCED_VARIABLE) {
-            Ok(stated) => sesame_types::v1::named(&stated).map_err(|name| {
+            Ok(stated) => sesame_types::v1::named::<HelperProtection>(&stated).map_err(|name| {
                 anyhow::anyhow!(
                     "Unknown helper protection in {}: {name}",
                     Daemon::HELPER_UNENFORCED_VARIABLE
@@ -162,7 +165,7 @@ mod linux {
                 |record| socket.exchange(record),
                 &uuid::Uuid::now_v7().to_string(),
                 env!("CARGO_PKG_VERSION"),
-                &[HelperCapability::Service],
+                HelperCapability::Service.into(),
             )?;
             Ok(Self { scope, socket })
         }
@@ -279,7 +282,8 @@ mod linux {
         );
         match running {
             Ok((running, hold)) => {
-                tracing::info!(%daemon, unit = %running.unit, "Started as a system service");
+                let unit: &str = running.unit.as_ref();
+                tracing::info!(%daemon, unit, "Started as a system service");
                 Ok(Some(hold))
             }
             Err(CallError::Helper(refusal)) if not_served(refusal.code) => {
@@ -348,7 +352,7 @@ mod linux {
                         tracing::info!(%daemon, ?signal, "Stopping, the system service stops with this process");
                         return Ok(0);
                     }
-                    end = &mut ended => return Ok(exit_status(daemon, end)),
+                    end = &mut ended => return Ok(exit_status(daemon, lent(&end))),
                     Some(()) = async {
                         match &mut reload {
                             Some(reload) => reload.recv().await,
@@ -458,7 +462,7 @@ mod linux {
         owner: &Governance,
         layout: Layout,
         daemon: Daemon,
-    ) -> Result<String, ReloadError> {
+    ) -> Result<helper::Reply<ReloadServiceRequest>, ReloadError> {
         let deadline = tokio::time::Instant::now() + SERVICE_EXCHANGE_TIMEOUT;
         let io = sesame_storage_tokio::v1::TokioIo::new(deadline, ReloadErrors);
         let channel = helper::BlockingIo::connect(io, move || {
@@ -474,20 +478,18 @@ mod linux {
             &mut socket,
             &uuid::Uuid::now_v7().to_string(),
             env!("CARGO_PKG_VERSION"),
-            &[HelperCapability::Service],
+            HelperCapability::Service.into(),
         )
         .await
         .map_err(ReloadError::Negotiate)?;
-        let response = rpc
-            .call_blocking(
-                io,
-                &mut socket,
-                &uuid::Uuid::now_v7().to_string(),
-                ReloadServiceRequest { daemon },
-            )
-            .await
-            .map_err(ReloadError::Reload)?;
-        Ok(response.unit)
+        rpc.call_blocking(
+            io,
+            &mut socket,
+            &uuid::Uuid::now_v7().to_string(),
+            ReloadServiceRequest { daemon },
+        )
+        .await
+        .map_err(ReloadError::Reload)
     }
 
     /// Relay a reload to the service: the manager is told a reload began,
@@ -497,7 +499,10 @@ mod linux {
     async fn reloaded(owner: &Governance, layout: Layout, daemon: Daemon) {
         notify::notify_reloading();
         match request_reload(owner, layout, daemon).await {
-            Ok(unit) => tracing::info!(%daemon, %unit, "Reloaded service"),
+            Ok(reloaded) => {
+                let unit: &str = reloaded.unit.as_ref();
+                tracing::info!(%daemon, unit, "Reloaded service");
+            }
             Err(error) => {
                 tracing::error!(%daemon, class = error.class(), errno = ?PrivateCause::errno(&error), "Failed to reload service");
             }
@@ -516,15 +521,22 @@ mod linux {
     async fn service_end(
         hold: tokio::net::UnixStream,
         scope: Scope<'_, ServiceEnd>,
-    ) -> anyhow::Result<Option<ServiceEnd>> {
+    ) -> anyhow::Result<Option<Held<ServiceEnd>>> {
         read_end(hold, scope, || tokio::time::sleep(SERVICE_EXCHANGE_TIMEOUT)).await
+    }
+
+    /// A read end, lent: what [`exit_status`] judges.
+    fn lent(
+        end: &anyhow::Result<Option<Held<ServiceEnd>>>,
+    ) -> Result<Option<&ServiceEnd>, &anyhow::Error> {
+        end.as_ref().map(Option::as_deref)
     }
 
     async fn read_end<D: std::future::Future<Output = ()>>(
         mut hold: tokio::net::UnixStream,
         scope: Scope<'_, ServiceEnd>,
         deadline: impl FnOnce() -> D,
-    ) -> anyhow::Result<Option<ServiceEnd>> {
+    ) -> anyhow::Result<Option<Held<ServiceEnd>>> {
         let mut record = [0; ServiceEnd::BYTES + 1];
         let mut used = 0;
         loop {
@@ -543,8 +555,7 @@ mod linux {
         }
         // The service may run indefinitely. Only its completed report has
         // an exchange deadline.
-        let end = scope
-            .run(deadline(), |turn| ServiceEnd::decode(turn, &record[..used]))
+        let end = ServiceEnd::decode_async(&scope, &record[..used], deadline())
             .await
             .context("service result decoder stopped")??;
         Ok(Some(end))
@@ -554,18 +565,19 @@ mod linux {
     /// service's own where it exited with one, success for a success, and
     /// failure for any other end, a helper that ended without telling one
     /// among them.
-    fn exit_status(daemon: Daemon, end: anyhow::Result<Option<ServiceEnd>>) -> i32 {
+    fn exit_status(daemon: Daemon, end: Result<Option<&ServiceEnd>, &anyhow::Error>) -> i32 {
         match end {
             Ok(Some(ServiceEnd::Success)) => {
                 tracing::info!(%daemon, "Service ended");
                 0
             }
             Ok(Some(ServiceEnd::Exited { status })) => {
+                let status = status.get();
                 tracing::error!(%daemon, status, "Service exited");
                 i32::from(status)
             }
             Ok(Some(ServiceEnd::Failed { result })) => {
-                tracing::error!(%daemon, %result, "Service failed");
+                tracing::error!(%daemon, result = result.as_str(), "Service failed");
                 1
             }
             Ok(None) => {
@@ -668,7 +680,16 @@ mod linux {
         use std::io::Read;
         use std::path::Path;
 
+        use sesame_storage_protocol::v1::service::FailureStatus;
+        use sesame_types::v1::exact::identifier::Text;
+
         use super::*;
+
+        fn exited(status: u8) -> ServiceEnd {
+            ServiceEnd::Exited {
+                status: FailureStatus::new(status).unwrap(),
+            }
+        }
 
         fn variables() -> Vec<(&'static str, OsString)> {
             vec![
@@ -836,10 +857,17 @@ mod linux {
         #[tokio::test]
         async fn a_complete_service_record_at_the_limit_requires_eof() {
             use std::io::Write;
-            let mut record = br#""Success""#.to_vec();
+            // `[2, {0: h'..'}]` around a result of 1,017 bytes: a record of
+            // exactly the hold's bound.
+            let spelled = "x".repeat(ServiceEnd::BYTES - 7);
+            let record = [
+                &[0x82, 0x02, 0xa1, 0x00, 0x59, 0x03, 0xf9][..],
+                spelled.as_bytes(),
+            ]
+            .concat();
+            assert_eq!(record.len(), ServiceEnd::BYTES);
             let owner = Governance::start();
-            record.resize(ServiceEnd::BYTES, b' ');
-            for suffix in [&b""[..], b" ", b"{}"] {
+            for suffix in [&b""[..], &[0x00], &[0xa0, 0xa0]] {
                 let (mut helper, daemon) = UnixStream::pair().unwrap();
                 helper.write_all(&record).unwrap();
                 helper.write_all(suffix).unwrap();
@@ -854,7 +882,12 @@ mod linux {
                         () = tokio::task::yield_now() => {}
                     }
                     drop(helper);
-                    assert_eq!(result.await.unwrap(), Some(ServiceEnd::Success));
+                    let end = result.await;
+                    let expected = ServiceEnd::Failed {
+                        result: Text::from(spelled.as_str()),
+                    };
+                    assert_eq!(lent(&end).unwrap(), Some(&expected));
+                    drop(end);
                     assert_eq!(owner.active(), 0);
                 } else {
                     assert!(matches!(
@@ -873,7 +906,8 @@ mod linux {
         async fn only_nonempty_eof_starts_the_decode_deadline() {
             use std::io::Write;
             let owner = Governance::start();
-            for bytes in [&b""[..], br#""Success""#] {
+            // No record, and a success: `0`.
+            for bytes in [&b""[..], &[0x00]] {
                 let (mut helper, daemon) = UnixStream::pair().unwrap();
                 let hold = register_hold(daemon.into()).unwrap();
                 helper.write_all(bytes).unwrap();
@@ -891,7 +925,7 @@ mod linux {
                 drop(helper);
                 let end = result.await;
                 if bytes.is_empty() {
-                    assert_eq!(end.unwrap(), None);
+                    assert_eq!(lent(&end).unwrap(), None);
                     assert!(!started.get());
                 } else {
                     assert_eq!(
@@ -910,19 +944,21 @@ mod linux {
             use std::io::Write;
             let owner = Governance::start();
             for (bytes, expected) in [
-                (r#"{"Exited":{"status":0}}"#, DecodeError::Malformed),
-                (r#"{"Exited":{"status":"#, DecodeError::Malformed),
-                (r#""Success" "private marker""#, DecodeError::Trailing),
+                // `[1, {0: 0}]`: an exit of status zero; the same cut short
+                // of its status; and a success followed by a text.
+                (&[0x82, 0x01, 0xa1, 0x00, 0x00][..], DecodeError::Malformed),
+                (&[0x82, 0x01, 0xa1, 0x00], DecodeError::Malformed),
+                (b"\x00\x6eprivate marker", DecodeError::Trailing),
             ] {
                 let (mut helper, daemon) = UnixStream::pair().unwrap();
-                helper.write_all(bytes.as_bytes()).unwrap();
+                helper.write_all(bytes).unwrap();
                 drop(helper);
                 let end = service_end(register_hold(daemon.into()).unwrap(), owner.scope()).await;
-                let error = end.as_ref().unwrap_err();
+                let error = lent(&end).unwrap_err();
                 let record = error.downcast_ref::<helper::RecordError>().unwrap();
                 assert_eq!(record.codec_class(), expected);
                 assert!(!format!("{error:#}").contains("private marker"));
-                assert_eq!(exit_status(Daemon::Secrets, end), 1);
+                assert_eq!(exit_status(Daemon::Secrets, lent(&end)), 1);
                 assert_eq!(owner.active(), 0);
             }
         }
@@ -950,7 +986,8 @@ mod linux {
             let owner = Governance::start();
             let (mut helper, daemon) = UnixStream::pair().unwrap();
             let hold = register_hold(daemon.into()).unwrap();
-            helper.write_all(br#"{"Exited":"#).unwrap();
+            // `[1, {0: 3}]`, written in two parts.
+            helper.write_all(&[0x82, 0x01]).unwrap();
             hold.readable().await.unwrap();
             let mut end = std::pin::pin!(service_end(hold, owner.scope()));
             tokio::select! {
@@ -958,26 +995,21 @@ mod linux {
                 result = &mut end => panic!("partial result: {result:?}"),
                 () = tokio::task::yield_now() => {}
             }
-            helper.write_all(br#"{"status":3}}"#).unwrap();
+            helper.write_all(&[0xa1, 0x00, 0x03]).unwrap();
             drop(helper);
-            assert_eq!(end.await.unwrap(), Some(ServiceEnd::Exited { status: 3 }));
+            let ended = end.await;
+            assert_eq!(lent(&ended).unwrap(), Some(&exited(3)));
+            assert_eq!(exit_status(Daemon::Secrets, lent(&ended)), 3);
             let (helper, daemon) = UnixStream::pair().unwrap();
             drop(helper);
+            let closed = service_end(register_hold(daemon.into()).unwrap(), owner.scope()).await;
+            assert_eq!(lent(&closed).unwrap(), None);
+            assert_eq!(exit_status(Daemon::Secrets, lent(&closed)), 1);
+            assert_eq!(exit_status(Daemon::Secrets, Ok(Some(&exited(255)))), 255);
             assert_eq!(
-                service_end(register_hold(daemon.into()).unwrap(), owner.scope())
-                    .await
-                    .unwrap(),
-                None
-            );
-            assert_eq!(
-                exit_status(Daemon::Secrets, Ok(Some(ServiceEnd::Exited { status: 3 }))),
-                3
-            );
-            assert_eq!(
-                exit_status(Daemon::Secrets, Ok(Some(ServiceEnd::Success))),
+                exit_status(Daemon::Secrets, Ok(Some(&ServiceEnd::Success))),
                 0
             );
-            assert_eq!(exit_status(Daemon::Secrets, Ok(None)), 1);
         }
     }
 }

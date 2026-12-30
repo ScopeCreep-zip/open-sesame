@@ -1,15 +1,96 @@
-use super::bounded_output::GuardedWriter;
-use serde::{Deserialize, Serialize};
+use dcbor::bounded::decode::construction::in_place::{Protected, ProtectedStorage};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, Rule, State, Step, ValueRule, Verbatim};
 use sesame_memory::v1::ProtectedAlloc;
 pub use sesame_memory::v1::ProtectedAllocError;
 use std::fmt;
-use std::io::Write;
 use zeroize::{Zeroize, Zeroizing};
 
 /// A single wipe-on-release UTF-8 allocation. Rendering borrows explicitly.
-pub struct GuardedText(GuardedRecord);
+///
+/// Its wire form is a byte string of the UTF-8, so a text in any
+/// normalization keeps its exact characters: a CBOR text would be composed.
+/// Decoding validates the bytes where the frame holds them, then copies them
+/// once into the allocation. Construction that fails or is cancelled erases
+/// what it copied.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct GuardedText(Verbatim<Protected<Wiped, str>>);
+
+/// Where the codec writes a secret. The types are public because a derived
+/// binding names its field's storage in its own public associated types; the
+/// module is private, so nothing outside this file names or holds one.
+mod storage {
+    use super::{GuardedRecord, ProtectedStorage, Zeroize};
+
+    /// The record a guarded text's bytes are in, writable by the codec
+    /// alone: a [`GuardedRecord`] offers no other holder a mutable borrow.
+    pub struct Wiped(pub(super) GuardedRecord);
+
+    impl AsRef<[u8]> for Wiped {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_ref()
+        }
+    }
+
+    impl AsMut<[u8]> for Wiped {
+        fn as_mut(&mut self) -> &mut [u8] {
+            self.0.bytes_mut()
+        }
+    }
+
+    impl ProtectedStorage for Wiped {
+        fn reserve(bytes: usize) -> Option<Self> {
+            GuardedRecord::zeroed(bytes).ok().map(Self)
+        }
+    }
+
+    /// `N` bytes held in the value itself and erased when it is dropped. It
+    /// holds exactly `N` or nothing.
+    pub struct Inline<const N: usize>(pub(super) [u8; N]);
+
+    impl<const N: usize> AsRef<[u8]> for Inline<N> {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl<const N: usize> AsMut<[u8]> for Inline<N> {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    impl<const N: usize> ProtectedStorage for Inline<N> {
+        fn reserve(bytes: usize) -> Option<Self> {
+            (bytes == N).then_some(Self([0; N]))
+        }
+    }
+
+    impl<const N: usize> Drop for Inline<N> {
+        fn drop(&mut self) {
+            self.0.zeroize();
+            #[cfg(test)]
+            super::LAST_WIPE
+                .with(|observed| observed.set(Some((N, self.0.iter().all(|b| *b == 0)))));
+            #[cfg(any(test, feature = "test-seams"))]
+            super::FIXED_RELEASES.with(|releases| {
+                let (count, erased) = releases.get();
+                releases.set((count + 1, erased && self.0.iter().all(|byte| *byte == 0)));
+            });
+        }
+    }
+}
+use storage::{Inline, Wiped};
 
 impl GuardedText {
+    /// The text `record` holds, moved and never copied.
+    ///
+    /// # Panics
+    /// When the record is not UTF-8, which every caller has established.
+    fn holding(record: GuardedRecord) -> Self {
+        let text = Protected::from_storage(Wiped(record)).expect("the record is UTF-8");
+        Self(Verbatim::from_inner(text))
+    }
+
     /// Build a preview without growing a buffer containing private text.
     /// The marker counts against the character limit only on truncation.
     ///
@@ -32,7 +113,7 @@ impl GuardedText {
         value.try_reserve_exact(count.saturating_mul(char::MAX_LEN_UTF8))?;
         value.extend(text.chars().take(keep).map(map));
         value.extend(suffix.chars().take(count));
-        Ok(Self(GuardedRecord::from(Zeroizing::new(
+        Ok(Self::holding(GuardedRecord::from(Zeroizing::new(
             std::mem::take(&mut *value).into_bytes(),
         ))))
     }
@@ -44,7 +125,7 @@ impl TryFrom<GuardedRecord> for GuardedText {
     fn try_from(record: GuardedRecord) -> Result<Self, Self::Error> {
         // A truncated scalar must leave the entire prefix with its wipe guard.
         std::str::from_utf8(record.as_ref())?;
-        Ok(Self(record))
+        Ok(Self::holding(record))
     }
 }
 
@@ -52,19 +133,19 @@ impl TryFrom<&str> for GuardedText {
     type Error = std::collections::TryReserveError;
 
     fn try_from(text: &str) -> Result<Self, Self::Error> {
-        GuardedRecord::try_from(text.as_bytes()).map(Self)
+        GuardedRecord::try_from(text.as_bytes()).map(Self::holding)
     }
 }
 
 impl AsRef<str> for GuardedText {
     fn as_ref(&self) -> &str {
-        std::str::from_utf8(self.0.as_ref()).expect("guarded text contains immutable UTF-8")
+        self.0.as_str()
     }
 }
 
 impl PartialEq for GuardedText {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        equal_bytes(self.as_ref().as_bytes(), other.as_ref().as_bytes())
     }
 }
 
@@ -72,7 +153,7 @@ impl Eq for GuardedText {}
 
 impl PartialEq<&str> for GuardedText {
     fn eq(&self, other: &&str) -> bool {
-        equal_bytes(self.0.as_ref(), other.as_bytes())
+        equal_bytes(self.as_ref().as_bytes(), other.as_bytes())
     }
 }
 
@@ -84,12 +165,6 @@ impl fmt::Debug for GuardedText {
 
 impl super::exact::Payload for GuardedText {
     type Storage = crate::v1::GuardedRecord;
-}
-
-impl Serialize for GuardedText {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_ref())
-    }
 }
 
 #[test]
@@ -126,16 +201,42 @@ fn cancelling_queued_text_releases_the_original_record_once() {
 }
 
 #[test]
-fn private_text_retains_one_allocation_and_the_utf8_carrier() {
-    use super::exact;
-    let borrowed: &str = exact::decode(b"\x07private").unwrap();
-    let text = GuardedText::try_from(borrowed).unwrap();
-    assert_eq!(format!("{text:?}"), "GuardedText([REDACTED])");
-    assert_eq!(
-        exact::encode_guarded(&text).unwrap(),
-        GuardedRecord::try_from(&b"\x07private"[..]).unwrap()
-    );
-    assert!(exact::decode::<&str>(&[1, 255]).is_err());
+fn a_guarded_text_has_one_wire_form_and_keeps_its_characters() {
+    use dcbor::bounded::{Ceilings, governance::Governor};
+
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    // The second is not NFC, so a CBOR text could not carry it.
+    for (text, wire) in [
+        ("private", &b"\x47private"[..]),
+        ("e\u{301}", b"\x43e\xcc\x81"),
+        ("", b"\x40"),
+    ] {
+        let guarded = GuardedText::try_from(text).unwrap();
+        assert_eq!(scope.encode(&guarded).unwrap().as_ref(), wire);
+        LAST_WIPE.with(|observed| observed.set(None));
+        let decoded = scope.decode_borrowed::<GuardedText>(wire).unwrap();
+        assert_eq!(decoded.value(), &text);
+        assert_eq!(format!("{:?}", decoded.value()), "GuardedText([REDACTED])");
+        drop(decoded);
+        let wiped = (!text.is_empty()).then_some((text.len(), true));
+        assert_eq!(LAST_WIPE.with(std::cell::Cell::take), wiped);
+    }
+    // A CBOR text, bytes that are not UTF-8, a truncated string and a suffix,
+    // none of which reaches an allocation.
+    for invalid in [
+        &b"\x67private"[..],
+        b"\x47privat\xff",
+        b"\x47privat",
+        b"\x47private\x00",
+    ] {
+        assert!(scope.decode::<GuardedText>(invalid).is_err());
+        assert_eq!(LAST_WIPE.with(std::cell::Cell::take), None);
+    }
+}
+
+#[test]
+fn a_preview_counts_its_marker_only_when_it_truncates() {
     let preview = |limit, marker: &str| {
         GuardedText::preview("ééé", limit, marker, std::convert::identity).unwrap()
     };
@@ -198,12 +299,22 @@ impl GuardedRecord {
         size: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Result<Self, E> {
+        let mut record = Self::zeroed(size)?;
+        fill(record.bytes_mut())?;
+        Ok(record)
+    }
+
+    /// A record of `size` zeros, guarded before anything is written to it.
+    pub(super) fn zeroed(size: usize) -> Result<Self, std::collections::TryReserveError> {
         let mut bytes = Zeroizing::new(Vec::new());
         bytes.try_reserve_exact(size)?;
         bytes.resize(size, 0);
-        let mut record = Self::from(bytes);
-        fill(&mut record.0)?;
-        Ok(record)
+        Ok(Self::from(bytes))
+    }
+
+    /// The destination of the codec's own writes, across the steps of one.
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
     }
 }
 
@@ -218,9 +329,9 @@ fn failed_fill_wipes_the_entire_destination_before_release() {
     LAST_WIPE.with(|observed| observed.set(None));
     let result = GuardedRecord::fill_exact(12, |bytes| {
         bytes[..7].copy_from_slice(b"private");
-        Err(EncodeError::LengthChanged)
+        Err(EncodeError::Unavailable)
     });
-    assert!(matches!(result, Err(EncodeError::LengthChanged)));
+    assert!(matches!(result, Err(EncodeError::Unavailable)));
     assert_eq!(LAST_WIPE.with(std::cell::Cell::take), Some((12, true)));
     let result = GuardedRecord::fill_exact::<EncodeError>(usize::MAX, |_| panic!("unreserved"));
     assert!(matches!(result, Err(EncodeError::Allocation(_))));
@@ -299,33 +410,25 @@ fn transport_ownership_preserves_guarded_storage_and_redacts_contents() {
 /// operation on that. An empty value holds no memory, so the value of a
 /// reply that carries none ([`SensitiveBytes::empty`]) is never refused.
 ///
-/// `Serialize` writes a byte string. Deserialization uses a custom `Visitor` that copies directly
-/// from the deserializer's input buffer into protected memory — no intermediate
-/// heap `Vec<u8>` is created when the deserializer supports `visit_bytes`
-/// (which postcard does for in-memory deserialization). If the deserializer
-/// can only provide owned bytes (`visit_byte_buf`), the `Vec<u8>` is zeroized
-/// immediately after copying into protected memory.
+/// Its wire form is a byte string. Decoding copies it once, from the frame
+/// into these pages, and construction that fails or is cancelled erases what
+/// it copied before the pages are released.
 ///
 /// Not `Clone`: a secret has one holder. A second reader borrows it
 /// (`as_bytes`) or is given it by move.
 ///
 /// Debug output is redacted to prevent log exposure.
-pub struct SensitiveBytes {
-    /// The protected memory that holds the bytes; `None` for a value that
-    /// holds none.
-    inner: Option<ProtectedAlloc>,
-    /// The length of the value, which is no more than `inner` holds.
-    actual_len: usize,
-}
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct SensitiveBytes(Protected<ProtectedAlloc>);
 
 impl SensitiveBytes {
     /// The value of no bytes. It holds no memory.
+    ///
+    /// # Panics
+    /// Never: no storage is asked for, so none is refused.
     #[must_use]
-    pub const fn empty() -> Self {
-        SensitiveBytes {
-            inner: None,
-            actual_len: 0,
-        }
+    pub fn empty() -> Self {
+        Self(Protected::new([].as_slice()).expect("no bytes need no storage"))
     }
 
     /// `data` copied directly into protected memory, with no intermediate
@@ -339,69 +442,42 @@ impl SensitiveBytes {
         if data.is_empty() {
             return Ok(Self::empty());
         }
-        ProtectedAlloc::from_slice(data).map(|alloc| Self::from_protected(alloc, data.len()))
-    }
-
-    /// Create a `SensitiveBytes` by taking ownership of a `ProtectedAlloc`,
-    /// whose first `actual_len` bytes are the value.
-    ///
-    /// A nonempty value retains the original mapping. A zero-length value
-    /// releases the sender's sentinel and holds no protected memory.
-    ///
-    /// ```
-    /// use sesame_memory::v1::ProtectedAlloc;
-    /// use sesame_types::v1::SensitiveBytes;
-    ///
-    /// let alloc = ProtectedAlloc::from_slice(b"abc").unwrap();
-    /// let address = alloc.as_bytes().as_ptr();
-    /// let sensitive = SensitiveBytes::from_protected(alloc, 2);
-    /// assert_eq!(sensitive.as_bytes().as_ptr(), address);
-    /// assert_eq!(sensitive.as_bytes(), b"ab");
-    /// ```
-    ///
-    /// # Panics
-    ///
-    /// When `actual_len` is more than `alloc` holds.
-    #[must_use]
-    pub fn from_protected(alloc: ProtectedAlloc, actual_len: usize) -> Self {
-        if actual_len == 0 {
-            return Self::empty();
-        }
-        assert!(
-            actual_len <= alloc.len(),
-            "a value of {actual_len} bytes in an allocation of {}",
-            alloc.len()
-        );
-        SensitiveBytes {
-            inner: Some(alloc),
-            actual_len,
-        }
+        ProtectedAlloc::from_slice(data).map(Self::from)
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        self.inner
-            .as_ref()
-            .map_or(&[], |inner| &inner.as_bytes()[..self.actual_len])
+        self.0.content()
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.actual_len
+        self.as_bytes().len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.actual_len == 0
+        self.as_bytes().is_empty()
     }
 }
 
-#[test]
-fn empty_protected_transfer_releases_the_senders_sentinel() {
-    let sentinel = ProtectedAlloc::from_slice_or_sentinel(&[]).unwrap();
-    let value = SensitiveBytes::from_protected(sentinel, 0);
-    assert!(value.inner.is_none());
-    assert_eq!(value.as_bytes(), b"");
+/// The value keeps the original mapping: no second copy of the secret, and no
+/// second charge against the locked-memory limit.
+///
+/// ```
+/// use sesame_memory::v1::ProtectedAlloc;
+/// use sesame_types::v1::SensitiveBytes;
+///
+/// let alloc = ProtectedAlloc::from_slice(b"abc").unwrap();
+/// let address = alloc.as_bytes().as_ptr();
+/// let sensitive = SensitiveBytes::from(alloc);
+/// assert_eq!(sensitive.as_bytes().as_ptr(), address);
+/// assert_eq!(sensitive.as_bytes(), b"abc");
+/// ```
+impl From<ProtectedAlloc> for SensitiveBytes {
+    fn from(alloc: ProtectedAlloc) -> Self {
+        Self(Protected::from_storage(alloc).expect("any bytes are a byte string"))
+    }
 }
 
 /// Equal when the bytes are. The time taken depends on the lengths and not
@@ -428,109 +504,171 @@ impl super::exact::Payload for SensitiveBytes {
     type Storage = crate::v1::GuardedRecord;
 }
 
-impl Serialize for SensitiveBytes {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Serialize the actual bytes directly from protected memory.
-        // postcard reads the slice without copying.
-        serializer.serialize_bytes(self.as_bytes())
-    }
-}
-
-/// Visitor for deserializing bytes directly into protected memory.
-///
-/// When the deserializer provides borrowed bytes (`visit_bytes`), the data
-/// is copied directly from the input buffer into a `ProtectedAlloc` with no
-/// heap allocation. This is the zero-copy path used by postcard for
-/// in-memory deserialization.
-///
-/// When the deserializer provides owned bytes (`visit_byte_buf`), the
-/// `Vec<u8>` is copied into protected memory and immediately zeroized.
-/// This path handles deserializers that must allocate (e.g., streaming).
-///
-/// An allocation failure in any path is a decode error.
-struct SensitiveBytesVisitor;
-
-impl<'de> serde::de::Visitor<'de> for SensitiveBytesVisitor {
-    type Value = SensitiveBytes;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a byte sequence")
-    }
-
-    /// Zero-copy path: deserializer provides a borrowed slice.
-    /// postcard uses this for in-memory deserialization.
-    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-        super::exact::acquire(|| SensitiveBytes::try_from_slice(v))
-    }
-
-    /// Fallback path: deserializer provides an owned Vec.
-    /// The Vec is zeroized whether or not the copy into protected memory
-    /// succeeds.
-    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-        self.visit_bytes(&Zeroizing::new(v))
-    }
-
-    /// Handle sequences (serde may encode bytes as a sequence of u8).
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        // Collected, copied into protected memory, and zeroized however
-        // the sequence ends: an element that fails to decode leaves none
-        // of the earlier ones behind.
-        // The enclosing record sets the length limit. A sequence hint is
-        // neither a reservation nor evidence that any byte is available.
-        let mut buf = GuardedWriter::new(usize::MAX);
-        while let Some(byte) = seq.next_element::<u8>()? {
-            buf.write_all(&[byte])
-                .map_err(|_| super::exact::local_refusal::<A::Error>())?;
-        }
-        let record = buf
-            .finish()
-            .map_err(|_| super::exact::local_refusal::<A::Error>())?;
-        self.visit_bytes(record.as_ref())
-    }
-}
-
 #[test]
-fn secret_sequence_allocates_only_for_received_bytes() {
-    use serde::de::{DeserializeSeed, SeqAccess, Visitor, value};
+fn a_secret_has_one_wire_form_and_no_other_kind_is_accepted() {
+    use dcbor::bounded::{Ceilings, governance::Governor};
 
-    struct Sequence(std::ops::Range<u16>);
-    impl<'de> SeqAccess<'de> for Sequence {
-        type Error = value::Error;
-
-        fn next_element_seed<T: DeserializeSeed<'de>>(
-            &mut self,
-            seed: T,
-        ) -> Result<Option<T::Value>, Self::Error> {
-            self.0
-                .next()
-                .map(|n| seed.deserialize(value::U16Deserializer::new(n % 256)))
-                .transpose()
-        }
-
-        fn size_hint(&self) -> Option<usize> {
-            Some(usize::MAX)
-        }
-    }
-    let secret = SensitiveBytesVisitor.visit_seq(Sequence(0..769)).unwrap();
-    assert_eq!(secret.len(), 769);
-    assert!(
-        secret
-            .as_bytes()
-            .iter()
-            .copied()
-            .eq((0..=255).cycle().take(769))
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    let secret = SensitiveBytes::try_from_slice(b"private").unwrap();
+    let encoded = scope.encode(&secret).unwrap();
+    assert_eq!(encoded.as_ref(), b"\x47private");
+    let decoded = scope
+        .decode_borrowed::<SensitiveBytes>(encoded.as_ref())
+        .unwrap();
+    assert_eq!(decoded.value(), &secret);
+    assert_ne!(
+        decoded.value().as_bytes().as_ptr(),
+        encoded.as_ref()[1..].as_ptr()
     );
-    assert!(super::archive::decode::<SensitiveBytes>(b"[1,2,256]").is_err());
-}
-
-impl<'de> Deserialize<'de> for SensitiveBytes {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_byte_buf(SensitiveBytesVisitor)
+    // Text, an array of integers, a truncated string and a suffix.
+    for invalid in [
+        &b"\x67private"[..],
+        b"\x83\x01\x02\x03",
+        b"\x47privat",
+        b"\x47private\x00",
+    ] {
+        assert!(scope.decode::<SensitiveBytes>(invalid).is_err());
     }
 }
 
 impl fmt::Debug for SensitiveBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[REDACTED; {} bytes]", self.actual_len)
+        write!(f, "[REDACTED; {} bytes]", self.len())
     }
+}
+
+/// Any bytes, exactly `N` of them: the rule of a [`FixedSecret`]. A length
+/// is decided before storage is asked for, so a secret of another length is
+/// invalid input and never a refusal of memory.
+pub enum Exactly<const N: usize> {}
+
+impl<const N: usize> ValueRule for Exactly<N> {
+    const RULE: Rule = Rule::new(&[State::ending(&[Step::bytes(0, 0xFF, 0)])]).length(N, N);
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+std::thread_local! {
+    /// Releases of fixed secrets on this thread since they were last taken,
+    /// and whether each found its bytes erased.
+    static FIXED_RELEASES: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, true)) };
+}
+
+/// How many fixed secrets this thread released since the last call, and
+/// whether every one of them was erased before its storage was given up.
+#[cfg(any(test, feature = "test-seams"))]
+#[must_use]
+pub fn fixed_secret_releases() -> (usize, bool) {
+    FIXED_RELEASES.with(|releases| releases.replace((0, true)))
+}
+
+/// A secret of exactly `N` bytes, `N` at least one: a token, a proof. It is
+/// held inline, has one holder, is erased when released and never printed.
+/// Its wire form is a byte string of `N` bytes; any other length is refused
+/// as invalid before a byte is copied. Decoding copies it once, from the
+/// frame into the value, and construction that fails or is cancelled erases
+/// what it copied.
+///
+/// ```compile_fail,E0308
+/// use sesame_types::v1::FixedSecret;
+/// fn copy(secret: &FixedSecret<32>) -> FixedSecret<32> {
+///     secret.clone()
+/// }
+/// ```
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct FixedSecret<const N: usize>(Verbatim<Protected<Inline<N>>, Exactly<N>>);
+
+impl<const N: usize> FixedSecret<N> {
+    /// `bytes`, moved into the value. The caller's own copy is the caller's
+    /// to erase.
+    #[must_use]
+    pub fn new(bytes: [u8; N]) -> Self {
+        Self::holding(Inline(bytes))
+    }
+
+    /// The secret `fill` writes, into the storage that will hold it: an
+    /// entropy source, or a copy from a guarded place. No other copy is made.
+    ///
+    /// # Errors
+    /// `fill`'s own, after what it wrote is erased.
+    pub fn try_filled<E>(fill: impl FnOnce(&mut [u8; N]) -> Result<(), E>) -> Result<Self, E> {
+        let mut storage = Inline([0; N]);
+        fill(&mut storage.0)?;
+        Ok(Self::holding(storage))
+    }
+
+    fn holding(storage: Inline<N>) -> Self {
+        let held = Protected::from_storage(storage).expect("any bytes are a byte string");
+        Self(Verbatim::new(held).expect("an array of N bytes is N bytes long"))
+    }
+
+    /// The secret's bytes.
+    ///
+    /// # Panics
+    /// Never: the rule admits exactly `N` bytes, however the value was made.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; N] {
+        self.0
+            .as_bytes()
+            .try_into()
+            .expect("the rule admits exactly N bytes")
+    }
+}
+
+/// Equal when the bytes are; every byte is read.
+impl<const N: usize> PartialEq for FixedSecret<N> {
+    fn eq(&self, other: &Self) -> bool {
+        equal_bytes(self.as_bytes(), other.as_bytes())
+    }
+}
+
+impl<const N: usize> Eq for FixedSecret<N> {}
+
+impl<const N: usize> fmt::Debug for FixedSecret<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FixedSecret([REDACTED; {N} bytes])")
+    }
+}
+
+impl<const N: usize> super::exact::Payload for FixedSecret<N> {
+    type Storage = crate::v1::GuardedRecord;
+}
+
+#[test]
+fn a_fixed_secret_is_its_length_alone_and_is_erased_on_release() {
+    use dcbor::bounded::{Ceilings, governance::Governor};
+
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    let secret = FixedSecret::new(*b"priv");
+    assert_eq!(format!("{secret:?}"), "FixedSecret([REDACTED; 4 bytes])");
+    let encoded = scope.encode(&secret).unwrap();
+    assert_eq!(encoded.as_ref(), b"\x44priv");
+    LAST_WIPE.with(|observed| observed.set(None));
+    let decoded = scope
+        .decode_borrowed::<FixedSecret<4>>(encoded.as_ref())
+        .unwrap();
+    assert_eq!(decoded.value(), &secret);
+    assert_ne!(
+        decoded.value().as_bytes().as_ptr(),
+        encoded.as_ref()[1..].as_ptr()
+    );
+    drop(decoded);
+    assert_eq!(LAST_WIPE.with(std::cell::Cell::take), Some((4, true)));
+    // Three bytes, five, none, a text of four, an array of four, a cut
+    // string and a suffix: no storage is asked for any of them.
+    for invalid in [
+        &b"\x43pri"[..],
+        b"\x45priva",
+        b"\x40",
+        b"\x64priv",
+        b"\x84\x01\x02\x03\x04",
+        b"\x44pri",
+        b"\x44priv\x00",
+    ] {
+        assert!(scope.decode::<FixedSecret<4>>(invalid).is_err());
+        assert_eq!(LAST_WIPE.with(std::cell::Cell::take), None);
+    }
+    drop(secret);
+    assert_eq!(LAST_WIPE.with(std::cell::Cell::take), Some((4, true)));
 }

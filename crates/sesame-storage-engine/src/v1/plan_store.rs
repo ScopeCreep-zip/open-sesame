@@ -14,14 +14,17 @@
 //! `ReservedPlan` performs no transition: the record stays `Reserved`
 //! and unusable (fail-closed quarantine).
 
-use std::collections::{HashMap, TryReserveError};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use dcbor::{TryClone, TryReserveError};
 use sesame_storage_types::v1::plan::{
     AuthorizationRequirement, Digest, PLAN_TOKEN_LIFETIME_SECS, PlanId, PlanToken, StorageEffect,
 };
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
+use sesame_types::v1::exact::duration::WallTime;
+use sesame_types::v1::exact::identifier::Build;
 
 use super::authentication::AuthenticatedClient;
 use super::traits::{Clock, Entropy, EntropyError};
@@ -31,15 +34,6 @@ use sesame_storage_types::v1::identity::StorageIdentity;
 
 /// Lifetime of a prepared plan.
 pub const PLAN_LIFETIME: Duration = Duration::from_secs(PLAN_TOKEN_LIFETIME_SECS);
-
-pub(super) fn retain_effects(
-    source: &[StorageEffect],
-) -> Result<Vec<StorageEffect>, TryReserveError> {
-    let mut effects = Vec::new();
-    effects.try_reserve_exact(source.len())?;
-    effects.extend_from_slice(source);
-    Ok(effects)
-}
 
 /// Immutable plan data held by the ready slot or its single reservation.
 pub struct PreparedPlanRecord<P> {
@@ -54,7 +48,7 @@ pub struct PreparedPlanRecord<P> {
     pub authorization: AuthorizationRequirement,
     pub storage_identity: Option<StorageIdentity>,
     pub protocol_version: u32,
-    pub backend_version: String,
+    pub backend_version: Build,
 }
 
 struct Entry<P> {
@@ -117,7 +111,7 @@ pub struct PreparePlan<P> {
     pub effects: Vec<StorageEffect>,
     pub storage_identity: Option<StorageIdentity>,
     pub protocol_version: u32,
-    pub backend_version: String,
+    pub backend_version: Build,
 }
 
 /// Values returned to the client for a prepared plan.
@@ -127,7 +121,9 @@ pub struct PreparedPlan {
     pub effects: Vec<StorageEffect>,
     pub authorization: AuthorizationRequirement,
     pub monotonic_expiry: Instant,
-    pub wall_expiry: SystemTime,
+    /// When the plan expires by the wall clock, as the plan states it to
+    /// its client. The store decides expiry by the monotonic clock alone.
+    pub wall_expiry: WallTime,
 }
 
 impl std::fmt::Debug for PreparedPlan {
@@ -149,6 +145,10 @@ pub enum PlanStoreError {
     Storage(#[from] TryReserveError),
     #[error(transparent)]
     Entropy(#[from] EntropyError),
+    /// The wall clock is before the Unix epoch, or cannot state the plan's
+    /// expiry.
+    #[error("the wall clock cannot represent the plan's expiry")]
+    Clock,
     #[error("generated plan token collided")]
     TokenCollision,
     #[error("generated plan identifier collided")]
@@ -210,7 +210,14 @@ impl<P> PlanStore<P> {
         let authorization = requirement_for_effects(&prepared.effects);
         let mut records = self.lock()?;
         let now = self.clock.monotonic_now();
-        let wall_now = self.clock.wall_now();
+        // Stated before the plan is stored: a clock that cannot state the
+        // expiry prepares nothing.
+        let wall_expiry = self
+            .clock
+            .wall_now()
+            .checked_add(PLAN_LIFETIME)
+            .and_then(|expiry| WallTime::try_from(expiry).ok())
+            .ok_or(PlanStoreError::Clock)?;
         let expires_at = now + PLAN_LIFETIME;
 
         records
@@ -224,7 +231,7 @@ impl<P> PlanStore<P> {
         {
             return Err(PlanStoreError::TokenCollision);
         }
-        let effects = retain_effects(&prepared.effects)?;
+        let effects = prepared.effects.try_clone()?;
         records.try_reserve(1)?;
         records.insert(
             plan_id,
@@ -253,7 +260,7 @@ impl<P> PlanStore<P> {
             effects,
             authorization,
             monotonic_expiry: expires_at,
-            wall_expiry: wall_now + PLAN_LIFETIME,
+            wall_expiry,
         })
     }
 
@@ -481,7 +488,7 @@ mod tests {
             effects,
             storage_identity: None,
             protocol_version: PROTOCOL_VERSION,
-            backend_version: "test".into(),
+            backend_version: Build::new("test").unwrap(),
         }
     }
 
@@ -849,6 +856,9 @@ mod tests {
         let clock = FakeClock::new();
         let store = store(&clock, &[[13; 32]]);
         let plan = prepared(&store);
-        assert_eq!(plan.wall_expiry, clock.wall_now() + PLAN_LIFETIME);
+        assert_eq!(
+            plan.wall_expiry.get(),
+            Some(clock.wall_now() + PLAN_LIFETIME)
+        );
     }
 }

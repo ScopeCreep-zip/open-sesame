@@ -9,9 +9,10 @@
 //! the profile's availability as it then is, before the profile's next
 //! transition is admitted: it never stands in the way of a revocation.
 
+use dcbor::TryClone;
 use sesame_secrets::v1::lifecycle::{Admission, LifecycleError};
 use sesame_types::v1::{
-    Daemon, DaemonId, ProfileAvailability, ProfileId, Reply, TransitionExecution,
+    Daemon, DaemonId, Principal, ProfileAvailability, ProfileId, Reply, TransitionExecution,
     TransitionFailure, TransitionIntent, TransitionOutcome, TransitionStatus, TrustProfileName,
 };
 
@@ -38,13 +39,13 @@ pub(crate) enum Asked {
 /// requester is answered `Unauthorized`, which is a reply and not a
 /// silence, so it does not wait out a timeout.
 pub(crate) async fn handle(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     intent: &TransitionIntent,
     asked: Asked,
     deadline: tokio::time::Instant,
 ) -> Reply {
-    let result = if requester.name != Daemon::Profile.name() {
+    let result = if requester.principal != Principal::Daemon(Daemon::Profile) {
         Err(TransitionFailure::Unauthorized)
     } else if intent.validate().is_err() {
         Err(TransitionFailure::InvalidIntent)
@@ -121,7 +122,8 @@ async fn execute(
     // a completion only from the executor it admitted, and the id changes
     // with a key rotation.
     let executor = ctx.client.daemon_id();
-    let retained_intent = TransitionIntent::try_from(intent)
+    let retained_intent = intent
+        .try_clone()
         .map_err(|_| TransitionFailure::PersistenceUnavailable)?;
     match ctx
         .operations
@@ -288,7 +290,7 @@ fn validate_target(
 #[cfg(test)]
 mod tests {
     use sesame_types::v1::{
-        DaemonId, ProfileAvailability, ProfileId, TransitionIntent, TrustProfileName,
+        DaemonId, ProfileAvailability, ProfileId, TransitionId, TransitionIntent, TrustProfileName,
     };
     use uuid::Uuid;
 
@@ -298,7 +300,7 @@ mod tests {
     fn a_target_is_the_named_profile_of_this_installation_and_no_other() {
         let namespace = Uuid::new_v4();
         let mut intent = TransitionIntent {
-            operation_id: Uuid::new_v4(),
+            operation_id: TransitionId::generate(),
             target: ProfileId::of_profile(&namespace, "work"),
             profile: TrustProfileName::try_from("work").unwrap(),
             requested_by: DaemonId::new(),

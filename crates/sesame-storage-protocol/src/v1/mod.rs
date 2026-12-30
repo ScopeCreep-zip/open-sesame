@@ -59,7 +59,7 @@ pub use record::RecordError;
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::authorization::principal::RecoveryPrincipal;
 use sesame_storage_types::v1::digest::ContentDigest;
@@ -71,17 +71,19 @@ use sesame_storage_types::v1::plan::{
 };
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
 use sesame_storage_types::v1::state::WorkspaceStorageState;
+use sesame_types::v1::exact::Held;
 use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::exact::duration::WallTime;
+use sesame_types::v1::exact::identifier::{Build, Identifier};
 use sesame_types::v1::{
-    AuditCheckpoint, AuditGenesis, CustodyAcknowledgement, GuardedRecord, HelperMeasured,
-    HelperProtection,
+    AuditCheckpoint, AuditGenesis, AuditHash, CustodyAcknowledgement, GuardedRecord,
+    HelperCapabilities, HelperCapability, HelperMeasured, HelperProtections, InstallationUuid,
 };
-use uuid::Uuid;
 
 /// Current protocol version. A client and a helper of different versions
 /// do not serve each other, as checked by [`negotiate`] and [`HelperRpc::negotiate_async`]. A change
 /// to a message's shape raises it.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The direction is part of the scope even though both records use the
 /// same protocol maximum.
@@ -121,117 +123,75 @@ impl<'a> HelperRpc<'a> {
 // Negotiation
 // ============================================================================
 
-/// Client hello sent first on every connection.
-/// Wire keys: 0 `protocol_version`, 1 `client_version`.
+/// Client hello sent first on every connection. A closed record.
 ///
 /// ```compile_fail,E0624
 /// let _ = sesame_storage_protocol::v1::ClientHello::current("build");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ClientHello {
     /// Protocol version the client speaks.
+    #[cbor(n = 0)]
     pub protocol_version: u32,
     /// Client build identifier (diagnostic only).
-    #[serde(with = "sesame_types::v1::exact::identifier::build")]
-    pub client_version: String,
+    #[cbor(n = 1)]
+    pub client_version: Build,
 }
 
-/// Helper hello returned in response to [`ClientHello`].
-/// Wire keys: 0 `protocol_version`, 1 `helper_version`, 2 `capabilities`,
-/// 3 unenforced (required), 4 measured (optional).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Helper hello returned in response to [`ClientHello`]. A closed record:
+/// every key but `measured` is always stated.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct HelperHello {
     /// Protocol version the helper speaks.
+    #[cbor(n = 0)]
     pub protocol_version: u32,
     /// Helper build identifier (diagnostic only).
-    #[serde(with = "sesame_types::v1::exact::identifier::build")]
-    pub helper_version: String,
-    /// Operations this helper accepts on this connection.
-    pub capabilities: Vec<HelperCapability>,
-    /// The helper protections that are not in effect on this host, as
-    /// the helper reads them of itself, in the kind's own order: what
-    /// `sesame status` reports and `[global.sandbox] require_helper` is
-    /// held to. `serving` is never among them: a helper that answers
-    /// serves.
-    pub unenforced: Vec<HelperProtection>,
+    #[cbor(n = 1)]
+    pub helper_version: Build,
+    /// The set of operation families this helper accepts on this
+    /// connection.
+    #[cbor(n = 2)]
+    pub capabilities: HelperCapabilities,
+    /// The set of helper protections that are not in effect on this host,
+    /// as the helper reads them of itself: what `sesame status` reports
+    /// and `[global.sandbox] require_helper` is held to. `serving` is
+    /// never among them: a helper that answers serves.
+    #[cbor(n = 3)]
+    pub unenforced: HelperProtections,
     /// What the helper measures of its listener and of its use of the
     /// system's service manager, at this hello: what `sesame status
-    /// --doctor` reports of them. `None` from a helper that serves over
+    /// --doctor` reports of them. Absent from a helper that serves over
     /// neither.
+    #[cbor(n = 4)]
     pub measured: Option<HelperMeasured>,
-}
-
-#[macro_use]
-mod capabilities;
-
-capabilities! {
-    /// An operation family the helper advertises. Wire codes follow declaration order.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    enum {
-        Inspect = 0,
-        Plan = 1,
-        Apply = 2,
-        Verify = 3,
-        Status = 4,
-        Cancel = 5,
-        AuthorizeRecovery = 6,
-        Attach = 7,
-        AuditCustody = 8,
-        /// Issuing and listing leases.
-        Lease = 9,
-        /// Running and reloading the asker's daemons as system services.
-        Service = 10,
-    }
 }
 
 // ============================================================================
 // Requests
 // ============================================================================
 
-/// Request envelope from the CLI to the helper.
-/// Wire keys: 0 `request_id`, 1 `operation`.
+/// Request envelope from the CLI to the helper. A closed record.
 ///
-/// ```compile_fail,E0308
+/// A scope carries one direction's envelope and no other record:
+///
+/// ```compile_fail,E0277
 /// use sesame_storage_protocol::v1::{HelperRequest, Message, session::StageRequest};
-/// use sesame_types::v1::{archive, exact::driver::Scope};
+/// use sesame_types::v1::exact::{self, driver::Scope};
 /// fn substitute(scope: &Scope<'_, Message<HelperRequest>>, handoff: &StageRequest) {
-///     let _ = archive::encode_guarded::<StageRequest>(scope, handoff);
+///     let _ = exact::encode_guarded_bounded(scope, handoff);
 /// }
 /// ```
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0277
 /// use sesame_storage_protocol::v1::{HelperRequest, HelperResponse, Message};
-/// use sesame_types::v1::{archive, exact::driver::Scope};
+/// use sesame_types::v1::exact::{self, driver::Scope};
 /// fn substitute(scope: &Scope<'_, Message<HelperRequest>>, answer: &HelperResponse) {
-///     let _ = archive::encode_guarded::<HelperResponse>(scope, answer);
+///     let _ = exact::encode_guarded_bounded(scope, answer);
 /// }
 /// ```
 ///
-/// ```compile_fail,E0308
-/// use sesame_storage_protocol::v1::{HelperRequest, HelperResponse, Message};
-/// use sesame_types::v1::{archive, exact::driver::Scope};
-/// fn substitute(scope: &Scope<'_, Message<HelperResponse>>, input: &[u8]) {
-///     let _ = archive::decode_record::<HelperRequest>(scope, input);
-/// }
-/// ```
-///
-/// ```compile_fail,E0308
-/// use sesame_storage_protocol::v1::{HelperRequest, session::StageRequest};
-/// use sesame_types::v1::{archive, exact::driver::Scope};
-/// fn substitute(scope: &Scope<'_, StageRequest>, request: &HelperRequest) {
-///     let _ = archive::encode_guarded::<HelperRequest>(scope, request);
-/// }
-/// ```
-///
-/// ```compile_fail,E0308
-/// use sesame_storage_protocol::v1::{HelperRequest, session::StageRequest};
-/// use sesame_types::v1::{archive, exact::driver::Scope};
-/// fn substitute(scope: &Scope<'_, StageRequest>, input: &[u8]) {
-///     let _ = archive::decode_record::<HelperRequest>(scope, input);
-/// }
-/// ```
+/// An envelope may hold a credential, so only guarded output carries it, and
+/// a public record takes no guarded output:
 ///
 /// ```compile_fail,E0271
 /// use sesame_storage_protocol::v1::HelperRequest;
@@ -242,142 +202,152 @@ capabilities! {
 /// ```
 ///
 /// ```compile_fail,E0271
-/// use sesame_storage_protocol::v1::HelperRequest;
-/// fn leak(value: &HelperRequest) {
-///     let owner = sesame_types::v1::exact::driver::Governance::start();
-///     let _ = sesame_types::v1::archive::encode_public(&owner.scope(), value);
-/// }
-/// ```
-///
-/// ```compile_fail,E0271
-/// use sesame_storage_protocol::v1::HelperRequest;
-/// fn leak(value: &HelperRequest) {
-///     let owner = sesame_types::v1::exact::driver::Governance::start();
-///     let _ = sesame_types::v1::archive::encode_pretty(&owner.scope(), value);
-/// }
-/// ```
-///
-/// ```compile_fail,E0271
-/// use sesame_storage_protocol::v1::HelperRequest;
-/// fn leak(value: &HelperRequest) { let _ = sesame_types::v1::archive::encode_into(value, &mut [0; 4096]); }
-/// ```
-///
-/// ```compile_fail,E0271
-/// use sesame_storage_protocol::v1::HelperRequest;
-/// use sesame_types::v1::{archive, log_frame};
-/// fn leak(value: &HelperRequest) { let _ = archive::write(&mut log_frame::Writer::new(4096), value); }
-/// ```
-///
-/// ```compile_fail,E0271
-/// use sesame_storage_protocol::v1::HelperRequest;
-/// fn leak(value: &HelperRequest) {
-///     let owner = sesame_types::v1::exact::driver::Governance::start();
-///     let _ = sesame_types::v1::archive::commitment(&owner.scope(), value);
-/// }
-/// ```
-///
-/// ```compile_fail,E0271
 /// use sesame_storage_protocol::v1::service::ServiceEnd;
-/// let owner = sesame_types::v1::exact::driver::Governance::start();
-/// let _ = sesame_types::v1::archive::encode_guarded(&owner.scope::<ServiceEnd>(), &ServiceEnd::Success);
+/// use sesame_types::v1::exact::{self, driver::Scope};
+/// fn guard(scope: &Scope<'_, ServiceEnd>) {
+///     let _ = exact::encode_guarded_bounded(scope, &ServiceEnd::Success);
+/// }
 /// ```
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct HelperRequest {
-    /// Nonempty UTF-8 identifier echoed byte for byte in the response.
-    #[serde(with = "sesame_types::v1::exact::identifier")]
-    pub request_id: String,
+    /// Nonempty identifier, without control characters, echoed byte for
+    /// byte in the response.
+    #[cbor(n = 0)]
+    pub request_id: Identifier,
     /// The requested operation.
+    #[cbor(n = 1)]
     pub operation: HelperOperation,
 }
 
 /// One custody operation on the audit history of `installation_id`, which
-/// the asker's admitted identity must own.
-/// Wire keys: 0 `installation_id`, 1 `operation`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// the asker's admitted identity must own. A closed record.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct AuditCustodyRequest {
-    pub installation_id: Uuid,
+    #[cbor(n = 0)]
+    pub installation_id: InstallationUuid,
+    #[cbor(n = 1)]
     pub operation: CustodyOperation,
 }
 
 /// What custody is asked.
-/// Wire variants: 0 Enroll (0 genesis, 1 initial, 2 authorization), 1 Retained,
-/// 2 Historical (0 sequence), 3 Commit (0 expected, 1 next), 4 Acknowledge (0 checkpoint).
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum CustodyOperation {
     /// Hold `genesis`'s history from `initial`, the writer's first
     /// checkpoint, under a custody authority the helper makes. Answered
     /// with what is then retained ([`CustodyResult::Retained`]); the same
     /// enrollment asked again is answered so, and another for an
     /// installation already held is refused.
+    #[cbor(n = 0)]
     Enroll {
+        #[cbor(n = 0)]
         genesis: AuditGenesis,
+        #[cbor(n = 1)]
         initial: AuditCheckpoint,
+        #[cbor(n = 2)]
         authorization: AuthorizationEvidence,
-    } = 0,
+    },
     /// The retained genesis, custody authority and latest checkpoint.
-    Retained = 1,
+    #[cbor(n = 1)]
+    Retained,
     /// The original commitment at a historical position.
-    Historical { sequence: u64 } = 2,
+    #[cbor(n = 2)]
+    Historical {
+        #[cbor(n = 0)]
+        sequence: u64,
+    },
     /// Retain `next` over `expected`, the checkpoint retained now.
+    #[cbor(n = 3)]
     Commit {
+        #[cbor(n = 0)]
         expected: AuditCheckpoint,
+        #[cbor(n = 1)]
         next: AuditCheckpoint,
-    } = 3,
+    },
     /// The acknowledgement of `checkpoint`, already retained.
-    Acknowledge { checkpoint: AuditCheckpoint } = 4,
+    #[cbor(n = 4)]
+    Acknowledge {
+        #[cbor(n = 0)]
+        checkpoint: AuditCheckpoint,
+    },
+    /// The digest under `hash` of the checkpoint journal custody holds of
+    /// the installation's history in an earlier schema, asked before a new
+    /// genesis is signed: an enrollment whose genesis does not name that
+    /// journal is refused.
+    #[cbor(n = 5)]
+    Sealed {
+        #[cbor(n = 0)]
+        hash: AuditHash,
+    },
 }
 
 /// What custody answers. A request custody refuses is answered with the
 /// protocol's error (`HelperResult::Error`).
-/// Wire variants: 0 Retained (0 genesis, 1 `custody_authority`, 2 checkpoint),
-/// 1 Acknowledged.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum CustodyResult {
+    #[cbor(n = 0)]
     Retained {
+        #[cbor(n = 0)]
         genesis: AuditGenesis,
-        #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")]
-        custody_authority: [u8; 32],
+        /// The public key custody acknowledges under.
+        #[cbor(n = 1)]
+        custody_authority: FixedBytes<32>,
+        #[cbor(n = 2)]
         checkpoint: AuditCheckpoint,
-    } = 0,
-    Acknowledged(CustodyAcknowledgement) = 1,
+    },
+    #[cbor(n = 1)]
+    Acknowledged(CustodyAcknowledgement),
+    /// The digest of the earlier schema's journal, absent where custody
+    /// holds none.
+    #[cbor(n = 2)]
+    Sealed {
+        #[cbor(n = 0)]
+        journal: Option<FixedBytes<32>>,
+    },
+}
+
+impl CustodyResult {
+    /// What an answer is, for the error of a request it does not answer.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Retained { .. } => "its retained checkpoint",
+            Self::Acknowledged(_) => "an acknowledgement",
+            Self::Sealed { .. } => "an earlier history's digest",
+        }
+    }
 }
 
 /// Inspect workspace storage.
-/// Wire key 0: spec.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct InspectRequest {
+    #[cbor(n = 0)]
     pub spec: WorkspaceStorageSpec,
 }
 
 /// Produce a reconciliation plan.
-/// Wire key 0: spec.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct PrepareRequest {
+    #[cbor(n = 0)]
     pub spec: WorkspaceStorageSpec,
 }
 
-/// Apply a prepared plan.
-/// Wire keys: 0 `plan_id`, 1 `token`, 2 `authorization`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Apply a prepared plan. A closed record.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ApplyRequest {
     /// Prepared plan identifier.
+    #[cbor(n = 0)]
     pub plan_id: PlanId,
     /// Single-use plan token returned by `Prepare`.
+    #[cbor(n = 1)]
     pub token: PlanToken,
     /// Authorization evidence for the right the helper derives from the
     /// stored plan: on macOS an Authorization Services external form, on
     /// Linux whether polkit may ask the user. The platform authorizer
     /// decides whether evidence is required, forbidden, or of the wrong
     /// kind.
+    #[cbor(n = 2)]
     pub authorization: AuthorizationEvidence,
 }
 
@@ -391,39 +361,39 @@ impl fmt::Debug for ApplyRequest {
 }
 
 /// Report operation state.
-/// Wire key 0: `operation_id`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct StatusRequest {
+    #[cbor(n = 0)]
     pub operation_id: OperationId,
 }
 
 /// Verify operation postconditions.
-/// Wire key 0: `operation_id`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct VerifyRequest {
+    #[cbor(n = 0)]
     pub operation_id: OperationId,
 }
 
 /// Cancel a prepared plan owned by the same principal.
-/// Wire keys: 0 `plan_id`, 1 `token`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct CancelRequest {
+    #[cbor(n = 0)]
     pub plan_id: PlanId,
+    #[cbor(n = 1)]
     pub token: PlanToken,
 }
 
-/// Authorize a recovery-pending operation.
-/// Wire keys: 0 `operation_id`, 1 `authorization`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Authorize a recovery-pending operation. A closed record: the action, its
+/// right and the storage it acts on are the helper's to derive, never the
+/// request's to state.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct AuthorizeRecoveryRequest {
     /// Operation in `PendingAuthorization`.
+    #[cbor(n = 0)]
     pub operation_id: OperationId,
     /// Authorization evidence for the right the helper derives from the
     /// persisted action.
+    #[cbor(n = 1)]
     pub authorization: AuthorizationEvidence,
 }
 
@@ -431,8 +401,7 @@ pub struct AuthorizeRecoveryRequest {
 // Responses
 // ============================================================================
 
-/// Response envelope from the helper to the CLI.
-/// Wire keys: 0 `request_id`, 1 `result`.
+/// Response envelope from the helper to the CLI. A closed record.
 ///
 /// ```compile_fail,E0271
 /// use sesame_storage_protocol::v1::HelperResponse;
@@ -441,73 +410,71 @@ pub struct AuthorizeRecoveryRequest {
 ///     let _ = exact::encode_bounded(scope, value);
 /// }
 /// ```
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct HelperResponse {
-    /// Original UTF-8 identifier, empty only for an unreadable request.
-    #[serde(with = "sesame_types::v1::exact::identifier::correlation")]
-    pub request_id: String,
+    /// The request's identifier, byte for byte. Its key is absent only in
+    /// the refusal of a request that could not be read, which had none to
+    /// echo.
+    #[cbor(n = 0)]
+    pub request_id: Option<Identifier>,
     /// Operation result.
+    #[cbor(n = 1)]
     pub result: HelperResult,
 }
 
 /// Inspection result.
-/// Wire key 0: state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct InspectResponse {
+    #[cbor(n = 0)]
     pub state: WorkspaceStorageState,
 }
 
 /// Preparation result.
-/// Wire key 0: plan.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct PrepareResponse {
+    #[cbor(n = 0)]
     pub plan: WorkspaceStoragePlan,
 }
 
 /// Apply result.
-/// Wire key 0: outcome.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ApplyResponse {
+    #[cbor(n = 0)]
     pub outcome: WorkspaceStorageOutcome,
 }
 
 /// Durable operation status: the single operation state machine
 /// (`sesame_storage_types::v1::operation`), carried on the wire as it is.
-/// Wire key 0: status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct StatusResponse {
+    #[cbor(n = 0)]
     pub status: OperationStatus,
 }
 
-/// Verification result.
-/// Wire keys: 0 `state`, 1 `postconditions_met`, 2 `interruption`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Verification result. A closed record.
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct VerifyResponse {
+    #[cbor(n = 0)]
     pub state: WorkspaceStorageState,
+    #[cbor(n = 1)]
     pub postconditions_met: bool,
+    #[cbor(n = 2)]
     pub interruption: InterruptionRequirement,
 }
 
 /// Plan cancellation result.
-/// Wire key 0: `plan_id`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct CancelResponse {
+    #[cbor(n = 0)]
     pub plan_id: PlanId,
 }
 
 /// Recovery authorization result.
-/// Wire keys: 0 `operation_id`, 1 `outcome`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct RecoveryAuthorizedResponse {
+    #[cbor(n = 0)]
     pub operation_id: OperationId,
+    #[cbor(n = 1)]
     pub outcome: WorkspaceStorageOutcome,
 }
 
@@ -515,50 +482,66 @@ pub struct RecoveryAuthorizedResponse {
 // Errors
 // ============================================================================
 
-/// Wire key 0: code. Only the receiving application supplies presentation text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A refusal is its code alone: only the receiving application supplies
+/// presentation text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct HelperError {
+    #[cbor(n = 0)]
     pub code: HelperErrorCode,
 }
 
-/// Stable error codes.
-/// Wire variants: 0 `ProtocolIncompatible`, 1 `NotNegotiated`, 2 `CapabilityUnavailable`,
-/// 3 `AuthenticationFailed`, 4 `AuthorizationRequired`, 5 `AuthorizationDenied`,
-/// 6 `AuthorizationCancelled`, 7 `AuthorizationInvalid`, 8 `AuthorizationExpired`,
-/// 9 `AuthorizationFailed`, 10 `UnexpectedAuthorization`, 11 `StalePlan`, 12 `Conflict`,
-/// 13 `PreconditionUnmet`, 14 `MutationBusy`, 15 `PendingAuthorization`,
-/// 16 `RecoveryRequired`, 17 `UnknownOperation`, 18 `Unsupported`, 19 `Internal`,
-/// 20 `InvalidRequest`, 21 `IoError`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Stable error codes, each its number on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum HelperErrorCode {
-    ProtocolIncompatible = 0,
-    NotNegotiated = 1,
-    CapabilityUnavailable = 2,
-    AuthenticationFailed = 3,
-    AuthorizationRequired = 4,
-    AuthorizationDenied = 5,
-    AuthorizationCancelled = 6,
-    AuthorizationInvalid = 7,
-    AuthorizationExpired = 8,
+    #[cbor(n = 0)]
+    ProtocolIncompatible,
+    #[cbor(n = 1)]
+    NotNegotiated,
+    #[cbor(n = 2)]
+    CapabilityUnavailable,
+    #[cbor(n = 3)]
+    AuthenticationFailed,
+    #[cbor(n = 4)]
+    AuthorizationRequired,
+    #[cbor(n = 5)]
+    AuthorizationDenied,
+    #[cbor(n = 6)]
+    AuthorizationCancelled,
+    #[cbor(n = 7)]
+    AuthorizationInvalid,
+    #[cbor(n = 8)]
+    AuthorizationExpired,
     /// The helper's authorization policy reached no decision (its platform
     /// call failed, or no policy it trusts is installed): refused.
-    AuthorizationFailed = 9,
-    UnexpectedAuthorization = 10,
-    StalePlan = 11,
-    Conflict = 12,
+    #[cbor(n = 9)]
+    AuthorizationFailed,
+    #[cbor(n = 10)]
+    UnexpectedAuthorization,
+    #[cbor(n = 11)]
+    StalePlan,
+    #[cbor(n = 12)]
+    Conflict,
     /// A condition on the helper's host that no change to the request
     /// meets. The operation determines which precondition applies.
-    PreconditionUnmet = 13,
-    MutationBusy = 14,
-    PendingAuthorization = 15,
-    RecoveryRequired = 16,
-    UnknownOperation = 17,
-    Unsupported = 18,
-    Internal = 19,
-    InvalidRequest = 20,
-    IoError = 21,
+    #[cbor(n = 13)]
+    PreconditionUnmet,
+    #[cbor(n = 14)]
+    MutationBusy,
+    #[cbor(n = 15)]
+    PendingAuthorization,
+    #[cbor(n = 16)]
+    RecoveryRequired,
+    #[cbor(n = 17)]
+    UnknownOperation,
+    #[cbor(n = 18)]
+    Unsupported,
+    #[cbor(n = 19)]
+    Internal,
+    #[cbor(n = 20)]
+    InvalidRequest,
+    #[cbor(n = 21)]
+    IoError,
 }
 
 impl HelperErrorCode {
@@ -684,38 +667,43 @@ mod private {
 
 /// A request whose successful result has exactly one response type.
 ///
-/// `HelperResult::Error` is handled by the caller before
-/// [`HelperCall::from_result`]; every other non-matching variant is an
-/// [`UnexpectedResult`].
+/// A result of another variant is the helper's refusal
+/// (`HelperResult::Error`) or an [`UnexpectedResult`].
 pub trait HelperCall: private::Sealed + Sized {
-    type Response;
+    type Response: 'static;
     /// Number of descriptors accompanying a successful response.
     const DESCRIPTORS: usize;
+    /// The name of the result variant that answers this request.
+    const RESULT: &'static str;
 
     fn into_operation(self) -> HelperOperation;
 
-    /// # Errors
-    ///
-    /// [`UnexpectedResult`] when `result` is not this request's variant.
-    fn from_result(result: HelperResult) -> Result<Self::Response, UnexpectedResult>;
+    /// The response `result` holds for this request, lent: a decoded reply
+    /// stays with its owner, and a caller reads the response through it.
+    /// `None` where `result` is not this request's variant.
+    fn response(result: &HelperResult) -> Option<&Self::Response>;
 }
+
+/// The response to a request `R`, lent by the reply that carried it: the
+/// whole reply stays with its owner and is erased when the holder is
+/// released, a plan token or an attach credential in it included.
+pub type Reply<R> = Held<HelperResponse, <R as HelperCall>::Response>;
 
 #[macro_use]
 mod helper_calls;
 
 macro_rules! paired_calls {
-    (@call $operation:ident, $result:ident, $response:ty, $count:literal; Box<$request:ty>) => {
-        paired_calls!(@impl $operation, $result, $response, $count, $request, Box::new);
-    };
-    (@call $operation:ident, $result:ident, $response:ty, $count:literal; $request:ty) => {
-        paired_calls!(@impl $operation, $result, $response, $count, $request, std::convert::identity);
-    };
-    ($(
-        $(#[$doc:meta])*
-        $code:literal: $operation:ident($($payload:tt)+) [$($cap:ident)?]
-            => $result:ident($response:ty), $count:literal;
-    )+) => {
-        const HELPER_ERROR_CODE: u8 = {
+    (
+        refusal $error:literal;
+        $(
+            $(#[$doc:meta])*
+            $code:literal: $operation:ident($request:ty) [$($cap:ident)?]
+                => $result:ident($response:ty), $count:literal;
+        )+
+    ) => {
+        // The operations' numbers are dense from 0, and a refusal's follows
+        // the last without a gap.
+        const _: () = {
             let mut codes: &[u8] = &[$($code),+];
             let mut position = 0;
             while let [code, rest @ ..] = codes {
@@ -723,16 +711,19 @@ macro_rules! paired_calls {
                 position += 1;
                 codes = rest;
             }
-            position
+            assert!(position == $error);
         };
 
-        /// Operations the CLI can request.
-        /// Wire variants:
+        /// Operations the CLI can request: on the wire `[number, request]`.
         $(#[doc = concat!(stringify!($code), " `", stringify!($operation), "`.")])+
-        #[derive(Serialize, Deserialize)]
+        #[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
         #[repr(u8)]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "one operation is held per connection; a box would add an allocation that cannot be refused"
+        )]
         pub enum HelperOperation {
-            $($(#[$doc])* $operation($($payload)+) = $code,)+
+            $($(#[$doc])* #[cbor(n = $code)] $operation($request),)+
         }
 
         impl HelperOperation {
@@ -745,15 +736,15 @@ macro_rules! paired_calls {
             }
         }
 
-        /// Results the helper can return.
-        /// Wire variants:
+        /// Results the helper can return: on the wire `[number, response]`.
         $(#[doc = concat!(stringify!($code), " `", stringify!($result), "`.")])+
         /// `Error` follows the final success code without a gap.
-        #[derive(Serialize, Deserialize)]
+        #[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
         #[repr(u8)]
         pub enum HelperResult {
-            $($result($response) = $code,)+
-            Error(HelperError) = HELPER_ERROR_CODE,
+            $(#[cbor(n = $code)] $result($response),)+
+            #[cbor(n = $error)]
+            Error(HelperError),
         }
 
         impl HelperResult {
@@ -776,32 +767,31 @@ macro_rules! paired_calls {
             }
         }
 
-        $(paired_calls!(@call $operation, $result, $response, $count; $($payload)+);)+
-    };
-    (@impl $operation:ident, $result:ident, $response:ty, $count:literal, $request:ty, $wrap:path) => {
-        impl private::Sealed for $request {}
-        impl HelperCall for $request {
-            type Response = $response;
-            const DESCRIPTORS: usize = $count;
+        $(
+            impl private::Sealed for $request {}
+            impl HelperCall for $request {
+                type Response = $response;
+                const DESCRIPTORS: usize = $count;
+                const RESULT: &'static str = stringify!($result);
 
-            fn into_operation(self) -> HelperOperation {
-                HelperOperation::$operation($wrap(self))
-            }
+                fn into_operation(self) -> HelperOperation {
+                    HelperOperation::$operation(self)
+                }
 
-            fn from_result(result: HelperResult) -> Result<Self::Response, UnexpectedResult> {
-                match result {
-                    HelperResult::$result(response) => Ok(response),
-                    other => Err(UnexpectedResult {
-                        expected: stringify!($result),
-                        received: other.variant_name(),
-                    }),
+                fn response(result: &HelperResult) -> Option<&Self::Response> {
+                    match result {
+                        HelperResult::$result(response) => Some(response),
+                        _ => None,
+                    }
                 }
             }
-        }
+        )+
     };
 }
 
 helper_calls! {
+    // A refusal's number: the one after the last operation's.
+    refusal 14;
     /// The first exchange fixes the protocol version and capability set.
     0: Negotiate(ClientHello) [] => Negotiated(HelperHello), 0;
     1: Inspect(InspectRequest) [Inspect] => Inspected(InspectResponse), 0;
@@ -814,8 +804,7 @@ helper_calls! {
     7: AuthorizeRecovery(AuthorizeRecoveryRequest) [AuthorizeRecovery]
         => RecoveryAuthorized(RecoveryAuthorizedResponse), 0;
     8: Attach(session::AttachRequest) [Attach] => Attached(session::AttachResponse), 0;
-    /// Enrollment carries both genesis and checkpoint. Box it to keep other requests small.
-    9: AuditCustody(Box<AuditCustodyRequest>) [AuditCustody] => AuditCustody(CustodyResult), 0;
+    9: AuditCustody(AuditCustodyRequest) [AuditCustody] => AuditCustody(CustodyResult), 0;
     10: IssueLease(session::IssueLeaseRequest) [Lease] => LeaseIssued(session::IssueLeaseResponse), 1;
     11: ListLeases(session::ListLeasesRequest) [Lease] => Leases(session::ListLeasesResponse), 0;
     12: RunService(service::RunServiceRequest) [Service] => ServiceRunning(service::RunServiceResponse), 1;
@@ -862,12 +851,14 @@ impl Incompatible {
 
 impl ClientHello {
     /// The hello of a client that speaks this build's protocol.
-    #[must_use]
-    pub(crate) fn current(client_version: &str) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// `client_version` is no build identifier.
+    pub(crate) fn current(client_version: &str) -> Result<Self, RecordError> {
+        Ok(Self {
             protocol_version: PROTOCOL_VERSION,
-            client_version: client_version.to_owned(),
-        }
+            client_version: Build::new(client_version).map_err(|_| RecordError::INVALID)?,
+        })
     }
 }
 
@@ -876,15 +867,20 @@ impl HelperHello {
     /// `helper_version`, that offers `capabilities`, with every helper
     /// protection in effect and nothing measured. The one statement of a
     /// hello's fields: a helper states what differs for it over this.
-    #[must_use]
-    pub fn offering(helper_version: &str, capabilities: Vec<HelperCapability>) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// `helper_version` is no build identifier.
+    pub fn offering(
+        helper_version: &str,
+        capabilities: HelperCapabilities,
+    ) -> Result<Self, RecordError> {
+        Ok(Self {
             protocol_version: PROTOCOL_VERSION,
-            helper_version: helper_version.to_owned(),
+            helper_version: Build::new(helper_version).map_err(|_| RecordError::INVALID)?,
             capabilities,
-            unenforced: Vec::new(),
+            unenforced: HelperProtections::EMPTY,
             measured: None,
-        }
+        })
     }
 
     /// Whether this helper serves a client of this build that uses the
@@ -893,18 +889,19 @@ impl HelperHello {
     /// # Errors
     ///
     /// [`Incompatible`]: another version, or the first capability of
-    /// `required` the helper does not offer.
-    fn serves(&self, required: &[HelperCapability]) -> Result<(), Incompatible> {
+    /// `required`, in the order of their numbers, that the helper does not
+    /// offer.
+    fn serves(&self, required: HelperCapabilities) -> Result<(), Incompatible> {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(Incompatible::Version {
                 helper: self.protocol_version,
             });
         }
         match required
-            .iter()
-            .find(|capability| !self.capabilities.contains(capability))
+            .members()
+            .find(|capability| !self.capabilities.contains(*capability))
         {
-            Some(missing) => Err(Incompatible::Missing(*missing)),
+            Some(missing) => Err(Incompatible::Missing(missing)),
             None => Ok(()),
         }
     }
@@ -1056,8 +1053,8 @@ impl HelperRpc<'_> {
         channel: &mut Option<T>,
         request_id: &str,
         client_version: &str,
-        required: &[HelperCapability],
-    ) -> Result<HelperHello, AsyncNegotiationError<T::Error>> {
+        required: HelperCapabilities,
+    ) -> Result<Reply<ClientHello>, AsyncNegotiationError<T::Error>> {
         self.negotiate_async(
             || io.deadline(),
             async |record| Self::exchange_blocking(io, channel, record).await,
@@ -1076,7 +1073,7 @@ impl HelperRpc<'_> {
         channel: &mut Option<T>,
         request_id: &str,
         request: R,
-    ) -> Result<R::Response, AsyncCallError<T::Error>> {
+    ) -> Result<Reply<R>, AsyncCallError<T::Error>> {
         let result = self
             .call_async(
                 || io.deadline(),
@@ -1153,21 +1150,17 @@ impl HelperRpc<'_> {
         exchange: impl AsyncFnOnce(GuardedRecord) -> Result<GuardedRecord, AsyncCallError<E>>,
         request_id: &str,
         client_version: &str,
-        required: &[HelperCapability],
-    ) -> Result<HelperHello, AsyncNegotiationError<E>> {
-        let answer = self
-            .call_async(
-                deadline,
-                exchange,
-                request_id,
-                ClientHello::current(client_version),
-            )
-            .await;
+        required: HelperCapabilities,
+    ) -> Result<Reply<ClientHello>, AsyncNegotiationError<E>> {
+        let hello = ClientHello::current(client_version)
+            .map_err(|error| NegotiationFailure::Call(AsyncCallError::Call(error.request())))?;
+        let answer = self.call_async(deadline, exchange, request_id, hello).await;
         negotiated(answer, required)
     }
 
     /// Transfer a guarded request to one asynchronous exchange. Both codec
-    /// turns use the same absolute deadline supplied by the caller.
+    /// calls are stepped and use the same absolute deadline supplied by the
+    /// caller.
     ///
     /// # Errors
     /// Refuses hold-bearing calls before submission. A lost or unreadable
@@ -1178,23 +1171,21 @@ impl HelperRpc<'_> {
         exchange: impl AsyncFnOnce(GuardedRecord) -> Result<GuardedRecord, AsyncCallError<E>>,
         request_id: &str,
         request: R,
-    ) -> Result<R::Response, AsyncCallError<E>> {
+    ) -> Result<Reply<R>, AsyncCallError<E>> {
         without_hold::<R, E>()?;
-        let record = self
-            .request
-            .run(deadline(), |turn| {
-                encode_request::<R, E>(turn, request_id, request)
-            })
+        let record = HelperRequest::correlated(request_id, request.into_operation())
+            .map_err(RecordError::request)?
+            .encode_async(&self.request, deadline())
             .await
-            .map_err(AsyncCallError::BeforeSend)??;
+            .map_err(AsyncCallError::BeforeSend)?
+            .map_err(RecordError::request)?;
         let reply = exchange(record).await?;
-        let (response, _) = self
-            .response
-            .run(deadline(), |turn| {
-                decode_reply::<R, E, ()>(turn, request_id, reply, None)
-            })
+        let response = HelperResponse::decode_async(&self.response, reply.as_ref(), deadline())
             .await
-            .map_err(AsyncCallError::AfterSend)??;
+            .map_err(AsyncCallError::AfterSend)?
+            .map_err(RecordError::response)?;
+        drop(reply);
+        let (response, _) = accept::<R, E, ()>(response, request_id, None)?;
         Ok(response)
     }
 }
@@ -1203,13 +1194,14 @@ impl HelperRpc<'_> {
 /// its response are encoded, bounded, correlated and paired, for every
 /// client of the helper.
 ///
-/// `request` is sent under `request_id` as one JSON record through
-/// `exchange`, which carries one record out and one back on a connection
-/// its caller authenticated. `exchange` is called once, or not at all
-/// when the request does not encode or is over the size limit.
+/// `request` is sent under `request_id` as one record through `exchange`,
+/// which carries one record out and one back on a connection its caller
+/// authenticated. `exchange` is called once, or not at all when the
+/// request does not encode or is over the size limit.
 ///
 /// A record may hold a plan token, an authorization proof or an attach
-/// credential: both records are wiped when the call is over.
+/// credential: both records are wiped when the call is over, and the
+/// reply's own copy when the returned [`Reply`] is released.
 ///
 /// # Errors
 ///
@@ -1219,7 +1211,7 @@ pub fn call<R: HelperCall, E>(
     exchange: impl FnOnce(&[u8]) -> Result<GuardedRecord, E>,
     request_id: &str,
     request: R,
-) -> Result<R::Response, CallError<E>> {
+) -> Result<Reply<R>, CallError<E>> {
     without_hold::<R, E>()?;
     exchange_call(
         scope,
@@ -1241,7 +1233,7 @@ pub fn call_holding<R: HelperCall, E, H>(
     exchange: impl FnOnce(&[u8]) -> Result<(GuardedRecord, Option<H>), E>,
     request_id: &str,
     request: R,
-) -> Result<(R::Response, H), CallError<E>> {
+) -> Result<(Reply<R>, H), CallError<E>> {
     if R::DESCRIPTORS != 1 {
         return Err(CallError::Framing("request does not take a hold"));
     }
@@ -1255,43 +1247,40 @@ fn exchange_call<R: HelperCall, E, H>(
     exchange: impl FnOnce(&[u8]) -> Result<(GuardedRecord, Option<H>), E>,
     request_id: &str,
     request: R,
-) -> Result<(R::Response, Option<H>), CallError<E>> {
-    let record = encode_request(&scope.request, request_id, request)?;
+) -> Result<(Reply<R>, Option<H>), CallError<E>> {
+    let record = HelperRequest::correlated(request_id, request.into_operation())
+        .and_then(|request| request.encode(&scope.request))
+        .map_err(RecordError::request)?;
     let (reply, hold) = exchange(record.as_ref()).map_err(CallError::Exchange)?;
     drop(record);
-    decode_reply::<R, E, H>(&scope.response, request_id, reply, hold)
-}
-
-fn encode_request<R: HelperCall, E>(
-    scope: &Scope<'_, Message<HelperRequest>>,
-    request_id: &str,
-    request: R,
-) -> Result<GuardedRecord, CallError<E>> {
-    HelperRequest::correlated(request_id, request.into_operation())
-        .and_then(|request| request.encode(scope))
-        .map_err(RecordError::request)
-}
-
-fn decode_reply<R: HelperCall, E, H>(
-    scope: &Scope<'_, Message<HelperResponse>>,
-    request_id: &str,
-    reply: GuardedRecord,
-    hold: Option<H>,
-) -> Result<(R::Response, Option<H>), CallError<E>> {
-    let response = HelperResponse::decode(scope, reply.as_ref()).map_err(RecordError::response)?;
+    let response =
+        HelperResponse::decode(&scope.response, reply.as_ref()).map_err(RecordError::response)?;
     drop(reply);
-    if response.request_id != request_id {
+    accept::<R, E, H>(response, request_id, hold)
+}
+
+/// Lend the response a held reply carries for `R`, once it answers the
+/// request sent under `request_id`.
+fn accept<R: HelperCall, E, H>(
+    response: Held<HelperResponse>,
+    request_id: &str,
+    hold: Option<H>,
+) -> Result<(Reply<R>, Option<H>), CallError<E>> {
+    if !response.answers(request_id) {
         return Err(CallError::Uncorrelated);
     }
-    match response.result {
-        HelperResult::Error(_) if hold.is_some() => {
-            Err(CallError::Framing("refusal carried a hold"))
-        }
-        HelperResult::Error(error) => Err(CallError::Helper(error)),
-        result => R::from_result(result)
-            .map(|response| (response, hold))
-            .map_err(CallError::Unexpected),
-    }
+    let other = match response.narrow(|reply| R::response(&reply.result)) {
+        Ok(response) => return Ok((response, hold)),
+        Err(other) => other,
+    };
+    Err(match &other.result {
+        HelperResult::Error(_) if hold.is_some() => CallError::Framing("refusal carried a hold"),
+        HelperResult::Error(error) => CallError::Helper(*error),
+        result => CallError::Unexpected(UnexpectedResult {
+            expected: R::RESULT,
+            received: result.variant_name(),
+        }),
+    })
 }
 
 /// Why a negotiation did not end with a helper that serves its client.
@@ -1309,9 +1298,9 @@ pub type NegotiationError<E> = NegotiationFailure<CallError<E>>;
 pub type AsyncNegotiationError<E> = NegotiationFailure<AsyncCallError<E>>;
 
 fn negotiated<C>(
-    answer: Result<HelperHello, C>,
-    required: &[HelperCapability],
-) -> Result<HelperHello, NegotiationFailure<C>> {
+    answer: Result<Reply<ClientHello>, C>,
+    required: HelperCapabilities,
+) -> Result<Reply<ClientHello>, NegotiationFailure<C>> {
     let hello = answer.map_err(NegotiationFailure::Call)?;
     hello
         .serves(required)
@@ -1333,14 +1322,11 @@ pub fn negotiate<E>(
     exchange: impl FnOnce(&[u8]) -> Result<GuardedRecord, E>,
     request_id: &str,
     client_version: &str,
-    required: &[HelperCapability],
-) -> Result<HelperHello, NegotiationError<E>> {
-    let answer = call(
-        scope,
-        exchange,
-        request_id,
-        ClientHello::current(client_version),
-    );
+    required: HelperCapabilities,
+) -> Result<Reply<ClientHello>, NegotiationError<E>> {
+    let hello = ClientHello::current(client_version)
+        .map_err(|error| NegotiationFailure::Call(error.request()))?;
+    let answer = call(scope, exchange, request_id, hello);
     negotiated(answer, required)
 }
 
@@ -1350,108 +1336,153 @@ pub fn negotiate<E>(
 
 use sesame_types::v1::PerMille;
 
-/// Progress event emitted during long operations. Absent progress is unknown.
-/// Wire keys: 0 `operation_id`, 1 `step`, 2 `per_mille`, 3 `interruption`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Progress event emitted during long operations. A closed record; the
+/// progress's key is absent where it is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ProgressEvent {
+    #[cbor(n = 0)]
     pub operation_id: OperationId,
+    #[cbor(n = 1)]
     pub step: Step,
+    #[cbor(n = 2)]
     pub per_mille: Option<PerMille>,
+    #[cbor(n = 3)]
     pub interruption: InterruptionRequirement,
 }
 
 /// Condition observation bound to the evidence evaluated by the backend.
-/// Wire variants: 0 Unobserved, 1 Satisfied (0 evidence), 2 Unmet (0 evidence).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum ConditionObservation {
-    Unobserved = 0,
-    Satisfied { evidence: ContentDigest } = 1,
-    Unmet { evidence: ContentDigest } = 2,
+    #[cbor(n = 0)]
+    Unobserved,
+    #[cbor(n = 1)]
+    Satisfied {
+        #[cbor(n = 0)]
+        evidence: ContentDigest,
+    },
+    #[cbor(n = 2)]
+    Unmet {
+        #[cbor(n = 0)]
+        evidence: ContentDigest,
+    },
 }
 
-/// Wire variants: 0 Succeeded, 1 Failed (0 error).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum MutationResult {
-    Succeeded = 0,
-    Failed { error: HelperErrorCode } = 1,
+    #[cbor(n = 0)]
+    Succeeded,
+    #[cbor(n = 1)]
+    Failed {
+        #[cbor(n = 0)]
+        error: HelperErrorCode,
+    },
 }
 
 /// Audit record for one mutation. Never contains proof bytes,
 /// plan tokens, or prompts. The recorded principal owns the effective UID.
-/// Wire keys: 0 `timestamp`, 1 `operation_id`, 2 `plan_id`, 3 `client_identity`,
-/// 4 action, 5 target, 6 precondition, 7 postcondition, 8 result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct AuditRecord {
-    pub timestamp: std::time::SystemTime,
+    #[cbor(n = 0)]
+    pub timestamp: WallTime,
+    #[cbor(n = 1)]
     pub operation_id: OperationId,
+    #[cbor(n = 2)]
     pub plan_id: PlanId,
+    #[cbor(n = 3)]
     pub client_identity: RecoveryPrincipal,
+    #[cbor(n = 4)]
     pub action: sesame_storage_types::v1::plan::StorageEffect,
+    #[cbor(n = 5)]
     pub target: ActionId,
+    #[cbor(n = 6)]
     pub precondition: ConditionObservation,
+    #[cbor(n = 7)]
     pub postcondition: ConditionObservation,
+    #[cbor(n = 8)]
     pub result: MutationResult,
 }
 
 #[cfg(test)]
 mod tests {
+    use super::record::tests::envelope;
     use super::*;
-    use serde::Serializer;
-    use sesame_types::v1::archive;
-
-    fn fixture_bytes<T: sesame_types::v1::exact::Encode>(value: &T) -> GuardedRecord {
-        #[derive(Serialize)]
-        struct Fixture<'a, T>(&'a T);
-        impl<T> sesame_types::v1::exact::Payload for Fixture<'_, T> {
-            type Storage = GuardedRecord;
-        }
-        impl<T> Contract for Fixture<'_, T> {
-            const BYTES: usize = 4096;
-        }
-        archive::encode_guarded(&Governance::start().scope(), &Fixture(value)).unwrap()
-    }
-
-    fn fixture<T: sesame_types::v1::exact::DecodeOwned>(
-        value: &serde_json::Value,
-    ) -> Result<T, archive::Error> {
-        archive::decode(fixture_bytes(value).as_ref())
-    }
-    use sesame_storage_types::v1::authorization::{
-        AUTHORIZATION_EXTERNAL_FORM_LENGTH, AuthorizationExternalFormBytes,
-    };
+    use sesame_storage_types::v1::authorization::AuthorizationExternalFormBytes;
+    use sesame_storage_types::v1::ids::{BootId, Generation, IdempotencyKey, LeaseId, SessionId};
     use sesame_storage_types::v1::operation::OperationState;
+    use sesame_storage_types::v1::session::{
+        LaunchOutcome, LeaseReference, LeaseState, SessionStatus,
+    };
+    use sesame_types::v1::exact::identifier::ServiceUnit;
+    use sesame_types::v1::exact::test_seams::{BYTES, TEXT, complete, refuses, string, vector};
+    use uuid::Uuid;
+
+    /// The identifier whose last byte is `last` and whose others are zero,
+    /// as it is encoded.
+    fn id(last: u8) -> Vec<u8> {
+        string(BYTES, Uuid::from_u128(u128::from(last)).as_bytes())
+    }
+
+    fn build(text: &str) -> Build {
+        Build::new(text).unwrap()
+    }
+
+    /// The envelope of the request `r`, or of its reply.
+    fn reply(body: &[u8]) -> Vec<u8> {
+        envelope(Some(b"r"), body)
+    }
+
+    /// `{0: h'operation', 1: 4, 2: progress, 3: 0}`: the action step, its
+    /// progress stated or its key absent.
+    fn progress(per_mille: Option<&[u8]>) -> Vec<u8> {
+        let mut wire = vec![if per_mille.is_some() { 0xa4 } else { 0xa3 }, 0x00];
+        wire.extend(id(0));
+        wire.extend([0x01, 0x04]);
+        if let Some(stated) = per_mille {
+            wire.push(0x02);
+            wire.extend(stated);
+        }
+        wire.extend([0x03, 0x00]);
+        wire
+    }
 
     #[test]
     fn progress_has_exact_integer_endpoints_and_closed_steps() {
-        let mut event = serde_json::json!({
-            "operation_id": Uuid::nil(),
-            "step": "ApplyAction",
-            "per_mille": null,
-            "interruption": InterruptionRequirement::None
-        });
-        let unknown = fixture::<ProgressEvent>(&event).unwrap();
-        assert_eq!(unknown.per_mille, None);
+        let unknown = ProgressEvent {
+            operation_id: OperationId::from_uuid(Uuid::nil()),
+            step: Step::ApplyAction,
+            per_mille: None,
+            interruption: InterruptionRequirement::None,
+        };
         assert_eq!(unknown.step.name(), "action execution");
+        vector(&unknown, &progress(None));
+        complete(&progress(Some(&[0x00])), |none: &ProgressEvent| {
+            assert_eq!(none.per_mille.map(u16::from), Some(0));
+        });
+        complete(
+            &progress(Some(&[0x19, 0x03, 0xe8])),
+            |full: &ProgressEvent| assert_eq!(full.per_mille.map(u16::from), Some(1000)),
+        );
+        // -1, 0.5, 1001, and a null where the key is absent.
         for invalid in [
-            serde_json::json!(-1),
-            serde_json::json!(0.5),
-            serde_json::json!(1001),
+            &[0x20][..],
+            &[0xf9, 0x38, 0x00],
+            &[0x19, 0x03, 0xe9],
+            &[0xf6],
         ] {
-            event["per_mille"] = invalid;
-            assert!(fixture::<ProgressEvent>(&event).is_err());
+            refuses::<ProgressEvent>(&progress(Some(invalid)));
         }
-        event["per_mille"] = 1000.into();
-        let full = fixture::<ProgressEvent>(&event).unwrap();
-        assert_eq!(full.per_mille.map(u16::from), Some(1000));
-        assert_eq!(serde_json::to_value(full).unwrap(), event);
-        event["message"] = "private-marker".into();
-        assert!(fixture::<ProgressEvent>(&event).is_err());
+        // A message beside them, and a step past the last.
+        let mut narrated = progress(None);
+        narrated[0] = 0xa4;
+        narrated.extend_from_slice(b"\x04\x4eprivate-marker");
+        refuses::<ProgressEvent>(&narrated);
+        let mut stepped = progress(None);
+        let step = stepped.len() - 3;
+        stepped[step] = 0x06;
+        refuses::<ProgressEvent>(&stepped);
         for (step, name) in [
             (Step::Inspect, "inspection"),
             (Step::DerivePlan, "plan derivation"),
@@ -1467,8 +1498,9 @@ mod tests {
     #[test]
     fn mutation_observations_bind_one_user_and_one_outcome() {
         use sesame_storage_types::v1::authorization::principal::UserId;
+        let at = std::time::UNIX_EPOCH + std::time::Duration::new(42, 123);
         let record = AuditRecord {
-            timestamp: std::time::UNIX_EPOCH + std::time::Duration::new(42, 123),
+            timestamp: WallTime::try_from(at).unwrap(),
             operation_id: OperationId::from_uuid(Uuid::nil()),
             plan_id: PlanId::from_uuid(Uuid::nil()),
             client_identity: RecoveryPrincipal::Linux {
@@ -1486,141 +1518,56 @@ mod tests {
                 error: HelperErrorCode::RecoveryRequired,
             },
         };
-        let value = serde_json::to_value(&record).unwrap();
-        let decoded = fixture::<AuditRecord>(&value).unwrap();
-        assert_eq!(decoded.client_identity.effective_user(), UserId::new(1000));
-        assert_eq!(decoded, record);
-        for key in [
-            "effective_user",
-            "success",
-            "error",
-            "target",
-            "timestamp",
-            "result",
-        ] {
-            let mut invalid = value.clone();
-            invalid[key] = "private marker!".into();
-            let error = fixture::<AuditRecord>(&invalid).unwrap_err();
-            assert!(!format!("{error:?} {error}").contains("private marker!"));
-        }
+        // {0: {0: 42, 1: 123}, 1: operation, 2: plan, 3: [1, {0: 1000}],
+        //  4: 4, 5: "mount", 6: [1, {0: h'01'..}], 7: [2, {0: h'02'..}],
+        //  8: [1, {0: 16}]}
+        let wire = [
+            &[0xa9, 0x00, 0xa2, 0x00, 0x18, 0x2a, 0x01, 0x18, 0x7b, 0x01][..],
+            &id(0),
+            &[0x02],
+            &id(0),
+            &[
+                0x03, 0x82, 0x01, 0xa1, 0x00, 0x19, 0x03, 0xe8, 0x04, 0x04, 0x05,
+            ],
+            &string(TEXT, b"mount"),
+            &[0x06, 0x82, 0x01, 0xa1, 0x00],
+            &string(BYTES, &[1; 32]),
+            &[0x07, 0x82, 0x02, 0xa1, 0x00],
+            &string(BYTES, &[2; 32]),
+            &[0x08, 0x82, 0x01, 0xa1, 0x00, 0x10],
+        ]
+        .concat();
+        vector(&record, &wire);
+        complete(&wire, |decoded: &AuditRecord| {
+            assert_eq!(decoded.client_identity.effective_user(), UserId::new(1000));
+        });
+        // A tenth field, a narrative where the result is, and no result.
+        let mut narrated = wire.clone();
+        narrated[0] = 0xaa;
+        narrated.extend_from_slice(b"\x09\x4fprivate marker!");
+        refuses::<AuditRecord>(&narrated);
+        // The result is the last six bytes: its key, then `[1, {0: 16}]`.
+        let result = wire.len() - 6;
+        refuses::<AuditRecord>(&[&wire[..=result], &b"\x6fprivate marker!"[..]].concat());
+        let mut cut = wire[..result].to_vec();
+        cut[0] = 0xa8;
+        refuses::<AuditRecord>(&cut);
     }
 
-    fn proof() -> AuthorizationExternalFormBytes {
-        let mut bytes = [0_u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = u8::try_from(index)
-                .unwrap()
-                .wrapping_mul(7)
-                .wrapping_add(200);
-        }
-        AuthorizationExternalFormBytes::new(bytes)
-    }
-
+    /// A request's `Debug` names its plan and nothing it carries: the proof
+    /// and the token, whose own redaction is pinned beside their types.
     #[test]
-    fn proof_round_trips_as_byte_sequence() {
-        let json = fixture_bytes(&proof());
-        assert!(json.as_ref().starts_with(b"["));
-        let parsed: AuthorizationExternalFormBytes = archive::decode(json.as_ref()).unwrap();
-        assert_eq!(parsed, proof());
-    }
-
-    #[test]
-    fn proof_rejects_short_and_long_sequences() {
-        let short = format!("[{}]", vec!["1"; 31].join(","));
-        let long = format!("[{}]", vec!["1"; 33].join(","));
-        for input in [short.as_bytes(), long.as_bytes(), b"[]"] {
-            let error = archive::decode::<AuthorizationExternalFormBytes>(input).unwrap_err();
-            assert_eq!(error.class(), archive::Class::Data);
-        }
-    }
-
-    #[test]
-    fn proof_rejects_strings_without_echoing_them() {
-        let hex = format!("\"{}\"", "ab".repeat(32));
-        let error = archive::decode::<AuthorizationExternalFormBytes>(hex.as_bytes())
-            .unwrap_err()
-            .to_string();
-        assert!(!error.contains("abab"));
-        // A 32-character string must not be reinterpreted as 32 raw bytes.
-        let raw = format!("\"{}\"", "q".repeat(32));
-        let error = archive::decode::<AuthorizationExternalFormBytes>(raw.as_bytes())
-            .unwrap_err()
-            .to_string();
-        assert!(!error.contains("qqqq"));
-        let base64 = "\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"";
-        assert!(archive::decode::<AuthorizationExternalFormBytes>(base64.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn proof_rejects_scalars_and_maps() {
-        for input in ["7", "-7", "1.5", "true", "null", "{}"] {
-            assert!(
-                archive::decode::<AuthorizationExternalFormBytes>(input.as_bytes()).is_err(),
-                "{input} must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn proof_round_trips_through_binary_format() {
-        use sesame_types::v1::exact;
-        struct ProofVector;
-        impl exact::driver::Contract for ProofVector {
-            const BYTES: usize = 1 + 33;
-        }
-        impl exact::driver::Carries<AuthorizationExternalFormBytes> for ProofVector {}
-        impl exact::driver::Carries<RawBytes<'_>> for ProofVector {}
-        let owner = exact::driver::Governance::start();
-        let scope = owner.scope::<ProofVector>();
-        let encoded = exact::encode_guarded_bounded(&scope, &proof()).unwrap();
-        let decoded: AuthorizationExternalFormBytes = exact::decode(encoded.as_ref()).unwrap();
-        assert_eq!(decoded, proof());
-        for width in [31, 33] {
-            let malformed =
-                exact::encode_guarded_bounded(&scope, &RawBytes(&[0_u8; 33][..width])).unwrap();
-            assert!(exact::decode::<AuthorizationExternalFormBytes>(malformed.as_ref()).is_err());
-        }
-    }
-
-    /// Encodes a slice with `serialize_bytes`, matching the proof encoding.
-    struct RawBytes<'a>(&'a [u8]);
-
-    impl sesame_types::v1::exact::Payload for RawBytes<'_> {
-        type Storage = sesame_types::v1::GuardedRecord;
-    }
-
-    impl Serialize for RawBytes<'_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_bytes(self.0)
-        }
-    }
-
-    #[test]
-    fn proof_rejects_out_of_range_elements_without_echoing_them() {
-        let mut elements = vec!["1".to_string(); 32];
-        for invalid in ["31337", "-1", "1.5"] {
-            elements[5] = invalid.into();
-            let input = format!("[{}]", elements.join(","));
-            let error =
-                archive::decode::<AuthorizationExternalFormBytes>(input.as_bytes()).unwrap_err();
-            assert!(!error.to_string().contains(invalid));
-        }
-    }
-
-    #[test]
-    fn proof_debug_is_redacted() {
-        let debug = format!("{:?}", proof());
-        assert_eq!(debug, "AuthorizationExternalFormBytes([REDACTED])");
-        // The token's bytes are 200 each. The plan's identifier is fixed: a
-        // generated one is printed in full and holds the digits `200` at
-        // some times.
+    fn a_request_carrying_credentials_prints_none_of_them() {
+        // The token's and the proof's bytes are 200 each. The plan's
+        // identifier is fixed: a generated one is printed in full and holds
+        // the digits `200` at some times.
         let request = format!(
             "{:?}",
             ApplyRequest {
                 plan_id: PlanId::from_uuid(Uuid::nil()),
                 token: PlanToken::from_entropy([0xC8; 32]),
                 authorization: AuthorizationEvidence {
-                    proof: Some(proof()),
+                    proof: Some(AuthorizationExternalFormBytes::new([0xC8; 32])),
                     ..AuthorizationEvidence::default()
                 },
             }
@@ -1642,43 +1589,18 @@ mod tests {
         assert_eq!(variants.len(), HelperErrorCode::ALL.len());
     }
 
-    #[test]
-    fn helper_call_rejects_every_mismatched_result() {
-        let status = || {
-            HelperResult::Status(StatusResponse {
-                status: OperationStatus {
-                    operation_id: OperationId::generate(),
-                    state: OperationState::Completed,
-                    pending_interruption: InterruptionRequirement::None,
-                    authorization: sesame_storage_types::v1::plan::AuthorizationRequirement::None,
-                },
-            })
-        };
-        assert!(StatusRequest::from_result(status()).is_ok());
-        for mismatch in [
-            InspectRequest::from_result(status()).map(|_| ()),
-            PrepareRequest::from_result(status()).map(|_| ()),
-            ApplyRequest::from_result(status()).map(|_| ()),
-            VerifyRequest::from_result(status()).map(|_| ()),
-            CancelRequest::from_result(status()).map(|_| ()),
-            AuthorizeRecoveryRequest::from_result(status()).map(|_| ()),
-            ClientHello::from_result(status()).map(|_| ()),
-            session::AttachRequest::from_result(status()).map(|_| ()),
-            AuditCustodyRequest::from_result(status()).map(|_| ()),
-            session::IssueLeaseRequest::from_result(status()).map(|_| ()),
-            session::ListLeasesRequest::from_result(status()).map(|_| ()),
-            service::RunServiceRequest::from_result(status()).map(|_| ()),
-            service::ReloadServiceRequest::from_result(status()).map(|_| ()),
-        ] {
-            assert_eq!(
-                mismatch.unwrap_err().received,
-                "Status",
-                "mismatched result must be rejected"
-            );
+    /// Custody's answer carries a public key of exactly 32 bytes: the
+    /// field's type is its width, on the wire and in memory.
+    const _: fn(CustodyResult) = |result| {
+        if let CustodyResult::Retained {
+            custody_authority, ..
+        } = result
+        {
+            let _: FixedBytes<32> = custody_authority;
         }
-    }
+    };
 
-    /// One instance of every result variant, in declaration order.
+    /// One instance of every result variant, in the order of their numbers.
     fn every_result() -> Vec<HelperResult> {
         use sesame_storage_types::v1::plan::{
             AuthorizationRequirement, Digest, PlanFields, StorageEffect,
@@ -1714,8 +1636,9 @@ mod tests {
                 Vec::new(),
             )
         };
+        let unit = || ServiceUnit::new("u.service").unwrap();
         vec![
-            HelperResult::Negotiated(hello(PROTOCOL_VERSION, &[])),
+            HelperResult::Negotiated(hello(PROTOCOL_VERSION, HelperCapabilities::EMPTY)),
             HelperResult::Inspected(InspectResponse { state: state() }),
             HelperResult::Prepared(PrepareResponse {
                 plan: WorkspaceStoragePlan::issue(PlanFields {
@@ -1730,7 +1653,7 @@ mod tests {
                         sesame_storage_types::v1::permission::StoragePermission::ConfigureMachineStorage,
                     ]),
                     interruption: InterruptionRequirement::None,
-                    expires_at: std::time::SystemTime::UNIX_EPOCH,
+                    expires_at: WallTime::EPOCH,
                     warnings: Vec::new(),
                 }),
             }),
@@ -1755,44 +1678,68 @@ mod tests {
                 operation_id: OperationId::generate(),
                 outcome: outcome(),
             }),
-            attached(),
-            custody_acknowledged(),
+            HelperResult::Attached(session::AttachResponse {
+                lease: lease(),
+                status: pending_session(),
+            }),
+            HelperResult::AuditCustody(CustodyResult::Sealed { journal: None }),
             lease_issued(),
             HelperResult::Leases(session::ListLeasesResponse { leases: Vec::new() }),
-            HelperResult::ServiceRunning(service::RunServiceResponse { unit: "u.service".into() }),
-            HelperResult::ServiceReloaded(service::ReloadServiceResponse { unit: "u.service".into() }),
-            HelperResult::Error(HelperError { code: HelperErrorCode::Internal }),
+            HelperResult::ServiceRunning(service::RunServiceResponse { unit: unit() }),
+            HelperResult::ServiceReloaded(service::ReloadServiceResponse { unit: unit() }),
+            HelperResult::Error(HelperError {
+                code: HelperErrorCode::Internal,
+            }),
         ]
     }
 
     /// The session status of a pending lease, as the session results
     /// carry it.
-    fn pending_session() -> serde_json::Value {
-        serde_json::json!({
-            "session_id": "0190a5d8-0000-7000-8000-000000000002",
-            "lease_id": "0190a5d8-0000-7000-8000-000000000001",
-            "boot_id": "0190a5d8-0000-7000-8000-000000000003",
-            "state": "Pending",
-            "launch": "NotAttempted",
-            "exit": null
+    fn pending_session() -> SessionStatus {
+        SessionStatus {
+            session_id: SessionId::new(Uuid::from_u128(2)).unwrap(),
+            lease_id: lease().lease_id,
+            boot_id: BootId::new(Uuid::from_u128(3)).unwrap(),
+            state: LeaseState::Pending,
+            launch: LaunchOutcome::NotAttempted,
+            exit: None,
+        }
+    }
+
+    fn lease() -> LeaseReference {
+        LeaseReference {
+            lease_id: LeaseId::new(Uuid::from_u128(1)).unwrap(),
+            generation: Generation::INITIAL,
+        }
+    }
+
+    fn lease_issued() -> HelperResult {
+        HelperResult::LeaseIssued(session::IssueLeaseResponse {
+            lease: lease(),
+            token: session::AttachToken::from_entropy([7; 32]),
+            status: pending_session(),
         })
     }
 
-    fn lease() -> serde_json::Value {
-        serde_json::json!({
-            "lease_id": "0190a5d8-0000-7000-8000-000000000001",
-            "generation": 0
-        })
-    }
-
-    fn attached() -> HelperResult {
-        HelperResult::Attached(
-            fixture(&serde_json::json!({
-                "lease": lease(),
-                "status": pending_session()
-            }))
-            .expect("valid attachment response pairing fixture"),
-        )
+    /// The pairing row of one result: which request types it answers, in
+    /// the order of their numbers.
+    fn pairing_row(result: &HelperResult) -> [bool; 14] {
+        [
+            ClientHello::response(result).is_some(),
+            InspectRequest::response(result).is_some(),
+            PrepareRequest::response(result).is_some(),
+            ApplyRequest::response(result).is_some(),
+            StatusRequest::response(result).is_some(),
+            VerifyRequest::response(result).is_some(),
+            CancelRequest::response(result).is_some(),
+            AuthorizeRecoveryRequest::response(result).is_some(),
+            session::AttachRequest::response(result).is_some(),
+            AuditCustodyRequest::response(result).is_some(),
+            session::IssueLeaseRequest::response(result).is_some(),
+            session::ListLeasesRequest::response(result).is_some(),
+            service::RunServiceRequest::response(result).is_some(),
+            service::ReloadServiceRequest::response(result).is_some(),
+        ]
     }
 
     #[test]
@@ -1813,99 +1760,11 @@ mod tests {
     }
 
     #[test]
-    fn retained_authority_requires_exactly_32_bytes() {
-        let mut result = serde_json::json!({
-            "Retained": {
-                "genesis": {
-                    "schema_version": 2,
-                    "hash": "Blake3",
-                    "log_id": "0190a5d8-0000-7000-8000-000000000001",
-                    "installation_id": "0190a5d8-0000-7000-8000-000000000002",
-                    "authority": vec![1_u8; 32],
-                    "signature": vec![2_u8; 64]
-                },
-                "custody_authority": vec![255_u8; 32],
-                "checkpoint": {
-                    "origin": { "hash": "Blake3", "bytes": vec![1_u8; 32] },
-                    "sequence": 0,
-                    "head": { "hash": "Blake3", "bytes": vec![1_u8; 32] },
-                    "signature": vec![2_u8; 64]
-                }
-            }
-        });
-        let CustodyResult::Retained {
-            custody_authority, ..
-        } = fixture(&result).unwrap()
-        else {
-            panic!("expected retained custody");
-        };
-        assert_eq!(custody_authority, [255; 32]);
-        for invalid in [
-            serde_json::json!(vec![0_u8; 31]),
-            serde_json::json!(vec![0_u8; 33]),
-            serde_json::json!(["private"]),
-        ] {
-            result["Retained"]["custody_authority"] = invalid;
-            let error = fixture::<CustodyResult>(&result).unwrap_err();
-            assert_eq!(error.class(), archive::Class::Data);
-            assert!(!format!("{error} {error:?}").contains("private"));
-        }
-    }
-
-    fn custody_acknowledged() -> HelperResult {
-        HelperResult::AuditCustody(CustodyResult::Acknowledged(
-            fixture(&serde_json::json!({
-                "checkpoint": {
-                    "origin": { "hash": "Blake3", "bytes": vec![1_u8; 32] },
-                    "sequence": 0,
-                    "head": { "hash": "Blake3", "bytes": vec![1_u8; 32] },
-                    "signature": vec![2_u8; 64]
-                },
-                "signature": vec![3_u8; 64]
-            }))
-            .expect("valid custody acknowledgement pairing fixture"),
-        ))
-    }
-
-    fn lease_issued() -> HelperResult {
-        HelperResult::LeaseIssued(
-            fixture(&serde_json::json!({
-                "lease": lease(),
-                "token": vec![7_u8; 32],
-                "status": pending_session()
-            }))
-            .expect("valid issued lease pairing fixture"),
-        )
-    }
-
-    /// Pairing outcome of every request type against every result.
-    fn pairing_row(index: usize) -> [bool; 14] {
-        let result = || every_result().swap_remove(index);
-        [
-            ClientHello::from_result(result()).is_ok(),
-            InspectRequest::from_result(result()).is_ok(),
-            PrepareRequest::from_result(result()).is_ok(),
-            ApplyRequest::from_result(result()).is_ok(),
-            StatusRequest::from_result(result()).is_ok(),
-            VerifyRequest::from_result(result()).is_ok(),
-            CancelRequest::from_result(result()).is_ok(),
-            AuthorizeRecoveryRequest::from_result(result()).is_ok(),
-            session::AttachRequest::from_result(result()).is_ok(),
-            AuditCustodyRequest::from_result(result()).is_ok(),
-            session::IssueLeaseRequest::from_result(result()).is_ok(),
-            session::ListLeasesRequest::from_result(result()).is_ok(),
-            service::RunServiceRequest::from_result(result()).is_ok(),
-            service::ReloadServiceRequest::from_result(result()).is_ok(),
-        ]
-    }
-
-    #[test]
     fn shared_capabilities_do_not_share_descriptor_requirements() {
         use service::{ReloadServiceRequest, RunServiceRequest};
         use session::{IssueLeaseRequest, ListLeasesRequest};
         let issue = IssueLeaseRequest {
-            idempotency_key: sesame_storage_types::v1::ids::IdempotencyKey::new(Uuid::from_u128(1))
-                .unwrap(),
+            idempotency_key: IdempotencyKey::new(Uuid::from_u128(1)).unwrap(),
         };
         let run = RunServiceRequest {
             daemon: sesame_types::v1::Daemon::Secrets,
@@ -1933,83 +1792,101 @@ mod tests {
         assert_eq!(ReloadServiceRequest::DESCRIPTORS, 0);
     }
 
+    /// `{0: 7, 1: "t"}`: this build's hello under the version `t`.
+    const HELLO: &[u8] = &[0xa2, 0x00, 0x07, 0x01, 0x61, b't'];
+
     #[test]
     fn unknown_fields_in_hello_custody_and_results_are_refused() {
-        let mut hello = serde_json::to_value(ClientHello::current("test")).unwrap();
-        hello["extra"] = serde_json::json!(true);
-        assert!(fixture::<ClientHello>(&hello).is_err());
-        assert!(
-            archive::decode::<CustodyOperation>(br#"{"Historical":{"sequence":1,"extra":true}}"#)
-                .is_err()
+        vector(&ClientHello::current("t").unwrap(), HELLO);
+        // A third key in the hello.
+        refuses::<ClientHello>(&[0xa3, 0x00, 0x07, 0x01, 0x61, b't', 0x02, 0xf5]);
+        // `[2, {0: 1}]`: the commitment at position 1, then a second key.
+        complete(
+            &[0x82, 0x02, 0xa1, 0x00, 0x01],
+            |asked: &CustodyOperation| {
+                assert!(matches!(
+                    asked,
+                    CustodyOperation::Historical { sequence: 1 }
+                ));
+            },
         );
-        for result in every_result() {
-            let mut wire = serde_json::to_value(&result).unwrap();
-            wire[result.variant_name()]["extra"] = serde_json::json!(true);
-            assert!(
-                fixture::<HelperResult>(&wire).is_err(),
-                "{}",
-                result.variant_name()
-            );
+        refuses::<CustodyOperation>(&[0x82, 0x02, 0xa2, 0x00, 0x01, 0x01, 0xf5]);
+        // `[5, {0: 1}]`: an earlier history under SHA-256; then under no
+        // algorithm this build has.
+        complete(
+            &[0x82, 0x05, 0xa1, 0x00, 0x01],
+            |asked: &CustodyOperation| {
+                assert!(matches!(
+                    asked,
+                    CustodyOperation::Sealed {
+                        hash: AuditHash::Sha256
+                    }
+                ));
+            },
+        );
+        refuses::<CustodyOperation>(&[0x82, 0x05, 0xa1, 0x00, 0x02]);
+        // `[2, {}]` and `[2, {0: h'66'..}]`: none held, and one.
+        complete(&[0x82, 0x02, 0xa0], |answer: &CustodyResult| {
+            assert!(matches!(answer, CustodyResult::Sealed { journal: None }));
+        });
+        let held = [&[0x82, 0x02, 0xa1, 0x00, 0x58, 0x20][..], &[0x66; 32]].concat();
+        complete(&held, |answer: &CustodyResult| {
+            let CustodyResult::Sealed { journal } = answer else {
+                panic!("an earlier history's digest is answered");
+            };
+            assert_eq!(*journal, Some(FixedBytes::new([0x66; 32])));
+        });
+        // `[11, {0: []}]`: no leases; then a second key, a second payload,
+        // a result past the refusal, and a result by name.
+        complete(&[0x82, 0x0b, 0xa1, 0x00, 0x80], |result: &HelperResult| {
+            assert_eq!(result.variant_name(), "Leases");
+        });
+        for refused in [
+            &[0x82, 0x0b, 0xa2, 0x00, 0x80, 0x01, 0xf5][..],
+            &[0x83, 0x0b, 0xa1, 0x00, 0x80, 0x00],
+            &[0x82, 0x0f, 0xa1, 0x00, 0x13],
+            b"\x82\x66Leases\xa1\x00\x80",
+        ] {
+            refuses::<HelperResult>(refused);
         }
     }
 
+    /// Every result answers the request of its own number and no other,
+    /// under a name of its own, and only lease issuance and service start
+    /// transfer a descriptor.
     #[test]
-    fn only_lease_issuance_and_service_start_transfer_a_descriptor() {
-        for result in every_result() {
+    fn pairing_matrix_is_the_identity() {
+        let mut names = std::collections::HashSet::new();
+        for (index, result) in every_result().iter().enumerate() {
+            let name = result.variant_name();
+            assert!(names.insert(name), "{name}");
+            for (request, accepted) in pairing_row(result).iter().enumerate() {
+                assert_eq!(*accepted, index == request, "request {request} vs {name}");
+            }
             let expected = usize::from(matches!(
                 result,
                 HelperResult::LeaseIssued(_) | HelperResult::ServiceRunning(_)
             ));
-            assert_eq!(result.descriptors(), expected, "{}", result.variant_name());
+            assert_eq!(result.descriptors(), expected, "{name}");
         }
+        assert_eq!(names.len(), 15, "a new result variant needs a pairing row");
     }
 
     #[test]
     fn malformed_reply_diagnostics_exclude_the_rejected_variant() {
+        // A result named by a text rather than numbered.
         let result = call(
             &HelperRpc::new(&Governance::start()),
-            |_| {
-                GuardedRecord::try_from(
-                    &br#"{"request_id":"r","result":{"private-marker":{}}}"#[..],
-                )
-            },
+            |_| GuardedRecord::try_from(&reply(b"\x82\x6eprivate-marker\xa0")[..]),
             "r",
-            ClientHello::current("test"),
+            ClientHello::current("test").unwrap(),
         );
+        let error = result.unwrap_err();
         assert!(matches!(
-            result,
-            Err(CallError::Framing("decoding response failed"))
+            error,
+            CallError::Framing("decoding response failed")
         ));
-    }
-
-    #[test]
-    fn pairing_matrix_is_the_identity() {
-        let results = every_result();
-        assert_eq!(
-            results.len(),
-            15,
-            "a new result variant needs a pairing row"
-        );
-        for (index, result) in results.iter().enumerate() {
-            let row = pairing_row(index);
-            for (request, accepted) in row.iter().enumerate() {
-                assert_eq!(
-                    *accepted,
-                    index == request,
-                    "request {request} vs result {}",
-                    result.variant_name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn every_result_variant_name_is_distinct() {
-        let names: std::collections::HashSet<_> = every_result()
-            .iter()
-            .map(HelperResult::variant_name)
-            .collect();
-        assert_eq!(names.len(), every_result().len());
+        assert!(!format!("{error:?} {error}").contains("private-marker"));
     }
 
     #[test]
@@ -2036,12 +1913,13 @@ mod tests {
 
     #[test]
     fn refusal_has_no_peer_controlled_diagnostic_channel() {
-        let refused = br#"{"request_id":"r","result":{"Error":{"code":"Internal","message":"private-marker"}}}"#;
+        // `[14, {0: 19, 1: "private-marker"}]`: a refusal with a message.
+        let refused = reply(b"\x82\x0e\xa2\x00\x13\x01\x6eprivate-marker");
         let error = call(
             &HelperRpc::new(&Governance::start()),
             |_| GuardedRecord::try_from(&refused[..]),
             "r",
-            ClientHello::current("t"),
+            ClientHello::current("t").unwrap(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -2058,60 +1936,81 @@ mod tests {
         }
     }
 
-    fn hello(protocol_version: u32, capabilities: &[HelperCapability]) -> HelperHello {
+    const NONE: HelperCapabilities = HelperCapabilities::EMPTY;
+
+    fn hello(protocol_version: u32, capabilities: HelperCapabilities) -> HelperHello {
         HelperHello {
             protocol_version,
-            ..HelperHello::offering("t", capabilities.to_vec())
+            ..HelperHello::offering("t", capabilities).unwrap()
         }
     }
 
-    /// A missing list cannot stand for an empty list. Configuration names
-    /// are outside the protocol even when the protection itself is known.
+    /// A hello states two sets, what it offers and what is not in effect:
+    /// each member once, in its kind's order however it was stated. The
+    /// sets' own encoding (one integer, a bit per member, any other bit
+    /// refused) is pinned beside each kind in `sesame_types`.
     #[test]
-    fn a_hello_states_what_is_not_in_effect_and_one_that_does_not_is_refused() {
-        let mut stated = hello(PROTOCOL_VERSION, &[]);
-        stated.unenforced = vec![
-            HelperProtection::ListenerOptions,
-            HelperProtection::DescriptorRefusal,
-        ];
-        let wire = serde_json::to_value(&stated).unwrap();
-        assert_eq!(
-            wire["unenforced"],
-            serde_json::json!(["ListenerOptions", "DescriptorRefusal"])
+    fn a_hello_states_the_set_of_what_is_not_in_effect() {
+        use sesame_types::v1::HelperProtection::{DescriptorRefusal, ListenerOptions, Serving};
+        let offered = hello(PROTOCOL_VERSION, NONE);
+        assert!(offered.unenforced.is_empty());
+        // `{0: 7, 1: "t", 2: 0, 3: 0}`: nothing offered, nothing off.
+        let nothing = [HELLO, &[0x02, 0x00, 0x03, 0x00]].concat();
+        let mut wire = nothing.clone();
+        wire[0] = 0xa4;
+        vector(&offered, &wire);
+        let mut stated = hello(
+            PROTOCOL_VERSION,
+            HelperCapabilities::of(&[HelperCapability::Service]),
         );
-        assert_eq!(fixture::<HelperHello>(&wire).unwrap(), stated);
-        for (index, spelling) in [(0, "listener-options"), (1, "descriptor-refusal")] {
-            let mut foreign = wire.clone();
-            foreign["unenforced"][index] = spelling.into();
-            assert!(fixture::<HelperHello>(&foreign).is_err());
-        }
-        let mut silent = wire;
-        silent.as_object_mut().unwrap().remove("unenforced");
-        assert!(fixture::<HelperHello>(&silent).is_err());
+        stated.unenforced =
+            HelperProtections::of(&[DescriptorRefusal, ListenerOptions, DescriptorRefusal]);
+        assert_ne!(stated, offered);
+        assert_eq!(
+            stated.unenforced.members().collect::<Vec<_>>(),
+            [ListenerOptions, DescriptorRefusal]
+        );
+        assert!(!stated.unenforced.contains(Serving));
+        // `{.., 2: 1024, 3: 6}`: the service capability, two protections off.
+        vector(
+            &stated,
+            &[
+                0xa4, 0x00, 0x07, 0x01, 0x61, b't', 0x02, 0x19, 0x04, 0x00, 0x03, 0x06,
+            ],
+        );
+        // The capabilities as a list of their numbers, and a null measure.
+        refuses::<HelperHello>(&[0xa4, 0x00, 0x07, 0x01, 0x61, b't', 0x02, 0x80, 0x03, 0x00]);
+        let mut null = nothing;
+        null[0] = 0xa5;
+        null.extend([0x04, 0xf6]);
+        refuses::<HelperHello>(&null);
     }
 
     #[test]
     fn a_hello_serves_a_client_of_its_version_whose_capabilities_it_offers() {
-        let all = hello(PROTOCOL_VERSION, &HelperCapability::ALL);
-        assert_eq!(all.serves(&HelperCapability::ALL), Ok(()));
+        use HelperCapability::{Apply, Inspect};
+        let all = hello(PROTOCOL_VERSION, HelperCapabilities::ALL);
+        assert_eq!(all.serves(HelperCapabilities::ALL), Ok(()));
         assert_eq!(
-            hello(PROTOCOL_VERSION, &[]).serves(&[]),
+            hello(PROTOCOL_VERSION, NONE).serves(NONE),
             Ok(()),
             "a client that uses none needs none"
         );
         assert_eq!(
-            hello(PROTOCOL_VERSION, &[HelperCapability::Inspect])
-                .serves(&[HelperCapability::Inspect, HelperCapability::Apply]),
-            Err(Incompatible::Missing(HelperCapability::Apply))
+            hello(PROTOCOL_VERSION, Inspect.into())
+                .serves(HelperCapabilities::of(&[Apply, Inspect])),
+            Err(Incompatible::Missing(Apply))
         );
         assert_eq!(
-            hello(PROTOCOL_VERSION + 1, &HelperCapability::ALL).serves(&[]),
+            hello(PROTOCOL_VERSION + 1, HelperCapabilities::ALL).serves(NONE),
             Err(Incompatible::Version {
                 helper: PROTOCOL_VERSION + 1
             })
         );
     }
 
+    /// A helper that answers the request it reads with `result`, under the
+    /// request's own identifier or under `request_id`.
     fn answering(
         result: HelperResult,
         request_id: Option<&'static str>,
@@ -2119,18 +2018,23 @@ mod tests {
         move |record| {
             let owner = Governance::start();
             let asked = HelperRequest::decode(&owner.scope(), record).expect("a request");
-            let request_id = request_id.map_or(asked.request_id, str::to_owned);
-            Ok(HelperResponse { request_id, result }
-                .encode(&owner.scope())
-                .expect("encoded"))
+            let request_id = match request_id {
+                Some(other) => Identifier::new(other).unwrap(),
+                None => asked.request_id.clone(),
+            };
+            Ok(HelperResponse {
+                request_id: Some(request_id),
+                result,
+            }
+            .encode(&owner.scope())
+            .expect("encoded"))
         }
     }
 
     #[test]
     fn descriptor_transport_is_selected_before_exchange() {
         let issue = session::IssueLeaseRequest {
-            idempotency_key: sesame_storage_types::v1::ids::IdempotencyKey::new(Uuid::from_u128(1))
-                .unwrap(),
+            idempotency_key: IdempotencyKey::new(Uuid::from_u128(1)).unwrap(),
         };
         assert!(matches!(
             call(
@@ -2164,7 +2068,7 @@ mod tests {
         };
         let running = || {
             HelperResult::ServiceRunning(service::RunServiceResponse {
-                unit: "u.service".into(),
+                unit: ServiceUnit::new("u.service").unwrap(),
             })
         };
         let refused = || {
@@ -2190,7 +2094,7 @@ mod tests {
             let mut probe = [0];
             if success {
                 let (response, hold) = reply.unwrap();
-                assert_eq!(response.unit, "u.service");
+                assert_eq!(response.unit.as_ref(), "u.service");
                 assert_eq!(
                     peer.read(&mut probe).unwrap_err().kind(),
                     std::io::ErrorKind::WouldBlock
@@ -2222,8 +2126,8 @@ mod tests {
 
     #[test]
     fn a_call_returns_the_response_of_its_request_and_nothing_else() {
-        let negotiated = || HelperResult::Negotiated(hello(PROTOCOL_VERSION, &[]));
-        let ask = || ClientHello::current("t");
+        let negotiated = || HelperResult::Negotiated(hello(PROTOCOL_VERSION, NONE));
+        let ask = || ClientHello::current("t").unwrap();
 
         let owner = Governance::start();
         let scope = HelperRpc::new(&owner);
@@ -2325,15 +2229,16 @@ mod tests {
     #[test]
     fn deadline_distinguishes_unsent_from_unread_without_replaying() {
         use sesame_types::v1::exact::driver::Stopped;
+        use sesame_types::v1::exact::test_seams::finished;
         use std::cell::Cell;
-        use std::task::{Context, Poll, Waker};
+        use std::task::Poll;
 
         let owner = Governance::start();
         let rpc = HelperRpc::new(&owner);
         for expire_at in [0, 1, 2, 3] {
             let calls = Cell::new(0);
             let turns = Cell::new(0);
-            let mut task = std::pin::pin!(rpc.negotiate_async(
+            let result = finished(rpc.negotiate_async(
                 || {
                     let expired = turns.get() == expire_at;
                     turns.set(turns.get() + 1);
@@ -2349,28 +2254,25 @@ mod tests {
                     calls.set(calls.get() + 1);
                     assert_eq!(owner.active(), 0);
                     let request = HelperRequest::decode(&rpc.request, record.as_ref()).unwrap();
-                    assert_eq!(request.request_id, "one");
+                    assert_eq!(request.request_id.as_str(), "one");
                     assert!(
                         matches!(&request.operation, HelperOperation::Negotiate(sent)
-                        if sent == &ClientHello::current("build"))
+                        if sent == &ClientHello::current("build").unwrap())
                     );
-                    Ok::<_, AsyncCallError<()>>(fixture_bytes(&HelperResponse {
-                        request_id: "one".into(),
-                        result: HelperResult::Negotiated(hello(PROTOCOL_VERSION, &[])),
-                    }))
+                    let answer = HelperResponse {
+                        request_id: Some(request.request_id.clone()),
+                        result: HelperResult::Negotiated(hello(PROTOCOL_VERSION, NONE)),
+                    };
+                    Ok::<_, AsyncCallError<()>>(answer.encode(&rpc.response).unwrap())
                 },
                 "one",
                 "build",
                 if expire_at == 3 {
-                    &[HelperCapability::Service]
+                    HelperCapability::Service.into()
                 } else {
-                    &[]
+                    NONE
                 },
             ));
-            let mut cx = Context::from_waker(Waker::noop());
-            let Poll::Ready(result) = task.as_mut().poll(&mut cx) else {
-                panic!("in-memory exchange suspended");
-            };
             match expire_at {
                 0 => assert!(matches!(
                     result,
@@ -2402,7 +2304,8 @@ mod tests {
     /// when it does not: the call's failure, or the helper's hello.
     #[test]
     fn a_negotiation_ends_with_a_helper_that_serves_the_client_or_says_why_not() {
-        let offering = |capabilities: &[HelperCapability]| {
+        let service: HelperCapabilities = HelperCapability::Service.into();
+        let offering = |capabilities: HelperCapabilities| {
             answering(
                 HelperResult::Negotiated(hello(PROTOCOL_VERSION, capabilities)),
                 None,
@@ -2410,53 +2313,60 @@ mod tests {
         };
         let owner = Governance::start();
         let scope = HelperRpc::new(&owner);
-        let served = negotiate(
-            &scope,
-            offering(&[HelperCapability::Service]),
-            "one",
-            "t",
-            &[HelperCapability::Service],
-        )
-        .expect("served");
-        assert_eq!(served.capabilities, [HelperCapability::Service]);
+        let served = negotiate(&scope, offering(service), "one", "t", service).expect("served");
+        assert_eq!(served.capabilities, service);
         assert!(matches!(
             negotiate(
                 &scope,
-                offering(&[HelperCapability::Inspect]),
+                offering(HelperCapability::Inspect.into()),
                 "one",
                 "t",
-                &[HelperCapability::Service]
+                service
             ),
             Err(NegotiationError::Incompatible(Incompatible::Missing(
                 HelperCapability::Service
             )))
         ));
         let another = answering(
-            HelperResult::Negotiated(hello(PROTOCOL_VERSION + 1, &HelperCapability::ALL)),
+            HelperResult::Negotiated(hello(PROTOCOL_VERSION + 1, HelperCapabilities::ALL)),
             None,
         );
         assert!(matches!(
-            negotiate(&scope, another, "one", "t", &[]),
+            negotiate(&scope, another, "one", "t", NONE),
             Err(NegotiationError::Incompatible(Incompatible::Version { .. }))
         ));
         assert!(matches!(
-            negotiate(&scope, |_| Err("gone"), "one", "t", &[]),
+            negotiate(&scope, |_| Err("gone"), "one", "t", NONE),
             Err(NegotiationError::Call(CallError::Exchange("gone")))
+        ));
+        // A version that is no build identifier is refused before anything
+        // is sent.
+        assert!(matches!(
+            negotiate(
+                &scope,
+                |_| -> Result<GuardedRecord, &str> { panic!("sent") },
+                "one",
+                "1/2",
+                NONE
+            ),
+            Err(NegotiationError::Call(CallError::Framing(
+                "encoding request failed"
+            )))
         ));
         // The hello sent is this build's, under the version given.
         let sent = negotiate(
             &scope,
             |record| {
                 let asked = HelperRequest::decode(&scope.request, record).expect("a request");
-                let HelperOperation::Negotiate(sent) = asked.operation else {
+                let HelperOperation::Negotiate(sent) = &asked.operation else {
                     panic!("a negotiation sent another operation");
                 };
-                assert_eq!(sent, ClientHello::current("build"));
+                assert_eq!(*sent, ClientHello::current("build").unwrap());
                 Err("read")
             },
             "one",
             "build",
-            &[],
+            NONE,
         );
         assert!(matches!(
             sent,
@@ -2464,55 +2374,62 @@ mod tests {
         ));
     }
 
+    /// A hello's version is a build identifier, a text under the rule
+    /// pinned beside it (`sesame_types::v1::exact::identifier`): neither
+    /// hello is made or read with another.
     #[test]
     fn build_identifiers_are_ascii_tokens_in_both_hellos() {
-        for invalid in [
-            br#"{"protocol_version":6,"client_version":""}"#.as_slice(),
-            br#"{"protocol_version":6,"client_version":"1\n2"}"#,
-            br#"{"protocol_version":6,"client_version":"\u00e9"}"#,
-        ] {
-            assert!(archive::decode::<ClientHello>(invalid).is_err());
-        }
-        for invalid in [
-            br#"{"protocol_version":6,"helper_version":"","capabilities":[],"unenforced":[]}"#.as_slice(),
-            br#"{"protocol_version":6,"helper_version":"1/2","capabilities":[],"unenforced":[]}"#,
-            br#"{"protocol_version":6,"helper_version":"\u00e9","capabilities":[],"unenforced":[]}"#,
-        ] {
-            assert!(archive::decode::<HelperHello>(invalid).is_err());
-        }
-        for version in ["", "a b", "a\n", "é", "1/2", "+"] {
-            assert!(serde_json::to_vec(&ClientHello::current(version)).is_err());
-            assert!(serde_json::to_vec(&HelperHello::offering(version, vec![])).is_err());
+        let client =
+            |version: &[u8]| [&[0xa2, 0x00, 0x07, 0x01][..], &string(TEXT, version)].concat();
+        let helper = |version: &[u8]| {
+            [
+                &[0xa4, 0x00, 0x07, 0x01][..],
+                &string(TEXT, version),
+                &[0x02, 0x00, 0x03, 0x00],
+            ]
+            .concat()
+        };
+        for invalid in ["", "a b", "a\n", "é", "1/2", "+"] {
+            assert!(ClientHello::current(invalid).is_err(), "{invalid:?}");
+            assert!(HelperHello::offering(invalid, NONE).is_err(), "{invalid:?}");
+            refuses::<ClientHello>(&client(invalid.as_bytes()));
+            refuses::<HelperHello>(&helper(invalid.as_bytes()));
         }
         let version = "1.29.3-rc.1+build";
-        assert_eq!(
-            serde_json::to_vec(&ClientHello::current(version)).unwrap(),
-            br#"{"protocol_version":6,"client_version":"1.29.3-rc.1+build"}"#
+        vector(
+            &ClientHello::current(version).unwrap(),
+            &client(version.as_bytes()),
         );
-        assert_eq!(
-            serde_json::to_vec(&HelperHello::offering(version, vec![])).unwrap(),
-            br#"{"protocol_version":6,"helper_version":"1.29.3-rc.1+build","capabilities":[],"unenforced":[],"measured":null}"#
+        vector(
+            &HelperHello::offering(version, NONE).unwrap(),
+            &helper(version.as_bytes()),
         );
+        // A version is a text, never bytes.
+        refuses::<ClientHello>(&[&[0xa2, 0x00, 0x07, 0x01][..], &string(BYTES, b"t")].concat());
     }
 
     #[test]
     fn outgoing_capacity_does_not_limit_a_larger_reply() {
         let owner = Governance::start();
-        let request = br#"{"request_id":"r","operation":{"Negotiate":{"protocol_version":6,"client_version":"t"}}}"#;
-        let reply = br#"{"request_id":"r","result":{"Negotiated":{"protocol_version":6,"helper_version":"t","capabilities":[],"unenforced":[],"measured":null}}}"#;
-        assert!(reply.len() > request.len());
+        // `{0: h'72', 1: [0, hello]}` each way: the helper's hello states
+        // two sets more than the client's.
+        let request = reply(&[&[0x82, 0x00][..], HELLO].concat());
+        let answer = reply(&[
+            0x82, 0x00, 0xa4, 0x00, 0x07, 0x01, 0x61, b't', 0x02, 0x00, 0x03, 0x00,
+        ]);
+        assert!(answer.len() > request.len());
         let rpc = HelperRpc::new(&owner).with_send_capacity(request.len());
         let result = negotiate(
             &rpc,
             |bytes| {
                 assert_eq!(bytes, request);
-                GuardedRecord::try_from(reply.as_slice())
+                GuardedRecord::try_from(answer.as_slice())
             },
             "r",
             "t",
-            &[],
+            NONE,
         );
-        assert_eq!(result.unwrap(), HelperHello::offering("t", vec![]));
+        assert_eq!(*result.unwrap(), HelperHello::offering("t", NONE).unwrap());
         let smaller = rpc
             .with_send_capacity(request.len() - 1)
             .with_send_capacity(usize::MAX);
@@ -2522,7 +2439,7 @@ mod tests {
                 |_| -> Result<GuardedRecord, ()> { panic!("sent") },
                 "r",
                 "t",
-                &[]
+                NONE
             ),
             Err(NegotiationError::Call(CallError::RequestTooLarge))
         ));
@@ -2530,41 +2447,44 @@ mod tests {
 
     #[test]
     fn a_reply_that_is_not_exactly_one_response_within_the_size_limit_is_refused() {
-        let ask = || ClientHello::current("t");
+        let ask = || ClientHello::current("t").unwrap();
         let owner = Governance::start();
         let scope = HelperRpc::new(&owner);
         let oversized = call(
             &scope,
-            |_| GuardedRecord::try_from(vec![b' '; MAX_MESSAGE_SIZE + 1].as_slice()),
+            |_| GuardedRecord::try_from(vec![0; MAX_MESSAGE_SIZE + 1].as_slice()),
             "one",
             ask(),
         );
         assert!(matches!(oversized, Err(CallError::ResponseTooLarge)));
+        // A text cut short of its stated length.
         let garbage = call(
             &scope,
-            |_| GuardedRecord::try_from(&b"not json"[..]),
+            |_| GuardedRecord::try_from(&b"not a record"[..]),
             "one",
             ask(),
         );
-        assert!(
-            matches!(garbage, Err(CallError::Framing(detail)) if detail.starts_with("decoding response"))
-        );
+        assert!(matches!(
+            garbage,
+            Err(CallError::Framing("decoding response failed"))
+        ));
         let trailing = call(
             &scope,
             |record| {
                 let asked = HelperRequest::decode(&scope.request, record).expect("a request");
                 let reply = HelperResponse {
-                    request_id: asked.request_id,
-                    result: HelperResult::Negotiated(hello(PROTOCOL_VERSION, &[])),
+                    request_id: Some(asked.request_id.clone()),
+                    result: HelperResult::Negotiated(hello(PROTOCOL_VERSION, NONE)),
                 }
                 .encode(&scope.response)
                 .expect("encoded");
+                // The response, then an empty map.
                 let bytes = reply.as_ref();
                 GuardedRecord::fill_exact::<std::collections::TryReserveError>(
-                    bytes.len() + 2,
+                    bytes.len() + 1,
                     |out| {
                         out[..bytes.len()].copy_from_slice(bytes);
-                        out[bytes.len()..].copy_from_slice(b"{}");
+                        out[bytes.len()] = 0xa0;
                         Ok(())
                     },
                 )
@@ -2580,8 +2500,8 @@ mod tests {
         let unsent = call(
             &scope,
             |_| -> Result<GuardedRecord, &str> { panic!("an oversized request was sent") },
-            "one",
-            ClientHello::current(&"v".repeat(MAX_MESSAGE_SIZE)),
+            &"v".repeat(MAX_MESSAGE_SIZE),
+            ask(),
         );
         assert!(matches!(unsent, Err(CallError::RequestTooLarge)));
     }
@@ -2590,7 +2510,7 @@ mod tests {
     fn every_non_negotiate_operation_is_capability_gated() {
         let negotiate = HelperOperation::Negotiate(ClientHello {
             protocol_version: PROTOCOL_VERSION,
-            client_version: "test".into(),
+            client_version: build("test"),
         });
         assert_eq!(negotiate.required_capability(), None);
         let recover = HelperOperation::AuthorizeRecovery(AuthorizeRecoveryRequest {

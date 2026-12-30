@@ -2,6 +2,7 @@
 
 use super::{enrollment, policy};
 use crate::v1::vault::VaultState;
+use dcbor::TryClone;
 use sesame_types::v1::{AuthFactorId, Reply, TrustProfileName};
 use tokio::time::Instant;
 
@@ -16,7 +17,7 @@ pub(crate) async fn vault_auth_requirements(
     state: &mut VaultState,
     profile: &TrustProfileName,
 ) -> Result<Reply, std::collections::TryReserveError> {
-    let reply_profile = TrustProfileName::try_from(profile)?;
+    let reply_profile = profile.try_clone()?;
     let metadata = match enrollment::admit(state, profile).await {
         Ok(admission) => admission.metadata,
         Err(error) => {
@@ -42,19 +43,22 @@ pub(crate) async fn vault_auth_requirements(
             .iter()
             .map(|factor| factor.factor_id),
     );
-    let mut received_factors = Vec::new();
-    if let Some(partial) = state.partial_unlocks.get_mut(profile) {
-        received_factors.try_reserve_exact(partial.received_factors.len())?;
-        policy::reconcile(partial, |factor| enrolled_factors.contains(factor));
-        received_factors.extend(partial.received_factors.keys().copied());
-        received_factors.sort_unstable();
-    }
+    let partial = match state.partial_unlocks.get_mut(profile) {
+        None => None,
+        Some(partial) => {
+            let mut received = Vec::new();
+            received.try_reserve_exact(partial.received_factors.len())?;
+            policy::reconcile(partial, |factor| enrolled_factors.contains(factor));
+            received.extend(partial.received_factors.keys().copied());
+            received.sort_unstable();
+            Some(received)
+        }
+    };
     Ok(Reply::VaultAuth {
         profile: reply_profile,
         enrolled_factors,
         auth_policy: metadata.auth_policy,
-        partial_in_progress: state.partial_unlocks.contains_key(profile),
-        received_factors,
+        partial,
     })
 }
 
@@ -98,9 +102,9 @@ mod tests {
             partially_unlocked(root.path(), &two_factor(AuthCombineMode::All));
         assert!(matches!(
             vault_auth_requirements(&mut state, &profile).await.unwrap(),
-            Reply::VaultAuth { profile: retained, partial_in_progress: true, received_factors, enrolled_factors, .. }
+            Reply::VaultAuth { profile: retained, partial: Some(received), enrolled_factors, .. }
                 if retained == profile && retained.as_ptr() != profile.as_ptr()
-                    && received_factors == [AuthFactorId::SshAgent]
+                    && received == [AuthFactorId::SshAgent]
                     && enrolled_factors == [AuthFactorId::Password, AuthFactorId::SshAgent]
         ));
     }
@@ -122,8 +126,7 @@ mod tests {
             publish(&state.layout, &profile, &replacement);
             assert!(matches!(
                 vault_auth_requirements(&mut state, &profile).await.unwrap(),
-                Reply::VaultAuth { partial_in_progress: false, received_factors, .. }
-                    if received_factors.is_empty()
+                Reply::VaultAuth { partial: None, .. }
             ));
             assert!(state.partial_unlocks.is_empty());
             assert!(state.master_keys.is_empty());
@@ -140,12 +143,10 @@ mod tests {
         let (mut state, profile) =
             partially_unlocked(root.path(), &two_factor(AuthCombineMode::Any));
         let path = VaultMetadata::path(&state.layout, &profile).unwrap();
+        // A record of this version whose policy is a text, `"private"`.
         std::fs::write(
             &path,
-            br#"{
-"auth_policy":"private-policy","enrolled_factors":[{"factor_id":"Password","label":"work","enrolled_at":1}],
-"created_at":1,"policy_changed_at":1,"kdf":"Argon2id","hkdf":"Blake3","version":3
-}"#,
+            b"\xa6\x00\x04\x01\x80\x02\x67private\x03\xa2\x00\x00\x01\x00\x04\x01\x05\x01",
         )
         .unwrap();
         let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
@@ -155,8 +156,7 @@ mod tests {
         });
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.contains("vault metadata decoding failed"));
-        assert!(log.contains("class=Data"));
-        assert!(log.contains("line=4 column=1"));
+        assert!(log.contains("class=Malformed"), "{log}");
         assert!(!log.contains("private"));
         assert!(matches!(
             reply,
@@ -202,8 +202,7 @@ mod tests {
         state.partial_unlocks.get_mut(&profile).unwrap().deadline = Instant::now();
         assert!(matches!(
             vault_auth_requirements(&mut state, &profile).await.unwrap(),
-            Reply::VaultAuth { partial_in_progress: false, received_factors, .. }
-                if received_factors.is_empty()
+            Reply::VaultAuth { partial: None, .. }
         ));
         assert!(state.partial_unlocks.is_empty());
     }

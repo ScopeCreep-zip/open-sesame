@@ -19,15 +19,15 @@ tracing.workspace = true
 async-trait = { workspace = true }
 ssh-key.workspace = true
 signature.workspace = true
-serde.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true
+dcbor.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Custody of the vault directory: the vault metadata is read and replaced
 # relative to a directory opened without following a link and verified.
 sesame-platform-unix.workspace = true
+
+[dev-dependencies]
+sesame-types = { workspace = true, features = ["test-seams"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # A directory custody accepts, for the tests that keep files through it.

@@ -14,8 +14,6 @@
 
 use std::fmt;
 
-use serde::Serialize;
-
 use crate::v1::error::{LeadingDotPolicy, ValidationError, validate_component};
 
 /// Directory name git uses for repository metadata.
@@ -26,30 +24,13 @@ const GIT_URL_SUFFIX: &str = ".git";
 
 /// A validated repository name in its remote spelling.
 ///
-/// Construction strips one trailing `.git` URL suffix and validates the
-/// result as a single ASCII path component. Equality is exact: two names
-/// that differ only in case are different remote spellings. Use
-/// `RepoDir::from_remote` to compare placements.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
+/// A single ASCII path component. `new` takes it from a URL and strips one
+/// trailing `.git` suffix; `from_spelling` takes the name itself. Equality
+/// is exact: two names that differ only in case are different remote
+/// spellings. Use `RepoDir::from_remote` to compare placements.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepositoryName {
     name: String,
-}
-
-impl From<RepositoryName> for String {
-    fn from(r: RepositoryName) -> String {
-        r.name
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for RepositoryName {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Self::from_spelling(&s).map_err(serde::de::Error::custom)
-    }
 }
 
 impl RepositoryName {
@@ -67,9 +48,15 @@ impl RepositoryName {
         Self::from_spelling(strip_git_suffix(input))
     }
 
-    // Only URL input has a transport suffix. A serialized identity already
-    // contains the forge spelling, which can itself end in `.git`.
-    fn from_spelling(name: &str) -> Result<Self, ValidationError> {
+    /// Construct from the forge's own spelling, as a configuration states
+    /// it. Nothing is stripped: only a URL has a transport suffix, and a
+    /// repository's own name can end in `.git`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValidationError` for empty, malformed, non-ASCII,
+    /// unsafe, or reserved input.
+    pub fn from_spelling(name: &str) -> Result<Self, ValidationError> {
         const KIND: &str = "repository name";
         validate_component(KIND, name, LeadingDotPolicy::Allow)?;
 
@@ -244,31 +231,16 @@ mod tests {
     }
 
     #[test]
-    fn serde_roundtrip_preserves_case() {
-        let original = RepositoryName::new("NixPkgs").unwrap();
-        let json = serde_json::to_string(&original).unwrap();
-        assert_eq!(json, "\"NixPkgs\"");
-        let parsed: RepositoryName = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-        assert_eq!(original, parsed);
-    }
-
-    #[test]
-    fn decoding_a_name_never_strips_a_second_url_suffix() {
-        let parsed: RepositoryName = sesame_types::v1::archive::decode(br#""repo.git""#).unwrap();
-        assert_eq!(parsed, RepositoryName::new("repo.git.git").unwrap());
-        assert_eq!(serde_json::to_string(&parsed).unwrap(), r#""repo.git""#);
-        assert!(sesame_types::v1::archive::decode::<RepositoryName>(br#"".Git""#).is_err());
-    }
-
-    #[test]
-    fn serde_accepts_leading_dot() {
-        let parsed: RepositoryName = sesame_types::v1::archive::decode(br#"".github""#).unwrap();
-        assert_eq!(parsed.as_str(), ".github");
-    }
-
-    #[test]
-    fn serde_rejects_invalid() {
-        let result: Result<RepositoryName, _> = sesame_types::v1::archive::decode(br#""""#);
-        assert!(result.is_err());
+    fn a_spelling_is_kept_whole() {
+        for name in ["NixPkgs", ".github", "repo.git"] {
+            assert_eq!(RepositoryName::from_spelling(name).unwrap().as_str(), name);
+        }
+        assert_eq!(
+            RepositoryName::from_spelling("repo.git"),
+            RepositoryName::new("repo.git.git")
+        );
+        for refused in ["", ".Git", "..", "a/b"] {
+            assert!(RepositoryName::from_spelling(refused).is_err(), "{refused}");
+        }
     }
 }

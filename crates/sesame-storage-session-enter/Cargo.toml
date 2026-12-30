@@ -34,8 +34,9 @@ sesame-platform-linux = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }
+# The identifiers of the attachment tests' leases, sessions and boots.
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The listener the stage's tests connect to (v1::seqpacket::listening).

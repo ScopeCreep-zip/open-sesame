@@ -27,20 +27,13 @@ use zeroize::Zeroize;
 /// Debug output is redacted to prevent log exposure.
 ///
 /// Empty `SecureBytes` is permitted (for denial/error paths where no key
-/// material exists). Internally, empty data is backed by a 1-byte sentinel
-/// allocation to satisfy `ProtectedAlloc` invariants.
+/// material exists) and holds no protected memory.
 ///
 /// Dropping it drops the `ProtectedAlloc`, whose `Drop` verifies the canary
 /// (aborting on corruption), zeroes the data region, and unlocks and unmaps
 /// it. `SecureBytes` has no `Drop` of its own, so ownership of the
 /// allocation can move out (`into_protected_alloc`) without `unsafe`.
-pub struct SecureBytes {
-    inner: ProtectedAlloc,
-    /// Actual user data length. May be 0 even though `inner` holds 1 byte
-    /// (sentinel for empty case). This field is the source of truth for
-    /// `len()`, `is_empty()`, `as_bytes()`, and `clone()`.
-    actual_len: usize,
-}
+pub struct SecureBytes(Option<ProtectedAlloc>);
 
 impl SecureBytes {
     /// Create a `SecureBytes` from a `Vec<u8>`.
@@ -75,12 +68,10 @@ impl SecureBytes {
     /// locked-memory limit has no room for it, and the others when the
     /// mapping cannot be made.
     pub fn try_from_slice(data: &[u8]) -> Result<Self, ProtectedAllocError> {
-        // ProtectedAlloc requires non-zero size. For empty data, use a
-        // 1-byte sentinel that is never exposed through the public API.
-        ProtectedAlloc::from_slice_or_sentinel(data).map(|inner| SecureBytes {
-            inner,
-            actual_len: data.len(),
-        })
+        if data.is_empty() {
+            return Ok(Self(None));
+        }
+        ProtectedAlloc::from_slice(data).map(|alloc| Self(Some(alloc)))
     }
 
     /// A second, independent holder of the same bytes: its own allocation,
@@ -98,35 +89,30 @@ impl SecureBytes {
     /// View the secret bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        // Return only actual_len bytes, not the sentinel byte for empty case.
-        &self.inner.as_bytes()[..self.actual_len]
+        self.0.as_ref().map_or(&[], ProtectedAlloc::as_bytes)
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.actual_len
+        self.as_bytes().len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.actual_len == 0
+        self.0.is_none()
     }
 
-    /// Consume the `SecureBytes` and return the inner `ProtectedAlloc` and
-    /// actual length. Zero-copy transfer — the `ProtectedAlloc` moves to
-    /// the caller with no heap exposure.
-    ///
-    /// Used by `SensitiveBytes::from_protected()` to transfer key material
-    /// between type wrappers without leaving copies on the heap.
+    /// The allocation itself, moved to the caller and never copied; `None`
+    /// for a value of no bytes. `SensitiveBytes` takes key material this way.
     #[must_use]
-    pub fn into_protected_alloc(self) -> (ProtectedAlloc, usize) {
-        (self.inner, self.actual_len)
+    pub fn into_protected_alloc(self) -> Option<ProtectedAlloc> {
+        self.0
     }
 }
 
 impl std::fmt::Debug for SecureBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SecureBytes([REDACTED; {} bytes])", self.actual_len)
+        write!(f, "SecureBytes([REDACTED; {} bytes])", self.len())
     }
 }
 
@@ -208,17 +194,16 @@ mod tests {
 
     #[test]
     fn into_protected_alloc_transfers_data() {
-        let (alloc, len) = held(&[0xAA, 0xBB, 0xCC]).into_protected_alloc();
-        assert_eq!(len, 3);
-        assert_eq!(&alloc.as_bytes()[..len], &[0xAA, 0xBB, 0xCC]);
+        let key = held(&[0xAA, 0xBB, 0xCC]);
+        let address = key.as_bytes().as_ptr();
+        let alloc = key.into_protected_alloc().expect("three bytes are held");
+        assert_eq!(alloc.as_bytes(), &[0xAA, 0xBB, 0xCC]);
+        assert_eq!(alloc.as_bytes().as_ptr(), address);
     }
 
     #[test]
-    fn into_protected_alloc_empty() {
-        let (alloc, len) = held(&[]).into_protected_alloc();
-        assert_eq!(len, 0);
-        // The alloc holds a 1-byte sentinel but len=0 means no user data.
-        assert!(!alloc.is_empty()); // sentinel
+    fn no_bytes_hold_no_protected_memory() {
+        assert!(held(&[]).into_protected_alloc().is_none());
     }
 
     #[test]

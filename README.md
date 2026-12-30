@@ -826,7 +826,7 @@ Data locations:
 ```text
 ~/.config/pds/vaults/             # Encrypted SQLCipher vault databases
 ~/.config/pds/enrollments/        # SSH key enrollment blobs
-~/.config/pds/audit.jsonl         # Signed, hash-chained audit log (checkpoints in the recorded custodian's keeping)
+~/.config/pds/audit.log           # Signed, hash-chained audit log, binary (checkpoints in the recorded custodian's keeping)
 $XDG_RUNTIME_DIR/pds/             # Runtime: the bus socket and the hub's endpoint (bus.endpoint)
 $XDG_RUNTIME_DIR/pds/keys/        # One directory per principal (each daemon, the user): its bus keypair
 ```
@@ -1319,12 +1319,12 @@ All-mode (both factors required):
   `MADV_DONTDUMP`, logged at ERROR with compliance impact statement
 - **Secret transfer** -- Derived keys go directly from stack arrays into ProtectedAlloc via
   `from_slice()`. SecureBytes transfers to SensitiveBytes via `into_protected_alloc()` with zero
-  heap intermediaries. Custom serde `Visitor` deserializes directly from postcard's borrowed input
-  buffer into ProtectedAlloc. The bus uses the same variant declarations for redaction and buffer
-  custody. Secret values, unlock factors and clipboard contents use wipe-on-drop buffers, including
-  when the hub forwards a request. Public messages serialize once into ordinary buffers. Launcher
-  specifications use wipe-on-drop buffers. After execution, the application controls the lifetime of
-  its environment
+  heap intermediaries. Messages are deterministic CBOR; the codec copies a received secret straight
+  from its frame into ProtectedAlloc and keeps no other copy of the message. The bus uses the same
+  variant declarations for redaction and buffer custody. Secret values, unlock factors and clipboard
+  contents use wipe-on-drop buffers, including when the hub forwards a request. Public messages use
+  ordinary buffers. Launcher specifications use wipe-on-drop buffers. After execution, the
+  application controls the lifetime of its environment
 - **Landlock filesystem sandboxing** -- Per-daemon path-based access control. Daemons can only
   access their specific runtime directories. A daemon runs under every protection its kernel
   enforces; one the kernel does not enforce is a warning the daemon logs and

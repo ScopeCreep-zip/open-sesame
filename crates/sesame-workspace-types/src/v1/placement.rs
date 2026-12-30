@@ -21,14 +21,12 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-
 use crate::v1::error::{LeadingDotPolicy, ValidationError, validate_component};
 use crate::v1::repository::GIT_DIR_NAME;
 use crate::v1::{NamespacePath, RepositoryName};
 
 /// Validate a directory component read from disk and require canonical case.
-pub(super) fn parse_canonical(
+fn parse_canonical(
     kind: &'static str,
     value: &str,
     leading_dot: LeadingDotPolicy,
@@ -46,8 +44,7 @@ pub(super) fn parse_canonical(
 }
 
 /// Namespace directory segments: `{namespace...}` in the workspace layout.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NamespaceDir {
     segments: Vec<String>,
 }
@@ -114,24 +111,8 @@ impl fmt::Display for NamespaceDir {
     }
 }
 
-impl From<NamespaceDir> for String {
-    fn from(ns: NamespaceDir) -> String {
-        ns.to_string()
-    }
-}
-
-impl TryFrom<String> for NamespaceDir {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let segments: Vec<&str> = value.split('/').collect();
-        Self::parse(&segments)
-    }
-}
-
 /// Repository directory: `{repo}` in the workspace layout.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RepoDir {
     name: String,
 }
@@ -177,20 +158,6 @@ impl fmt::Display for RepoDir {
     }
 }
 
-impl From<RepoDir> for String {
-    fn from(r: RepoDir) -> String {
-        r.name
-    }
-}
-
-impl TryFrom<String> for RepoDir {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
-    }
-}
-
 /// Suffix of the directory that holds a repository's linked worktrees.
 const WORKTREES_SUFFIX: &str = ".worktrees";
 
@@ -212,8 +179,7 @@ impl RepoDir {
 }
 
 /// Linked worktree directory: `{name}` in `{repo}.worktrees/{name}`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WorktreeDir {
     name: String,
 }
@@ -254,20 +220,6 @@ impl WorktreeDir {
 impl fmt::Display for WorktreeDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)
-    }
-}
-
-impl From<WorktreeDir> for String {
-    fn from(worktree: WorktreeDir) -> String {
-        worktree.name
-    }
-}
-
-impl TryFrom<String> for WorktreeDir {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
     }
 }
 
@@ -399,18 +351,5 @@ mod tests {
             RepoDir::parse(".git"),
             Err(ValidationError::ReservedName { .. })
         ));
-    }
-
-    #[test]
-    fn serde_roundtrip_and_strictness() {
-        let dir = NamespaceDir::parse(&["group", "sub"]).unwrap();
-        let json = serde_json::to_string(&dir).unwrap();
-        assert_eq!(json, "\"group/sub\"");
-        assert_eq!(
-            sesame_types::v1::archive::decode::<NamespaceDir>(json.as_bytes()).unwrap(),
-            dir
-        );
-        assert!(sesame_types::v1::archive::decode::<NamespaceDir>(br#""Group""#).is_err());
-        assert!(sesame_types::v1::archive::decode::<RepoDir>(br#""Repo""#).is_err());
     }
 }

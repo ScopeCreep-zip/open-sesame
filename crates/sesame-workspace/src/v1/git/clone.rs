@@ -60,7 +60,7 @@ pub fn inspect_clone_target(
         _ => Err(WorkspaceError::PlacementConflict {
             path: target.to_path_buf(),
             existing: crate::v1::net::redact_credentials(&remote),
-            requested: requested.to_https_url(),
+            requested: RemoteEndpoint::https(requested.clone()).to_string(),
         }),
     }
 }

@@ -65,9 +65,10 @@ it against the profile it named. `Regulator`
 attempts on a profile after 5 failures within 2 minutes, until 5 minutes after the last
 failure. A successful unlock clears the count. The count is per requester and profile: one
 requester's failures refuse no other requester, so a daemon that fails cannot keep the user
-from unlocking. The table is kept in `~/.config/pds/operations/unlock-regulation.json` and
+from unlocking. The table is kept in `~/.config/pds/operations/unlock-regulation.record` and
 read at start, so restarting the daemon does not reset it; a time in it later than the
-present (the clock was set back) is forgotten.
+present (the clock was set back) is forgotten. The file is one binary record: a file that is
+not a table stops the daemon's start, with an error that names it.
 
 ## Audit Logging
 

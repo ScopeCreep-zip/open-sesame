@@ -20,7 +20,7 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 notify = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 sesame-platform-unix = { workspace = true }

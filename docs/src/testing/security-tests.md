@@ -52,23 +52,16 @@ canary behavior:
 The canary is checked on `Drop`. If the canary has been corrupted (indicating a buffer underflow or
 use-after-free into the metadata region), the allocator detects the tampering.
 
-## Postcard Wire Format Compatibility
+## Secrets on the Wire
 
-**File**: `core-types/src/sensitive.rs`
+**File**: `sesame-types/src/v1/sensitive.rs`
 
-`SensitiveBytes` provides custom `Serialize` and `Deserialize` implementations to maintain wire
-compatibility with postcard (the IPC serialization format). The serializer writes raw bytes directly
-from protected memory via `serialize_bytes`. The deserializer implements a custom `Visitor` with two
-paths:
-
-- **Zero-copy path** (`visit_bytes`): copies directly from the deserializer's borrowed input buffer
-  into a `ProtectedAlloc`. No intermediate heap `Vec<u8>` is created. This is the path postcard
-  uses for in-memory deserialization.
-- **Owned path** (`visit_byte_buf`): accepts an owned `Vec<u8>`, copies into `ProtectedAlloc`, then
-  zeroizes the `Vec<u8>` before dropping it.
-
-This ensures that `SensitiveBytes` and `Vec<u8>` produce identical wire representations, maintaining
-backward compatibility with any code that previously used plain byte vectors.
+`SensitiveBytes` is a CBOR byte string whose storage is a `ProtectedAlloc`. The codec parses the
+whole message before it reserves that memory, then copies the secret into it straight from the
+frame, and keeps no other copy of the message. The tests compare the encoding with literal bytes and
+refuse a text, an array, a cut string and a suffix in its place.
+`exact.rs` tests that storage this process could not get is reported as its own failure and never
+as the sender's.
 
 ## Cross-Profile Vault Isolation
 
@@ -93,71 +86,57 @@ Three tests verify isolation:
 
 ## IPC Authentication and Authorization
 
-**File**: `core-ipc/tests/socket_integration.rs`
+**File**: `sesame-bus/tests/v1/sessions.rs`
 
-The IPC integration tests verify several security invariants of the Noise IK transport and bus
-server:
+These tests run a hub and its diallers over a real socket in a temporary directory.
 
-### Noise Handshake Rejection
+### Admission
 
-`noise_handshake_rejects_wrong_key`: a client connects expecting an incorrect server public key.
-The Noise IK handshake fails because the client's static key lookup does not match the server's
-actual identity.
+- `a_key_the_hub_did_not_issue_is_admitted_nowhere`: there is no session for an unregistered key.
+- `an_end_under_another_noise_protocol_is_refused`: a dialler must use the protocol the hub's
+  endpoint names. `every_cipher_and_hash_serves_ends_that_read_the_hubs_endpoint` covers each
+  combination of cipher and hash.
+- `a_key_reissued_replaces_the_one_revoked_which_is_admitted_no_longer` and
+  `a_session_still_under_the_key_before_is_closed_when_its_rotation_ends`: a replaced key stops
+  working, for new sessions and for one already open.
 
-### Clearance Escalation Blocking
+### Who May Ask and Publish
 
-`clearance_escalation_blocked`: a client registered at `SecurityLevel::Open` attempts to publish a
-message at `SecurityLevel::Internal`. The bus server silently drops the frame. An
-`Internal`-clearance receiver does not receive it.
+- `a_request_is_refused_from_an_end_that_is_not_one_of_its_askers`: an operation is refused to an end
+  its rule does not name.
+- `an_event_is_carried_from_its_publisher_and_from_no_other_end`: no end can publish another's event.
+- `only_the_intended_receiver_dispatches_each_carried_family_and_explicit_target`: a daemon handed a
+  request it does not serve refuses it.
+- `a_request_is_carried_to_the_daemon_that_serves_it_with_its_asker_stated_and_its_reply_carried_back`:
+  the serving daemon is told who asked by the hub, which knows it from the session.
 
-### Sender Identity Binding
+### Levels
 
-`sender_identity_change_blocked`: after a client's first message binds its `DaemonId` to the
-connection, any subsequent message with a different `DaemonId` is dropped. This prevents a
-compromised client from impersonating another daemon mid-session.
+- `a_request_above_its_askers_level_is_not_sent`: a session sends nothing above its own level.
+- `the_hubs_event_reaches_subscribers_at_its_level_and_none_below`: an event is withheld from a
+  subscriber below its level.
 
-### Verified Sender Name Stamping
+### Refusals
 
-`verified_sender_name_stamped`: messages routed through the bus carry a `verified_sender_name` field
-stamped by the server from the Noise IK registry lookup. The sender cannot self-declare this field.
-The test verifies the stamped name matches the registry entry (`"test-client-0"`), not anything the
-sender included in the message payload.
+- `a_refusal_of_what_an_end_may_not_send_is_handed_to_the_hubs_application_to_record`: the profile
+  daemon receives each such refusal, for the audit log.
+- `a_session_that_causes_more_refusals_than_a_session_may_is_closed_and_the_close_recorded`: an end
+  cannot probe the bus without limit.
 
-### Unicast Response Routing
+## Key File Security
 
-`secret_response_not_received_by_bystander`: when a request/response pair uses correlation IDs, the
-response is unicast-routed to the original requester only. A bystander client connected to the same
-bus does not receive the correlated response.
+**File**: `sesame-bus/src/v1/keys.rs` (unit tests)
 
-### Orphan Response Dropping
-
-`uncorrelated_response_is_dropped`: a message with a fabricated `correlation_id` (no matching
-pending request) is silently dropped by the bus server and not broadcast to any client.
-
-### Ephemeral Client UCred Validation
-
-`ephemeral_client_gets_secrets_only_clearance`: an unregistered key (ephemeral CLI connection) that
-passes UCred same-UID validation receives `SecretsOnly` clearance, allowing it to send unlock and
-secret CRUD messages without being pre-registered in the key registry.
-
-### Clearance-Level Message Filtering
-
-`secrets_only_message_not_delivered_to_internal_daemon`: a message published at `SecretsOnly` level
-is not delivered to `Internal`-clearance recipients, since `Internal < SecretsOnly` in the clearance
-hierarchy.
-
-## Keypair Persistence Security
-
-**File**: `core-ipc/tests/daemon_keypair.rs`
-
-This test verifies filesystem security invariants for daemon keypair storage:
-
-- The keys directory has `0700` permissions.
-- Private key files (`.key`) have `0600` permissions.
-- Public key files (`.pub`) have `0644` permissions.
-- Bus keypair files (`bus.key`, `bus.pub`, `bus.checksum`) have correct permissions.
-- Corrupting the checksum file triggers a `TAMPER DETECTED` error on the next read, preventing use
-  of tampered keypairs.
+- `the_private_half_and_the_key_directories_are_the_users_alone`: the permissions of the key files and
+  their directories.
+- `each_principals_key_is_in_a_directory_of_its_own_which_a_new_key_is_written_into`: a confined daemon
+  can be granted its own key and no other.
+- `a_half_replaced_without_the_others_is_found_when_the_pair_is_read`,
+  `a_checksum_replaced_is_found_when_the_pair_is_read` and
+  `a_missing_checksum_is_an_error_naming_it`: a pair that does not match its checksum is not used.
+- `the_endpoint_round_trips_is_public_and_holds_no_private_half`: the file every end reads holds the
+  hub's public key alone. `the_hub_publishes_its_endpoint_and_writes_no_key_of_its_own`, in
+  `sessions.rs`, checks that the hub's private key is never written.
 
 ## Seccomp Allowlist
 

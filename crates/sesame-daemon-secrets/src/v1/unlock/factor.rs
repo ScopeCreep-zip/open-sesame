@@ -7,12 +7,14 @@ use super::{enrollment, policy};
 use crate::v1::dispatch::{Context, Requester, audit};
 use crate::v1::vault::{MasterKey, PARTIAL_UNLOCK_TIMEOUT, PartialUnlock, VaultState, verify};
 
+use dcbor::TryClone;
 use sesame_auth::v1::{FactorContribution, VaultMetadata};
 use sesame_crypto::v1::SecureBytes;
 use sesame_secrets::v1::{JitDelivery, SqlCipherStore};
+use sesame_types::v1::exact::Positive;
 use sesame_types::v1::{
-    AuthFactorId, FactorFailure, PrivateCause, Reply, SecretAction, SecretOutcome, SensitiveBytes,
-    TrustProfileName, UnlockRejectedReason,
+    AuthFactorId, FactorFailure, FactorOutcome, PrivateCause, Reply, SecretAction, SecretOutcome,
+    SensitiveBytes, TrustProfileName, UnlockRejectedReason,
 };
 use std::collections::{HashMap, TryReserveError};
 use std::sync::Arc;
@@ -21,18 +23,14 @@ use tokio::time::Instant;
 /// A `Reply::Factor` that does not accept the factor, for `error`.
 fn rejected(profile: TrustProfileName, error: FactorFailure) -> Reply {
     Reply::Factor {
-        accepted: false,
-        unlock_complete: false,
-        remaining_factors: vec![],
-        remaining_additional: 0,
         profile,
-        error: Some(error),
+        outcome: FactorOutcome::Rejected(error),
     }
 }
 
 async fn unregulated(
     ctx: &Context<'_>,
-    requester: &Requester<'_>,
+    requester: &Requester,
     profile: &TrustProfileName,
 ) -> FactorFailure {
     audit(
@@ -65,13 +63,14 @@ fn record(
 /// regulation unchanged, including failures from a previous worker.
 async fn verify_submission(
     ctx: &mut Context<'_>,
-    requester: &Requester<'_>,
+    requester: &Requester,
     profile: &TrustProfileName,
     moment: Moment,
     master: &MasterKey,
     contribution: FactorContribution,
 ) -> Result<Option<SqlCipherStore>, FactorFailure> {
-    let Ok(attempt) = ctx.regulator.prepare(requester.name, profile, moment) else {
+    let name = requester.principal.name();
+    let Ok(attempt) = ctx.regulator.prepare(name, profile, moment) else {
         tracing::error!(
             class = "regulation-storage",
             "unlock attempt storage unavailable"
@@ -119,7 +118,7 @@ async fn verify_submission(
     if let Some(until) = refusal {
         tracing::warn!(
             audit = "unlock-regulated",
-            requester = %requester.name,
+            requester = name,
             %profile,
             refused_for_s = until.saturating_sub(moment) / 1000,
             "failed unlock attempts reach the bound: further attempts are refused"
@@ -142,7 +141,7 @@ async fn verify_submission(
 /// against `requester`: the refusal says nothing of the key.
 async fn not_taken(
     ctx: &Context<'_>,
-    requester: &Requester<'_>,
+    requester: &Requester,
     profile: &TrustProfileName,
     error: &(dyn std::error::Error + Send + Sync + 'static),
 ) -> FactorFailure {
@@ -219,7 +218,7 @@ fn reserve_tables(
               step's refusal is audited where it happens"
 )]
 pub(crate) async fn handle_factor_submit(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     factor_id: AuthFactorId,
     key_material: &SensitiveBytes,
@@ -227,7 +226,7 @@ pub(crate) async fn handle_factor_submit(
     audit_metadata: &sesame_types::v1::FactorMetadata,
     clock: fn() -> anyhow::Result<Moment>,
 ) -> Result<Reply, TryReserveError> {
-    let names = Names::reserve(|| TrustProfileName::try_from(profile))?;
+    let names = Names::reserve(|| profile.try_clone())?;
     if let Err(error) = ctx.config.policy() {
         tracing::warn!(
             class = error.class(),
@@ -272,7 +271,8 @@ pub(crate) async fn handle_factor_submit(
             unregulated(ctx, requester, profile).await,
         ));
     };
-    if let Some(until) = ctx.regulator.refused_until(requester.name, profile, moment) {
+    let name = requester.principal.name();
+    if let Some(until) = ctx.regulator.refused_until(name, profile, moment) {
         audit(
             ctx,
             requester,
@@ -285,8 +285,8 @@ pub(crate) async fn handle_factor_submit(
         return Ok(rejected(
             names.reply,
             FactorFailure::Regulated {
-                seconds: std::num::NonZeroU64::new(until.saturating_sub(moment) / 1000)
-                    .unwrap_or(std::num::NonZeroU64::MIN),
+                seconds: Positive::new(until.saturating_sub(moment) / 1000)
+                    .unwrap_or(Positive::MIN),
             },
         ));
     }
@@ -421,12 +421,11 @@ pub(crate) async fn handle_factor_submit(
         )
         .await;
         return Ok(Reply::Factor {
-            accepted: true,
-            unlock_complete: false,
-            remaining_factors: progress.remaining,
-            remaining_additional: progress.additional,
             profile: names.reply,
-            error: None,
+            outcome: FactorOutcome::MoreRequired {
+                factors: progress.remaining,
+                additional: progress.additional,
+            },
         });
     }
 
@@ -480,7 +479,7 @@ pub(crate) async fn handle_factor_submit(
     // verification opened: the vault is not opened a second time.
     let clearance = match ctx
         .regulator
-        .clearance(requester.name, profile, tokio::time::sleep_until(deadline))
+        .clearance(name, profile, tokio::time::sleep_until(deadline))
         .await
     {
         Ok(clearance) => clearance,
@@ -556,12 +555,8 @@ pub(crate) async fn handle_factor_submit(
     )
     .await;
     Ok(Reply::Factor {
-        accepted: true,
-        unlock_complete: true,
-        remaining_factors: vec![],
-        remaining_additional: 0,
         profile: names.reply,
-        error: None,
+        outcome: FactorOutcome::Unlocked,
     })
 }
 
@@ -582,7 +577,7 @@ mod tests {
         let key = SecureBytes::try_from_slice(&[7; 32]).unwrap();
         let address = key.as_bytes().as_ptr();
         state.partial_unlocks.insert(
-            TrustProfileName::try_from(&work).unwrap(),
+            work.clone(),
             PartialUnlock {
                 custody,
                 received_factors: HashMap::from([(AuthFactorId::Password, key)]),
@@ -626,7 +621,7 @@ mod tests {
                 if calls == failure {
                     String::new().try_reserve_exact(usize::MAX)?;
                 }
-                TrustProfileName::try_from(&profile)
+                profile.try_clone()
             });
             assert!(result.is_err());
             assert_eq!(calls, failure);

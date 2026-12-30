@@ -28,19 +28,22 @@ use rekindle_transport_ipc::v4::topics::Topic;
 use rekindle_transport_ipc::v4::wire::capability::CapabilityBits;
 use rekindle_transport_ipc::v4::wire::failure::FailureCode;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{
-    ConfigRevision, DaemonAnnouncement, DaemonId, Event, ForgetTarget, LaunchExecuteRequest,
+    ConfigRevision, DaemonAnnouncement, DaemonId, DaemonRequest, Event, LaunchChoice,
+    LaunchExecuteRequest, LaunchForget, LaunchQuery, LaunchUsage, LauncherOperation,
     LauncherRequest, PrivateCause, Reply, Request, SecurityLevel, Serves, TrustProfileName,
 };
 use tokio::sync::watch;
 
-use super::carried::{Asker, Refusal, daemon_id};
+use super::carried::{Asker, Carried, Refusal, daemon_id};
 use super::keys::{self, Endpoint, KeyError};
 use super::level::{NotALevel, clearance, level};
-use super::serve::{ReceiveError, Served};
+use super::serve::{ReceiveError, addressed_to};
 use super::wire::{self, WireError};
 use sesame_types::v1::Principal;
 use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::{Decode, Held};
 
 /// How often joining is tried and how far apart: a daemon started beside
 /// the hub may find it not yet listening, or its key rotated since it was
@@ -305,127 +308,199 @@ pub enum TellError {
 }
 
 /// A request this end was asked, with the one way to answer it. The
-/// request is one this end serves (`R`): no other end's reaches it.
+/// request is one this end serves (`R`): no other end's reaches it. It is
+/// lent from the message `W` it arrived in, whose owner is held until the
+/// request is answered, its secret in the pages it was decoded into.
 ///
 /// ```compile_fail,E0616
 /// use sesame_bus::v1::dialler::Asked;
-/// fn extract<R>(asked: Asked<R>) -> R { asked.request }
+/// fn extract<R>(asked: Asked<R>) { drop(asked.request); }
 /// ```
 ///
 /// ```compile_fail,E0616
 /// use sesame_bus::v1::dialler::Asked;
 /// fn separate<R>(asked: Asked<R>) { drop(asked.owed); }
 /// ```
-#[derive(Debug)]
 #[non_exhaustive]
-pub struct Asked<R> {
+pub struct Asked<R, W: Decode = Carried> {
     /// Who asked, as the hub states it.
     asker: Asker,
-    /// The admitted domain owner. Its protected fields live through queueing.
-    request: R,
+    request: Held<W, R>,
     /// The level the asker sent it at, which its answer is sent at.
     level: SecurityLevel,
     /// The single response authority, including the original deadline.
     owed: Owed,
 }
 
-/// Each branch carries the original session, deadline and single answer.
-/// A public mapping callback would allow extracting the request by side effect.
-pub enum LauncherQuestion {
-    Launch(Asked<LaunchExecuteRequest>),
-    Unlock(Asked<TrustProfileName>),
-    Query(Asked<(String, u32, Option<TrustProfileName>, Vec<String>)>),
-    Choice(Asked<(String, String, Option<TrustProfileName>)>),
-    Usage(Asked<(Option<TrustProfileName>, Option<String>)>),
-    Forget(Asked<(Option<TrustProfileName>, ForgetTarget)>),
-    Defaults(Asked<Vec<String>>),
+/// Who asked and at what level. The request is not shown: a search or a key
+/// is its asker's own.
+impl<R, W: Decode> std::fmt::Debug for Asked<R, W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Asked")
+            .field("asker", &self.asker)
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
 }
 
-impl Asked<LauncherRequest> {
-    #[must_use]
-    pub fn launcher(self) -> LauncherQuestion {
-        let Asked {
-            asker,
-            request,
-            level,
-            owed,
-        } = self;
-        let owner = Asked {
-            asker,
-            request: (),
-            level,
-            owed,
-        };
-        match request {
-            LauncherRequest::LaunchExecute { request } => {
-                LauncherQuestion::Launch(owner.bind(request))
-            }
-            LauncherRequest::KeyringUnlock { profile } => {
-                LauncherQuestion::Unlock(owner.bind(profile))
-            }
-            LauncherRequest::LaunchQuery {
-                query,
-                max_results,
-                profile,
-                window_app_ids,
-            } => LauncherQuestion::Query(owner.bind((query, max_results, profile, window_app_ids))),
-            LauncherRequest::LaunchChoice {
-                app_id,
-                query,
-                profile,
-            } => LauncherQuestion::Choice(owner.bind((app_id, query, profile))),
-            LauncherRequest::LaunchUsage { profile, query } => {
-                LauncherQuestion::Usage(owner.bind((profile, query)))
-            }
-            LauncherRequest::LaunchForget { profile, target } => {
-                LauncherQuestion::Forget(owner.bind((profile, target)))
-            }
-            LauncherRequest::LaunchDefaultApps { launch_names } => {
-                LauncherQuestion::Defaults(owner.bind(launch_names))
-            }
+/// A request as the daemon that serves it is handed it (`Dialler::asked`,
+/// `Hub::asked`): one of its own, or one every daemon serves of itself.
+/// No other daemon's reaches it.
+pub enum Served<R, W: Decode = Carried> {
+    /// One of the daemon's own requests.
+    Own(Asked<R, W>),
+    /// A request every daemon serves of itself (`Request::Daemon`), asked
+    /// of this daemon.
+    OfItself(Asked<DaemonRequest, W>),
+}
+
+/// Whose request it is, who asked it and at what level: never its fields.
+impl<R, W: Decode> std::fmt::Debug for Served<R, W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Own(asked) => f.debug_tuple("Own").field(asked).finish(),
+            Self::OfItself(asked) => f.debug_tuple("OfItself").field(asked).finish(),
         }
     }
 }
 
-impl Asked<()> {
-    fn bind<R>(self, request: R) -> Asked<R> {
+/// The part of a held message that is `R`'s to serve.
+pub(crate) enum Selected<R, W: Decode> {
+    Own(Held<W, R>),
+    OfItself(Held<W, DaemonRequest>),
+}
+
+impl<R: Serves, W: Decode> Selected<R, W> {
+    /// Lend the request `held` carries, which `request` finds in it, to `R`'s
+    /// daemon.
+    ///
+    /// # Errors
+    /// [`ReceiveError::NotServed`] when it is another daemon's.
+    pub(crate) fn of(held: Held<W>, request: fn(&W) -> &Request) -> Result<Self, ReceiveError> {
+        let held = match held.narrow(|message| R::of(request(message))) {
+            Ok(own) => return Ok(Self::Own(own)),
+            Err(held) => held,
+        };
+        held.narrow(|message| match request(message) {
+            Request::Daemon { daemon, request } if *daemon == R::SERVER => Some(request),
+            _ => None,
+        })
+        .map(Self::OfItself)
+        .map_err(|held| ReceiveError::NotServed {
+            name: request(&held).name(),
+        })
+    }
+
+    /// The question it is, asked by `asker` at `level` and owed `answer`
+    /// under the deadline established at receipt.
+    pub(crate) fn asked(
+        self,
+        owner: &Arc<Governance>,
+        asker: Asker,
+        level: SecurityLevel,
+        answer: Answer,
+        deadline: tokio::time::Instant,
+    ) -> Served<R, W> {
+        let owed = Owed {
+            owner: Arc::clone(owner),
+            answer,
+            deadline,
+        };
+        match self {
+            Self::Own(request) => Served::Own(Asked {
+                asker,
+                request,
+                level,
+                owed,
+            }),
+            Self::OfItself(request) => Served::OfItself(Asked {
+                asker,
+                request,
+                level,
+                owed,
+            }),
+        }
+    }
+}
+
+impl<R: Serves, W: Decode> Served<R, W> {
+    /// The request's name (`Request::name`).
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Own(asked) => asked.request().name(),
+            Self::OfItself(asked) => asked.request().name(),
+        }
+    }
+
+    /// The request is not taken, for `reason`: what a router returns for
+    /// it. Its asker is told by the session.
+    pub(crate) fn untaken(
+        self,
+        reason: FailureCode,
+    ) -> rekindle_transport_ipc::v4::router::Refused {
+        match self {
+            Self::Own(asked) => asked.owed.answer.refuse(reason),
+            Self::OfItself(asked) => asked.owed.answer.refuse(reason),
+        }
+    }
+}
+
+/// Declare what each launcher request is lent to its handler as. One line
+/// names the operation, the part and where the part is, so none can be read
+/// from another's variant.
+macro_rules! launcher_questions {
+    ($($question:ident($part:ty) = $operation:ident $fields:tt => $found:ident,)+) => {
+        /// A launcher request as its one handler takes it, each with the
+        /// original session, deadline and single answer.
+        #[derive(Debug)]
+        pub enum LauncherQuestion {
+            $($question(Asked<$part>),)+
+        }
+
+        impl Asked<LauncherRequest> {
+            #[must_use]
+            pub fn launcher(self) -> LauncherQuestion {
+                match self.request().kind() {
+                    $(LauncherOperation::$operation => LauncherQuestion::$question(
+                        self.narrowed(|request| match request {
+                            LauncherRequest::$operation $fields => Some($found),
+                            _ => None,
+                        }),
+                    ),)+
+                }
+            }
+        }
+    };
+}
+launcher_questions! {
+    Launch(LaunchExecuteRequest) = LaunchExecute(launch) => launch,
+    Unlock(TrustProfileName) = KeyringUnlock { profile } => profile,
+    Query(LaunchQuery) = LaunchQuery(query) => query,
+    Choice(LaunchChoice) = LaunchChoice(choice) => choice,
+    Usage(LaunchUsage) = LaunchUsage(usage) => usage,
+    Forget(LaunchForget) = LaunchForget(forget) => forget,
+    Defaults(Vec<Identifier>) = LaunchDefaultApps { launch_names } => launch_names,
+}
+
+impl Asked<LauncherRequest> {
+    /// Lend the part `choose` finds in the variant whose kind was just read.
+    fn narrowed<P>(self, choose: impl FnOnce(&LauncherRequest) -> Option<&P>) -> Asked<P> {
         Asked {
             asker: self.asker,
-            request,
+            request: self
+                .request
+                .narrow(choose)
+                .expect("a request's kind is its variant's"),
             level: self.level,
             owed: self.owed,
         }
     }
 }
 
-impl<R> Asked<Served<R>> {
-    /// Narrow the admitted family while retaining the original answer,
-    /// identity, clearance and deadline in either branch.
-    pub fn directed(
-        self,
-    ) -> std::ops::ControlFlow<Asked<sesame_types::v1::DaemonRequest>, Asked<R>> {
-        let Self {
-            asker,
-            request,
-            level,
-            owed,
-        } = self;
-        let owner = Asked {
-            asker,
-            request: (),
-            level,
-            owed,
-        };
-        match request {
-            Served::Own(request) => std::ops::ControlFlow::Continue(owner.bind(request)),
-            Served::OfItself(request) => std::ops::ControlFlow::Break(owner.bind(request)),
-        }
-    }
-}
-
-impl<R> Asked<R> {
+impl<R, W: Decode> Asked<R, W> {
     #[must_use]
-    pub const fn request(&self) -> &R {
+    pub fn request(&self) -> &R {
         &self.request
     }
 
@@ -444,37 +519,6 @@ impl<R> Asked<R> {
         self.owed.deadline
     }
 
-    /// The request `request` of `asker`'s, sent at `level`, answered
-    /// through `answer`, under the deadline established at receipt.
-    pub(crate) fn new(
-        owner: &Arc<Governance>,
-        asker: Asker,
-        request: R,
-        level: SecurityLevel,
-        answer: Answer,
-        deadline: tokio::time::Instant,
-    ) -> Self {
-        Self {
-            asker,
-            request,
-            level,
-            owed: Owed {
-                owner: Arc::clone(owner),
-                answer,
-                deadline,
-            },
-        }
-    }
-
-    /// The request is not taken, for `reason`: what a router returns for
-    /// it. Its asker is told by the session.
-    pub(crate) fn untaken(
-        self,
-        reason: FailureCode,
-    ) -> rekindle_transport_ipc::v4::router::Refused {
-        self.owed.answer.refuse(reason)
-    }
-
     /// Release the admitted request immediately, before polling the send.
     ///
     /// # Errors
@@ -483,7 +527,7 @@ impl<R> Asked<R> {
     pub fn reply(
         self,
         reply: &Reply,
-    ) -> impl std::future::Future<Output = Result<(), AnswerError>> + use<'_, R> {
+    ) -> impl std::future::Future<Output = Result<(), AnswerError>> + use<'_, R, W> {
         drop(self.request);
         self.owed.reply(reply)
     }
@@ -518,7 +562,7 @@ impl Owed {
     /// session did not take the answer (it ended, or the reply is larger
     /// than a message). The asker is told the request went unanswered.
     async fn reply(self, reply: &Reply) -> Result<(), AnswerError> {
-        let payload = wire::outgoing(&self.owner, self.deadline, "reply", reply).await?;
+        let payload = wire::encode(&self.owner, self.deadline, reply).await?;
         Ok(self
             .answer
             .reply_when_room(wire::REPLIED, payload.as_ref())
@@ -562,7 +606,7 @@ struct Session {
 impl Session {
     async fn publish(&self, event: &Event, at: SecurityLevel) -> Result<(), TellError> {
         let deadline = tokio::time::Instant::now() + wire::Frame::<Event>::TIMEOUT;
-        let payload = wire::outgoing(&self.owner, deadline, "event", event).await?;
+        let payload = wire::encode(&self.owner, deadline, event).await?;
         self.client
             .send_notify(payload.as_ref(), clearance(at))
             .await
@@ -942,16 +986,17 @@ async fn follow_rotations(inner: Arc<Inner>) {
             // The subscription ended with its session.
             None => return,
         };
-        match announced {
-            Ok(Read {
-                event:
-                    Event::KeyRotationPending {
-                        daemon_name,
-                        new_pubkey,
-                        ..
-                    },
+        let rotated = announced.map(|read| match *read.event {
+            Event::KeyRotationPending {
+                principal,
+                new_pubkey,
                 ..
-            }) if daemon_name == inner.principal.name() => {
+            } if principal == inner.principal => Some(new_pubkey.into_array()),
+            // Another end's key.
+            _ => None,
+        });
+        match rotated {
+            Ok(Some(new_pubkey)) => {
                 match inner.dial_again(new_pubkey, Attempts::BESIDE_THE_HUB).await {
                     Ok(true) => {
                         let now = inner.current();
@@ -970,8 +1015,7 @@ async fn follow_rotations(inner: Arc<Inner>) {
                     ),
                 }
             }
-            // Another end's key.
-            Ok(_) => {}
+            Ok(None) => {}
             Err(error) => tracing::warn!(%error, "an announcement of a rotated key is no event"),
         }
     }
@@ -980,12 +1024,11 @@ async fn follow_rotations(inner: Arc<Inner>) {
 /// Decodes a published event.
 async fn read(owner: &Governance, published: &Published) -> Result<Read, WireError> {
     let deadline = tokio::time::Instant::now() + wire::Frame::<Event>::TIMEOUT;
-    wire::incoming(owner, deadline, &published.payload, wire::event)
-        .await
-        .map(|event| Read {
-            event,
-            missed: published.missed,
-        })
+    let event = wire::hold(owner, deadline, &published.payload).await?;
+    Ok(Read {
+        event,
+        missed: published.missed,
+    })
 }
 
 /// Returns the next event already queued on `subscription`, without
@@ -1028,7 +1071,8 @@ impl Dialler {
     }
 
     /// Ask `request` at `at` and wait up to `within` for its answer, the
-    /// wait for room to send it included.
+    /// wait for room to send it included. The answer is held: a secret in it
+    /// is in the protected pages it was decoded into, and nowhere else.
     ///
     /// # Errors
     ///
@@ -1039,10 +1083,10 @@ impl Dialler {
         request: &Request,
         at: SecurityLevel,
         within: Duration,
-    ) -> Result<Reply, AskError> {
+    ) -> Result<Held<Reply>, AskError> {
         let deadline = tokio::time::Instant::now() + within;
         let session = self.inner.current();
-        let payload = wire::outgoing(&session.owner, deadline, "request", request).await?;
+        let payload = wire::encode(&session.owner, deadline, request).await?;
         let answered = session
             .client
             .request_reply(
@@ -1052,7 +1096,7 @@ impl Dialler {
             )
             .await?;
         drop(payload);
-        Ok(wire::incoming(&session.owner, deadline, &answered.payload, wire::reply).await?)
+        Ok(wire::hold(&session.owner, deadline, &answered.payload).await?)
     }
 
     /// Tell the hub `event` at `at`: it carries the event to whoever
@@ -1159,20 +1203,7 @@ impl Dialler {
     /// After a key rotation the session held before is read as well, until
     /// the hub closes it: a request the hub carried there before the swap
     /// is returned from here and answered on that session. Cancel-safe.
-    pub async fn asked<R: Serves>(&self) -> Option<Asked<Served<R>>> {
-        self.asked_with(sesame_types::v1::SensitiveBytes::try_from_slice)
-            .await
-    }
-
-    pub(super) async fn asked_with<R: Serves>(
-        &self,
-        mut acquire: impl FnMut(
-            &[u8],
-        ) -> Result<
-            sesame_types::v1::SensitiveBytes,
-            sesame_types::v1::ProtectedAllocError,
-        >,
-    ) -> Option<Asked<Served<R>>> {
+    pub async fn asked<R: Serves>(&self) -> Option<Served<R>> {
         loop {
             // Before the sessions are read: a swap after this wakes the
             // wait below.
@@ -1213,16 +1244,14 @@ impl Dialler {
                         deadline,
                         &delivered.payload,
                         delivered.sender_clearance,
-                        &mut acquire,
                     )
                     .await;
                     drop(delivered.payload);
                     match read {
-                        Ok((asker, request, at)) => {
-                            return Some(Asked::new(
+                        Ok((asker, selected, at)) => {
+                            return Some(selected.asked(
                                 &session.owner,
                                 asker,
-                                request,
                                 at,
                                 delivered.answer,
                                 deadline,
@@ -1334,23 +1363,25 @@ impl Dialler {
     }
 }
 
+/// Read the request `payload` carries. Its route is read in the frame first,
+/// so a request another daemon serves acquires no storage for its secret
+/// here; then it is constructed once and held.
 async fn receive<R: Serves>(
     owner: &Governance,
     deadline: tokio::time::Instant,
     payload: &[u8],
     clearance: rekindle_transport_ipc::v4::wire::clearance::Clearance,
-    acquire: impl FnOnce(
-        &[u8],
-    ) -> Result<
-        sesame_types::v1::SensitiveBytes,
-        sesame_types::v1::ProtectedAllocError,
-    >,
-) -> Result<(Asker, Served<R>, SecurityLevel), ReceiveError> {
+) -> Result<(Asker, Selected<R, Carried>, SecurityLevel), ReceiveError> {
     let at = level(clearance).map_err(|_| ReceiveError::InvalidClearance)?;
-    let envelope = wire::incoming(owner, deadline, payload, wire::carried).await?;
-    let asker = Asker::try_from(&envelope)?;
-    let served = Served::receive(&envelope.request, acquire)?;
-    Ok((asker, served, at))
+    let route = {
+        let inspected = wire::inspect_async::<Carried>(owner, deadline, payload).await?;
+        inspected.view().request.route()
+    };
+    addressed_to::<R>(route)?;
+    let held = wire::hold::<Carried>(owner, deadline, payload).await?;
+    let asker = held.asker;
+    let selected = Selected::of(held, |carried| &carried.request)?;
+    Ok((asker, selected, at))
 }
 
 /// The name of the event the hub announces a rotated key by
@@ -1399,7 +1430,7 @@ enum Next {
 
 /// An event read from a subscription.
 pub struct Read {
-    pub event: Event,
+    pub event: Held<Event>,
     /// How many events on its topic were published since the last this
     /// subscription yielded and were not yielded: this end was not
     /// reading.

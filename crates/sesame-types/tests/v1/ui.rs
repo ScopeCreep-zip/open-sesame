@@ -24,6 +24,21 @@ fn configuration_names_are_nonempty() {
 }
 
 #[test]
+fn a_kind_declares_each_member_once() {
+    trybuild::TestCases::new().compile_fail("tests/ui/duplicate_member.rs");
+}
+
+#[test]
+fn members_have_distinct_numbers() {
+    trybuild::TestCases::new().compile_fail("tests/ui/duplicate_member_code.rs");
+}
+
+#[test]
+fn member_numbers_are_dense() {
+    trybuild::TestCases::new().compile_fail("tests/ui/skipped_member_code.rs");
+}
+
+#[test]
 fn every_daemon_has_a_destination() {
     trybuild::TestCases::new().compile_fail("tests/ui/missing_destination.rs");
 }
@@ -34,11 +49,6 @@ fn a_destination_cannot_serve_two_families() {
 }
 
 #[test]
-fn request_storage_matches_the_family() {
-    trybuild::TestCases::new().compile_fail("tests/ui/wrong_storage.rs");
-}
-
-#[test]
 fn every_variant_requires_a_custody_decision() {
     trybuild::TestCases::new().compile_fail("tests/ui/missing_variant.rs");
 }
@@ -46,11 +56,6 @@ fn every_variant_requires_a_custody_decision() {
 #[test]
 fn a_variant_cannot_have_two_custody_decisions() {
     trybuild::TestCases::new().compile_fail("tests/ui/duplicate_variant.rs");
-}
-
-#[test]
-fn private_fields_cannot_be_omitted() {
-    trybuild::TestCases::new().compile_fail("tests/ui/missing_private_field.rs");
 }
 
 #[test]

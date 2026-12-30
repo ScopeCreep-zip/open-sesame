@@ -395,7 +395,7 @@ pub struct WorktreeRecord {
     /// Its directory in the repository's worktrees directory; omitted for a
     /// worktree elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<WorktreeDir>,
+    pub name: Option<String>,
     /// The branch checked out; omitted for a detached HEAD.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -428,7 +428,9 @@ pub fn list(
             .and_then(std::ffi::OsStr::to_str)
             .and_then(|name| WorktreeDir::parse(name).ok());
         let name = match name {
-            Some(name) if repository.worktree_path(layout, &name)? == path => Some(name),
+            Some(name) if repository.worktree_path(layout, &name)? == path => {
+                Some(name.to_string())
+            }
             _ => None,
         };
         let (locked, prunable) = (proxy.is_locked(), proxy.is_prunable());
@@ -800,10 +802,7 @@ mod tests {
                 .find(|record| Path::new(&record.path) == path)
                 .unwrap()
         };
-        assert_eq!(
-            find(&placed.path).name.as_ref().map(WorktreeDir::as_str),
-            Some("fix")
-        );
+        assert_eq!(find(&placed.path).name.as_deref(), Some("fix"));
         assert!(find(&placed.path).prunable);
         assert_eq!(find(&placed.path).branch.as_deref(), Some("fix"));
         assert!(find(&elsewhere).name.is_none());

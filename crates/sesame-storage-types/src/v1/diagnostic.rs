@@ -1,63 +1,85 @@
 //! Storage observations. Native configuration lines stay in backend evidence.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 
 use super::identity::ResourceUuid;
 use super::specification::PermissionMode;
 use super::state::DirectoryOwner;
 
-/// Wire variants: 0 file, 1 symlink, 2 FIFO, 3 socket, 4 character device,
-/// 5 block device, 6 unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum NonDirectory {
-    RegularFile = 0,
-    Symlink = 1,
-    Fifo = 2,
-    Socket = 3,
-    CharacterDevice = 4,
-    BlockDevice = 5,
-    Unknown = 6,
+    #[cbor(n = 0)]
+    RegularFile,
+    #[cbor(n = 1)]
+    Symlink,
+    #[cbor(n = 2)]
+    Fifo,
+    #[cbor(n = 3)]
+    Socket,
+    #[cbor(n = 4)]
+    CharacterDevice,
+    #[cbor(n = 5)]
+    BlockDevice,
+    #[cbor(n = 6)]
+    Unknown,
 }
 
-/// Wire variants: 0 wrong node (0 kind), 1 mode (0 expected, 1 actual),
-/// 2 foreign owner (0 expected, 1 actual), 3 missing volume, 4 moved volume,
-/// 5 duplicate label, 6 unadoptable label, 7 malformed identity, 8 non-APFS
-/// enrollment, 9 adoptable volume (0 UUID), 10 foreign mount (0 UUID),
-/// 11 unidentified mount, 12 stale plist, 13 synthetic conflict, 14 fstab
-/// conflict, 15 locked volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum StorageDiagnostic {
+    #[cbor(n = 0)]
     NotDirectory {
+        #[cbor(n = 0)]
         kind: NonDirectory,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     Mode {
+        #[cbor(n = 0)]
         expected: PermissionMode,
+        #[cbor(n = 1)]
         actual: PermissionMode,
-    } = 1,
+    },
+    #[cbor(n = 2)]
     ForeignOwner {
+        #[cbor(n = 0)]
         expected: DirectoryOwner,
+        #[cbor(n = 1)]
         actual: DirectoryOwner,
-    } = 2,
-    EnrolledVolumeMissing = 3,
-    EnrolledVolumeMoved = 4,
-    DuplicateLabel = 5,
-    UnenrolledLabel = 6,
-    MalformedIdentity = 7,
-    EnrollmentNotApfs = 8,
+    },
+    #[cbor(n = 3)]
+    EnrolledVolumeMissing,
+    #[cbor(n = 4)]
+    EnrolledVolumeMoved,
+    #[cbor(n = 5)]
+    DuplicateLabel,
+    #[cbor(n = 6)]
+    UnenrolledLabel,
+    #[cbor(n = 7)]
+    MalformedIdentity,
+    #[cbor(n = 8)]
+    EnrollmentNotApfs,
+    /// A volume that could be adopted.
+    #[cbor(n = 9)]
     UnenrolledVolume {
+        #[cbor(n = 0)]
         volume: ResourceUuid,
-    } = 9,
+    },
+    #[cbor(n = 10)]
     ForeignVolume {
+        #[cbor(n = 0)]
         volume: ResourceUuid,
-    } = 10,
-    UnidentifiedMount = 11,
-    StalePlist = 12,
-    SyntheticConflict = 13,
-    FstabConflict = 14,
-    LockedVolume = 15,
+    },
+    #[cbor(n = 11)]
+    UnidentifiedMount,
+    #[cbor(n = 12)]
+    StalePlist,
+    #[cbor(n = 13)]
+    SyntheticConflict,
+    #[cbor(n = 14)]
+    FstabConflict,
+    #[cbor(n = 15)]
+    LockedVolume,
 }
 
 impl StorageDiagnostic {
@@ -135,7 +157,7 @@ impl std::fmt::Display for DiagnosticSeverity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sesame_types::v1::{archive, exact};
+    use dcbor::bounded::{Ceilings, governance::Governor};
 
     #[test]
     fn codes_are_hierarchical_and_severity_is_local() {
@@ -171,38 +193,43 @@ mod tests {
 
     #[test]
     fn diagnostic_fields_are_closed() {
-        assert_eq!(
-            exact::decode::<StorageDiagnostic>(&[5]).unwrap(),
-            StorageDiagnostic::DuplicateLabel
-        );
-        assert_eq!(
-            exact::decode::<StorageDiagnostic>(&[1, 1, 2])
-                .unwrap()
-                .severity(),
-            DiagnosticSeverity::Warning
-        );
-        for bytes in [
-            &[16][..],
-            &[0, 7],
-            &[1, 128, 32, 0],
-            &[1, 0, 128, 32],
-            &[2, 0],
-            &[2, 0, 0, 0],
-            &[9, 0],
-            &[10, 0],
-            &[12, 0],
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let mode = StorageDiagnostic::Mode {
+            expected: PermissionMode::new(1).unwrap(),
+            actual: PermissionMode::new(2).unwrap(),
+        };
+        for (wire, diagnostic) in [
+            (&b"\x05"[..], StorageDiagnostic::DuplicateLabel),
+            (b"\x82\x01\xa2\x00\x01\x01\x02", mode),
         ] {
-            assert!(exact::decode::<StorageDiagnostic>(bytes).is_err());
+            let decoded = scope.decode::<StorageDiagnostic>(wire).unwrap();
+            assert_eq!(decoded.value(), &diagnostic);
+            assert_eq!(scope.encode(&diagnostic).unwrap().as_ref(), wire);
         }
-        for bytes in [
-            br#"{"code":"x","severity":"Info","summary":"private","attributes":{}}"#.as_slice(),
-            br#"{"Mode":{"expected":1,"actual":2,"severity":"Info"}}"#,
-            br#"{"NotDirectory":{"kind":"private"}}"#,
-            br#"{"ForeignVolume":{"volume":"00000000-0000-0000-0000-000000000000"}}"#,
-            br#"{"UnenrolledVolume":{"volume":"00000000-0000-0000-0000-000000000000"}}"#,
-            br#"{"FstabConflict":{"line":"private"}}"#,
+        assert_eq!(mode.severity(), DiagnosticSeverity::Warning);
+        let nil = |variant| [&[0x82, variant, 0xa1, 0x00, 0x50][..], &[0; 16]].concat();
+        for wire in [
+            // An unknown variant and an unknown kind.
+            b"\x10".to_vec(),
+            b"\x82\x00\xa1\x00\x07".to_vec(),
+            // A text in a kind's place, and a line beside a bare conflict.
+            b"\x82\x00\xa1\x00\x61x".to_vec(),
+            b"\x82\x0e\xa1\x00\x61x".to_vec(),
+            // Either mode past its bits, one missing, and a sender's severity.
+            b"\x82\x01\xa2\x00\x19\x10\x00\x01\x00".to_vec(),
+            b"\x82\x01\xa2\x00\x00\x01\x19\x10\x00".to_vec(),
+            b"\x82\x01\xa1\x00\x01".to_vec(),
+            b"\x82\x01\xa3\x00\x01\x01\x02\x02\x00".to_vec(),
+            // The nil volume in both variants that name one.
+            nil(9),
+            nil(10),
+            b"\x0c\x00".to_vec(),
         ] {
-            assert!(archive::decode::<StorageDiagnostic>(bytes).is_err());
+            assert!(
+                scope.decode::<StorageDiagnostic>(&wire).is_err(),
+                "{wire:02x?}"
+            );
         }
     }
 }

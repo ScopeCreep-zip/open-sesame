@@ -14,14 +14,10 @@ workspace = true
 sesame-storage-types = { workspace = true }
 # The audit attestations custody's requests carry.
 sesame-types = { workspace = true }
-uuid = { workspace = true }
-serde = { workspace = true }
+dcbor = { workspace = true }
 thiserror = { workspace = true }
-# Both records of a call are wiped when it is over: one may hold a plan
-# token, an authorization proof or an attach credential.
-zeroize = { workspace = true }
 
 [dev-dependencies]
 sesame-types = { workspace = true, features = ["test-seams"] }
 trybuild = { workspace = true }
-serde_json = { workspace = true }
+uuid = { workspace = true }

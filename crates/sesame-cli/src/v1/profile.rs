@@ -11,13 +11,13 @@ use super::ipc::{Bus, rpc};
 
 pub(crate) async fn cmd_profile_list(bus: &mut Bus) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    match rpc(client, HubRequest::ProfileList, SecurityLevel::Internal).await? {
+    match &*rpc(client, HubRequest::ProfileList, SecurityLevel::Internal).await? {
         Reply::ProfileList { profiles } if profiles.is_empty() => {
             println!("{}", "No profiles configured.".dimmed());
         }
         Reply::ProfileList { profiles } => {
             let mut table = table(&["Name", "Active", "Default"]);
-            for p in &profiles {
+            for p in profiles {
                 let active = match p.is_active {
                     Some(true) => "yes".green().to_string(),
                     Some(false) => "no".dimmed().to_string(),
@@ -32,7 +32,7 @@ pub(crate) async fn cmd_profile_list(bus: &mut Bus) -> anyhow::Result<()> {
             }
             println!("{table}");
         }
-        other => return Err(unexpected(&other)),
+        other => return Err(unexpected(other)),
     }
     Ok(())
 }
@@ -92,7 +92,7 @@ pub(crate) async fn cmd_profile_default(
 ) -> anyhow::Result<()> {
     let client = bus.joined().await?;
     let name = profile_name.clone();
-    match rpc(
+    match &*rpc(
         client,
         HubRequest::SetDefaultProfile { profile_name },
         SecurityLevel::Internal,
@@ -106,7 +106,7 @@ pub(crate) async fn cmd_profile_default(
         Reply::SetDefaultProfile { success: false } => {
             anyhow::bail!("failed to set default profile to '{name}'")
         }
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }
 

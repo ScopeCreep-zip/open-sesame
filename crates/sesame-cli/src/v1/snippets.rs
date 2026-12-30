@@ -1,17 +1,24 @@
 //! `sesame snippet`: list, expand and add the snippets daemon's snippets.
 
 use crate::v1::style::Paint as _;
+use anyhow::Context;
+use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{Reply, SecurityLevel, SnippetsRequest, TrustProfileName};
 
 use super::helpers::{table, unexpected};
 use super::ipc::{Bus, rpc};
+
+/// `trigger` as the snippets daemon keys it, refused here before it is asked.
+fn named(trigger: &str) -> anyhow::Result<Identifier> {
+    Identifier::new(trigger).context("the snippet trigger is not an identifier")
+}
 
 pub(crate) async fn cmd_snippet_list(
     bus: &mut Bus,
     profile: TrustProfileName,
 ) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    match rpc(
+    match &*rpc(
         client,
         SnippetsRequest::SnippetList { profile },
         SecurityLevel::Internal,
@@ -23,12 +30,12 @@ pub(crate) async fn cmd_snippet_list(
         }
         Reply::SnippetList { snippets } => {
             let mut table = table(&["Trigger", "Template Preview"]);
-            for s in &snippets {
+            for s in snippets {
                 table.add_row([s.trigger.as_str(), s.template_preview.as_ref()]);
             }
             println!("{table}");
         }
-        other => return Err(unexpected(&other)),
+        other => return Err(unexpected(other)),
     }
     Ok(())
 }
@@ -41,9 +48,9 @@ pub(crate) async fn cmd_snippet_expand(
     let client = bus.joined().await?;
     let request = SnippetsRequest::SnippetExpand {
         profile,
-        trigger: trigger.to_owned(),
+        trigger: named(trigger)?,
     };
-    match rpc(client, request, SecurityLevel::Internal).await? {
+    match &*rpc(client, request, SecurityLevel::Internal).await? {
         Reply::SnippetExpand {
             expanded: Some(text),
         } => {
@@ -53,7 +60,7 @@ pub(crate) async fn cmd_snippet_expand(
         Reply::SnippetExpand { expanded: None } => {
             anyhow::bail!("snippet trigger '{trigger}' not found")
         }
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -66,15 +73,15 @@ pub(crate) async fn cmd_snippet_add(
     let client = bus.joined().await?;
     let request = SnippetsRequest::SnippetAdd {
         profile,
-        trigger: trigger.to_owned(),
+        trigger: named(trigger)?,
         template: template.try_into()?,
     };
-    match rpc(client, request, SecurityLevel::Internal).await? {
+    match &*rpc(client, request, SecurityLevel::Internal).await? {
         Reply::SnippetAdd { success: true } => {
             println!("Snippet '{}' added.", trigger.green());
             Ok(())
         }
         Reply::SnippetAdd { success: false } => anyhow::bail!("failed to add snippet"),
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }

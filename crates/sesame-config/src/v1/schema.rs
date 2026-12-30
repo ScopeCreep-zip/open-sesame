@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sesame_types::v1::{Floor, Level, Minimum};
 use std::collections::BTreeMap;
 
-mod written;
+pub(super) mod written;
 
 // The domain schema modules' types, at this module's path.
 pub use crate::v1::schema_agents::{
@@ -94,7 +94,7 @@ impl Config {
 #[serde(default)]
 pub struct GlobalConfig {
     /// Default trust profile on startup.
-    #[serde(with = "written::profile")]
+    #[serde(with = "written::text")]
     pub default_profile: sesame_types::v1::TrustProfileName,
 
     /// IPC bus configuration.
@@ -107,7 +107,7 @@ pub struct GlobalConfig {
     /// opens it backward. The window switcher keeps the desktop's own
     /// Alt+Tab. Bound through COSMIC's shortcut config or the
     /// `GlobalShortcuts` portal (`sesame setup-keybinding`, the launcher).
-    #[serde(with = "written::shortcut")]
+    #[serde(with = "written::text")]
     pub launcher_key: sesame_types::v1::KeyCombo,
 
     /// The daemons' kernel sandbox.
@@ -241,6 +241,7 @@ pub struct MemoryConfig {
     /// the `LimitMEMLOCK=` of the daemon units.
     pub locked: ByteSize,
     /// The least locked-memory limit a daemon runs with. Zero is no floor.
+    #[serde(with = "written::minimum")]
     pub require_locked: Minimum<ByteSize>,
 }
 
@@ -301,6 +302,7 @@ impl Default for GlobalConfig {
 #[serde(default)]
 pub struct AuditCustodyConfig {
     /// `prefer`, `witnessed` or `require`.
+    #[serde(with = "written::minimum")]
     pub custody: Minimum<sesame_types::v1::AuditCustodyFloor>,
 }
 
@@ -410,9 +412,9 @@ impl Default for LogConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileConfig {
-    #[serde(with = "written::profile")]
+    #[serde(with = "written::text")]
     pub name: sesame_types::v1::TrustProfileName,
-    #[serde(with = "written::parent")]
+    #[serde(with = "written::optional_text")]
     pub extends: Option<sesame_types::v1::TrustProfileName>,
     pub color: Option<String>,
     pub icon: Option<String>,
@@ -487,6 +489,9 @@ pub struct PlatformOverrides {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::{
+        HelperProtections, ProcessProtections, SandboxProtections, UnitProtections,
+    };
 
     #[test]
     fn crypto_follows_the_crypto_section() {
@@ -512,15 +517,18 @@ mod tests {
     #[test]
     fn sandbox_floors_default_to_no_required_protections() {
         let sandbox = Config::default().global.sandbox;
-        assert_eq!(sandbox.require.protections(), []);
-        assert_eq!(sandbox.require_unit.protections(), []);
-        assert_eq!(sandbox.require_process.protections(), []);
-        assert_eq!(sandbox.require_helper.protections(), []);
-        assert_eq!(sandbox.require.origin(), "default");
+        assert_eq!(sandbox.require.protections(), SandboxProtections::EMPTY);
+        assert_eq!(sandbox.require_unit.protections(), UnitProtections::EMPTY);
         assert_eq!(
-            sandbox.require.hold(sesame_types::v1::Condition::ALL, ""),
-            Ok(())
+            sandbox.require_process.protections(),
+            ProcessProtections::EMPTY
         );
+        assert_eq!(
+            sandbox.require_helper.protections(),
+            HelperProtections::EMPTY
+        );
+        assert_eq!(sandbox.require.origin(), "default");
+        assert_eq!(sandbox.require.hold(SandboxProtections::ALL, ""), Ok(()));
     }
 
     #[test]
@@ -528,20 +536,21 @@ mod tests {
         let config: Config =
             toml::from_str("[global.sandbox]\nrequire = [\"pathname-sockets\", \"scopes\"]\n")
                 .unwrap();
-        // A floor is written as the list a file states it as.
+        // A floor is written as the list of its members' names, in the
+        // kind's order whatever order a file states.
         assert_eq!(
             toml::to_string(&config.global.sandbox)
                 .unwrap()
                 .lines()
                 .next(),
-            Some("require = [\"pathname-sockets\", \"scopes\"]")
+            Some("require = [\"scopes\", \"pathname-sockets\"]")
         );
         assert_eq!(
             config.global.sandbox.require.protections(),
-            [
+            SandboxProtections::of(&[
                 sesame_types::v1::SandboxProtection::PathnameSockets,
                 sesame_types::v1::SandboxProtection::Scopes
-            ]
+            ])
         );
         let unknown = toml::from_str::<Config>("[global.sandbox]\nrequire = [\"sockets\"]\n")
             .unwrap_err()
@@ -556,12 +565,21 @@ mod tests {
             toml::from_str("[global.sandbox]\nrequire_unit = [\"session-bus\", \"network\"]\n")
                 .unwrap();
         let sandbox = &config.global.sandbox;
-        assert_eq!(sandbox.require_unit.protections(), [SessionBus, Network]);
-        assert_eq!(sandbox.require.protections(), []);
+        assert_eq!(
+            sandbox.require_unit.protections(),
+            UnitProtections::of(&[SessionBus, Network])
+        );
+        assert_eq!(sandbox.require.protections(), SandboxProtections::EMPTY);
         // The floor fails by what it names and the process lacks, under
         // its own key.
-        assert_eq!(sandbox.require_unit.hold(&[], ""), Ok(()));
-        let below = sandbox.require_unit.hold(&[Network], "").unwrap_err();
+        assert_eq!(
+            sandbox.require_unit.hold(UnitProtections::EMPTY, ""),
+            Ok(())
+        );
+        let below = sandbox
+            .require_unit
+            .hold(UnitProtections::from(Network), "")
+            .unwrap_err();
         assert_eq!(
             below,
             "Policy: [global.sandbox] require_unit includes network. Source: default. network: \
@@ -588,15 +606,18 @@ mod tests {
         )
         .unwrap();
         let sandbox = &config.global.sandbox;
-        assert_eq!(sandbox.require_process.protections(), [Untraceable]);
+        assert_eq!(
+            sandbox.require_process.protections(),
+            ProcessProtections::from(Untraceable)
+        );
         assert_eq!(
             sandbox.require_helper.protections(),
-            [
+            HelperProtections::of(&[
                 sesame_types::v1::HelperProtection::DescriptorRefusal,
                 sesame_types::v1::HelperProtection::Serving
-            ]
+            ])
         );
-        assert_eq!(sandbox.require_unit.protections(), []);
+        assert_eq!(sandbox.require_unit.protections(), UnitProtections::EMPTY);
         assert!(
             toml::from_str::<Config>("[global.sandbox]\nrequire_helper = [\"untraceable\"]\n")
                 .is_err()

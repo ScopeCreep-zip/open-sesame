@@ -13,6 +13,7 @@
 use anyhow::Context;
 use clap::Parser;
 use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
+use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{InputLayerInfo, InputRequest, Reply};
 use std::convert::Infallible;
 
@@ -119,12 +120,17 @@ async fn run(
     ended
 }
 
+/// The one layer while none is configured.
+fn default_layer() -> Identifier {
+    Identifier::new("default").expect("the default layer's name is an identifier")
+}
+
 /// The reply to `InputLayersList`: no layer is configured, so the one
 /// layer is the active, empty `default`.
 fn layers_list_reply() -> Reply {
     Reply::InputLayersList {
         layers: vec![InputLayerInfo {
-            name: "default".into(),
+            name: default_layer(),
             is_active: true,
             remap_count: 0,
         }],
@@ -135,7 +141,7 @@ fn layers_list_reply() -> Reply {
 /// remapping inactive.
 fn status_reply() -> Reply {
     Reply::InputStatus {
-        active_layer: "default".into(),
+        active_layer: default_layer(),
         grabbed_devices: vec![],
         remapping_active: false,
     }
@@ -151,7 +157,7 @@ mod tests {
             panic!("InputLayersList is answered with another reply");
         };
         assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0].name, "default");
+        assert_eq!(layers[0].name.as_str(), "default");
         assert!(layers[0].is_active);
         assert_eq!(layers[0].remap_count, 0);
     }
@@ -166,8 +172,8 @@ mod tests {
         else {
             panic!("InputStatus is answered with another reply");
         };
-        assert_eq!(active_layer, "default");
-        assert_eq!(grabbed_devices, Vec::<String>::new());
+        assert_eq!(active_layer.as_str(), "default");
+        assert_eq!(grabbed_devices, []);
         assert!(!remapping_active);
     }
 }

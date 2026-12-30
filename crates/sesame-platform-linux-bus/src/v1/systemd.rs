@@ -10,7 +10,7 @@
 //! limits and environment). They need `ExitType=cgroup`
 //! ([`CGROUP_EXIT_VERSION`]).
 
-use sesame_types::v1::{MAX_UNIT_NAME_LENGTH, PrivateCause, UnitProtection};
+use sesame_types::v1::{MAX_UNIT_NAME_LENGTH, PrivateCause, UnitProtection, UnitProtections};
 use zbus::{OwnedObjectPath, Variant};
 
 /// The first systemd version with `ExitType=cgroup`: a service then lives
@@ -408,7 +408,7 @@ impl SystemManager {
             properties.push(("LockPersonality", Variant::from(true)));
             properties.push(("RestrictSUIDSGID", Variant::from(true)));
         }
-        for protection in unit.protections {
+        for protection in unit.protections.members() {
             properties.push(match protection {
                 UnitProtection::System => ("ProtectSystem", Variant::from("strict")),
                 UnitProtection::Home => ("ProtectHome", Variant::from("read-only")),
@@ -525,7 +525,7 @@ pub struct AccountService<'a> {
     /// `LockPersonality=yes` and `RestrictSUIDSGID=yes`.
     pub locks_personality: bool,
     /// The namespace protections the unit states.
-    pub protections: &'a [UnitProtection],
+    pub protections: UnitProtections,
     /// The session bus socket [`UnitProtection::SessionBus`] hides.
     pub session_bus: &'a str,
     /// The paths kept writable (`ReadWritePaths=`); a leading `-` for one

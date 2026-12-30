@@ -3,7 +3,7 @@
 //! that unlocks a vault (the CLI, the overlay) reads the answers here.
 
 use sesame_types::v1::{
-    AuthFactorId, EnrollmentFailure, FactorFailure, Reply, UnlockRejectedReason,
+    AuthFactorId, EnrollmentFailure, FactorFailure, FactorOutcome, Reply, UnlockRejectedReason,
 };
 
 /// Where an unlock stands after one `FactorSubmit`.
@@ -15,8 +15,8 @@ pub enum FactorProgress {
     AlreadyUnlocked,
     /// The factor was accepted; the vault's policy requires more factors.
     MoreRequired,
-    /// The secrets daemon refused the factor; `reason` when it gave one.
-    Rejected { reason: Option<FactorFailure> },
+    /// The secrets daemon refused the factor.
+    Rejected(FactorFailure),
 }
 
 /// An answer of the secrets daemon that carries no unlock progress.
@@ -44,28 +44,18 @@ impl FactorProgress {
     ///
     /// `ResponseError::Unexpected` for any reply other than a
     /// [`Reply::Factor`] or an already-unlocked [`Reply::UnlockRejected`].
-    pub fn from_response(response: Reply) -> Result<Self, ResponseError> {
+    pub fn from_response(response: &Reply) -> Result<Self, ResponseError> {
         match response {
-            Reply::Factor {
-                accepted: true,
-                unlock_complete: true,
-                ..
-            } => Ok(Self::Unlocked),
-            Reply::Factor {
-                accepted: true,
-                unlock_complete: false,
-                ..
-            } => Ok(Self::MoreRequired),
-            Reply::Factor {
-                accepted: false,
-                error,
-                ..
-            } => Ok(Self::Rejected { reason: error }),
+            Reply::Factor { outcome, .. } => Ok(match outcome {
+                FactorOutcome::Unlocked => Self::Unlocked,
+                FactorOutcome::MoreRequired { .. } => Self::MoreRequired,
+                FactorOutcome::Rejected(reason) => Self::Rejected(*reason),
+            }),
             Reply::UnlockRejected {
                 reason: UnlockRejectedReason::AlreadyUnlocked,
                 ..
             } => Ok(Self::AlreadyUnlocked),
-            other => Err(ResponseError::unexpected(&other)),
+            other => Err(ResponseError::unexpected(other)),
         }
     }
 
@@ -86,21 +76,22 @@ impl FactorProgress {
 /// vault's metadata ([`Reply::VaultAuthFailed`]);
 /// `ResponseError::Unexpected` for any reply other than it and
 /// [`Reply::VaultAuth`].
-pub fn remaining_factors(response: Reply) -> Result<Vec<AuthFactorId>, ResponseError> {
+pub fn remaining_factors(response: &Reply) -> Result<Vec<AuthFactorId>, ResponseError> {
     match response {
-        Reply::VaultAuthFailed { error, .. } => Err(ResponseError::Requirements(error)),
+        Reply::VaultAuthFailed { error, .. } => Err(ResponseError::Requirements(*error)),
         Reply::VaultAuth {
-            mut enrolled_factors,
-            partial_in_progress,
-            received_factors,
+            enrolled_factors,
+            partial,
             ..
         } => {
-            if partial_in_progress {
-                enrolled_factors.retain(|factor| !received_factors.contains(factor));
-            }
-            Ok(enrolled_factors)
+            let received = partial.as_deref().unwrap_or_default();
+            Ok(enrolled_factors
+                .iter()
+                .copied()
+                .filter(|factor| !received.contains(factor))
+                .collect())
         }
-        other => Err(ResponseError::unexpected(&other)),
+        other => Err(ResponseError::unexpected(other)),
     }
 }
 
@@ -110,28 +101,19 @@ mod tests {
     use crate::v1::test_support::profile;
     use sesame_types::v1::AuthCombineMode;
 
-    fn factor_response(
-        accepted: bool,
-        unlock_complete: bool,
-        error: Option<FactorFailure>,
-    ) -> Reply {
+    fn factor_response(outcome: FactorOutcome) -> Reply {
         Reply::Factor {
-            accepted,
-            unlock_complete,
-            remaining_factors: vec![],
-            remaining_additional: 0,
             profile: profile("work"),
-            error,
+            outcome,
         }
     }
 
-    fn query(partial: bool, received: Vec<AuthFactorId>) -> Reply {
+    fn query(partial: Option<Vec<AuthFactorId>>) -> Reply {
         Reply::VaultAuth {
             profile: profile("work"),
             enrolled_factors: vec![AuthFactorId::Password, AuthFactorId::SshAgent],
             auth_policy: AuthCombineMode::All,
-            partial_in_progress: partial,
-            received_factors: received,
+            partial,
         }
     }
 
@@ -143,20 +125,23 @@ mod tests {
 
     #[test]
     fn factor_responses_map_to_their_progress() {
-        let progress = |response| FactorProgress::from_response(response).unwrap();
+        let progress = |response: Reply| FactorProgress::from_response(&response).unwrap();
         assert_eq!(
-            progress(factor_response(true, true, None)),
+            progress(factor_response(FactorOutcome::Unlocked)),
             FactorProgress::Unlocked
         );
         assert_eq!(
-            progress(factor_response(true, false, None)),
+            progress(factor_response(FactorOutcome::MoreRequired {
+                factors: vec![AuthFactorId::SshAgent],
+                additional: 0,
+            })),
             FactorProgress::MoreRequired
         );
         assert_eq!(
-            progress(factor_response(false, false, Some(FactorFailure::Expired))),
-            FactorProgress::Rejected {
-                reason: Some(FactorFailure::Expired)
-            }
+            progress(factor_response(FactorOutcome::Rejected(
+                FactorFailure::Expired
+            ))),
+            FactorProgress::Rejected(FactorFailure::Expired)
         );
         let already = Reply::UnlockRejected {
             reason: UnlockRejectedReason::AlreadyUnlocked,
@@ -170,23 +155,25 @@ mod tests {
     #[test]
     fn an_answer_to_another_request_is_unexpected() {
         assert!(matches!(
-            FactorProgress::from_response(another_reply()),
-            Err(ResponseError::Unexpected(_))
+            FactorProgress::from_response(&another_reply()),
+            Err(ResponseError::Unexpected("SetDefaultProfile"))
         ));
         assert!(matches!(
-            remaining_factors(another_reply()),
-            Err(ResponseError::Unexpected(_))
+            remaining_factors(&another_reply()),
+            Err(ResponseError::Unexpected("SetDefaultProfile"))
         ));
     }
 
     #[test]
     fn remaining_factors_exclude_those_a_partial_unlock_received() {
+        for none_received in [None, Some(vec![])] {
+            assert_eq!(
+                remaining_factors(&query(none_received)).unwrap(),
+                [AuthFactorId::Password, AuthFactorId::SshAgent]
+            );
+        }
         assert_eq!(
-            remaining_factors(query(false, vec![])).unwrap(),
-            [AuthFactorId::Password, AuthFactorId::SshAgent]
-        );
-        assert_eq!(
-            remaining_factors(query(true, vec![AuthFactorId::Password])).unwrap(),
+            remaining_factors(&query(Some(vec![AuthFactorId::Password]))).unwrap(),
             [AuthFactorId::SshAgent]
         );
         let unreadable = Reply::VaultAuthFailed {
@@ -194,7 +181,7 @@ mod tests {
             error: EnrollmentFailure::Unreadable,
         };
         assert!(matches!(
-            remaining_factors(unreadable),
+            remaining_factors(&unreadable),
             Err(ResponseError::Requirements(EnrollmentFailure::Unreadable))
         ));
     }

@@ -41,8 +41,8 @@ pub(super) enum Failure {
 impl Failure {
     pub(super) fn report(self) -> EnrollmentFailure {
         let reason = self.reason();
-        if let Some((class, line, column)) = PrivateCause::decoder_position(&self) {
-            tracing::error!(?class, line, column, "vault metadata decoding failed");
+        if let Some(class) = PrivateCause::decode_class(&self) {
+            tracing::error!(?class, "vault metadata decoding failed");
         } else {
             tracing::warn!(class = ?reason, errno = PrivateCause::errno(&self), "vault enrollment unavailable");
         }
@@ -84,15 +84,16 @@ impl Admission {
     ///
     /// The metadata's own errors (`sesame_auth::v1::VaultMetadata::load`):
     /// absent, unreadable, corrupt, another version, refused by custody.
-    pub(super) fn open(
+    pub(super) async fn open(
         scope: &Scope<'_, VaultMetadata>,
         layout: &Layout,
         profile: &TrustProfileName,
+        deadline: impl Future<Output = ()>,
     ) -> Result<Self, Failure> {
         #[cfg(unix)]
         {
             let directory = VaultMetadata::directory(layout)?;
-            let metadata = VaultMetadata::load_at(scope, &directory, profile)?;
+            let metadata = VaultMetadata::load_at(scope, &directory, profile, deadline).await?;
             Ok(Self {
                 metadata,
                 directory,
@@ -101,7 +102,7 @@ impl Admission {
         #[cfg(not(unix))]
         {
             Ok(Self {
-                metadata: VaultMetadata::load(scope, layout, profile)?,
+                metadata: VaultMetadata::load(scope, layout, profile, deadline).await?,
             })
         }
     }
@@ -126,19 +127,10 @@ impl Admission {
     ) -> Result<T, Failure> {
         #[cfg(unix)]
         let _lock = self.directory.lock_exclusive().map_err(Failure::Lock)?;
-        let current = scope
-            .run(deadline, |turn| {
-                #[cfg(unix)]
-                {
-                    VaultMetadata::load_at(turn, &self.directory, profile)
-                }
-                #[cfg(not(unix))]
-                {
-                    VaultMetadata::load(turn, layout, profile)
-                }
-            })
-            .await
-            .map_err(AuthError::from)??;
+        #[cfg(unix)]
+        let current = VaultMetadata::load_at(scope, &self.directory, profile, deadline).await?;
+        #[cfg(not(unix))]
+        let current = VaultMetadata::load(scope, layout, profile, deadline).await?;
         // Recheck the directory after the last possible suspension. No
         // codec deadline can discard the result of an installed key.
         #[cfg(unix)]
@@ -174,13 +166,9 @@ pub(super) async fn admit(
 ) -> Result<Admission, Failure> {
     let deadline = tokio::time::Instant::now() + sesame_types::v1::FACTOR_REPLY_TIMEOUT;
     let scope = state.owner.scope::<VaultMetadata>();
-    let current = scope
-        .run(tokio::time::sleep_until(deadline), |turn| {
-            Admission::open(turn, &state.layout, profile)
-        })
+    let expiry = tokio::time::sleep_until(deadline);
+    let current = Admission::open(&scope, &state.layout, profile, expiry)
         .await
-        .map_err(|stop| Failure::Read(stop.into()))
-        .and_then(std::convert::identity)
         .inspect_err(|_| {
             state.partial_unlocks.remove(profile);
         })?;
@@ -287,7 +275,7 @@ mod tests {
         let (_root, layout) = layout();
         let (profile, admission) = admitted(&layout, "work", &two_factor(AuthCombineMode::Any));
         let path = VaultMetadata::path(&layout, &profile).unwrap();
-        std::fs::write(&path, b"damaged metadata").unwrap();
+        std::fs::write(&path, b"\xffdamaged metadata").unwrap();
         let (error, silent) = sesame_logging::v1::capture_log(tracing::Level::TRACE, || {
             let error = runtime
                 .block_on(admission.publish(&scope, &layout, &profile, pending(), || ()))
@@ -302,8 +290,7 @@ mod tests {
             sesame_logging::v1::capture_log(tracing::Level::WARN, || error.report());
         assert_eq!(reason, EnrollmentFailure::Invalid);
         assert_eq!(log.lines().count(), 1);
-        assert!(log.contains("class=Syntax"));
-        assert!(log.contains("line=1 column=1"));
+        assert!(log.contains("class=Malformed"), "{log}");
         assert!(!log.contains("damaged metadata"));
         std::fs::remove_file(&path).unwrap();
         let error = runtime
@@ -326,7 +313,9 @@ mod tests {
         let owner = Governance::start();
         let scope = owner.scope();
         assert_eq!(
-            VaultMetadata::load(&scope, &layout, &profile).unwrap(),
+            VaultMetadata::load(&scope, &layout, &profile, pending())
+                .await
+                .unwrap(),
             enrolled
         );
         let mut published = false;

@@ -14,7 +14,7 @@
 //! receives a `Spec` (a command line, variables to set, a working
 //! directory), prepares the guarded kernel tables and wipes the input
 //! before calling `execvpe`. A step that fails is written to
-//! the socket ([`LaunchFailure`]); a successful execution closes the socket
+//! the socket ([`HelperReport`]); a successful execution closes the socket
 //! (close-on-exec) with nothing written.
 //!
 //! A launch through a wrapper (a devshell's `nix develop -c`, a terminal's
@@ -31,7 +31,7 @@
 //! The process a report is from is the one the kernel names as the
 //! connection's peer (`SO_PEERCRED`): nothing the helper says of itself.
 //!
-//! - A [`LaunchFailure`] on the connection: the program did not execute.
+//! - A [`HelperReport`] on the connection: the program did not execute.
 //!   One from the application's helper inside a wrapper is the start's
 //!   failure as reported; the wrapper's unit is stopped first.
 //! - The end of the connection with nothing written: the helper executed
@@ -73,13 +73,17 @@ use crate::v1::environment;
 use crate::v1::exec;
 mod borrowed;
 use crate::v1::environment::Variables;
-use borrowed::{Spec, Text, Variable};
+use borrowed::{Received, Sent, Spec};
+use dcbor::TryClone;
+use dcbor::bounded::decode::construction::in_place::{CanonicalMap, MapEntry};
+use dcbor::bounded::encoding::ByteSlice;
 use sesame_platform_linux::v1::process::Replacement;
 use sesame_platform_linux_bus::v1::systemd::{ServiceUnit, UserManager, settle_units};
 use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::exact::identifier::ServiceUnit as UnitName;
 use sesame_types::v1::{
-    GuardedRecord, HelperReport, LaunchDenial, LaunchFailure, LaunchFault, LaunchUnconfirmed,
-    ReportFailure, StopFailure, exact,
+    GuardedRecord, HelperReport, LaunchFailure, LaunchFault, LaunchUnconfirmed, ReportFailure,
+    StopFailure, exact,
 };
 use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -99,15 +103,10 @@ const UNIT_LAUNCHER: &str = "sesame";
 /// The format of [`Spec`]: its first byte. The helper is the binary at the
 /// launcher's path, which a package upgrade replaces before it restarts
 /// the launcher; a helper refuses a spec of another format.
-const SPEC_VERSION: u8 = 2;
+const SPEC_VERSION: u8 = 3;
 
-/// The most a spec may hold.
-const SPEC_LIMIT: usize = Spec::BYTES + 1;
-
-impl Contract for Spec<'_> {
-    // The version occupies one byte inside the length; the length itself is outside.
-    const BYTES: usize = 16 * 1024 * 1024 - 1;
-}
+/// The most a spec may hold, its version included.
+const SPEC_LIMIT: usize = <Spec as Contract>::BYTES + 1;
 
 /// How long the manager may take to release a unit's reference.
 const RELEASE_DEADLINE: Duration = Duration::from_secs(1);
@@ -120,24 +119,30 @@ const QUEUED_GRACE: Duration = Duration::from_millis(100);
 /// requester's wait allows for it (`sesame_types::v1::LAUNCH_REPLY_TIMEOUT`).
 const STOP_DEADLINE: Duration = sesame_types::v1::LAUNCH_STOP_DEADLINE;
 
-/// `spec` framed for the helper: its length, [`SPEC_VERSION`], postcard.
+/// `spec` framed for the helper: its length, [`SPEC_VERSION`], its encoding.
 /// The frame is allocated once at its size, so no copy of a secret is
-/// left in memory a reallocation freed.
-fn encode(scope: &Scope<'_, Spec<'_>>, spec: &Spec<'_>) -> Result<GuardedRecord, LaunchFault> {
-    exact::encode_framed(scope, spec, |size| {
+/// left in memory a reallocation freed. A spec may be megabytes, so its
+/// encoding yields the worker between slices.
+async fn encode(
+    scope: &Scope<'_, Sent<'_>>,
+    spec: &Sent<'_>,
+    deadline: impl Future<Output = ()>,
+) -> Result<GuardedRecord, LaunchFault> {
+    let header = |size| {
         let length = u32::try_from(size)
             .ok()
             .and_then(|size| size.checked_add(1))
             .ok_or(exact::EncodeError::TooLarge)?;
         let [a, b, c, d] = length.to_le_bytes();
         Ok([a, b, c, d, SPEC_VERSION])
-    })
-    .map_err(|error| match error {
-        exact::EncodeError::Allocation(_) => LaunchFault::Storage,
+    };
+    let encoded = exact::encode_framed_async(scope, spec, header, deadline)
+        .await
+        .map_err(|_| LaunchFault::Deadline)?;
+    encoded.map_err(|error| match error {
+        exact::EncodeError::Allocation(_) | exact::EncodeError::Unavailable => LaunchFault::Storage,
         exact::EncodeError::TooLarge => LaunchFault::SpecTooLarge,
-        exact::EncodeError::Codec(_) | exact::EncodeError::LengthChanged => {
-            LaunchFault::SpecInvalid
-        }
+        exact::EncodeError::Codec(_) => LaunchFault::SpecInvalid,
     })
 }
 
@@ -153,32 +158,32 @@ impl From<std::collections::TryReserveError> for FrameError {
 }
 
 impl FrameError {
-    fn report(self) -> LaunchFault {
+    fn report(self) -> HelperReport {
         match self {
             Self::Allocation(_cause) => {
                 say(&"launch frame allocation failed");
-                LaunchFault::Storage
+                HelperReport::Storage
             }
             Self::Read(error) => {
                 say(&format_args!(
                     "launch spec read failed: errno={:?}",
                     error.raw_os_error()
                 ));
-                LaunchFault::SpecRead
+                HelperReport::SpecRead
             }
         }
     }
 }
 
-fn read_frame(stream: &mut impl Read) -> Result<GuardedRecord, LaunchFault> {
+fn read_frame(stream: &mut impl Read) -> Result<GuardedRecord, HelperReport> {
     let mut length = [0_u8; 4];
     stream
         .read_exact(&mut length)
         .map_err(|error| FrameError::Read(error).report())?;
     let length = u32::from_le_bytes(length);
-    let size = usize::try_from(length).map_err(|_| LaunchFault::SpecTooLarge)?;
+    let size = usize::try_from(length).map_err(|_| HelperReport::SpecTooLarge)?;
     if size > SPEC_LIMIT {
-        return Err(LaunchFault::SpecTooLarge);
+        return Err(HelperReport::SpecTooLarge);
     }
     GuardedRecord::fill_exact(size, |frame| {
         stream.read_exact(frame).map_err(FrameError::Read)
@@ -194,25 +199,24 @@ fn read_frame(stream: &mut impl Read) -> Result<GuardedRecord, LaunchFault> {
 fn inspect_frame<T>(
     owner: &Governance,
     bytes: GuardedRecord,
-    use_spec: impl FnOnce(&Spec<'_>) -> T,
-) -> Result<T, LaunchFault> {
+    use_spec: impl FnOnce(&Received<'_, '_>) -> T,
+) -> Result<T, HelperReport> {
     match bytes.as_ref().split_first() {
         Some((&SPEC_VERSION, spec)) => borrowed::inspect(owner, spec, use_spec).map_err(|error| {
             if error == exact::DecodeError::LocalResource {
-                LaunchFault::Storage
+                HelperReport::Storage
             } else {
-                LaunchFault::SpecInvalid
+                HelperReport::SpecInvalid
             }
         }),
-        Some(_) => Err(LaunchFault::SpecVersion),
-        None => Err(LaunchFault::SpecInvalid),
+        Some(_) => Err(HelperReport::SpecVersion),
+        None => Err(HelperReport::SpecInvalid),
     }
 }
 
-fn read_spec(owner: &Governance, stream: &mut impl Read) -> Result<Replacement, LaunchFailure> {
-    let frame = read_frame(stream).map_err(LaunchFailure::Failed)?;
-    inspect_frame(owner, frame, |spec| Replacement::try_from(spec))
-        .map_err(LaunchFailure::Failed)?
+fn read_spec(owner: &Governance, stream: &mut impl Read) -> Result<Replacement, HelperReport> {
+    let frame = read_frame(stream)?;
+    inspect_frame(owner, frame, |spec| replacement(spec))?
 }
 
 /// Run the helper on report socket `report` (see the module
@@ -252,13 +256,11 @@ pub fn run_helper(owner: &Governance, report: &str) -> u8 {
                     "execution failed: errno={:?}",
                     sesame_types::v1::PrivateCause::errno(&error)
                 ));
-                let reason = path
-                    .into_os_string()
+                path.into_os_string()
                     .into_string()
-                    .map_or(LaunchFault::ExecutionTable, |path| LaunchFault::Execution {
-                        path,
-                    });
-                LaunchFailure::Failed(reason)
+                    .map_or(HelperReport::ExecutionTable, |path| {
+                        HelperReport::Execution { path: path.into() }
+                    })
             }
         },
     };
@@ -268,11 +270,7 @@ pub fn run_helper(owner: &Governance, report: &str) -> u8 {
             e.raw_os_error()
         ));
     }
-    let not_installed = matches!(
-        failure,
-        LaunchFailure::Denied(LaunchDenial::ProgramNotFound { .. })
-    );
-    if not_installed {
+    if matches!(failure, HelperReport::ProgramNotFound { .. }) {
         sesame_types::v1::EXIT_NOT_FOUND
     } else {
         sesame_types::v1::EXIT_CANNOT_INVOKE
@@ -289,49 +287,46 @@ fn say(message: &dyn std::fmt::Display) {
     );
 }
 
-impl TryFrom<&Spec<'_>> for Replacement {
-    type Error = LaunchFailure;
-
-    fn try_from(spec: &Spec<'_>) -> Result<Self, Self::Error> {
-        use std::ffi::OsStr;
-        let Some(program) = spec.argv.first() else {
-            return Err(LaunchFailure::Failed(LaunchFault::MissingProgram));
-        };
-        let pid = spec.application.then(|| std::process::id().to_string());
-        let env = match sesame_platform_unix::v1::execution::Environment::prepare(
-            |name| name.to_str().is_some_and(environment::removes),
-            spec.set
-                .iter()
-                .map(|entry| (entry.name.as_ref(), Some(entry.value.as_ref()))),
-            pid.iter()
-                .map(|id| (OsStr::new("GIO_LAUNCHED_DESKTOP_FILE_PID"), OsStr::new(id))),
-        ) {
-            Ok(env) => env,
-            Err(error) => {
-                say(&format_args!(
-                    "environment preparation failed: {}",
-                    error.kind()
-                ));
-                return Err(LaunchFailure::Failed(
-                    if error.kind() == std::io::ErrorKind::InvalidInput {
-                        LaunchFault::Environment
-                    } else {
-                        LaunchFault::Storage
-                    },
-                ));
-            }
-        };
-        let working_dir = spec.working_dir.map(|dir| Path::new(dir.0));
-        let resolved = exec::find_program(program.0, env.path(), working_dir)
-            .map_err(LaunchFailure::Denied)?;
-        Self::prepare(resolved, &spec.argv, env, working_dir).map_err(|error| {
+/// The kernel's tables for `spec`, guarded copies of what the frame holds.
+fn replacement(spec: &Received<'_, '_>) -> Result<Replacement, HelperReport> {
+    use std::ffi::OsStr;
+    let mut argv: Vec<&str> =
+        crate::v1::rows(spec.argv.len()).map_err(|_| HelperReport::Storage)?;
+    argv.extend(spec.argv.iter());
+    let Some(program) = argv.first() else {
+        return Err(HelperReport::MissingProgram);
+    };
+    let pid = spec.application.then(|| std::process::id().to_string());
+    let env = match sesame_platform_unix::v1::execution::Environment::prepare(
+        |name| name.to_str().is_some_and(environment::removes),
+        spec.set
+            .iter()
+            .map(|(name, value)| (OsStr::new(name), Some(OsStr::new(value)))),
+        pid.iter()
+            .map(|id| (OsStr::new("GIO_LAUNCHED_DESKTOP_FILE_PID"), OsStr::new(id))),
+    ) {
+        Ok(env) => env,
+        Err(error) => {
             say(&format_args!(
-                "execution preparation failed: {}",
+                "environment preparation failed: {}",
                 error.kind()
             ));
-            LaunchFailure::Failed(LaunchFault::ExecutionTable)
-        })
-    }
+            return Err(if error.kind() == std::io::ErrorKind::InvalidInput {
+                HelperReport::Environment
+            } else {
+                HelperReport::Storage
+            });
+        }
+    };
+    let working_dir = spec.working_dir.map(Path::new);
+    let resolved = exec::find_program(program, env.path(), working_dir)?;
+    Replacement::prepare(resolved, &argv, env, working_dir).map_err(|error| {
+        say(&format_args!(
+            "execution preparation failed: {}",
+            error.kind()
+        ));
+        HelperReport::ExecutionTable
+    })
 }
 
 /// A wrapper the application runs inside: a command line the helper's
@@ -368,7 +363,7 @@ pub struct Started {
     pub pid: Option<u32>,
     /// The unit the launch started. A wrapper may have run the
     /// application elsewhere (a terminal instance already running).
-    pub unit: String,
+    pub unit: UnitName,
     /// The process observation when its report closed.
     pub state: sesame_types::v1::ProcessState,
 }
@@ -586,11 +581,15 @@ impl Starter {
         if Instant::now() >= deadline {
             return Err(LaunchFailure::Failed(LaunchFault::Deadline));
         }
-        let unit = sesame_platform_linux_bus::v1::systemd::app_service_name(
+        let unit = UnitName::new(sesame_platform_linux_bus::v1::systemd::app_service_name(
             UNIT_LAUNCHER,
             start.entry_id,
             &uuid::Uuid::new_v4().simple().to_string(),
-        );
+        ))
+        .map_err(|_| {
+            tracing::error!("the application's ID makes no service unit's name");
+            LaunchFault::Configuration
+        })?;
         let report = format!("sesame-launch-{}", uuid::Uuid::new_v4().simple());
         let listener = SocketAddr::from_abstract_name(&report)
             .and_then(|address| std::os::unix::net::UnixListener::bind_addr(&address))
@@ -607,19 +606,15 @@ impl Starter {
             sesame_types::v1::own_text(HELPER_COMMAND).map_err(|_| LaunchFault::Storage)?,
             report,
         ];
-        let specs = self
-            .governance
-            .scope::<Spec<'_>>()
-            .run(tokio::time::sleep_until(deadline), |scope| {
-                specs(start, &helper, |spec| encode(scope, spec))
-            })
-            .await
-            .map_err(|_| LaunchFault::Deadline)??;
+        let frames = frames(&self.governance, start, &helper, || {
+            tokio::time::sleep_until(deadline)
+        })
+        .await?;
 
-        let launch = self.units.admit(&unit, deadline)?;
+        let launch = self.units.admit(unit.as_str(), deadline)?;
         let reported = tokio::time::timeout_at(
             deadline,
-            self.reported(start, &unit, &helper, &listener, specs, deadline),
+            self.reported(start, unit.as_str(), &helper, &listener, frames, deadline),
         )
         .await;
         let unknown = match reported {
@@ -732,7 +727,7 @@ impl Starter {
         unit: &str,
         helper: &[String],
         listener: &tokio::net::UnixListener,
-        specs: Vec<GuardedRecord>,
+        frames: Vec<GuardedRecord>,
         deadline: Instant,
     ) -> Result<Option<u32>, Incomplete> {
         use tokio::io::AsyncWriteExt;
@@ -752,7 +747,7 @@ impl Starter {
         // effective uid.
         let own_uid = rustix::process::geteuid().as_raw();
         let mut application = None;
-        for (stage, spec) in specs.into_iter().enumerate() {
+        for (stage, frame) in frames.into_iter().enumerate() {
             let (mut stream, peer) = loop {
                 let accepted = if stage == 0 {
                     listener.accept().await
@@ -794,10 +789,10 @@ impl Starter {
                 }
             };
             stream
-                .write_all(spec.as_ref())
+                .write_all(frame.as_ref())
                 .await
                 .map_err(|e| Incomplete::io(ReportFailure::Send, &e))?;
-            drop(spec);
+            drop(frame);
             match read_report(&self.governance.scope(), deadline, stream).await {
                 Ok(()) => {}
                 // Past the first stage the wrapper runs: only its unit's
@@ -848,42 +843,57 @@ fn in_unit(proc_root: &Path, pid: u32, unit: &str) -> bool {
     })
 }
 
-/// The specs the helpers of `start` receive, in the order they connect:
-/// the wrapper's (its command line ending in `helper`), then the
-/// application's.
-fn specs(
+/// The frames the helpers of `start` receive: [`specs`], encoded.
+async fn frames<D: Future<Output = ()>>(
+    owner: &Governance,
     start: &Start<'_>,
     helper: &[String],
-    mut emit: impl FnMut(&Spec<'_>) -> Result<GuardedRecord, LaunchFault>,
+    mut deadline: impl FnMut() -> D,
 ) -> Result<Vec<GuardedRecord>, LaunchFault> {
-    let mut frame =
-        |prefix: &[String], command: &[String], variables: &Variables<'_>, application| {
+    let specs = specs(start, helper)?;
+    let mut frames = crate::v1::rows(specs.len()).map_err(|_| LaunchFault::Storage)?;
+    for spec in &specs {
+        frames.push(encode(&owner.scope(), spec, deadline()).await?);
+    }
+    Ok(frames)
+}
+
+/// The specs the helpers of `start` receive, in the order they connect:
+/// the wrapper's (its command line ending in `helper`), then the
+/// application's. Each borrows its arguments and variables from the launch.
+fn specs<'a>(start: &Start<'a>, helper: &'a [String]) -> Result<Vec<Sent<'a>>, LaunchFault> {
+    let spec =
+        |prefix: &'a [String], command: &'a [String], variables: &'a Variables<'a>, application| {
             let count = prefix
                 .len()
                 .checked_add(command.len())
                 .ok_or(LaunchFault::Storage)?;
             let mut argv = crate::v1::rows(count).map_err(|_| LaunchFault::Storage)?;
-            argv.extend(prefix.iter().chain(command).map(|arg| Text(arg)));
-            let mut set =
-                crate::v1::rows(variables.iter().len()).map_err(|_| LaunchFault::Storage)?;
-            set.extend(
-                variables
+            argv.extend(
+                prefix
                     .iter()
-                    .map(|(&name, &value)| Variable::from((name, value))),
+                    .chain(command)
+                    .map(|arg| ByteSlice(arg.as_bytes())),
             );
-            emit(&Spec {
+            let mut set = crate::v1::rows(variables.len()).map_err(|_| LaunchFault::Storage)?;
+            set.extend(variables.iter().map(|(name, &value)| MapEntry {
+                key: ByteSlice(name.as_bytes()),
+                value,
+            }));
+            Ok(Spec {
                 argv,
-                set,
+                // The variables' order is their bytes' own.
+                set: CanonicalMap::from_entries(set).map_err(|_| LaunchFault::SpecInvalid)?,
                 application,
-                working_dir: start.working_dir.map(Text),
+                working_dir: start.working_dir.map(|dir| ByteSlice(dir.as_bytes())),
             })
         };
     let mut specs = crate::v1::rows(1 + usize::from(start.wrapper.is_some()))
         .map_err(|_| LaunchFault::Storage)?;
     if let Some(wrapper) = &start.wrapper {
-        specs.push(frame(wrapper.prefix, helper, wrapper.set, false)?);
+        specs.push(spec(wrapper.prefix, helper, wrapper.set, false)?);
     }
-    specs.push(frame(&[], start.argv, start.set, true)?);
+    specs.push(spec(&[], start.argv, start.set, true)?);
     Ok(specs)
 }
 
@@ -928,7 +938,7 @@ enum Incomplete {
 
 fn wrapper_result(
     application: HelperReport,
-    unit: String,
+    unit: UnitName,
     stopped: Result<(), StopFailure>,
 ) -> LaunchFailure {
     match stopped {
@@ -954,38 +964,33 @@ impl Incomplete {
 /// Only specs carry private arguments and environment values. Reports carry
 /// diagnostics, so a short failure can stay inline and readers grow on demand.
 fn write_report(
-    scope: &Scope<'_, LaunchFailure>,
+    scope: &Scope<'_, HelperReport>,
     stream: &mut impl Write,
-    failure: &LaunchFailure,
+    failure: &HelperReport,
 ) -> std::io::Result<()> {
     write_report_with(scope, stream, failure, Vec::try_reserve_exact)
 }
 
 fn write_report_with(
-    scope: &Scope<'_, LaunchFailure>,
+    scope: &Scope<'_, HelperReport>,
     stream: &mut impl Write,
-    failure: &LaunchFailure,
+    failure: &HelperReport,
     reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
 ) -> std::io::Result<()> {
     let mut inline = [0; 512];
     let mut storage = Vec::new();
-    let size = exact::encoded_len(scope, failure);
-    let fallback;
-    let (message, buffer) = match size {
+    let (message, buffer) = match exact::encoded_len(scope, failure) {
         Ok(len) if len <= inline.len() => (failure, &mut inline[..]),
         Ok(len) => {
             if reserve(&mut storage, len).is_err() {
-                fallback = LaunchFailure::Failed(LaunchFault::Storage);
-                (&fallback, &mut inline[..])
+                (&HelperReport::Storage, &mut inline[..])
             } else {
                 storage.resize(len, 0);
                 (failure, storage.as_mut_slice())
             }
         }
-        Err(_) => {
-            fallback = LaunchFailure::Failed(LaunchFault::ReportTooLarge);
-            (&fallback, &mut inline[..])
-        }
+        Err(exact::EncodeError::TooLarge) => (&HelperReport::ReportTooLarge, &mut inline[..]),
+        Err(_) => (&HelperReport::Storage, &mut inline[..]),
     };
     let report =
         exact::encode_into(scope, message, buffer).map_err(|_| std::io::ErrorKind::InvalidData)?;
@@ -994,24 +999,31 @@ fn write_report_with(
 
 /// What a helper's report says: nothing, when it executed its program (or
 /// was killed first), else the failure it wrote.
-fn parse_report(scope: &Scope<'_, LaunchFailure>, reported: &[u8]) -> Result<(), Incomplete> {
+async fn parse_report(
+    scope: &Scope<'_, HelperReport>,
+    reported: &[u8],
+    deadline: impl Future<Output = ()>,
+) -> Result<(), Incomplete> {
     if reported.is_empty() {
         return Ok(());
     }
-    Err(
-        match scope.inspect(reported, |failure| HelperReport::try_from(failure)) {
-            Ok(Ok(report)) => Incomplete::Reported(report),
-            Ok(Err(reason)) => Incomplete::Unknown(reason),
-            Err(exact::DecodeError::LocalResource) => Incomplete::Unknown(ReportFailure::Storage),
-            Err(_) => Incomplete::Unknown(ReportFailure::Malformed),
-        },
-    )
+    let held = scope
+        .hold_async::<HelperReport>(reported, deadline)
+        .await
+        .map_err(|_| Incomplete::Unknown(ReportFailure::Deadline))?;
+    Err(match held.map(|report| report.try_clone()) {
+        Ok(Ok(report)) => Incomplete::Reported(report),
+        Ok(Err(_)) | Err(exact::DecodeError::LocalResource) => {
+            Incomplete::Unknown(ReportFailure::Storage)
+        }
+        Err(_) => Incomplete::Unknown(ReportFailure::Malformed),
+    })
 }
 
 /// The report on `stream`, read to its end or to one byte past
 /// the report ceiling: a longer one is refused without waiting for its end.
 async fn read_report(
-    scope: &Scope<'_, LaunchFailure>,
+    scope: &Scope<'_, HelperReport>,
     deadline: Instant,
     mut stream: impl tokio::io::AsyncRead + Unpin,
 ) -> Result<(), Incomplete> {
@@ -1025,12 +1037,8 @@ async fn read_report(
             .await
             .map_err(|error| Incomplete::io(ReportFailure::Read, &error))?;
         if count == 0 {
-            return scope
-                .run(tokio::time::sleep_until(deadline), |admitted| {
-                    parse_report(admitted, &reported)
-                })
-                .await
-                .map_err(|_| Incomplete::Unknown(ReportFailure::Deadline))?;
+            let expiry = tokio::time::sleep_until(deadline);
+            return parse_report(scope, &reported, expiry).await;
         }
         if count > scope.bytes() - reported.len() {
             return Err(Incomplete::Unknown(ReportFailure::TooLarge));
@@ -1071,6 +1079,16 @@ pub fn helper_path() -> sesame_types::v1::Result<String> {
 mod tests {
     use super::*;
     use crate::v1::REFUSE_AFTER;
+    use sesame_types::v1::exact::test_seams::finished;
+    use std::future::pending;
+
+    fn encode(scope: &Scope<'_, Sent<'_>>, spec: &Sent<'_>) -> Result<GuardedRecord, LaunchFault> {
+        finished(super::encode(scope, spec, pending()))
+    }
+
+    fn parse_report(scope: &Scope<'_, HelperReport>, reported: &[u8]) -> Result<(), Incomplete> {
+        finished(super::parse_report(scope, reported, pending()))
+    }
 
     fn report_deadline() -> Instant {
         Instant::now() + Duration::from_secs(10)
@@ -1209,8 +1227,7 @@ mod tests {
             Ok(())
         );
         let mut bytes = Vec::new();
-        let short = LaunchFailure::Failed(LaunchFault::SpecRead);
-        write_report_with(&scope, &mut bytes, &short, |_, _| {
+        write_report_with(&scope, &mut bytes, &HelperReport::SpecRead, |_, _| {
             panic!("short report allocated")
         })
         .unwrap();
@@ -1222,9 +1239,9 @@ mod tests {
         write_report_with(
             &scope,
             &mut bytes,
-            &LaunchFailure::Failed(LaunchFault::Execution {
-                path: "x".repeat(1024),
-            }),
+            &HelperReport::Execution {
+                path: "x".repeat(1024).into(),
+            },
             |storage, _| storage.try_reserve_exact(usize::MAX),
         )
         .unwrap();
@@ -1237,7 +1254,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_report_is_rejected_before_the_peer_closes() {
         use tokio::io::AsyncWriteExt;
-        let length = LaunchFailure::BYTES + 1;
+        let length = HelperReport::BYTES + 1;
         let (reader, mut writer) = tokio::io::duplex(length);
         writer.write_all(&vec![0; length]).await.unwrap();
         let result = tokio::time::timeout(
@@ -1294,21 +1311,13 @@ mod tests {
 
     #[test]
     fn invalid_environment_is_refused_before_program_lookup_without_reflection() {
-        for set in [
-            vec![("", "secret")],
-            vec![("K=secret", "v")],
-            vec![("K", "secret\0v")],
-            vec![("K", "secret"), ("K", "other")],
-        ] {
-            let spec = Spec {
-                argv: vec![Text("missing-program")],
-                set: set.into_iter().map(Variable::from).collect(),
-                application: true,
-                working_dir: None,
-            };
+        let owner = Governance::start();
+        for variable in [("", "secret"), ("K=secret", "v"), ("K", "secret\0v")] {
+            let spec = spec(&["missing-program"], &[variable], Path::new("/"));
+            let frame = encode(&owner.scope(), &spec).unwrap();
             assert_eq!(
-                Replacement::try_from(&spec).err(),
-                Some(LaunchFailure::Failed(LaunchFault::Environment))
+                read_spec(&owner, &mut frame.as_ref()).err(),
+                Some(HelperReport::Environment)
             );
         }
     }
@@ -1324,10 +1333,8 @@ mod tests {
             let mut input = read_frame(&mut frame.as_ref()).unwrap();
             let length = input.as_ref().len();
             let released = input.observe_release();
-            let result = inspect_frame(&Governance::start(), input, |wire| {
-                Replacement::try_from(wire)
-            })
-            .unwrap();
+            let result =
+                inspect_frame(&Governance::start(), input, |wire| replacement(wire)).unwrap();
             assert_eq!(released.try_recv().unwrap(), (length, true));
             assert_eq!(result.is_ok(), argument == "private");
             drop(result);
@@ -1336,12 +1343,14 @@ mod tests {
 
     #[test]
     fn spec_limit_includes_the_version_and_excludes_the_length() {
-        // Version, argv count, four-byte string length, set count, bool, option.
+        // The version, the map's head, `0: [` and the argument's five-byte
+        // head, `1: {}`, `2: true`.
+        const AROUND: usize = 1 + 1 + 2 + 5 + 2 + 2;
         let limit = SPEC_LIMIT;
-        let argument = "x".repeat(limit - 9 + 1);
+        let argument = "x".repeat(limit - AROUND + 1);
         let mut spec = Spec {
-            argv: vec![Text(&argument[..argument.len() - 1])],
-            set: vec![],
+            argv: vec![ByteSlice(&argument.as_bytes()[1..])],
+            set: CanonicalMap::default(),
             application: true,
             working_dir: None,
         };
@@ -1350,10 +1359,11 @@ mod tests {
         let frame = encode(&scope, &spec).unwrap();
         assert_eq!(frame.as_ref().len(), limit + 4);
         inspect_frame(&owner, read_frame(&mut frame.as_ref()).unwrap(), |read| {
-            assert_eq!(read.argv[0].0.len(), limit - 9);
+            let read = read.argv.iter().next().unwrap();
+            assert_eq!(read.len(), limit - AROUND);
         })
         .unwrap();
-        spec.argv[0] = Text(&argument);
+        spec.argv[0] = ByteSlice(argument.as_bytes());
         assert_eq!(
             encode(&scope, &spec).unwrap_err(),
             LaunchFault::SpecTooLarge
@@ -1362,14 +1372,14 @@ mod tests {
 
     #[test]
     fn launch_spec_rejects_a_suffix_inside_the_declared_length() {
-        // Version 2, argv ["a"], no variables, application, no directory.
-        let mut frame = [7, 0, 0, 0, 2, 1, 1, b'a', 0, 1, 0, 0];
+        // Version 3, {0: ['a'], 1: {}, 2: true}, then a byte of no spec.
+        let mut frame = *b"\x0a\0\0\0\x03\xa3\x00\x81\x41a\x01\xa0\x02\xf5\0";
         let owner = Governance::start();
-        inspect_frame(&owner, read_frame(&mut &frame[..11]).unwrap(), |spec| {
-            assert_eq!(spec.argv, [Text("a")]);
+        inspect_frame(&owner, read_frame(&mut &frame[..14]).unwrap(), |spec| {
+            assert!(spec.argv.iter().eq(["a"]));
         })
         .unwrap();
-        frame[0] = 8;
+        frame[0] += 1;
         assert!(
             inspect_frame(&owner, read_frame(&mut &frame[..]).unwrap(), |_| panic!(
                 "invalid spec dispatched"
@@ -1380,7 +1390,7 @@ mod tests {
 
     #[test]
     fn a_second_failure_report_makes_the_start_unconfirmed() {
-        let failure = LaunchFailure::Failed(LaunchFault::MissingProgram);
+        let failure = HelperReport::MissingProgram;
         let mut report = Vec::new();
         write_report(&Governance::start().scope(), &mut report, &failure).unwrap();
         assert_eq!(
@@ -1396,26 +1406,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_at_the_limit_fits_and_a_larger_failure_still_reports() {
-        // Two variant codes and a three-byte length precede the path.
-        let execution = |size| {
-            LaunchFailure::Failed(LaunchFault::Execution {
-                path: "x".repeat(size),
-            })
+        // `[8, {0:` and the path's three-byte head.
+        const AROUND: usize = 4 + 3;
+        let execution = |size: usize| HelperReport::Execution {
+            path: "x".repeat(size).into(),
         };
         let owner = Governance::start();
         let scope = owner.scope();
-        let failure = execution(LaunchFailure::BYTES - 5);
+        let failure = execution(HelperReport::BYTES - AROUND);
         let mut report = Vec::new();
         write_report(&scope, &mut report, &failure).unwrap();
-        assert_eq!(report.len(), LaunchFailure::BYTES);
+        assert_eq!(report.len(), HelperReport::BYTES);
         assert_eq!(
             read_report(&scope, report_deadline(), report.as_slice()).await,
-            Err(Incomplete::Reported(HelperReport::Execution {
-                path: "x".repeat(LaunchFailure::BYTES - 5)
-            }))
+            Err(Incomplete::Reported(failure))
         );
         report.clear();
-        write_report(&scope, &mut report, &execution(LaunchFailure::BYTES - 4)).unwrap();
+        let larger = execution(HelperReport::BYTES - AROUND + 1);
+        write_report(&scope, &mut report, &larger).unwrap();
         assert_eq!(
             parse_report(&scope, &report),
             Err(Incomplete::Reported(HelperReport::ReportTooLarge))
@@ -1425,27 +1433,27 @@ mod tests {
     #[test]
     fn a_helper_can_only_report_its_own_execution() {
         for (bytes, expected) in [
-            (&[1, 3][..], HelperReport::Storage),
-            (&[1, 4], HelperReport::SpecTooLarge),
-            (&[1, 5], HelperReport::SpecInvalid),
-            (&[1, 6], HelperReport::SpecVersion),
-            (&[1, 7], HelperReport::SpecRead),
-            (&[1, 8], HelperReport::MissingProgram),
-            (&[1, 9], HelperReport::Environment),
-            (&[1, 10], HelperReport::ExecutionTable),
+            (&[0][..], HelperReport::Storage),
+            (&[1], HelperReport::SpecTooLarge),
+            (&[2], HelperReport::SpecInvalid),
+            (&[3], HelperReport::SpecVersion),
+            (&[4], HelperReport::SpecRead),
+            (&[5], HelperReport::MissingProgram),
+            (&[6], HelperReport::Environment),
+            (&[7], HelperReport::ExecutionTable),
             (
-                b"\x01\x0b\x02/a",
+                b"\x82\x08\xa1\x00\x42/a",
                 HelperReport::Execution { path: "/a".into() },
             ),
-            (&[1, 13], HelperReport::ReportTooLarge),
+            (&[9], HelperReport::ReportTooLarge),
             (
-                b"\x00\x0d\x01a",
+                b"\x82\x0a\xa1\x00\x41a",
                 HelperReport::ProgramNotFound {
                     program: "a".into(),
                 },
             ),
             (
-                b"\x00\x0e\x02/a",
+                b"\x82\x0b\xa1\x00\x42/a",
                 HelperReport::ProgramNotExecutable { path: "/a".into() },
             ),
         ] {
@@ -1458,17 +1466,20 @@ mod tests {
             };
             assert_eq!(actual, expected);
             let mut encoded = Vec::new();
-            write_report(&Governance::start().scope(), &mut encoded, &actual.into()).unwrap();
+            write_report(&Governance::start().scope(), &mut encoded, &actual).unwrap();
             assert_eq!(encoded, bytes);
         }
         for bytes in [
-            b"\x00\x00\x01\x04work".as_slice(),
-            &[1, 0],
-            &[1, 2],
-            &[1, 16],
-            &[2, 0],
-            &[2, 4, 1, b'u', 0],
-            b"\x01\x07private",
+            // No such report, a payload missing or not declared, a path that
+            // is no text, and what only the launcher may state: a locked
+            // vault, and a start of unknown completion.
+            &[12][..],
+            &[8],
+            b"\x82\x00\xa0",
+            b"\x82\x08\xa1\x00\x41\xff",
+            b"\x67private",
+            b"\x82\x00\x82\x00\xa1\x00\x81\x64work",
+            b"\x82\x02\x00",
         ] {
             assert_eq!(
                 parse_report(&Governance::start().scope(), bytes),
@@ -1482,18 +1493,19 @@ mod tests {
         let failed = || HelperReport::Execution {
             path: "/bin/app".into(),
         };
+        let unit = || UnitName::new("app.service").unwrap();
         assert_eq!(
-            wrapper_result(failed(), "app.service".into(), Ok(())),
+            wrapper_result(failed(), unit(), Ok(())),
             LaunchFailure::Failed(LaunchFault::Execution {
                 path: "/bin/app".into()
             })
         );
         for reason in [StopFailure::Manager, StopFailure::Deadline] {
             assert_eq!(
-                wrapper_result(failed(), "app.service".into(), Err(reason)),
+                wrapper_result(failed(), unit(), Err(reason)),
                 LaunchFailure::Failed(LaunchFault::WrapperStop {
                     application: failed(),
-                    unit: "app.service".into(),
+                    unit: unit(),
                     reason
                 })
             );
@@ -1510,34 +1522,28 @@ mod tests {
             matches!(garbled, Err(Incomplete::Unknown(_))),
             "{garbled:?}"
         );
-        let failure = LaunchFailure::Denied(LaunchDenial::ProgramNotFound {
+        let failure = HelperReport::ProgramNotFound {
             program: "absent".into(),
-        });
+        };
         let mut reported = Vec::new();
-        write_report(&Governance::start().scope(), &mut reported, &failure).unwrap();
+        write_report(&scope, &mut reported, &failure).unwrap();
         assert_eq!(
             parse_report(&scope, &reported),
-            Err(Incomplete::Reported(HelperReport::ProgramNotFound {
-                program: "absent".into()
-            }))
+            Err(Incomplete::Reported(failure))
         );
     }
 
     #[test]
     fn specs_are_framed_versioned_and_bounded() {
-        let spec = Spec {
-            argv: vec![Text("a"), Text("e\u{301}")],
-            set: vec![Variable::from(("K", "v\u{301}"))],
-            application: true,
-            working_dir: None,
-        };
+        let spec = spec(&["a", "e\u{301}"], &[("K", "v\u{301}")], Path::new("/"));
         let frame = encode(&Governance::start().scope(), &spec).unwrap();
         let frame = frame.as_ref();
         let owner = Governance::start();
         inspect_frame(&owner, read_frame(&mut &frame[..]).unwrap(), |read| {
-            assert_eq!(read.argv, spec.argv);
-            assert_eq!(read.set, spec.set);
+            assert!(read.argv.iter().eq(["a", "e\u{301}"]));
+            assert!(read.set.iter().eq([("K", "v\u{301}")]));
             assert!(read.application);
+            assert_eq!(read.working_dir, Some("/"));
         })
         .unwrap();
         assert!(
@@ -1556,12 +1562,11 @@ mod tests {
     /// Even a malformed variable name may include a secret assignment.
     #[test]
     fn a_spec_shows_no_variable_value() {
-        let spec = Spec {
-            argv: vec![Text("app"), Text("secret argument")],
-            set: vec![Variable::from(("API_TOKEN", "secret value"))],
-            application: true,
-            working_dir: None,
-        };
+        let spec = spec(
+            &["app", "secret argument"],
+            &[("API_TOKEN", "secret value")],
+            Path::new("/"),
+        );
         let shown = format!("{spec:?}");
         assert!(!shown.contains("API_TOKEN"), "{shown}");
         assert!(!shown.contains("secret"), "{shown}");
@@ -1622,7 +1627,7 @@ mod tests {
     /// process id, its exit status, the process the kernel names as the
     /// report connection's peer, and what it reported.
     async fn helped(
-        spec: &Spec<'_>,
+        spec: &Sent<'_>,
     ) -> (
         u32,
         std::process::ExitStatus,
@@ -1688,10 +1693,7 @@ mod tests {
     async fn only_the_window_creator_inherits_activation_after_exec() {
         let mut profile = environment::ProfileEnv::default();
         profile
-            .set(
-                "XDG_ACTIVATION_TOKEN".into(),
-                zeroize::Zeroizing::new("profile".into()),
-            )
+            .insert("XDG_ACTIVATION_TOKEN".into(), "profile".try_into().unwrap())
             .unwrap();
         let gpu = [("DESKTOP_STARTUP_ID".into(), "gpu".into())];
         let observe =
@@ -1737,10 +1739,9 @@ mod tests {
                 }),
             };
             let owner = Governance::start();
-            let frames = specs(&start, &helper_command(), |spec| {
-                encode(&owner.scope(), spec)
-            })
-            .unwrap();
+            let frames = frames(&owner, &start, &helper_command(), pending)
+                .await
+                .unwrap();
             let (_, status, _, reported) = run_frames(&frames).await;
             assert_eq!(reported, Ok(()));
             assert!(status.success(), "{status}");
@@ -1757,12 +1758,17 @@ mod tests {
         }
     }
 
-    fn spec<'a>(argv: &[&'a str], set: &[(&'a str, &'a str)], dir: &'a Path) -> Spec<'a> {
+    fn spec<'a>(argv: &[&'a str], set: &[(&'a str, &'a str)], dir: &'a Path) -> Sent<'a> {
+        let bytes = |text: &'a str| ByteSlice(text.as_bytes());
+        let mut variables = CanonicalMap::default();
+        for &(name, value) in set {
+            variables.insert(bytes(name), bytes(value)).unwrap();
+        }
         Spec {
-            argv: argv.iter().copied().map(Text).collect(),
-            set: set.iter().copied().map(Variable::from).collect(),
+            argv: argv.iter().copied().map(bytes).collect(),
+            set: variables,
             application: true,
-            working_dir: Some(Text(dir.to_str().unwrap())),
+            working_dir: Some(bytes(dir.to_str().unwrap())),
         }
     }
 
@@ -1800,11 +1806,7 @@ mod tests {
         let fields: Vec<&str> = text.split('|').collect();
         assert_eq!(fields[0], pid.to_string(), "the GIO id is its own");
         assert_eq!(fields[1], pid.to_string(), "exec kept the helper's id");
-        assert_eq!(
-            Text(fields[2]),
-            Text("secret value"),
-            "application variable mismatch"
-        );
+        assert!(fields[2] == "secret value", "application variable mismatch");
         assert_eq!(fields[3], "unset", "another launch's token is removed");
         assert_eq!(
             Path::new(fields[4]).canonicalize().unwrap(),
@@ -1922,9 +1924,9 @@ mod tests {
         let helper = ["/h".to_owned(), "exec".to_owned(), "name".to_owned()];
         let argv = ["app".to_owned()];
         let mut outer = Variables::default();
-        outer.set("TOKEN", "t").unwrap();
+        outer.insert("TOKEN", ByteSlice(b"t")).unwrap();
         let mut inner = Variables::default();
-        inner.set("SECRET", "s").unwrap();
+        inner.insert("SECRET", ByteSlice(b"s")).unwrap();
         let start = Start {
             entry_id: "a",
             description: "A",
@@ -1938,46 +1940,37 @@ mod tests {
             }),
         };
         let owner = Governance::start();
-        // Refuse the frame list, then argv and variables for each stage.
-        for failure in 0..5 {
+        // Refuse the spec list, argv and variables for each stage, then the
+        // frame list: nothing is encoded until every spec is made.
+        for failure in 0..6 {
             REFUSE_AFTER.set(Some(failure));
-            let mut released = None;
-            let result = specs(&start, &helper, |wire| {
-                assert!(!wire.application);
-                let mut frame = encode(&owner.scope(), wire)?;
-                released = Some((frame.as_ref().len(), frame.observe_release()));
-                Ok(frame)
-            });
+            let result = finished(frames(&owner, &start, &helper, pending));
             assert_eq!(result.unwrap_err(), LaunchFault::Storage);
             assert_eq!(REFUSE_AFTER.get(), None);
-            assert_eq!(released.is_some(), failure >= 3);
-            if let Some((length, release)) = released {
-                assert_eq!(release.try_recv().unwrap(), (length, true));
-                assert_eq!(
-                    release.try_recv(),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected)
-                );
-            }
         }
-        let specs = specs(&start, &helper, |wire| encode(&owner.scope(), wire)).unwrap();
-        assert_eq!(specs.len(), 2);
+        // Past the deadline no frame is made.
+        let expired = finished(frames(&owner, &start, &helper, || std::future::ready(())));
+        assert_eq!(expired.unwrap_err(), LaunchFault::Deadline);
+        let frames = finished(frames(&owner, &start, &helper, pending)).unwrap();
+        assert_eq!(frames.len(), 2);
         inspect_frame(
             &owner,
-            read_frame(&mut specs[0].as_ref()).unwrap(),
+            read_frame(&mut frames[0].as_ref()).unwrap(),
             |read| {
-                assert_eq!(read.argv, ["term", "-e", "/h", "exec", "name"].map(Text));
+                let argv = ["term", "-e", "/h", "exec", "name"];
+                assert!(read.argv.iter().eq(argv));
                 assert!(!read.application);
-                assert_eq!(read.set, [Variable::from(("TOKEN", "t"))]);
+                assert!(read.set.iter().eq([("TOKEN", "t")]));
             },
         )
         .unwrap();
         inspect_frame(
             &owner,
-            read_frame(&mut specs[1].as_ref()).unwrap(),
+            read_frame(&mut frames[1].as_ref()).unwrap(),
             |read| {
-                assert_eq!(read.argv, [Text("app")]);
+                assert!(read.argv.iter().eq(["app"]));
                 assert!(read.application);
-                assert_eq!(read.set, [Variable::from(("SECRET", "s"))]);
+                assert!(read.set.iter().eq([("SECRET", "s")]));
             },
         )
         .unwrap();

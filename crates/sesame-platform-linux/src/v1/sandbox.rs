@@ -47,7 +47,7 @@ use landlock::{
 };
 use rustix::io_uring::{IoringOp, IoringRegisterOp, IoringSqeFlags};
 use sesame_types::v1::{
-    Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, describe,
+    Floor, KernelEnforcement, LandlockEnforcement, SandboxProtection, SandboxProtections, describe,
 };
 
 /// The Landlock ABI the ruleset is written against: every right and scope
@@ -118,14 +118,12 @@ fn enforced(protection: SandboxProtection) -> bool {
     }
 }
 
-/// The protections the running kernel does not enforce, in the order of
-/// `SandboxProtection::ALL`: empty on Linux 7.2 or later, every Landlock
-/// protection without Landlock. Restricts nothing.
+/// The protections the running kernel does not enforce: none on Linux 7.2
+/// or later, every Landlock protection without Landlock. Restricts nothing.
 #[must_use]
-pub fn kernel_gaps() -> Vec<SandboxProtection> {
-    SandboxProtection::ALL
-        .iter()
-        .copied()
+pub fn kernel_gaps() -> SandboxProtections {
+    SandboxProtections::ALL
+        .members()
         .filter(|protection| !enforced(*protection))
         .collect()
 }
@@ -144,10 +142,10 @@ pub fn running_kernel() -> String {
 /// The enforcement [`apply_landlock`] reports on a kernel with `gaps`,
 /// which the gaps that are not Landlock's do not change.
 #[must_use]
-pub fn landlock_enforcement(gaps: &[SandboxProtection]) -> LandlockEnforcement {
-    if !gaps.iter().any(|gap| landlock_rights(*gap).is_some()) {
+pub fn landlock_enforcement(gaps: SandboxProtections) -> LandlockEnforcement {
+    if !gaps.members().any(|gap| landlock_rights(gap).is_some()) {
         LandlockEnforcement::FullyEnforced
-    } else if gaps.contains(&SandboxProtection::Filesystem) {
+    } else if gaps.contains(SandboxProtection::Filesystem) {
         LandlockEnforcement::NotEnforced
     } else {
         LandlockEnforcement::PartiallyEnforced
@@ -210,7 +208,7 @@ pub fn apply_landlock(
     let abi = SANDBOX_ABI;
     let gaps = kernel_gaps();
     required
-        .hold(&gaps, &running_kernel())
+        .hold(gaps, &running_kernel())
         .map_err(sesame_types::v1::Error::Platform)?;
     let landlock_error = |what: &str, e: RulesetError| {
         sesame_types::v1::Error::Platform(format!("landlock {what} failed: {e}"))
@@ -220,10 +218,10 @@ pub fn apply_landlock(
     // additions (`Compatible::set_compatibility`).
     let mut ruleset = required
         .protections()
-        .iter()
+        .members()
         .try_fold(
             Ruleset::default().set_compatibility(CompatLevel::HardRequirement),
-            |ruleset, protection| handle(ruleset, *protection),
+            handle,
         )
         .map(|r| r.set_compatibility(CompatLevel::BestEffort))
         .and_then(|r| r.handle_access(AccessFs::from_all(abi)))
@@ -290,7 +288,7 @@ pub fn apply_landlock(
         .restrict_self()
         .map_err(|e| landlock_error("restrict_self", e))?;
     Ok(KernelEnforcement {
-        landlock: reported_enforcement(&status, &gaps),
+        landlock: reported_enforcement(&status, gaps),
         unenforced: gaps,
     })
 }
@@ -526,7 +524,7 @@ pub fn restrict_io_uring(allowance: &IoUringAllowance) -> sesame_types::v1::Resu
 /// what the kernel lacks (`gaps`).
 fn reported_enforcement(
     status: &landlock::RestrictionStatus,
-    gaps: &[SandboxProtection],
+    gaps: SandboxProtections,
 ) -> LandlockEnforcement {
     let kernel_abi = match status.landlock {
         LandlockStatus::Available {
@@ -1346,8 +1344,9 @@ mod tests {
         let gaps = kernel_gaps();
         assert_eq!(
             run_child(STATUS, Path::new("status")).code(),
-            Some(code_of(landlock_enforcement(&gaps))),
-            "gaps: {gaps:?}"
+            Some(code_of(landlock_enforcement(gaps))),
+            "gaps: {}",
+            sesame_types::v1::names(gaps)
         );
     }
 
@@ -1357,22 +1356,21 @@ mod tests {
     #[test]
     fn a_floor_is_enforced_or_refused() {
         let gaps = kernel_gaps();
-        let met: Vec<SandboxProtection> = SandboxProtection::ALL
-            .iter()
-            .copied()
-            .filter(|p| !gaps.contains(p))
+        let met: SandboxProtections = SandboxProtections::ALL
+            .members()
+            .filter(|protection| !gaps.contains(*protection))
             .collect();
         assert_eq!(
-            Floor::from(met.as_slice()).hold(&gaps, &running_kernel()),
+            Floor::<SandboxProtection>::stated(met).hold(gaps, &running_kernel()),
             Ok(())
         );
-        let floor = met.iter().try_fold(
+        let floor = met.members().try_fold(
             Ruleset::default().set_compatibility(CompatLevel::HardRequirement),
-            |ruleset, protection| handle(ruleset, *protection),
+            handle,
         );
         assert!(floor.is_ok(), "{floor:?}");
-        if let Some(missing) = gaps.first() {
-            let unmet = Floor::from(std::slice::from_ref(missing));
+        if let Some(missing) = gaps.members().next() {
+            let unmet = Floor::stated(SandboxProtections::from(missing));
             let error = apply_landlock(&[], &unmet).unwrap_err().to_string();
             assert!(
                 error.contains(&format!(
@@ -1455,15 +1453,22 @@ mod tests {
     fn the_enforcement_is_what_the_landlock_gaps_leave() {
         use SandboxProtection::Udp;
         assert_eq!(
-            landlock_enforcement(&[]),
+            landlock_enforcement(SandboxProtections::EMPTY),
             LandlockEnforcement::FullyEnforced
         );
         assert_eq!(
-            landlock_enforcement(&[Udp]),
+            landlock_enforcement(SandboxProtections::from(Udp)),
             LandlockEnforcement::PartiallyEnforced
         );
+        // The one gap that is not Landlock's leaves Landlock whole.
         assert_eq!(
-            landlock_enforcement(&SandboxProtection::ALL),
+            landlock_enforcement(SandboxProtections::from(
+                SandboxProtection::IoUringOperations
+            )),
+            LandlockEnforcement::FullyEnforced
+        );
+        assert_eq!(
+            landlock_enforcement(SandboxProtections::ALL),
             LandlockEnforcement::NotEnforced
         );
     }
@@ -1506,15 +1511,14 @@ mod tests {
     /// `io_uring` restriction is in, so that one is not in the order.
     #[test]
     fn the_landlock_gaps_are_the_protections_after_the_kernels_last() {
-        let landlock = |protections: &[SandboxProtection]| -> Vec<SandboxProtection> {
+        let landlock = |protections: SandboxProtections| -> Vec<SandboxProtection> {
             protections
-                .iter()
-                .copied()
+                .members()
                 .filter(|protection| landlock_rights(*protection).is_some())
                 .collect()
         };
-        let gaps = landlock(&kernel_gaps());
-        let all = landlock(&SandboxProtection::ALL);
+        let gaps = landlock(kernel_gaps());
+        let all = landlock(SandboxProtections::ALL);
         assert_eq!(gaps.as_slice(), &all[all.len() - gaps.len()..]);
     }
 

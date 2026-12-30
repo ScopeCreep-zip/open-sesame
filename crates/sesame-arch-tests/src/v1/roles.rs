@@ -105,13 +105,23 @@ pub(super) fn storage_consumer(source: &str, target: &str) -> bool {
 
 pub(super) const EXTERNAL_FORMATS: [&str; 4] = ["serde_json", "toml", "toml_edit", "plist"];
 
+/// Every internal contract has the one binary codec, `dcbor`. A second would
+/// give a record two encodings, so no package links one, a test included.
+const OTHER_BINARY_CODECS: [&str; 5] =
+    ["postcard", "bincode", "ciborium", "rmp_serde", "serde_cbor"];
+
+/// Whether `target`, a package's name or the crate a path begins with, is a
+/// binary codec beside `dcbor`.
+pub(super) fn other_binary_codec(target: &str) -> bool {
+    OTHER_BINARY_CODECS.contains(&target.replace('-', "_").as_str())
+}
+
 pub(super) fn format_crate(target: &str) -> bool {
-    EXTERNAL_FORMATS.contains(&target) || matches!(target, "postcard" | "dcbor")
+    EXTERNAL_FORMATS.contains(&target) || other_binary_codec(target) || target == "dcbor"
 }
 
 pub(super) fn permits_format(source: &str, target: &str, development: bool) -> bool {
     match target {
-        "postcard" => source == "sesame-types",
         // CLI, forge and tooling
         // publish or consume external documents. Fixtures supply independent bytes.
         "serde_json" => {
@@ -125,7 +135,23 @@ pub(super) fn permits_format(source: &str, target: &str, development: bool) -> b
                         | "xtask"
                 )
         }
-        _ => true,
+        // The owners of documents another program or an operator writes: the
+        // configuration, the command line's reports, the JSON reader, Apple's
+        // property lists and the checker's own report.
+        "serde" => {
+            development
+                || matches!(
+                    source,
+                    "sesame-types"
+                        | "sesame-config"
+                        | "sesame-cli"
+                        | "sesame-workspace"
+                        | "sesame-storage-macos"
+                        | "sesame-arch-tests"
+                        | "xtask"
+                )
+        }
+        _ => !other_binary_codec(target),
     }
 }
 

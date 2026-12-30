@@ -1,7 +1,7 @@
 # Testing Methodology
 
 Open Sesame uses a layered testing strategy: unit tests beside the code they cover, integration
-tests per crate, and property-based tests for wire and identifier types.
+tests per crate, and literal vectors for every encoded type.
 
 ## Test Categories
 
@@ -18,16 +18,19 @@ Integration tests live in `<crate>/tests/` directories and test cross-module beh
 
 | File | Test Count | Scope |
 | --- | --- | --- |
-| `core-ipc/tests/socket_integration.rs` | 24 | Noise IK encrypted IPC: suites, connect, pub/sub, request/response, clearance enforcement, identity binding, unicast routing, key rotation |
-| `open-sesame/tests/cli_integration.rs` | 18 | CLI argument parsing, help output, exit codes (no running daemon required) |
-| `core-ipc/tests/daemon_keypair.rs` | 5 | Keypair persistence, file permissions, tamper detection, bus endpoint record |
-| `core-memory/tests/guard_page_sigsegv.rs` | 4 | Guard page SIGSEGV verification via subprocess harness |
+| `sesame-bus/tests/v1/sessions.rs` | 34 | A hub and its diallers over a real socket: carrying requests and events, who may ask and publish, levels, refusals, cipher suites, key rotation |
+| `sesame-cli/tests/v1/cli_integration.rs` | 18 | CLI argument parsing, help output, exit codes (no running daemon required) |
+| `sesame-memory/tests/v1/guard_page_sigsegv.rs` | 4 | Guard page SIGSEGV verification via subprocess harness |
 
-### Property-Based Tests (proptest)
+The bus's key files have unit tests of their own in `sesame-bus/src/v1/keys.rs`.
 
-`core-types` uses `proptest` to generate random inputs for serialization round-trips (postcard and
-JSON) of identifiers (`ProfileId`, `WindowId`, `AgentId`, `AppId`, `TrustProfileName`), geometry, and
-sensitivity classes.
+### Wire Vectors
+
+A type that is sent or stored is compared with bytes written by hand, in both directions. A round
+trip alone would accept any mistake the encoder and decoder share. The helpers in
+`sesame-types/src/v1/exact/test_seams.rs` also refuse every shortened form of a vector and any bytes
+after it, and each type's own cases add the forms it must refuse: an unknown number, an unknown or
+missing field, and a value outside its rule.
 
 ## Test Isolation
 

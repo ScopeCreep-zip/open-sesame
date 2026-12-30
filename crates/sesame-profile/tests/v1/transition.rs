@@ -1,14 +1,18 @@
 use sesame_profile::v1::AuditAction;
 use sesame_profile::v1::transition::{TransitionPhase, TransitionRecord, TransitionReplay};
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionIntent,
+    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionId, TransitionIntent,
     TransitionOutcome, TransitionUncertainty, TrustProfileName,
 };
 use uuid::Uuid;
 
+fn operation(number: u128) -> TransitionId {
+    TransitionId::new(Uuid::from_u128(number)).expect("a fixture's operation is not nil")
+}
+
 fn intent() -> TransitionIntent {
     TransitionIntent {
-        operation_id: Uuid::from_u128(1),
+        operation_id: operation(1),
         target: ProfileId::from_uuid(Uuid::from_u128(2)),
         profile: TrustProfileName::try_from("work").unwrap(),
         requested_by: DaemonId::new(),
@@ -87,7 +91,7 @@ fn compensation_requires_a_distinct_identity_and_inverse_same_target() {
         .apply(&TransitionRecord::Intent(original.clone()))
         .unwrap();
     let mut compensation = original.clone();
-    compensation.operation_id = Uuid::from_u128(3);
+    compensation.operation_id = operation(3);
     compensation.compensates = Some(original.operation_id);
     assert!(
         replay

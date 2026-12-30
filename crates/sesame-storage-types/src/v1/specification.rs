@@ -1,41 +1,91 @@
 //! Explicit lifecycle intent, independent of conflict-handling preferences.
 
-use serde::{Deserialize, Serialize};
-use sesame_types::v1::exact::identifier;
+use dcbor::deranged::RangedU32;
+use dcbor::{
+    CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, RuledText, State, Step,
+    ValueRule, Verbatim,
+};
+use sesame_types::v1::exact::Positive;
+use sesame_types::v1::exact::identifier::Lookup;
 
 pub use super::lifecycle::RequestedOutcome;
 use super::policy::{AdoptionPolicy, AvailabilityPolicy, EncryptionPolicy, UnlockPolicy};
 pub use super::policy::{MountPointError, WorkspaceMountPoint, WorkspaceStorageSpec};
 use super::scope::AccountTarget;
 
-/// Wire variants: 0 `Directory`, 1 `Dedicated` (0 `backing`, 1 `filesystem`), 2 `Apfs`.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub enum StorageShape {
-    Directory = 0,
+    #[cbor(n = 0)]
+    Directory,
+    #[cbor(n = 1)]
     Dedicated {
+        #[cbor(n = 0)]
         backing: BackingSelection,
+        #[cbor(n = 1)]
         filesystem: LinuxFilesystem,
-    } = 1,
-    Apfs = 2,
+    },
+    #[cbor(n = 2)]
+    Apfs,
 }
 
-/// Wire variants: 0 `ManagedImage` (0 `size_bytes`), 1 `ApprovedDevice` (0 `selection`).
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub enum BackingSelection {
     /// The helper chooses custody and location from administrative policy.
-    ManagedImage { size_bytes: std::num::NonZeroU64 } = 0,
+    #[cbor(n = 0)]
+    ManagedImage {
+        #[cbor(n = 0)]
+        size_bytes: Positive,
+    },
     /// Names an administrator-defined device selection, not a native pathname.
-    ApprovedDevice { selection: DeviceSelection } = 1,
+    #[cbor(n = 1)]
+    ApprovedDevice {
+        #[cbor(n = 0)]
+        selection: DeviceSelection,
+    },
 }
 
 /// Identifier in administrator-controlled device policy, never an OS path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DeviceSelection(#[serde(with = "identifier::selection")] String);
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct DeviceSelection(RuledText<DeviceSelectionRule>);
+
+/// The one statement of a device selection's rule.
+pub enum DeviceSelectionRule {}
+
+/// No selection ends after `.` or `..` alone.
+impl ValueRule for DeviceSelectionRule {
+    const RULE: Rule = {
+        const ANY: &[Step] = &[
+            Step::chars('-', '.', 3),
+            Step::chars('0', '9', 3),
+            Step::chars('A', 'Z', 3),
+            Step::chars('_', '_', 3),
+            Step::chars('a', 'z', 3),
+        ];
+        Rule::new(&[
+            State::open(&[
+                Step::chars('-', '-', 3),
+                Step::chars('.', '.', 1),
+                Step::chars('0', '9', 3),
+                Step::chars('A', 'Z', 3),
+                Step::chars('_', '_', 3),
+                Step::chars('a', 'z', 3),
+            ]),
+            State::open(&[
+                Step::chars('-', '-', 3),
+                Step::chars('.', '.', 2),
+                Step::chars('0', '9', 3),
+                Step::chars('A', 'Z', 3),
+                Step::chars('_', '_', 3),
+                Step::chars('a', 'z', 3),
+            ]),
+            State::open(ANY),
+            State::ending(ANY),
+        ])
+        .length(1, 128)
+    };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
@@ -50,14 +100,14 @@ impl DeviceSelection {
     /// Rejects empty or overlong values, `.`/`..`, and characters outside
     /// ASCII letters, digits, dots, underscores, and hyphens.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidDeviceSelection> {
-        let value = value.into();
-        identifier::selection::admit(&value).map_err(|_| InvalidDeviceSelection)?;
-        Ok(Self(value))
+        RuledText::new(value)
+            .map(Self)
+            .map_err(|_| InvalidDeviceSelection)
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -71,57 +121,57 @@ impl TryFrom<String> for DeviceSelection {
 
 impl From<DeviceSelection> for String {
     fn from(value: DeviceSelection) -> Self {
-        value.0
+        value.0.into_string()
     }
 }
 
-/// Wire variants: 0 `Ext4`, 1 `Btrfs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum LinuxFilesystem {
-    Ext4 = 0,
-    Btrfs = 1,
+    #[cbor(n = 0)]
+    Ext4,
+    #[cbor(n = 1)]
+    Btrfs,
 }
 
-/// Wire keys: 0 `outcome`, 1 `target`, 2 `shape`, 3 `configuration`, 4 `adoption`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct StorageRequest {
+    #[cbor(n = 0)]
     pub outcome: RequestedOutcome,
+    #[cbor(n = 1)]
     pub target: AccountTarget,
+    #[cbor(n = 2)]
     pub shape: StorageShape,
+    #[cbor(n = 3)]
     pub configuration: StorageConfiguration,
+    #[cbor(n = 4)]
     pub adoption: AdoptionPolicy,
 }
 
 /// Desired configuration, with no destructive intent or caller identity.
-/// Wire keys: 0 `mount_point`, 1 `volume_name`, 2 `encryption`, 3 `unlock`,
-/// 4 `availability`, 5 `case_sensitive`, 6 `shared_root_mode`, 7 `account_subtree_mode`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct StorageConfiguration {
+    #[cbor(n = 0)]
     pub mount_point: WorkspaceMountPoint,
+    #[cbor(n = 1)]
     pub volume_name: VolumeName,
+    #[cbor(n = 2)]
     pub encryption: EncryptionPolicy,
+    #[cbor(n = 3)]
     pub unlock: UnlockPolicy,
+    #[cbor(n = 4)]
     pub availability: AvailabilityPolicy,
+    #[cbor(n = 5)]
     pub case_sensitive: bool,
+    #[cbor(n = 6)]
     pub shared_root_mode: PermissionMode,
+    #[cbor(n = 7)]
     pub account_subtree_mode: PermissionMode,
 }
 
 /// Display label only. It must never be used as a durable resource identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct VolumeName(#[serde(with = "identifier::volume")] String);
-
-impl TryFrom<&Self> for VolumeName {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(name: &Self) -> Result<Self, Self::Error> {
-        sesame_types::v1::own_text(name.as_str()).map(Self)
-    }
-}
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct VolumeName(Verbatim<String, Lookup<255>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("volume name must be 1..=255 UTF-8 bytes without control characters")]
@@ -133,14 +183,14 @@ impl VolumeName {
     /// # Errors
     /// Rejects empty labels, labels exceeding 255 UTF-8 bytes, and controls.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidVolumeName> {
-        let value = value.into();
-        identifier::volume::admit(&value).map_err(|_| InvalidVolumeName)?;
-        Ok(Self(value))
+        Verbatim::new(value)
+            .map(Self)
+            .map_err(|_| InvalidVolumeName)
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -154,39 +204,39 @@ impl TryFrom<String> for VolumeName {
 
 impl From<VolumeName> for String {
     fn from(value: VolumeName) -> Self {
-        value.0
+        value.0.into_inner()
     }
 }
 
 /// POSIX permission and special-mode bits. Platform support and policy are
 /// evaluated separately; this representation cannot encode file-type bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u32", into = "u32")]
-pub struct PermissionMode(u32);
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
+pub struct PermissionMode(RangedU32<0, 0o7777>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("permission mode contains bits outside 0o7777")]
 pub struct InvalidPermissionMode;
 
 impl PermissionMode {
-    pub const SHARED_ROOT: Self = Self(0o755);
-    pub const PRIVATE_SUBTREE: Self = Self(0o700);
+    pub const SHARED_ROOT: Self = Self(RangedU32::new_static::<0o755>());
+    pub const PRIVATE_SUBTREE: Self = Self(RangedU32::new_static::<0o700>());
 
     /// Construct a permission mode from POSIX permission and special-mode bits.
     ///
     /// # Errors
     /// Rejects any bits outside `0o7777`.
     pub const fn new(value: u32) -> Result<Self, InvalidPermissionMode> {
-        if value & !0o7777 != 0 {
-            Err(InvalidPermissionMode)
-        } else {
-            Ok(Self(value))
+        match RangedU32::new(value) {
+            Some(mode) => Ok(Self(mode)),
+            None => Err(InvalidPermissionMode),
         }
     }
 
     #[must_use]
     pub const fn bits(self) -> u32 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -200,6 +250,6 @@ impl TryFrom<u32> for PermissionMode {
 
 impl From<PermissionMode> for u32 {
     fn from(value: PermissionMode) -> Self {
-        value.0
+        value.bits()
     }
 }

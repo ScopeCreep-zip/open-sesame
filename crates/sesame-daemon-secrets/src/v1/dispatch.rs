@@ -7,28 +7,30 @@ use super::unlock::Regulator;
 use super::vault::VaultState;
 use super::{acl, crud, lifecycle, unlock};
 
+use dcbor::TryClone;
 use sesame_bus::v1::carried::Asker;
 use sesame_bus::v1::dialler::{Asked, Dialler};
 use sesame_daemon::v1::ConfigApplicationState;
+use sesame_types::v1::exact::identifier::SecretKey;
 use sesame_types::v1::{
-    DaemonId, Event, Reply, SecretAction, SecretOutcome, SecretsRequest, SecurityLevel,
-    TrustProfileName, own_text,
+    DaemonId, Event, FactorOutcome, Principal, Reply, SecretAction, SecretOutcome, SecretsRequest,
+    SecurityLevel, TrustProfileName,
 };
 use std::collections::TryReserveError;
 
-/// Who asked, as the hub states the asker: the name its key is registered
-/// under and the id of that key. Nothing a request states names its
-/// requester.
-pub(crate) struct Requester<'a> {
+/// Who asked, as the hub states the asker: the principal it admitted and the
+/// id of its key. Nothing a request states names its requester.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Requester {
     pub(crate) id: DaemonId,
-    pub(crate) name: &'a str,
+    pub(crate) principal: Principal,
 }
 
-impl<'a> From<&'a Asker> for Requester<'a> {
-    fn from(asker: &'a Asker) -> Self {
+impl From<&Asker> for Requester {
+    fn from(asker: &Asker) -> Self {
         Self {
             id: asker.daemon_id(),
-            name: &asker.name,
+            principal: asker.principal(),
         }
     }
 }
@@ -52,14 +54,20 @@ pub(crate) struct Context<'a> {
 /// outcome): never a secret value or a factor's key.
 pub(crate) async fn audit(
     ctx: &Context<'_>,
-    requester: &Requester<'_>,
+    requester: &Requester,
     action: SecretAction,
     profile: &TrustProfileName,
-    key: Option<&str>,
+    key: Option<&SecretKey>,
     outcome: SecretOutcome,
 ) {
-    acl::audit_secret_access(action.label(), requester.id, profile, key, outcome.label());
-    let Ok(event) = audit_event(requester, action, profile, key, outcome, own_text) else {
+    acl::audit_secret_access(
+        action.label(),
+        requester.id,
+        profile,
+        key.map(SecretKey::as_str),
+        outcome.label(),
+    );
+    let Ok(event) = audit_event(requester, action, profile, key, outcome) else {
         tracing::warn!(
             action = action.label(),
             "secret audit event storage unavailable"
@@ -72,19 +80,18 @@ pub(crate) async fn audit(
 }
 
 fn audit_event(
-    requester: &Requester<'_>,
+    requester: &Requester,
     action: SecretAction,
     profile: &TrustProfileName,
-    key: Option<&str>,
+    key: Option<&SecretKey>,
     outcome: SecretOutcome,
-    mut reserve: impl FnMut(&str) -> Result<String, TryReserveError>,
 ) -> Result<Event, TryReserveError> {
     Ok(Event::SecretOperationAudit {
         action,
-        profile: TrustProfileName::try_from(profile)?,
-        key: key.map(&mut reserve).transpose()?,
+        profile: profile.try_clone()?,
+        key: key.map(TryClone::try_clone).transpose()?,
         requester: requester.id,
-        requester_name: Some(reserve(requester.name)?),
+        requester_principal: requester.principal,
         outcome,
     })
 }
@@ -111,7 +118,7 @@ pub(crate) async fn serve(owed: Asked<SecretsRequest>, ctx: &mut Context<'_>) {
 }
 
 async fn dispatch(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     request: &SecretsRequest,
     deadline: tokio::time::Instant,
@@ -141,15 +148,15 @@ async fn dispatch(
             unlock::handle_lock_request(requester, ctx, profile.as_ref()).await?
         }
         SecretsRequest::SecretGet { profile, key } => {
-            crud::handle_secret_get(requester, ctx, profile, key).await?
+            crud::handle_secret_get(requester, ctx, profile, key.as_str()).await?
         }
         SecretsRequest::SecretSet {
             profile,
             key,
             value,
-        } => crud::handle_secret_set(requester, ctx, profile, key, value).await,
+        } => crud::handle_secret_set(requester, ctx, profile, key.as_str(), value).await?,
         SecretsRequest::SecretDelete { profile, key } => {
-            crud::handle_secret_delete(requester, ctx, profile, key).await
+            crud::handle_secret_delete(requester, ctx, profile, key.as_str()).await?
         }
         SecretsRequest::SecretList { profile } => {
             crud::handle_secret_list(requester, ctx, profile).await
@@ -180,19 +187,16 @@ async fn dispatch(
 fn lock_state_announcement(reply: &Reply) -> Result<Option<Event>, TryReserveError> {
     Ok(match reply {
         Reply::Factor {
-            accepted: true,
-            unlock_complete: true,
             profile,
-            ..
+            outcome: FactorOutcome::Unlocked,
         } => Some(Event::VaultUnlocked {
-            profile: TrustProfileName::try_from(profile)?,
+            profile: profile.try_clone()?,
         }),
         Reply::Lock {
             profiles_locked, ..
-        } if !profiles_locked.is_empty() => {
-            let profiles = TrustProfileName::retain_all(profiles_locked.iter())?;
-            Some(Event::VaultsLocked { profiles })
-        }
+        } if !profiles_locked.is_empty() => Some(Event::VaultsLocked {
+            profiles: profiles_locked.try_clone()?,
+        }),
         _ => None,
     })
 }
@@ -229,61 +233,54 @@ mod tests {
     use super::*;
     use crate::v1::test_support::profile;
 
-    fn factor_reply(accepted: bool, unlock_complete: bool) -> Reply {
-        Reply::Factor {
-            accepted,
-            unlock_complete,
-            remaining_factors: vec![],
-            remaining_additional: 0,
-            profile: profile("work"),
-            error: None,
-        }
-    }
-
     #[test]
-    fn audit_storage_failure_never_returns_a_partial_event() {
+    fn an_audit_event_states_the_requester_and_outlives_what_it_was_made_from() {
         let requester = Requester {
             id: DaemonId::new(),
-            name: "user",
+            principal: Principal::User,
         };
-        let work = profile("work");
-        for failure in 1..=2 {
-            let mut calls = 0;
-            let result = audit_event(
-                &requester,
-                SecretAction::Get,
-                &work,
-                Some("key"),
-                SecretOutcome::Success,
-                |text| {
-                    calls += 1;
-                    if calls == failure {
-                        String::new().try_reserve_exact(usize::MAX)?;
-                    }
-                    own_text(text)
-                },
-            );
-            assert!(result.is_err());
-            assert_eq!(calls, failure);
-        }
+        let (work, key) = (profile("work"), SecretKey::new("api-key").unwrap());
+        let event = audit_event(
+            &requester,
+            SecretAction::Get,
+            &work,
+            Some(&key),
+            SecretOutcome::Success,
+        )
+        .unwrap();
+        drop((work, key));
+        assert!(matches!(
+            event,
+            Event::SecretOperationAudit {
+                action: SecretAction::Get,
+                profile: stated,
+                key: Some(key),
+                requester: id,
+                requester_principal: Principal::User,
+                outcome: SecretOutcome::Success,
+            } if stated == profile("work") && key.as_str() == "api-key" && id == requester.id
+        ));
     }
 
     #[test]
     fn a_completed_unlock_and_a_lock_of_any_vault_are_announced_and_nothing_else_is() {
+        let factor = |outcome| Reply::Factor {
+            profile: profile("work"),
+            outcome,
+        };
         assert!(matches!(
-            lock_state_announcement(&factor_reply(true, true)).unwrap(),
+            lock_state_announcement(&factor(FactorOutcome::Unlocked)).unwrap(),
             Some(Event::VaultUnlocked { profile: unlocked }) if unlocked == profile("work")
         ));
-        assert!(
-            lock_state_announcement(&factor_reply(true, false))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            lock_state_announcement(&factor_reply(false, false))
-                .unwrap()
-                .is_none()
-        );
+        for outcome in [
+            FactorOutcome::MoreRequired {
+                factors: vec![],
+                additional: 1,
+            },
+            FactorOutcome::Rejected(sesame_types::v1::FactorFailure::KeyRejected),
+        ] {
+            assert!(lock_state_announcement(&factor(outcome)).unwrap().is_none());
+        }
         for success in [true, false] {
             assert!(matches!(
                 lock_state_announcement(&Reply::Lock {

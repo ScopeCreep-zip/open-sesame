@@ -671,8 +671,9 @@ announces `ConfigReloaded`.
 
 ## Dependencies
 
-Workspace crates: `core-types`, `core-config`, `core-daemon`, `core-layout`, `core-ipc`,
-`core-crypto`, `core-auth`, and `core-fuzzy` (without its `frecency` feature: no `SQLite`). On
-Linux: `platform-linux` (with `cosmic`),
+Workspace crates: `sesame-types`, `sesame-config`, `sesame-daemon`, `sesame-layout`,
+`sesame-logging`, `sesame-bus`, `sesame-crypto`, `sesame-auth`, and `sesame-fuzzy` (without its
+`frecency` feature: no `SQLite`). `dcbor` supplies the fallible copies of what a reply lends. On
+Linux: `sesame-platform-linux`, `sesame-platform-linux-bus` (with `cosmic`),
 `smithay-client-toolkit`, `wayland-client`, `wayland-protocols`, `tiny-skia`, `cosmic-text`,
 and `rustix`.

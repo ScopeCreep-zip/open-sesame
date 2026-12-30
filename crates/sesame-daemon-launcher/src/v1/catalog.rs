@@ -9,7 +9,8 @@
 //! (`Hidden=true`), disables it (`Exec=false`) or is no application masks
 //! every lower one rather than exposing it (libcosmic's
 //! `desktop_entries_with_precedence` and its masking tests). A file that
-//! cannot be read or parsed masks nothing.
+//! cannot be read or parsed, or whose name no request could carry (it is
+//! no `Identifier`), masks nothing.
 //!
 //! A directory that does not exist holds no entries. One that exists and
 //! cannot be listed is a fault of the scan ([`Catalog::faults`]): its
@@ -28,9 +29,11 @@
 //! launchable by ID, as a URI handler or a desktop's default application.
 
 use crate::v1::{exec, rows};
+use dcbor::TryClone;
 use freedesktop_desktop_entry::DesktopEntry;
 use sesame_fuzzy::v1::{Entry as SearchEntry, Field, Hit};
 use sesame_layout::v1::{ApplicationDir, ApplicationSource, Layout};
+use sesame_types::v1::exact::identifier::{Identifier, Text};
 use sesame_types::v1::{
     EntryAction, LaunchDenial, LaunchFailure, LaunchFault, LaunchResult, own_text,
 };
@@ -77,6 +80,8 @@ pub struct Entry {
     pub desktop: DesktopEntry,
     pub source: ApplicationSource,
     pub unavailable: Option<Unavailable>,
+    /// The desktop-file ID (without `.desktop`), checked by the scan.
+    pub id: Identifier,
     program: Option<String>,
     localized: Localized,
 }
@@ -85,9 +90,9 @@ pub struct Entry {
 // The search index and the byte ranges in replies must use the same spelling.
 #[derive(Debug, Clone)]
 struct Localized {
-    name: String,
-    generic_name: Option<String>,
-    comment: Option<String>,
+    name: Text,
+    generic_name: Option<Text>,
+    comment: Option<Text>,
     actions: Vec<EntryAction>,
 }
 
@@ -100,6 +105,8 @@ pub enum ReplyError {
     NameMatch(sesame_types::v1::InvalidNameMatch),
     Frecency(sesame_types::v1::InvalidPerMille),
     ResultCount(std::num::TryFromIntError),
+    /// A recorded entry ID is none a reply can carry.
+    Identifier,
     Profile(sesame_types::v1::PrivateCause),
     UsageStorage(sesame_types::v1::PrivateCause),
 }
@@ -114,6 +121,7 @@ impl ReplyError {
             Self::NameMatch(_) => "launcher-invalid-name-match",
             Self::Frecency(_) => "launcher-invalid-frecency",
             Self::ResultCount(_) => "launcher-result-count-overflow",
+            Self::Identifier => "launcher-invalid-identifier",
             Self::Profile(_) => "launcher-profile-allocation",
             Self::UsageStorage(_) => "launcher-usage-storage",
         }
@@ -134,6 +142,7 @@ impl std::error::Error for ReplyError {
             Self::NameMatch(error) => Some(error),
             Self::Frecency(error) => Some(error),
             Self::RankPosition(error) | Self::ResultCount(error) => Some(error),
+            Self::Identifier => None,
             Self::Profile(error) | Self::UsageStorage(error) => Some(error),
         }
     }
@@ -145,44 +154,11 @@ impl From<TryReserveError> for ReplyError {
     }
 }
 
-struct Listing {
-    entry_id: String,
-    localized: Localized,
-    icon: Option<String>,
-    window_app_ids: Vec<String>,
-}
-
-impl TryFrom<&Entry> for Listing {
-    type Error = TryReserveError;
-
-    fn try_from(entry: &Entry) -> Result<Self, Self::Error> {
-        let source = &entry.localized;
-        let mut actions = rows(source.actions.len())?;
-        for action in &source.actions {
-            actions.push(EntryAction {
-                id: own_text(&action.id)?,
-                name: own_text(&action.name)?,
-            });
-        }
-        Ok(Self {
-            entry_id: own_text(entry.id())?,
-            localized: Localized {
-                name: own_text(&source.name)?,
-                generic_name: source.generic_name.as_deref().map(own_text).transpose()?,
-                comment: source.comment.as_deref().map(own_text).transpose()?,
-                actions,
-            },
-            icon: entry.desktop.icon().map(own_text).transpose()?,
-            window_app_ids: entry.window_app_ids()?,
-        })
-    }
-}
-
 impl Entry {
     /// The desktop-file ID (without `.desktop`).
     #[must_use]
     pub fn id(&self) -> &str {
-        self.desktop.id()
+        self.id.as_str()
     }
 
     /// The file name of the program the entry's `Exec` runs
@@ -218,15 +194,19 @@ impl Entry {
         .filter(|id| !id.is_empty())
     }
 
-    /// Keep the first spelling of each ASCII case-insensitive identifier.
+    /// Keep the first spelling of each ASCII case-insensitive identifier. A
+    /// declared class that is no identifier is no window's, and left out.
     ///
     /// # Errors
     /// Refuses the whole list if a window identifier cannot be retained.
-    pub fn window_app_ids(&self) -> Result<Vec<String>, TryReserveError> {
-        let mut ids: Vec<String> = rows(self.window_ids().count())?;
+    pub fn window_app_ids(&self) -> Result<Vec<Identifier>, TryReserveError> {
+        let mut ids: Vec<Identifier> = rows(self.window_ids().count())?;
         for id in self.window_ids() {
-            if !ids.iter().any(|known| known.eq_ignore_ascii_case(id)) {
-                ids.push(own_text(id)?);
+            if !ids
+                .iter()
+                .any(|known| known.as_str().eq_ignore_ascii_case(id))
+            {
+                ids.extend(Identifier::new(own_text(id)?));
             }
         }
         Ok(ids)
@@ -244,8 +224,8 @@ impl Entry {
             .filter_map(|id| {
                 let name = desktop.action_entry_localized(id, "Name", locales)?;
                 Some(EntryAction {
-                    id: id.to_owned(),
-                    name: name.into_owned(),
+                    id: Identifier::new(id).ok()?,
+                    name: name.into_owned().into(),
                 })
             })
             .collect()
@@ -254,7 +234,7 @@ impl Entry {
     /// The localized `Name`, or the ID without one.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.localized.name
+        self.localized.name.as_str()
     }
 
     /// The directory the entry runs in: its `Path` when that is an
@@ -289,10 +269,13 @@ impl Entry {
         match &unavailable(&self.desktop, desktops, search_path) {
             None => Ok(()),
             Some(Unavailable::NotShownIn) => Err(LaunchDenial::NotShownIn {
-                desktops: desktops.to_vec(),
+                desktops: desktops
+                    .iter()
+                    .filter_map(|desktop| Identifier::new(desktop.as_str()).ok())
+                    .collect(),
             }),
             Some(Unavailable::TryExecMissing(program)) => Err(LaunchDenial::TryExecMissing {
-                program: program.clone(),
+                program: program.as_str().into(),
             }),
         }
     }
@@ -370,6 +353,10 @@ impl Catalog {
                         continue;
                     }
                 };
+                let Ok(id) = Identifier::new(entry.id()) else {
+                    tracing::warn!(path = %path.display(), "desktop entry has no usable ID, skipped");
+                    continue;
+                };
                 if !decided.insert(entry.id().to_owned()) {
                     continue;
                 }
@@ -389,13 +376,19 @@ impl Catalog {
                 let localized = Localized {
                     name: entry
                         .name(locales)
-                        .map_or_else(|| entry.id().to_owned(), Cow::into_owned),
-                    generic_name: entry.generic_name(locales).map(Cow::into_owned),
-                    comment: entry.comment(locales).map(Cow::into_owned),
+                        .map_or_else(|| entry.id().to_owned(), Cow::into_owned)
+                        .into(),
+                    generic_name: entry
+                        .generic_name(locales)
+                        .map(|name| name.into_owned().into()),
+                    comment: entry
+                        .comment(locales)
+                        .map(|comment| comment.into_owned().into()),
                     actions: Entry::actions(&entry, locales),
                 };
                 let mut entry = Entry {
                     desktop: entry,
+                    id,
                     program,
                     localized,
                     source: dir.source,
@@ -492,7 +485,7 @@ impl Catalog {
                     .filter(|keyword| !keyword.is_empty())
                     .collect();
                 let fields = [
-                    (field::NAME, Some(entry.localized.name.clone())),
+                    (field::NAME, Some(entry.name().to_owned())),
                     (
                         field::PROGRAM,
                         entry
@@ -501,7 +494,14 @@ impl Catalog {
                             .map(str::to_owned),
                     ),
                     (field::KEYWORDS, Some(keywords.join(" "))),
-                    (field::GENERIC_NAME, entry.localized.generic_name.clone()),
+                    (
+                        field::GENERIC_NAME,
+                        entry
+                            .localized
+                            .generic_name
+                            .as_ref()
+                            .map(|name| name.as_str().to_owned()),
+                    ),
                 ];
                 SearchEntry {
                     id: entry.id().to_owned(),
@@ -528,7 +528,7 @@ impl Catalog {
             return Ok(None);
         };
         let position = u32::try_from(hit.key.position).map_err(ReplyError::RankPosition)?;
-        let row = Listing::try_from(entry)?;
+        let window_app_ids = entry.window_app_ids()?;
         let spans = hit
             .highlights
             .iter()
@@ -537,19 +537,23 @@ impl Catalog {
         for span in spans {
             let matched = sesame_types::v1::NameMatch::try_from(span.range.clone())
                 .map_err(ReplyError::NameMatch)?;
-            if matched.in_name(&row.localized.name).is_none() {
+            if matched.in_name(entry.name()).is_none() {
                 return Err(ReplyError::NameMatch(sesame_types::v1::InvalidNameMatch));
             }
             name_matches.push(matched);
         }
         Ok(Some(LaunchResult {
-            entry_id: row.entry_id,
-            name: row.localized.name,
-            generic_name: row.localized.generic_name,
-            comment: row.localized.comment,
-            icon: row.icon,
-            actions: row.localized.actions,
-            window_app_ids: row.window_app_ids,
+            entry_id: entry.id.try_clone()?,
+            name: entry.localized.name.try_clone()?,
+            generic_name: entry.localized.generic_name.try_clone()?,
+            comment: entry.localized.comment.try_clone()?,
+            icon: entry
+                .desktop
+                .icon()
+                .map(|icon| own_text(icon).map(Text::from))
+                .transpose()?,
+            actions: entry.localized.actions.try_clone()?,
+            window_app_ids,
             name_matches,
             rank: sesame_types::v1::MatchRank {
                 tier: hit.key.tier.number(),
@@ -617,7 +621,7 @@ impl Catalog {
             candidates
                 .try_reserve(crate::v1::reservation(1))
                 .map_err(|_| LaunchFault::Storage)?;
-            candidates.push(own_text(entry.id()).map_err(|_| LaunchFault::Storage)?);
+            candidates.push(entry.id.try_clone().map_err(|_| LaunchFault::Storage)?);
         }
         Err(LaunchDenial::EntryAmbiguous { candidates }.into())
     }
@@ -697,6 +701,11 @@ fn desktop_files(dir: &Path, faults: &mut BTreeSet<PathBuf>) -> Vec<PathBuf> {
 pub(crate) mod tests {
     use super::*;
     use crate::v1::REFUSE_AFTER;
+
+    /// `names` as the identifiers they are.
+    pub(crate) fn ids<const N: usize>(names: [&str; N]) -> [Identifier; N] {
+        names.map(|name| Identifier::new(name).unwrap())
+    }
 
     /// Write `text` as `name` below `dir`, creating its directories.
     pub(crate) fn write(dir: &Path, name: &str, text: &str) {
@@ -944,7 +953,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .window_app_ids()
                 .unwrap(),
-            ["chromium_chromium", "chromium"]
+            ids(["chromium_chromium", "chromium"])
         );
         assert_eq!(
             catalog
@@ -952,7 +961,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .window_app_ids()
                 .unwrap(),
-            ["org.wezfurlong.wezterm"]
+            ids(["org.wezfurlong.wezterm"])
         );
         assert_eq!(
             catalog.resolve("chromium").unwrap().id(),
@@ -998,7 +1007,7 @@ pub(crate) mod tests {
         assert_eq!(
             catalog.resolve("terminal").unwrap_err(),
             LaunchDenial::EntryAmbiguous {
-                candidates: vec!["org.gnome.Terminal".into(), "org.kde.terminal".into()]
+                candidates: ids(["org.gnome.Terminal", "org.kde.terminal"]).into()
             }
             .into()
         );
@@ -1067,7 +1076,7 @@ pub(crate) mod tests {
         assert_eq!(
             two.resolve("edit").unwrap_err(),
             LaunchDenial::EntryAmbiguous {
-                candidates: vec!["a.editor".into(), "b.editor".into()]
+                candidates: ids(["a.editor", "b.editor"]).into()
             }
             .into()
         );
@@ -1094,15 +1103,17 @@ pub(crate) mod tests {
         .unwrap();
         let mut hit = engine.query("fire", 1).hits.pop().unwrap();
         let entry = catalog.get("firefox").unwrap();
-        let original = entry.localized.actions[1].name.as_ptr();
-        for before in 0..3 {
+        let address = |actions: &[EntryAction]| actions[1].name.as_str().as_ptr();
+        let original = address(&entry.localized.actions);
+        // The window ids' list, then the name's matches.
+        for before in 0..2 {
             REFUSE_AFTER.set(Some(before));
             let error = catalog.result(&hit).unwrap_err();
             assert_eq!(error.class(), "launcher-reply-allocation");
             assert!(matches!(error, ReplyError::Allocation(_)));
-            assert_eq!(entry.localized.actions[1].name.as_ptr(), original);
+            assert_eq!(address(&entry.localized.actions), original);
             let retry = catalog.result(&hit).unwrap().unwrap();
-            assert_ne!(retry.actions[1].name.as_ptr(), original);
+            assert_ne!(address(&retry.actions), original);
             assert_eq!(retry.actions, entry.localized.actions);
             assert_eq!(
                 retry.name_matches,
@@ -1145,23 +1156,24 @@ pub(crate) mod tests {
         let result = result_for("firefox");
         drop(catalog);
         drop(engine);
-        assert_eq!(result.comment.as_deref(), Some("Browse"));
-        assert_eq!(result.icon.as_deref(), Some("web"));
-        assert_eq!(result.generic_name.as_deref(), Some("Web Browser"));
+        assert_eq!(result.comment, Some("Browse".into()));
+        assert_eq!(result.icon, Some("web".into()));
+        assert_eq!(result.generic_name, Some("Web Browser".into()));
+        let [new_window, private] = ids(["new-window", "private"]);
         assert_eq!(
             result.actions,
             [
                 EntryAction {
-                    id: "new-window".into(),
+                    id: new_window,
                     name: "New Window".into()
                 },
                 EntryAction {
-                    id: "private".into(),
+                    id: private,
                     name: "New Private Window".into()
                 },
             ]
         );
-        assert_eq!(result.window_app_ids, ["firefox"]);
+        assert_eq!(result.window_app_ids, ids(["firefox"]));
     }
 
     /// The searched fields, ranked: the name, the program its `Exec` runs

@@ -165,7 +165,11 @@ mod tests {
         let directory = std::sync::Arc::new(provisioned::directory(&layout).unwrap());
         let files = crate::v1::audit::files(&owner, &directory);
         let enrollment = files
-            .provision(AuditHash::Blake3, uuid::Uuid::new_v4())
+            .provision(
+                AuditHash::Blake3,
+                sesame_types::v1::InstallationUuid::from_uuid(uuid::Uuid::new_v4()),
+                None,
+            )
             .await
             .unwrap();
         let trust = enroll_account(&owner, &files.io, &directory, &enrollment)

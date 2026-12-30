@@ -34,25 +34,27 @@ fn only_binary_entry_wiring_can_create_governance() {
 #[test]
 fn byte_limits_cannot_be_selected_at_codec_calls() {
     let source = r"
-        use sesame_types::v1::archive::encode_public as publish;
+        use sesame_types::v1::exact::encode_bounded as publish;
         fn store() {
             publish(&value, 4 * 1024);
-            exact::encode_bounded(&value, 512);
-            record::read(&bytes, 123);
-            exact::encode_into(&scope, &value, &mut bytes);
+            exact::encode_guarded_bounded(&value, 512);
+            exact::encode_frame(limit, &value);
+            archive::decode(&bytes);
             const SIZE: usize = 99;
             publish(&value, SIZE);
             exact::encode_bounded(&value, other::CAP);
-            archive::commitment(&value, allowance);
+            exact::commitment(&value, allowance);
+            exact::encode_into(&value, &mut bytes, 8);
         }
         fn scoped(budget: &sesame_types::v1::exact::driver::Scope<'_, Data>, owner: &sesame_types::v1::exact::driver::Governance) {
             publish(budget, &value);
-            archive::commitment(&owner.scope(), &value);
+            exact::commitment(&owner.scope(), &value);
+            exact::encode_into(budget, &value, &mut bytes);
         }
     ";
     assert_eq!(
         codec_findings(source),
-        [4, 5, 6, 9, 10, 11].map(|line| ("literal-codec-limit".into(), line))
+        [4, 5, 6, 9, 10, 11, 12].map(|line| ("literal-codec-limit".into(), line))
     );
 }
 
@@ -145,7 +147,7 @@ fn manually_implemented_clone_preserves_a_codec_receiver() {
         use core::clone::Clone as Duplicate;
         struct Writer;
         impl Duplicate for Writer { fn clone(&self) -> Self { Writer } }
-        impl Writer { fn write(&self) { wire::reply(bytes); } }
+        impl Writer { fn write(&self) { archive::decode(bytes); } }
         async fn send(writer: Writer) { writer.clone().write(); }
     ";
     assert_eq!(codec_findings(source), [("async-codec".into(), 5)]);
@@ -156,56 +158,80 @@ fn async_calls_require_the_driver_even_in_nested_closures() {
     let source = r"
         use sesame_types::v1::exact as binary;
         async fn read(scope: &binary::driver::Scope<'_, Data>) {
-            binary::decode(&scope, bytes);
-            scope.run(deadline, |s| binary::decode(s, bytes)).await;
-            scope.run(archive::decode(timer), |s| async { exact::encode(s, value) });
+            binary::encode_bounded(scope, value);
+            scope.run(deadline, |s| binary::encode_bounded(s, value)).await;
+            scope.run(archive::decode(timer), |s| async { binary::commitment(s, value) });
         }
         impl Client {
-            fn schedule() { spawn(async move { record::read(bytes); }); }
-            async fn send() { let f = || archive::write(writer, value); }
-            async fn receive(owner: &binary::driver::Governance) {
-                use crate::v1::wire::reply as answer;
+            fn schedule() { spawn(async move { archive::decode(bytes); }); }
+            async fn send() { let f = || archive::decode(bytes); }
+            async fn receive(owner: &binary::driver::Governance, scope: &binary::driver::Scope<'_, Data>) {
+                use sesame_types::v1::archive::decode as answer;
                 answer(bytes);
-                wire::carried(bytes);
-                wire::publication(bytes);
-                wire::request(bytes);
-                wire::event(bytes);
-                wire::encode(kind, value);
-                unrelated.run(timer, |ignored| wire::reply(bytes));
-                owner.scope().run(timer, |scope| archive::encode_public(scope, data));
+                unrelated.run(timer, |ignored| archive::decode(bytes));
+                owner.scope().run(timer, |s| binary::encode_frame(s, data));
                 archive::string_fields(scope, data, fields);
                 owner.scope().run(timer, |s| archive::string_fields(s, data, fields));
-                archive::frame(scope, data);
-                owner.scope().run(timer, |s| archive::frame(s, data));
+                binary::encode_frame(scope, data);
+                binary::encode_classified_async(scope, data, timer).await;
+                archive::unrelated(bytes);
             }
         }
     ";
     assert_eq!(
         codec_findings(source),
-        [4, 6, 6, 9, 10, 13, 14, 15, 16, 17, 18, 19, 21, 23]
-            .map(|line| ("async-codec".into(), line))
+        [4, 6, 6, 9, 10, 13, 14, 16, 18].map(|line| ("async-codec".into(), line))
     );
 }
 
+/// Tokio's blocking pool is no worker's; another function of that name, or a
+/// task spawned from inside the closure, is.
 #[test]
-fn inspecting_a_scoped_record_is_a_decode_even_through_an_alias() {
+fn only_the_blocking_pool_takes_a_call_that_cannot_yield() {
+    let source = r"
+        use tokio::task::spawn_blocking as offload;
+        async fn read() {
+            offload(move || archive::decode(bytes)).await;
+            tokio::task::spawn_blocking(|| relay(bytes)).await;
+            other::spawn_blocking(|| archive::decode(bytes));
+            offload(move || tokio::spawn(async { archive::decode(bytes) }));
+            offload(archive::decode(bytes));
+        }
+        fn relay(bytes: &[u8]) { archive::string_fields(scope, bytes, fields); }
+    ";
+    assert_eq!(
+        codec_findings(source),
+        [6, 7, 8].map(|line| ("async-codec".into(), line))
+    );
+}
+
+/// Every codec call of a scope that runs to completion is work a task must not
+/// do outside the driver, under any name of the type. Its stepped forms, and
+/// the same names on another type, are none.
+#[test]
+fn a_scope_s_own_calls_are_codec_work_even_through_an_alias() {
     let source = r"
         use sesame_types::v1::exact::driver::{Scope as Grant, Governance};
         struct Other;
-        impl Other { fn inspect(&self, bytes: &[u8], read: Callback) {} }
-        fn wrapped(grant: &Grant<'_, Data>) { grant.inspect(bytes, read); }
+        impl Other { fn inspect(&self, bytes: &[u8]) {} fn hold(&self, bytes: &[u8]) {} }
+        fn wrapped(grant: &Grant<'_, Data>) { grant.inspect(bytes); }
         async fn receive(owner: &Governance, grant: &Grant<'_, Data>, other: &Other) {
-            grant.inspect(bytes, read);
-            Grant::inspect(grant, bytes, read);
-            owner.scope::<Data>().inspect(bytes, read);
+            grant.inspect(bytes);
+            Grant::inspect(grant, bytes);
+            owner.scope::<Data>().hold(bytes);
+            grant.decode(bytes, read);
+            Grant::decode(grant, bytes, read);
             wrapped(grant);
-            other.inspect(bytes, read);
-            grant.run(timer, |turn| turn.inspect(bytes, read)).await;
+            other.inspect(bytes);
+            other.hold(bytes);
+            grant.hold_async(bytes, timer).await;
+            grant.inspect_async(bytes, timer).await;
+            grant.run(timer, |turn| turn.hold(bytes)).await;
         }
     ";
     assert_eq!(
         codec_findings(source),
-        [5, 7, 8, 9].map(|line| ("async-codec".into(), line))
+        [5, 7, 8, 9, 10, 11].map(|line| ("async-codec".into(), line))
     );
 }
 
@@ -216,15 +242,15 @@ fn adapter_authority_follows_the_owner_and_ends_at_shadowing() {
         async fn task(client: Client, fake: exact::driver::Scope, owner: Owner) {
             let budget = client.owner.scope();
             budget.run(timer, |s| relay(s)).await;
-            fake.run(timer, |s| wire::reply(s, bytes)).await;
-            client.scope().run(timer, |s| wire::event(s, bytes)).await;
+            fake.run(timer, |s| archive::decode(bytes)).await;
+            client.scope().run(timer, |s| archive::decode(bytes)).await;
             { let owner = client; owner.scope().run(timer, |s| hidden(s)).await; }
-            owner.scope().run(timer, |s| archive::encode_public(s, data)).await;
-            archive::encode_public(&client.scope(), data);
+            owner.scope().run(timer, |s| exact::encode_bounded(s, data)).await;
+            exact::encode_bounded(&client.scope(), data);
         }
         struct Client { owner: std::sync::Arc<Owner> }
-        fn relay(s: &sesame_types::v1::exact::driver::Scope) { wire::reply(s, bytes); }
-        fn hidden(s: Fake) { wire::request(s, bytes); }
+        fn relay(s: &sesame_types::v1::exact::driver::Scope) { s.hold(bytes); }
+        fn hidden(s: Fake) { archive::decode(bytes); }
     ";
     assert_eq!(
         codec_findings(source),
@@ -450,7 +476,10 @@ fn a_numeric_argument_only_establishes_a_limit_on_a_record() {
     let task = source.replace("fn send", "async fn send");
     assert_eq!(codec_findings(&task), []);
     let wrapped = task
-        .replace("input: usize) {}", "input: usize) { wire::reply(bytes); }")
+        .replace(
+            "input: usize) {}",
+            "input: usize) { archive::decode(bytes); }",
+        )
         .replace("other.encode(1);", "");
     let findings = anti_seams::inspect_source(Path::new("task.rs"), "sample", &wrapped).unwrap();
     assert_eq!(findings.iter().map(|d| d.line).collect::<Vec<_>>(), [6]);
@@ -464,24 +493,24 @@ fn macro_arguments_and_select_branches_keep_the_callers_bindings() {
         async fn task(writer: Other, scope: sesame_types::v1::exact::driver::Scope) {
             race! {
                 biased;
-                Some(writer) = acquire(), if wire::request(bytes) => { writer.send(); }
-                _ = wait(wire::event(bytes)) => writer.log(),
-                else => show!(wire::publication(bytes)),
+                Some(writer) = acquire(), if archive::decode(bytes) => { writer.send(); }
+                _ = wait(archive::decode(bytes)) => writer.log(),
+                else => show!(archive::decode(bytes)),
             }
-            matches!(wire::reply(bytes), Ok(_) if wire::carried(bytes));
-            show!(scope.run(timer, |s| wire::reply(s, bytes)).await);
+            matches!(archive::decode(bytes), Ok(_) if archive::decode(bytes));
+            show!(scope.run(timer, |s| archive::decode(bytes)).await);
             writer.after();
         }
         async fn acquire() -> Option<Writer> { None }
         impl Writer {
-            fn send(&self) { wire::event(bytes); }
-            fn log(&self) { wire::event(bytes); }
-            fn after(&self) { wire::event(bytes); }
+            fn send(&self) { archive::decode(bytes); }
+            fn log(&self) { archive::decode(bytes); }
+            fn after(&self) { archive::decode(bytes); }
         }
         impl Other {
-            fn send(&self) { wire::event(bytes); }
-            fn log(&self) { wire::event(bytes); }
-            fn after(&self) { wire::event(bytes); }
+            fn send(&self) { archive::decode(bytes); }
+            fn log(&self) { archive::decode(bytes); }
+            fn after(&self) { archive::decode(bytes); }
         }
     ";
     assert_eq!(
@@ -495,9 +524,9 @@ fn unknown_receivers_retain_possible_edges_without_hiding_known_dispatch() {
     let source = r"
         struct Writer;
         impl Writer {
-            fn flush(&self) { wire::reply(bytes); }
-            fn save(&self) { wire::event(bytes); }
-            fn flush_other(&self, arg: u8) { wire::event(bytes); }
+            fn flush(&self) { archive::decode(bytes); }
+            fn save(&self) { archive::decode(bytes); }
+            fn flush_other(&self, arg: u8) { archive::decode(bytes); }
         }
         async fn task(writer: Writer) {
             unknown().flush();
@@ -538,8 +567,8 @@ fn foreign_fields_and_factory_results_never_select_local_methods() {
             acquire().context(message)?.flush();
         }
         fn acquire() -> Result<Writer, Error> { todo!() }
-        impl Writer { fn flush(&self) { wire::reply(bytes); } }
-        impl Other { fn flush(&self) { wire::event(bytes); } }
+        impl Writer { fn flush(&self) { archive::decode(bytes); } }
+        impl Other { fn flush(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(codec_findings(source), [("async-codec".into(), 14)]);
     for call in [
@@ -624,25 +653,25 @@ fn production_receivers_survive_reexports_and_nested_results() {
         pub struct Installed;
         pub struct Local;
         pub struct Remote;
-        impl Dialler { fn ask(&self, a: A, b: B, c: C) { wire::event(bytes); } }
-        impl<T> Floor<T> { fn hold(&self, a: A, b: B) { wire::event(bytes); } }
+        impl Dialler { fn ask(&self, a: A, b: B, c: C) { archive::decode(bytes); } }
+        impl<T> Floor<T> { fn hold(&self, a: A, b: B) { archive::decode(bytes); } }
         impl Retained {
             fn read() -> Result<Self> { loop {} }
-            fn head(&self) { wire::event(bytes); }
+            fn head(&self) { archive::decode(bytes); }
         }
         impl Installed {
             fn open() -> Result<Self> { loop {} }
-            fn writer(&self, a: A, b: B, c: C, d: D, e: E) { wire::event(bytes); }
+            fn writer(&self, a: A, b: B, c: C, d: D, e: E) { archive::decode(bytes); }
         }
         pub fn account_custody() -> Result<(Local, Genesis)> { loop {} }
         impl Local {
-            fn retained(&self) { wire::event(bytes); }
-            fn historical(&self, n: usize) { wire::event(bytes); }
+            fn retained(&self) { archive::decode(bytes); }
+            fn historical(&self, n: usize) { archive::decode(bytes); }
         }
         impl Remote {
             fn enrolled_by() -> Result<Self> { loop {} }
-            fn retained(&self) { wire::event(bytes); }
-            fn commit(&self, a: A, b: B) { wire::event(bytes); }
+            fn retained(&self) { archive::decode(bytes); }
+            fn commit(&self, a: A, b: B) { archive::decode(bytes); }
         }
         ",
     )
@@ -669,7 +698,7 @@ fn recursive_aliases_cannot_expand_forever_or_hide_a_nested_identity() {
             x.save();
             y.save();
         }
-        impl Writer { fn save(&self) { wire::event(bytes); } }
+        impl Writer { fn save(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(
         codec_findings(source),
@@ -692,8 +721,8 @@ fn generic_self_preserves_the_receiver_arguments_through_method_results() {
         struct Holder<T> { value: T }
         impl<T> Holder<T> { fn shared(&self) -> Option<&Self> { Some(self) } }
         async fn task(holder: Holder<Writer>) { holder.shared()?.value.save(); }
-        impl Writer { fn save(&self) { wire::event(bytes); } }
-        impl Other { fn save(&self) { wire::request(bytes); } }
+        impl Writer { fn save(&self) { archive::decode(bytes); } }
+        impl Other { fn save(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(codec_findings(source), [("async-codec".into(), 5)]);
 }
@@ -705,8 +734,8 @@ fn prelude_spelling_does_not_hide_workspace_codec_methods() {
             r"
             async fn task(value: {wrapper}<Payload>) {{ value.encode(); }}
             struct {wrapper}<T>(T);
-            impl<T> {wrapper}<T> {{ fn encode(&self) {{ wire::event(bytes); }} }}
-            impl Payload {{ fn encode(&self) {{ wire::reply(bytes); }} }}
+            impl<T> {wrapper}<T> {{ fn encode(&self) {{ archive::decode(bytes); }} }}
+            impl Payload {{ fn encode(&self) {{ archive::decode(bytes); }} }}
         "
         );
         assert_eq!(
@@ -731,8 +760,8 @@ fn local_result_alias_substitutes_its_declared_success_type() {
     let source = r"
         async fn task(value: Result<Other>) { value.unwrap().save(); }
         type Result<T> = core::result::Result<Writer, T>;
-        impl Writer { fn save(&self) { wire::event(bytes); } }
-        impl Other { fn save(&self) { wire::reply(bytes); } }
+        impl Writer { fn save(&self) { archive::decode(bytes); } }
+        impl Other { fn save(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(codec_findings(source), [("async-codec".into(), 4)]);
 }
@@ -757,15 +786,15 @@ fn foreign_wrappers_preserve_their_workspace_payloads() {
             i.recv().await.unwrap().save_i();
         }
         impl Writer {
-            fn save_a(&self) { wire::event(bytes); }
-            fn save_b(&self) { wire::event(bytes); }
-            fn save_c(&self) { wire::event(bytes); }
-            fn save_d(&self) { wire::event(bytes); }
-            fn save_e(&self) { wire::event(bytes); }
-            fn save_f(&self) { wire::event(bytes); }
-            fn save_g(&self) { wire::event(bytes); }
-            fn save_h(&self) { wire::event(bytes); }
-            fn save_i(&self) { wire::event(bytes); }
+            fn save_a(&self) { archive::decode(bytes); }
+            fn save_b(&self) { archive::decode(bytes); }
+            fn save_c(&self) { archive::decode(bytes); }
+            fn save_d(&self) { archive::decode(bytes); }
+            fn save_e(&self) { archive::decode(bytes); }
+            fn save_f(&self) { archive::decode(bytes); }
+            fn save_g(&self) { archive::decode(bytes); }
+            fn save_h(&self) { archive::decode(bytes); }
+            fn save_i(&self) { archive::decode(bytes); }
         }
     ";
     assert_eq!(
@@ -789,7 +818,7 @@ fn each_opaque_projection_reports_the_call_without_selecting_a_target() {
             async fn task(value: std::opaque::Result<Writer>) {{
                 {projection}.publish();
             }}
-            impl Writer {{ fn publish(&self) {{ wire::event(bytes); }} }}
+            impl Writer {{ fn publish(&self) {{ archive::decode(bytes); }} }}
             "
         );
         assert_eq!(
@@ -821,8 +850,8 @@ fn generic_result_aliases_keep_the_actual_success_type() {
             writer.clone().save();
         }
         #[derive(Clone)] struct Writer;
-        impl Writer { fn save(&self) { wire::event(bytes); } }
-        impl Other { fn save(&self) { wire::reply(bytes); } }
+        impl Writer { fn save(&self) { archive::decode(bytes); } }
+        impl Other { fn save(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(codec_findings(source), [("async-codec".into(), 9)]);
 }
@@ -832,8 +861,8 @@ fn a_method_name_alone_never_preserves_the_receiver() {
     for method in ["clone", "as_ref", "as_mut", "get_ref"] {
         let source = format!(
             "async fn task(x: Reader) {{ x.{method}().save(); }}\n\
-             impl Reader {{ fn save(&self) {{ wire::event(bytes); }} }}\n\
-             impl Other {{ fn save(&self) {{ wire::reply(bytes); }} }}"
+             impl Reader {{ fn save(&self) {{ archive::decode(bytes); }} }}\n\
+             impl Other {{ fn save(&self) {{ archive::decode(bytes); }} }}"
         );
         assert_eq!(
             codec_findings(&source),
@@ -855,9 +884,9 @@ fn pointer_access_is_limited_to_the_declared_wrapper() {
             a.as_ref().get_ref().third();
         }
         impl Reader {
-            fn first(&self) { wire::event(bytes); }
-            fn second(&self) { wire::reply(bytes); }
-            fn third(&self) { wire::event(bytes); }
+            fn first(&self) { archive::decode(bytes); }
+            fn second(&self) { archive::decode(bytes); }
+            fn third(&self) { archive::decode(bytes); }
         }
     ";
     assert_eq!(
@@ -882,9 +911,9 @@ fn generic_fields_and_aliases_substitute_in_declaration_order() {
             holder.value.unwrap().save();
             holder.other.flush();
         }
-        impl Writer { fn save(&self) { wire::event(bytes); } }
-        impl Other { fn flush(&self) { wire::reply(bytes); } }
-        impl Other { fn save(&self) { wire::publication(bytes); } }
+        impl Writer { fn save(&self) { archive::decode(bytes); } }
+        impl Other { fn flush(&self) { archive::decode(bytes); } }
+        impl Other { fn save(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(
         codec_findings(source),
@@ -896,7 +925,7 @@ fn generic_fields_and_aliases_substitute_in_declaration_order() {
 fn unbound_type_parameters_never_establish_dispatch() {
     let source = r"
         async fn task<T>(item: T) { item.save(); }
-        impl Writer { fn save(&self) { wire::event(bytes); } }
+        impl Writer { fn save(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(
         codec_findings(source),
@@ -914,10 +943,10 @@ fn ambiguous_dispatch_reports_the_unresolved_call_once() {
             fn unrelated(&self) {}
         }
         impl Second {
-            fn flush(&self) { wire::reply(bytes); }
+            fn flush(&self) { archive::decode(bytes); }
             fn unrelated(&self) {}
         }
-        fn serialize() { wire::event(bytes); }
+        fn serialize() { archive::decode(bytes); }
         async fn task_two() { forward(); }
     ";
     let findings = anti_seams::inspect_source(Path::new("task.rs"), "sample", source).unwrap();
@@ -946,15 +975,15 @@ fn sets_locks_iterator_pairs_and_stored_callbacks_preserve_nominal_dispatch() {
             (f.make)().made(); (f.pointer)().pointed();
         }
         impl Writer {
-            fn locked(&self) { wire::reply(bytes); }
-            fn left(&self) { wire::reply(bytes); }
-            fn right(&self) { wire::reply(bytes); }
-            fn each(&self) { wire::reply(bytes); }
-            fn folded(&self) { wire::reply(bytes); }
-            fn made(&self) { wire::reply(bytes); }
-            fn pointed(&self) { wire::reply(bytes); }
+            fn locked(&self) { archive::decode(bytes); }
+            fn left(&self) { archive::decode(bytes); }
+            fn right(&self) { archive::decode(bytes); }
+            fn each(&self) { archive::decode(bytes); }
+            fn folded(&self) { archive::decode(bytes); }
+            fn made(&self) { archive::decode(bytes); }
+            fn pointed(&self) { archive::decode(bytes); }
         }
-        impl Unrelated { fn made(&self) { wire::event(bytes); } fn pointed(&self) { wire::event(bytes); } }
+        impl Unrelated { fn made(&self) { archive::decode(bytes); } fn pointed(&self) { archive::decode(bytes); } }
     ";
     let findings = anti_seams::inspect_source(Path::new("task.rs"), "sample", source).unwrap();
     assert_eq!(
@@ -1030,12 +1059,12 @@ fn receiver_projections_keep_the_async_witness_and_respect_shadowing() {
         fn make() -> Writer { Writer }
         impl Writer {
             fn send(&self) { relay(); }
-            fn read(&self) { wire::request(bytes); }
-            fn publish(&self) { wire::event(bytes); }
-            fn save(&self) { wire::carried(bytes); }
+            fn read(&self) { archive::decode(bytes); }
+            fn publish(&self) { archive::decode(bytes); }
+            fn save(&self) { archive::decode(bytes); }
         }
-        fn relay() { relay(); wire::reply(bytes); }
-        impl Other { fn send(&self) { wire::publication(bytes); } }
+        fn relay() { relay(); archive::decode(bytes); }
+        impl Other { fn send(&self) { archive::decode(bytes); } }
     ";
     let findings = anti_seams::inspect_source(Path::new("caller.rs"), "sample", source).unwrap();
     assert_eq!(
@@ -1075,14 +1104,14 @@ fn patterns_project_receivers_and_end_shadowing_at_the_branch_boundary() {
         fn other() -> Option<Other> { None }
         fn others() -> Vec<Other> { vec![] }
         impl Writer {
-            fn locked(&self) { wire::reply(bytes); }
-            fn optional(&self) { wire::reply(bytes); }
-            fn arm(&self) { wire::reply(bytes); }
-            fn element(&self) { wire::reply(bytes); }
-            fn callback(&self) { wire::reply(bytes); }
-            fn tuple(&self) { wire::reply(bytes); }
-            fn restored(&self) { wire::reply(bytes); }
-            fn wrong(&self) { wire::reply(bytes); }
+            fn locked(&self) { archive::decode(bytes); }
+            fn optional(&self) { archive::decode(bytes); }
+            fn arm(&self) { archive::decode(bytes); }
+            fn element(&self) { archive::decode(bytes); }
+            fn callback(&self) { archive::decode(bytes); }
+            fn tuple(&self) { archive::decode(bytes); }
+            fn restored(&self) { archive::decode(bytes); }
+            fn wrong(&self) { archive::decode(bytes); }
         }
     ";
     assert_eq!(
@@ -1100,12 +1129,12 @@ fn destructuring_selects_the_actual_result_variant_and_tuple_position() {
             result.as_ref().unwrap_err().retry();
         }
         impl Writer {
-            fn send(&self) { wire::request(bytes); }
-            fn report(&self) { wire::request(bytes); }
+            fn send(&self) { archive::decode(bytes); }
+            fn report(&self) { archive::decode(bytes); }
         }
         impl Failure {
-            fn report(&self) { wire::reply(bytes); }
-            fn retry(&self) { wire::reply(bytes); }
+            fn report(&self) { archive::decode(bytes); }
+            fn retry(&self) { archive::decode(bytes); }
         }
     ";
     assert_eq!(
@@ -1127,10 +1156,10 @@ fn enum_patterns_select_only_the_declared_variant_fields() {
         }
         enum Message { Write { output: Option<Writer> }, Fail(Failure), Other(Writer) }
         impl Writer {
-            fn send(&self) { wire::event(bytes); }
-            fn report(&self) { wire::event(bytes); }
+            fn send(&self) { archive::decode(bytes); }
+            fn report(&self) { archive::decode(bytes); }
         }
-        impl Failure { fn report(&self) { wire::reply(bytes); } }
+        impl Failure { fn report(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(
         codec_findings(source),
@@ -1149,8 +1178,8 @@ fn or_patterns_keep_both_projections_and_restore_the_outer_binding() {
             writer.after();
         }
         impl Writer {
-            fn send(&self) { wire::reply(bytes); }
-            fn after(&self) { wire::event(bytes); }
+            fn send(&self) { archive::decode(bytes); }
+            fn after(&self) { archive::decode(bytes); }
         }
         trait Identity { type Output; }
         impl Identity for Writer { type Output = Self; }
@@ -1178,8 +1207,8 @@ fn wrapped_bounds_keep_each_possible_dispatch_target() {
             }
             if let Some(writer) = other { writer.relay(); }
         }
-        impl Relay for Writer { fn relay(&self) { wire::request(bytes); } }
-        impl Save for Writer { fn save(&self) { wire::event(bytes); } }
+        impl Relay for Writer { fn relay(&self) { archive::decode(bytes); } }
+        impl Save for Writer { fn save(&self) { archive::decode(bytes); } }
     ";
     for case in [
         source.to_owned(),
@@ -1220,22 +1249,22 @@ fn async_locks_maps_queues_and_closure_results_retain_the_receiver() {
             queue.iter().map(|entry| &entry.child).next().unwrap().child();
         }
         struct Writer { child: Child }
-        impl Key { fn key(&self) { wire::event(bytes); } }
-        impl Child { fn child(&self) { wire::event(bytes); } }
+        impl Key { fn key(&self) { archive::decode(bytes); } }
+        impl Child { fn child(&self) { archive::decode(bytes); } }
         impl Writer {
-            fn locked(&self) { wire::reply(bytes); }
-            fn reading(&self) { wire::reply(bytes); }
-            fn writing(&self) { wire::reply(bytes); }
-            fn front_item(&self) { wire::reply(bytes); }
-            fn lookup(&self) { wire::reply(bytes); }
-            fn indexed(&self) { wire::reply(bytes); }
-            fn value(&self) { wire::reply(bytes); }
-            fn last_value(&self) { wire::reply(bytes); }
-            fn returned(&self) { wire::reply(bytes); }
-            fn test(&self) { wire::reply(bytes); }
-            fn visit(&self) { wire::reply(bytes); }
-            fn key(&self) { wire::reply(bytes); }
-            fn child(&self) { wire::reply(bytes); }
+            fn locked(&self) { archive::decode(bytes); }
+            fn reading(&self) { archive::decode(bytes); }
+            fn writing(&self) { archive::decode(bytes); }
+            fn front_item(&self) { archive::decode(bytes); }
+            fn lookup(&self) { archive::decode(bytes); }
+            fn indexed(&self) { archive::decode(bytes); }
+            fn value(&self) { archive::decode(bytes); }
+            fn last_value(&self) { archive::decode(bytes); }
+            fn returned(&self) { archive::decode(bytes); }
+            fn test(&self) { archive::decode(bytes); }
+            fn visit(&self) { archive::decode(bytes); }
+            fn key(&self) { archive::decode(bytes); }
+            fn child(&self) { archive::decode(bytes); }
         }
     ";
     assert_eq!(
@@ -1259,8 +1288,8 @@ fn typed_locals_and_closures_keep_enclosing_bounds() {
                 callback(&other);
             }
         }
-        impl SendRecord for Writer { fn send(&self) { wire::event(bytes); } }
-        impl WriteRecord for Writer { fn write(&self) { wire::request(bytes); } }
+        impl SendRecord for Writer { fn send(&self) { archive::decode(bytes); } }
+        impl WriteRecord for Writer { fn write(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(
         codec_findings(source),
@@ -1277,7 +1306,7 @@ fn receiver_aliases_retain_wrapper_projections_in_either_declaration_order() {
         async fn task(client: Client) {
             if let Some(shared) = client.pending { shared.lock().unwrap().send(); }
         }
-        impl Writer { fn send(&self) { wire::reply(bytes); } }
+        impl Writer { fn send(&self) { archive::decode(bytes); } }
     ";
     assert_eq!(codec_findings(source), [("async-codec".into(), 8)]);
     let reversed = source.replace(
@@ -1295,7 +1324,7 @@ fn an_unresolved_alternative_cannot_grant_adapter_authority() {
         async fn task(pair: Pair) {
             match pair {
                 Pair::Known(x) | Pair::Unknown(x) => {
-                    x.scope().run(timer, |s| wire::reply(s, bytes)).await;
+                    x.scope().run(timer, |s| archive::decode(bytes)).await;
                 }
             }
         }
@@ -1308,10 +1337,10 @@ fn unresolved_record_receivers_and_where_bounds_do_not_depend_on_case() {
     let source = r"
         fn unknown() { LOWER.encode(); upper.encode(); }
         struct writer;
-        impl writer { fn send(&self) { wire::event(bytes); } }
+        impl writer { fn send(&self) { archive::decode(bytes); } }
         async fn run() { writer.send(); }
         trait Relay { fn relay(&self); }
-        impl Relay for Sender { fn relay(&self) { wire::reply(bytes); } }
+        impl Relay for Sender { fn relay(&self) { archive::decode(bytes); } }
         async fn send<T>(input: T) where T: Relay { input.relay(); }
     ";
     assert_eq!(
@@ -1328,12 +1357,12 @@ fn unresolved_record_receivers_and_where_bounds_do_not_depend_on_case() {
 #[test]
 fn test_predicates_must_exclude_every_production_configuration() {
     let source = r"
-        #[tokio::test] async fn fixture() { wire::event(bytes); }
-        #[cfg(all(unix, test))] async fn unix_test() { wire::event(bytes); }
-        #[cfg(any(test, all(test, unix)))] async fn tests() { wire::event(bytes); }
-        #[cfg(any(test, unix))] async fn mixed() { wire::event(bytes); }
-        #[cfg(not(test))] async fn production() { wire::event(bytes); }
-        #[other::test] async fn unknown() { wire::event(bytes); }
+        #[tokio::test] async fn fixture() { archive::decode(bytes); }
+        #[cfg(all(unix, test))] async fn unix_test() { archive::decode(bytes); }
+        #[cfg(any(test, all(test, unix)))] async fn tests() { archive::decode(bytes); }
+        #[cfg(any(test, unix))] async fn mixed() { archive::decode(bytes); }
+        #[cfg(not(test))] async fn production() { archive::decode(bytes); }
+        #[other::test] async fn unknown() { archive::decode(bytes); }
     ";
     assert_eq!(
         codec_findings(source),
@@ -1507,10 +1536,10 @@ fn external(packet: Packet) -> u8 { packet.0 }",
 }
 
 fn external_lines(source: &str) -> Vec<usize> {
-    external_lines_in("sesame-cli", source)
+    rule_lines("sesame-cli", "external-payload", source)
 }
 
-fn external_lines_in(package: &str, source: &str) -> Vec<usize> {
+fn rule_lines(package: &str, rule: &str, source: &str) -> Vec<usize> {
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("src/v1");
     std::fs::create_dir_all(&src).unwrap();
@@ -1519,7 +1548,7 @@ fn external_lines_in(package: &str, source: &str) -> Vec<usize> {
     let mut lines: Vec<_> = report
         .diagnostics
         .iter()
-        .filter(|finding| finding.rule == "external-payload")
+        .filter(|finding| finding.rule == rule)
         .map(|finding| finding.line)
         .collect();
     lines.sort_unstable();
@@ -1584,225 +1613,63 @@ fn exchange(bytes: &[u8], packet: &Packet) {
     assert_eq!(external_lines(source), [11, 12]);
 }
 
-fn storage_lines(source: &str) -> Vec<usize> {
-    external_lines_in("sesame-types", source)
-}
-
-const STORAGE_DECLARATION: &str = r"struct PublicMessage<'a, M>(&'a M);
-struct PrivateMessage<'a, M>(&'a M);
-impl<M> sesame_types::v1::exact::Payload for PublicMessage<'_, M> { type Storage = Vec<u8>; }
-impl<M> sesame_types::v1::exact::Payload for PrivateMessage<'_, M> {
-    type Storage = crate::v1::GuardedRecord;
-}
-pub enum MessageStorage<'a, M> {
-    Public(PublicMessage<'a, M>),
-    Guarded(PrivateMessage<'a, M>),
-}
-macro_rules! message_storage {
-    ($($message:ty),+) => {$(
-        impl $message {
-            #[must_use]
-            pub fn storage(&self) -> MessageStorage<'_, Self> {
-                if self.is_sensitive() {
-                    MessageStorage::Guarded(PrivateMessage(self))
-                } else {
-                    MessageStorage::Public(PublicMessage(self))
-                }
-            }
-        }
-    )+};
-}";
-
+/// A message whose variants differ in custody declares no storage, so its
+/// classification alone makes it, and all it contains, internal.
 #[test]
-fn relocated_message_storage_resolves_through_a_renamed_import() {
-    let source = format!(
-        r"use self::routing::classify; pub use self::routing::MessageStorage;
-struct Packet;
-impl sesame_types::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-#[derive(serde::Serialize)] struct Body(Packet);
-classify!(Body);
-fn export(body: &Body) {{ serde_json::to_vec(body); }}
-mod routing {{
-    {STORAGE_DECLARATION}
-    pub(crate) use message_storage as classify;
-}}"
-    );
-    assert_eq!(storage_lines(&source), [6]);
-}
-
-#[test]
-fn renamed_storage_rule_resolves_the_return_declaration_through_aliases() {
-    let declaration = STORAGE_DECLARATION
-        .replace("message_storage", "classify")
-        .replace("MessageStorage", "Decision")
-        .replace("-> Decision", "-> Selected");
-    let source = format!(
-        r"struct Packet;
-impl sesame_types::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-#[derive(serde::Serialize)] struct Body(Packet);
-fn export(body: &Body) {{ serde_json::to_vec(body); }}
-{declaration}
-classify!(Body);
-type Selected<'a, M> = Alias<'a, M>;
-use self::Decision as Alias;
-pub use self::Decision as MessageStorage;"
-    );
-    assert_eq!(storage_lines(&source), [4]);
-}
-
-#[test]
-fn unrelated_return_declaration_cannot_grant_storage_by_spelling() {
-    let source = format!(
-        r"struct Packet;
-impl sesame_types::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-mod unrelated {{
-    #[derive(serde::Serialize)] struct Report(super::Packet);
-    {STORAGE_DECLARATION}
-    message_storage!(Report);
-}}
-mod routing {{ {STORAGE_DECLARATION} }}
-pub use self::routing::MessageStorage;"
-    );
-    assert_eq!(storage_lines(&source), [4]);
-}
-
-#[test]
-fn both_storage_arms_must_carry_the_message_with_distinct_custody() {
-    for declaration in [
-        STORAGE_DECLARATION.replace("crate::v1::GuardedRecord", "Vec<u8>"),
-        STORAGE_DECLARATION.replace("crate::v1::GuardedRecord", "other::GuardedRecord"),
-        STORAGE_DECLARATION.replace("Vec<u8>", "OtherStorage"),
-        STORAGE_DECLARATION.replace("(&'a M)", "(pub &'a M)"),
-        STORAGE_DECLARATION.replace(
-            "Guarded(PrivateMessage<'a, M>)",
-            "Guarded(PrivateMessage<'a, u8>)",
-        ),
-        STORAGE_DECLARATION.replace("-> MessageStorage<'_, Self>", "-> MessageStorage<'_, u8>"),
-        STORAGE_DECLARATION.replace("storage(&self)", "storage(&mut self)"),
-        STORAGE_DECLARATION.replace("storage(&self)", "storage(self)"),
-        STORAGE_DECLARATION.replace("storage(&self)", "storage(self: &Self)"),
-        STORAGE_DECLARATION.replace("storage(&self)", "storage(mut self)"),
-        STORAGE_DECLARATION.replace("storage(&self)", "storage(&self, other: &Self)"),
-        STORAGE_DECLARATION.replace("-> MessageStorage<'_, Self>", "-> Specialized<'_, Self>"),
+fn a_classified_message_is_internal_under_any_name_of_its_contract() {
+    let source = |import: &str, contract: &str| {
+        format!(
+            r"{import}
+#[derive(serde::Serialize)] struct Body(Field);
+#[derive(serde::Serialize)] struct Field(u32);
+impl {contract} for Body {{ fn is_sensitive(&self) -> bool {{ true }} }}
+#[derive(serde::Serialize)] struct Report(u32);"
+        )
+    };
+    for (import, contract) in [
+        ("", "sesame_types::v1::exact::Classified"),
+        ("use sesame_types::v1::exact;", "exact::Classified"),
+        ("use sesame_types::v1::exact::Classified as Mixed;", "Mixed"),
     ] {
-        let source = format!(
-            r"struct Packet;
-impl sesame_types::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-#[derive(serde::Serialize)] struct Report(Packet);
-{declaration}
-type Specialized<'a, M> = MessageStorage<'a, Vec<M>>;
-message_storage!(Report);"
+        assert_eq!(
+            rule_lines("sesame-bus", "internal-serde", &source(import, contract)),
+            [2, 3],
+            "{contract}"
         );
-        assert_eq!(storage_lines(&source), [3], "{source}");
+    }
+    for (import, contract) in [
+        ("", "other::Classified"),
+        ("trait Classified {}", "Classified"),
+    ] {
+        let found = rule_lines("sesame-bus", "internal-serde", &source(import, contract));
+        assert!(found.is_empty(), "{contract}: {found:?}");
     }
 }
 
+/// An internal record has the one binary encoding. A serde representation of
+/// it, or of anything it contains, is refused where it is declared, and again
+/// where it is written to an external format.
 #[test]
-fn a_nested_argument_cannot_prove_guarded_message_storage() {
-    let declaration = STORAGE_DECLARATION.replace(
-        "type Storage = crate::v1::GuardedRecord;",
-        "type Storage = other::GuardedRecord;",
-    );
-    let source = format!(
-        r"struct Packet;
-impl crate::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-#[derive(serde::Serialize)] struct Report(Packet);
-{declaration}
-struct Outer<T>(T);
-impl<M> crate::v1::exact::Payload for Outer<PrivateMessage<'_, M>> {{
-    type Storage = crate::v1::GuardedRecord;
-}}
-message_storage!(Report);"
-    );
-    assert_eq!(storage_lines(&source), [3]);
-}
-
-#[test]
-fn unrelated_message_storage_cannot_hide_an_external_record() {
-    let source = format!(
-        r"struct Packet;
-impl sesame_types::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-#[derive(serde::Serialize)] struct Report(Packet);
-macro_rules! message_storage {{ ($ty:ty) => {{}}; }}
-message_storage!(Report);
-mod routing {{ {STORAGE_DECLARATION} }}
-pub use self::routing::MessageStorage;"
-    );
-    assert_eq!(storage_lines(&source), [3]);
-}
-
-#[test]
-fn local_message_storage_shadowing_only_changes_later_calls() {
-    let source = format!(
-        r"struct Packet;
-impl sesame_types::v1::exact::Payload for Packet {{ type Storage = Vec<u8>; }}
-#[derive(serde::Serialize)] struct Body(Packet);
-#[derive(serde::Serialize)] struct Report(Packet);
-{STORAGE_DECLARATION}
-message_storage!(Body);
-macro_rules! message_storage {{ ($ty:ty) => {{}}; }}
-message_storage!(Report);"
-    );
-    assert_eq!(storage_lines(&source), [4]);
-}
-
-#[test]
-fn invalid_message_storage_arguments_are_reported_at_the_invocation() {
-    let source = format!(
-        "{STORAGE_DECLARATION}\nmessage_storage!();\nmessage_storage!(42);\nmessage_storage!(Body,);"
-    );
-    let offset = STORAGE_DECLARATION.lines().count();
-    assert_eq!(storage_lines(&source), [offset + 1, offset + 2, offset + 3]);
-}
-
-#[test]
-fn ambiguous_macro_imports_cannot_establish_message_storage() {
-    let source = format!(
-        r"use self::routing::*;
-use self::other::*;
-message_storage!(Body);
-mod routing {{ {STORAGE_DECLARATION} pub(crate) use message_storage; }}
-mod other {{
-    macro_rules! message_storage {{ ($ty:ty) => {{}}; }}
-    pub(crate) use message_storage;
-}}"
-    );
-    assert_eq!(storage_lines(&source), [3]);
-}
-
-#[test]
-fn message_storage_and_guarded_defaults_are_internal_until_exported() {
-    let root = tempfile::tempdir().unwrap();
-    let src = root.path().join("src/v1");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("mod.rs"), "mod events; pub use events::*;").unwrap();
-    std::fs::write(
-        src.join("events.rs"),
-        [
-            STORAGE_DECLARATION,
-            r"#[derive(serde::Serialize)] struct Internal;
-impl crate::v1::exact::Payload for Internal { type Storage = Vec<u8>; }
+fn no_part_of_an_internal_record_has_a_serde_representation() {
+    let source = r"use sesame_types::v1::exact;
+#[derive(serde::Serialize)] struct Internal;
+impl exact::Payload for Internal { type Storage = Vec<u8>; }
 #[derive(serde::Serialize)] struct Body(Internal);
 type Request = Body;
-message_storage!(Request);
-#[derive(serde::Serialize)] struct Nested(Internal);
-#[derive(serde::Serialize)] struct Guarded<T = Nested>(T);
-impl crate::v1::exact::Payload for Guarded { type Storage = crate::v1::GuardedRecord; }
+impl exact::Classified for Request { fn is_sensitive(&self) -> bool { true } }
+struct Nested(Internal);
+impl serde::Serialize for Nested {}
+#[derive(serde::Deserialize)] struct Guarded<T = Nested>(T);
+impl exact::Payload for Guarded { type Storage = ::sesame_types::v1::GuardedRecord; }
 fn send(value: &Body) { serde_json::to_vec(value); }
-fn show(value: &Nested) { toml::to_string(value); }",
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    let report = sesame_arch_tests::v1::source_graph::inspect(root.path(), "sesame-types").unwrap();
-    let lines: Vec<_> = report
-        .diagnostics
-        .iter()
-        .filter(|finding| finding.rule == "external-payload")
-        .map(|finding| finding.line)
-        .collect();
-    let offset = STORAGE_DECLARATION.lines().count();
-    assert_eq!(lines, [offset + 9, offset + 10], "{:?}", report.diagnostics);
+fn show(value: &Nested) { toml::to_string(value); }
+#[derive(serde::Serialize)] struct Report(u32);
+fn report(value: &Report) { serde_json::to_vec(value); }";
+    assert_eq!(
+        rule_lines("sesame-cli", "internal-serde", source),
+        [2, 4, 8, 9]
+    );
+    assert_eq!(external_lines(source), [11, 12]);
 }
 
 #[test]
@@ -1840,14 +1707,14 @@ fn synchronous_wrappers_do_high_level_codec_work_only_inside_the_driver() {
         use sesame_storage_protocol::v1 as protocol; use sesame_types::v1::exact;
         fn inner(rpc: &protocol::HelperRpc<'_>) { protocol::call(rpc, send, id, request); }
         fn outer(rpc: &protocol::HelperRpc<'_>) { inner(rpc); }
-        fn safe(scope: &exact::driver::Scope<'_, Frame>) { wire::reply(scope, bytes); }
+        fn safe(scope: &exact::driver::Scope<'_, Frame>) { scope.hold(bytes); }
         async fn task(scope: &exact::driver::Scope<'_, Frame>, rpc: &protocol::HelperRpc<'_>) {
             outer(rpc);
             scope.run(deadline, |turn| safe(turn)).await;
         }
         impl Session {
             fn dispatch(&self) { self.handle(); }
-            fn handle(&self) { wire::request(frame); }
+            fn handle(&self) { archive::decode(frame); }
             async fn serve(&self) { self.dispatch(); }
         }
     ";
