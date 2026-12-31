@@ -135,7 +135,12 @@ every operation, so a new one does not compile without a rule.
 
 A request is held by the end that serves it until it is answered (`Asked`). It can be answered once,
 by a reply or a refusal; the request, and any secret in it, is released before the answer is sent. If
-it is dropped instead, the asker is told its request went unanswered.
+it is dropped instead, the asker is told at once that the end let go of it (`AskError::LetGo`).
+
+A daemon's loop waits for a request beside its other sources and drops the wait when another is ready
+first. A request taken from the session stays with the dialler until it is decoded whole, so a wait
+dropped meanwhile loses nothing: the next one decodes it. An event of a subscription is kept the same
+way.
 
 ### When There Is No Reply
 
@@ -149,9 +154,10 @@ An end that refuses a request gives one of five reasons (`Refusal`):
 | `Unauthorized` | 4 | This asker may not ask it |
 | `Failed` | 5 | The end that serves it could not answer |
 
-`AskError` also separates a request that was never sent from one with no answer in time. After the
-second, whether the request was acted on is unknown, so it is not repeated blindly: a profile
-transition is looked up by its operation id instead.
+`AskError` also separates a request that was never sent from one with no answer in time
+(`Unanswered`) and one its server let go of (`LetGo`). After either of the last two, whether the
+request was acted on is unknown, so it is not repeated blindly: a profile transition is looked up by
+its operation id instead.
 
 ## Events
 

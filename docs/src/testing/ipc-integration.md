@@ -1,6 +1,6 @@
 # Bus Integration Tests
 
-`crates/sesame-bus/tests/v1/sessions.rs` holds 34 tests. Each one runs the bus over a real Unix socket: a hub, plus
+`crates/sesame-bus/tests/v1/sessions.rs` holds 37 tests. Each one runs the bus over a real Unix socket: a hub, plus
 daemons and the user's CLI that dial it, each under the key the hub issued it. Every session is Noise-encrypted on
 `rekindle-transport-ipc`; the bus has no plaintext path.
 
@@ -51,6 +51,17 @@ dialler has swapped sessions.
   leaves its asker with `AskError::Unanswered` within the asker's time. That is not a refusal.
 - **`leaving_waits_for_the_call_another_handle_has_in_flight_and_then_ends_the_session`**: `leave` on one handle does
   not end the session while another handle's call is in flight. The call is answered, then the session ends.
+
+### Dropped Waits
+
+A daemon's event loop waits for a request beside its other sources, and drops that wait whenever another source is
+ready first. These tests drop the wait at its first suspension, then at its second, and so on:
+
+- **`a_request_survives_every_wait_for_it_that_is_dropped`**: a request that arrived is served once, and answered.
+- **`a_refusal_is_sent_though_the_wait_that_made_it_is_dropped`**: a request the end does not serve is refused
+  `NotServed`; its asker is not left with an unanswered request.
+- **`events_survive_every_wait_for_them_that_is_dropped_and_a_rotation`**: every event is read once and in order,
+  those queued on the session before a key rotation included.
 
 ### Who May Ask and Publish
 
@@ -124,7 +135,7 @@ dialler has swapped sessions.
 - **`a_request_in_flight_when_its_daemons_key_is_rotated_is_answered_and_the_next_goes_to_the_new_session`**: a request
   carried before the swap is answered on the session it arrived on, and the next request goes to the new session.
 - **`cancelled_answers_on_retired_and_current_sessions_do_not_replay_requests`**: a request dropped unanswered, on the
-  session before the swap or the one after, leaves its asker with `AskError::Unanswered`. The daemon is not asked it
+  session before the swap or the one after, leaves its asker with `AskError::LetGo`. The daemon is not asked it
   again: the next request it reads is a new one.
 - **`a_subscription_follows_its_dialler_to_the_session_under_the_rotated_key`**: an `Events` subscription goes on
   across the swap.

@@ -1741,7 +1741,7 @@ async fn cancelled_answers_on_retired_and_current_sessions_do_not_replay_request
         for (asked, waiting) in [(current, second), (retired, first)] {
             assert_eq!(asked.request().name(), "SnippetAdd");
             drop(asked);
-            assert!(matches!(waiting.await.unwrap(), Err(AskError::Unanswered)));
+            assert!(matches!(waiting.await.unwrap(), Err(AskError::LetGo)));
         }
         assert!(bus.hub.finalize_rotation(Daemon::Snippets));
         let request = Request::from(SnippetsRequest::SnippetList { profile: work() });
@@ -1759,6 +1759,143 @@ async fn cancelled_answers_on_retired_and_current_sessions_do_not_replay_request
     .await
     .unwrap();
     cli.leave().await;
+    snippets.leave().await;
+    bus.stop().await;
+}
+
+/// Long enough for a request to reach its daemon's session unread, so the
+/// first wait for it is dropped while it is read. A request later than this
+/// is still served: the test then shows less, and does not fail.
+const ARRIVED: Duration = Duration::from_millis(100);
+
+/// Await what `wait` waits for as an event loop does whose other sources
+/// keep winning: each wait is dropped after it was polled once more than
+/// the one before, so the first is dropped at its first suspension and one
+/// is at last left to finish.
+async fn interrupted<T>(mut wait: impl AsyncFnMut() -> T) -> T {
+    tokio::time::timeout(WITHIN, async {
+        for polls in 1_u32.. {
+            let mut left = polls;
+            let mut waiting = std::pin::pin!(wait());
+            let found = std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(found) = waiting.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(Some(found));
+                }
+                left -= 1;
+                if left == 0 {
+                    return std::task::Poll::Ready(None);
+                }
+                std::task::Poll::Pending
+            });
+            // A poll not woken again is given up on, and the wait dropped.
+            if let Ok(Some(found)) = tokio::time::timeout(Duration::from_millis(20), found).await {
+                return found;
+            }
+        }
+        unreachable!("the polls are unbounded")
+    })
+    .await
+    .expect("found within the time")
+}
+
+/// A request stays the daemon's while a wait for it is dropped at any
+/// point, its decoding included: it is served once, and in its order.
+#[tokio::test]
+async fn a_request_survives_every_wait_for_it_that_is_dropped() {
+    let bus = Bus::with(&[Daemon::Snippets]).await;
+    let snippets = bus.join(Daemon::Snippets).await;
+    let cli = bus.join(Principal::User).await;
+    for request in [
+        add(),
+        SnippetsRequest::SnippetList { profile: work() }.into(),
+    ] {
+        let serve = async {
+            tokio::time::sleep(ARRIVED).await;
+            let asked = interrupted(async || own(&snippets).await).await;
+            assert_eq!(asked.request().name(), request.name());
+            asked
+                .reply(&Reply::SnippetAdd { success: true })
+                .await
+                .expect("replied");
+        };
+        let (reply, ()) = tokio::join!(cli.ask(&request, SecurityLevel::Internal, WITHIN), serve);
+        assert!(matches!(
+            *reply.expect("answered, not let go of"),
+            Reply::SnippetAdd { success: true }
+        ));
+    }
+    cli.leave().await;
+    snippets.leave().await;
+    bus.stop().await;
+}
+
+/// A request this end does not serve is refused with why, whatever becomes
+/// of the wait that read it.
+#[tokio::test]
+async fn a_refusal_is_sent_though_the_wait_that_made_it_is_dropped() {
+    let bus = Bus::with(&[Daemon::Snippets]).await;
+    let snippets = bus.join(Daemon::Snippets).await;
+    let cli = bus.join(Principal::User).await;
+    let request = add();
+    let reading = async {
+        tokio::time::sleep(ARRIVED).await;
+        interrupted(async || snippets.asked::<InputRequest>().await).await
+    };
+    let refused = tokio::select! {
+        refused = cli.ask(&request, SecurityLevel::Internal, WITHIN) => refused,
+        _ = reading => panic!("another daemon's request is served"),
+    };
+    assert!(
+        matches!(
+            refused,
+            Err(AskError::Refused {
+                refusal: Refusal::NotServed,
+                ..
+            })
+        ),
+        "{:?}",
+        refused.map(|reply| reply.name())
+    );
+    cli.leave().await;
+    snippets.leave().await;
+    bus.stop().await;
+}
+
+/// Every event published is read, once and in order, though the waits for
+/// it are dropped at every point, before and across a key rotation.
+#[tokio::test]
+async fn events_survive_every_wait_for_them_that_is_dropped_and_a_rotation() {
+    let bus = Bus::with(&[Daemon::Snippets]).await;
+    let snippets = bus.join(Daemon::Snippets).await;
+    let before = snippets.daemon_id();
+    let mut events = snippets
+        .events(&["LayerChanged"], WITHIN)
+        .await
+        .expect("subscribed");
+    for name in ["one", "two", "three"] {
+        bus.hub
+            .publish(&layer(name), SecurityLevel::Internal)
+            .await
+            .expect("published");
+    }
+    let read = async |events: &mut sesame_bus::v1::dialler::Events<'_>| {
+        let read = interrupted(async || events.next().await).await;
+        let read = read.expect("the subscription goes on").expect("decoded");
+        let Event::LayerChanged { to, .. } = &*read.event else {
+            panic!("{:?}", read.event);
+        };
+        to.as_str().to_owned()
+    };
+    assert_eq!(read(&mut events).await, "one");
+
+    let key = bus.hub.begin_rotation(Daemon::Snippets).await.unwrap();
+    bus.rotate_to(Daemon::Snippets, key, &snippets, before)
+        .await;
+    // Held by the subscription on the session before.
+    assert_eq!(read(&mut events).await, "two");
+    assert_eq!(read(&mut events).await, "three");
+
+    drop(events);
     snippets.leave().await;
     bus.stop().await;
 }

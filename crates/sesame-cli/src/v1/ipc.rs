@@ -110,8 +110,9 @@ pub(crate) async fn rpc(
 /// # Errors
 ///
 /// `sesame_types::v1::Error::Timeout` (exit status 2) when no answer
-/// arrives within `timeout`, whether or not the request was acted on; the
-/// refusal class without the peer's diagnostic when the request was refused;
+/// arrives within `timeout`, whether or not the request was acted on;
+/// `AskError::LetGo` under the request's name when its server let go of it
+/// unanswered; the refusal class without the peer's diagnostic when the request was refused;
 /// the session's and the wire's errors.
 pub(crate) async fn rpc_within(
     client: &Dialler,
@@ -133,6 +134,7 @@ fn rpc_error(error: AskError, operation: &str, timeout: Duration) -> anyhow::Err
             after: timeout,
         }
         .into(),
+        AskError::LetGo => anyhow::Error::new(AskError::LetGo).context(operation.to_owned()),
         denied @ AskError::Refused {
             refusal: Refusal::Unauthorized,
             ..
@@ -174,6 +176,12 @@ fn rpc_diagnostics_keep_the_refusal_without_rendering_peer_detail() {
     assert_eq!(
         crate::v1::failure_code(&timeout),
         std::process::ExitCode::from(2)
+    );
+    // No time passed: the diagnostic states none.
+    let let_go = rpc_error(AskError::LetGo, "Status", REPLY_TIMEOUT);
+    assert_eq!(
+        crate::v1::diagnostic(&let_go),
+        "Status: the end that serves the request let go of it unanswered"
     );
 }
 

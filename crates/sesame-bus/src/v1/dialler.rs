@@ -26,11 +26,12 @@ use rekindle_transport_ipc::v4::session::admission::peer_id_of;
 use rekindle_transport_ipc::v4::session::handshake::HandshakeConfig;
 use rekindle_transport_ipc::v4::topics::Topic;
 use rekindle_transport_ipc::v4::wire::capability::CapabilityBits;
+use rekindle_transport_ipc::v4::wire::clearance::Clearance;
 use rekindle_transport_ipc::v4::wire::failure::FailureCode;
 use sesame_layout::v1::Layout;
 use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{
-    ConfigRevision, DaemonAnnouncement, DaemonId, DaemonRequest, Event, LaunchChoice,
+    ConfigRevision, Daemon, DaemonAnnouncement, DaemonId, DaemonRequest, Event, LaunchChoice,
     LaunchExecuteRequest, LaunchForget, LaunchQuery, LaunchUsage, LauncherOperation,
     LauncherRequest, PrivateCause, Reply, Request, SecurityLevel, Serves, TrustProfileName,
 };
@@ -164,6 +165,10 @@ pub enum AskError {
     /// on is not known.
     #[error("unanswered within the time given")]
     Unanswered,
+    /// The end that serves it let go of it with no answer: it stopped, or
+    /// gave the request up. Whether the request was acted on is not known.
+    #[error("the end that serves the request let go of it unanswered")]
+    LetGo,
     /// The session with the hub ended before an answer came.
     #[error("the session with the hub ended: {}", .0.as_ref().map_or("unknown outcome", session_class))]
     SessionEnded(Option<SessionOutcome>),
@@ -181,7 +186,6 @@ impl std::fmt::Debug for AskError {
 #[test]
 fn session_diagnostics_omit_native_and_peer_messages() {
     use rekindle_transport_ipc::v4::client::ClientError;
-    use rekindle_transport_ipc::v4::wire::clearance::Clearance;
     use sesame_types::v1::Diagnostic;
     use std::error::Error as _;
 
@@ -278,11 +282,8 @@ impl From<RequestReplyError> for AskError {
                 detail,
             } => match Refusal::of(reason_code) {
                 Some(refusal) => Self::Refused { refusal, detail },
-                None if reason_code == FailureCode::ReplyTimeout
-                    || reason_code == FailureCode::RequestUnanswered =>
-                {
-                    Self::Unanswered
-                }
+                None if reason_code == FailureCode::ReplyTimeout => Self::Unanswered,
+                None if reason_code == FailureCode::RequestUnanswered => Self::LetGo,
                 None => Self::NotCarried {
                     code: reason_code,
                     cause: PrivateCause::new(RequestReplyError::Rejected {
@@ -620,6 +621,20 @@ impl Session {
     }
 }
 
+/// A request taken from its session and not yet read. It is the dialler's
+/// until it is read whole: a wait for it that is dropped while it is read
+/// leaves it here for the next.
+struct Arrived {
+    /// What its reading is held to: that of the session it arrived on.
+    owner: Arc<Governance>,
+    payload: bytes::Bytes,
+    clearance: Clearance,
+    /// Its answer, given on the session it arrived on.
+    answer: Answer,
+    /// When its asker stops waiting, from its arrival.
+    deadline: tokio::time::Instant,
+}
+
 /// What a dialler and its rotation task share.
 struct Inner {
     /// Where this end's key is read from, at join and at each rotation.
@@ -640,6 +655,8 @@ struct Inner {
     /// it. Requests the hub carried to it before the swap still arrive on
     /// it and are answered on it.
     retired: RwLock<Option<Arc<Session>>>,
+    /// The request [`Dialler::asked`] is reading.
+    arrived: tokio::sync::Mutex<Option<Arrived>>,
     /// Counts session replacements. `asked` and [`Events`] watch it to move
     /// to the new session without waiting for the old one to end.
     swaps: watch::Sender<u64>,
@@ -757,6 +774,7 @@ impl Dialler {
             announcement: Mutex::new(None),
             session: RwLock::new(Arc::new(session)),
             retired: RwLock::new(None),
+            arrived: tokio::sync::Mutex::new(None),
             swaps: watch::Sender::new(0),
             handles: watch::Sender::new(()),
         });
@@ -1190,6 +1208,7 @@ impl Dialler {
             on,
             subscription,
             swapped,
+            before: None,
             held: VecDeque::new(),
         })
     }
@@ -1202,8 +1221,61 @@ impl Dialler {
     ///
     /// After a key rotation the session held before is read as well, until
     /// the hub closes it: a request the hub carried there before the swap
-    /// is returned from here and answered on that session. Cancel-safe.
+    /// is returned from here and answered on that session.
+    ///
+    /// Cancel-safe: a request being read when the wait is dropped is read
+    /// by the next, and a refusal is sent by a task of its own.
     pub async fn asked<R: Serves>(&self) -> Option<Served<R>> {
+        let mut arrived = self.inner.arrived.lock().await;
+        loop {
+            if arrived.is_none() {
+                *arrived = Some(self.arrival(R::SERVER).await?);
+            }
+            let read = match &*arrived {
+                Some(request) => {
+                    receive::<R>(
+                        &request.owner,
+                        request.deadline,
+                        &request.payload,
+                        request.clearance,
+                    )
+                    .await
+                }
+                None => continue,
+            };
+            // Read whole: from its taking to its return nothing is awaited.
+            let Some(Arrived {
+                owner,
+                answer,
+                deadline,
+                ..
+            }) = arrived.take()
+            else {
+                continue;
+            };
+            match read {
+                Ok((asker, selected, at)) => {
+                    return Some(selected.asked(&owner, asker, at, answer, deadline));
+                }
+                Err(failure) => {
+                    failure.report(R::SERVER);
+                    tokio::spawn(async move {
+                        if let Err(error) = answer
+                            .reject_when_room(failure.refusal().code(), failure.detail())
+                            .await
+                        {
+                            tracing::debug!(%error, "a request's refusal not sent");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// The next request that arrives for `server`, this end, unread; `None`
+    /// as [`Self::asked`]. Cancel-safe: nothing is awaited once a delivery
+    /// is taken.
+    async fn arrival(&self, server: Daemon) -> Option<Arrived> {
         loop {
             // Before the sessions are read: a swap after this wakes the
             // wait below.
@@ -1238,36 +1310,13 @@ impl Dialler {
             };
             match inbound {
                 Inbound::Request(delivered) => {
-                    let deadline = tokio::time::Instant::now() + delivered.reply_within;
-                    let read = receive::<R>(
-                        &session.owner,
-                        deadline,
-                        &delivered.payload,
-                        delivered.sender_clearance,
-                    )
-                    .await;
-                    drop(delivered.payload);
-                    match read {
-                        Ok((asker, selected, at)) => {
-                            return Some(selected.asked(
-                                &session.owner,
-                                asker,
-                                at,
-                                delivered.answer,
-                                deadline,
-                            ));
-                        }
-                        Err(failure) => {
-                            failure.report(R::SERVER);
-                            if let Err(error) = delivered
-                                .answer
-                                .reject_when_room(failure.refusal().code(), failure.detail())
-                                .await
-                            {
-                                tracing::debug!(%error, "a request's refusal not sent");
-                            }
-                        }
-                    }
+                    return Some(Arrived {
+                        owner: Arc::clone(&session.owner),
+                        deadline: tokio::time::Instant::now() + delivered.reply_within,
+                        payload: delivered.payload,
+                        clearance: delivered.sender_clearance,
+                        answer: delivered.answer,
+                    });
                 }
                 // The hub refused what this end told it: an event that is
                 // not this end's to publish, or one the hub had no room
@@ -1284,7 +1333,7 @@ impl Dialler {
                         %rejected_message_id,
                         ?reason_code,
                         ?refusal,
-                        served = R::SERVER.name(),
+                        served = server.name(),
                         "the hub refused an event this end told it: its subscribers and the hub's record do not have it"
                     );
                 }
@@ -1348,9 +1397,14 @@ impl Dialler {
             return;
         };
         let Inner {
-            session, retired, ..
+            session,
+            retired,
+            arrived,
+            ..
         } = inner;
-        drop(retired);
+        // A request still unread goes unanswered, which its asker is told
+        // before the session ends.
+        drop((retired, arrived));
         if let Some(session) =
             Arc::into_inner(session.into_inner().unwrap_or_else(PoisonError::into_inner))
         {
@@ -1370,7 +1424,7 @@ async fn receive<R: Serves>(
     owner: &Governance,
     deadline: tokio::time::Instant,
     payload: &[u8],
-    clearance: rekindle_transport_ipc::v4::wire::clearance::Clearance,
+    clearance: Clearance,
 ) -> Result<(Asker, Selected<R, Carried>, SecurityLevel), ReceiveError> {
     let at = level(clearance).map_err(|_| ReceiveError::InvalidClearance)?;
     let route = {
@@ -1417,8 +1471,11 @@ pub struct Events<'dialler> {
     subscription: Subscription,
     /// Changes when the dialler's session is replaced.
     swapped: watch::Receiver<u64>,
-    /// Events taken from the subscription on the session before, not yet
-    /// returned.
+    /// The subscription on the session before, until it is ended and what
+    /// it holds is in `held`.
+    before: Option<Subscription>,
+    /// Events taken from a subscription and not yet returned. Each is here
+    /// until it is read whole.
     held: VecDeque<Published>,
 }
 
@@ -1451,14 +1508,28 @@ impl Events<'_> {
     /// in its place, or the hub did not register the subscription again
     /// on the session that was.
     ///
+    /// Cancel-safe: what a dropped wait had begun, the reading of an event
+    /// or the move to another session, the next one completes.
+    ///
     /// # Errors
     ///
     /// `WireError` for a payload that is no event; the subscription goes
     /// on.
     pub async fn next(&mut self) -> Option<Result<Read, WireError>> {
         loop {
-            if let Some(published) = self.held.pop_front() {
-                return Some(read(&self.on.owner, &published).await);
+            if let Some(published) = self.held.front() {
+                let read = read(&self.on.owner, published).await;
+                self.held.pop_front();
+                return Some(read);
+            }
+            if self.before.is_some() {
+                self.collect_before().await;
+                continue;
+            }
+            // Decided by the session it is on, not by having seen the
+            // swap: a wait dropped after the swap woke it has seen it.
+            if !self.follow().await {
+                return None;
             }
             let next = tokio::select! {
                 biased;
@@ -1467,21 +1538,13 @@ impl Events<'_> {
                 _ = self.swapped.changed() => Next::Swapped,
             };
             match next {
-                Next::Published(Some(published)) => {
-                    return Some(read(&self.on.owner, &published).await);
+                Next::Published(Some(published)) => self.held.push_back(published),
+                // The session the subscription was on ended: the end of
+                // this one too, unless another was taken in its place.
+                Next::Published(None) if Arc::ptr_eq(&self.dialler.inner.current(), &self.on) => {
+                    return None;
                 }
-                // The session the subscription was on ended.
-                Next::Published(None) => {
-                    if Arc::ptr_eq(&self.dialler.inner.current(), &self.on) || !self.follow().await
-                    {
-                        return None;
-                    }
-                }
-                Next::Swapped => {
-                    if !self.follow().await {
-                        return None;
-                    }
-                }
+                Next::Published(None) | Next::Swapped => {}
             }
         }
     }
@@ -1490,10 +1553,10 @@ impl Events<'_> {
     /// not the one it is on. Returns `false` when the hub does not register
     /// it there.
     ///
-    /// The subscription is registered on the new session first; then the
-    /// old one is ended and what it still holds is kept for `next`. An
-    /// event published between those two steps is in both and is returned
-    /// twice; none is lost.
+    /// The subscription is registered on the new session first; the old one
+    /// is kept in `before` until [`Self::collect_before`] ends it. An event
+    /// published between those two steps is in both and is returned twice;
+    /// none is lost.
     async fn follow(&mut self) -> bool {
         let now = self.dialler.inner.current();
         if Arc::ptr_eq(&now, &self.on) {
@@ -1506,16 +1569,25 @@ impl Events<'_> {
                 return false;
             }
         };
-        let mut before = std::mem::replace(&mut self.subscription, subscription);
+        self.before = Some(std::mem::replace(&mut self.subscription, subscription));
         self.on = now;
-        if let Err(error) = before.leave(&self.topics, self.within).await {
-            // The old session ended first, or the hub did not answer in
-            // time. What is queued is still taken below.
-            tracing::debug!(%error, "the subscription on the session before not ended by its answer");
-        }
-        while let Some(published) = queued(&mut before) {
-            self.held.push_back(published);
-        }
         true
+    }
+
+    /// Ends the subscription on the session before and keeps what it still
+    /// holds for `next`. A wait dropped meanwhile leaves it to be ended
+    /// again, which the hub answers as it did the first time.
+    async fn collect_before(&mut self) {
+        if let Some(before) = &mut self.before {
+            if let Err(error) = before.leave(&self.topics, self.within).await {
+                // The old session ended first, or the hub did not answer in
+                // time. What is queued is still taken below.
+                tracing::debug!(%error, "the subscription on the session before not ended by its answer");
+            }
+            while let Some(published) = queued(before) {
+                self.held.push_back(published);
+            }
+        }
+        self.before = None;
     }
 }
