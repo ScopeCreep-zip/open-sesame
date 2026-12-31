@@ -9,7 +9,9 @@
 //! Windows named pipes are not supported.
 
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::v1::AuthError;
 
@@ -109,30 +111,47 @@ impl Identity {
     }
 }
 
+/// How long an agent has to list its keys, which it answers from memory. A
+/// signature has no limit: an agent may ask its user to confirm one.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A connection to one agent.
-pub(crate) struct Agent<S> {
-    stream: S,
+pub(crate) struct Agent {
+    stream: UnixStream,
+    listing_timeout: Duration,
 }
 
-impl Agent<std::os::unix::net::UnixStream> {
+impl Agent {
     /// Connect to the agent socket at `path`.
     pub(crate) fn connect(path: &Path) -> std::io::Result<Self> {
-        Ok(Self::new(std::os::unix::net::UnixStream::connect(path)?))
-    }
-}
-
-impl<S: Read + Write> Agent<S> {
-    pub(crate) fn new(stream: S) -> Self {
-        Self { stream }
+        Ok(Self::new(UnixStream::connect(path)?, LISTING_TIMEOUT))
     }
 
-    /// The identities the agent holds, in agent order.
+    fn new(stream: UnixStream, listing_timeout: Duration) -> Self {
+        Self {
+            stream,
+            listing_timeout,
+        }
+    }
+
+    /// Bound each read of the next reply, or lift the bound.
+    fn answer_within(&self, limit: Option<Duration>) -> Result<(), AuthError> {
+        self.stream
+            .set_read_timeout(limit)
+            .map_err(|e| protocol(format!("bound the agent's reply: {e}")))
+    }
+
+    /// The identities the agent holds, in agent order. One whose key this
+    /// client does not parse is left out and logged: an agent holds keys of
+    /// other programs, and none of them decides whether a vault opens.
     ///
     /// # Errors
     ///
-    /// `AuthError::AgentProtocolError` for a transport failure, a reply
-    /// other than `SSH_AGENT_IDENTITIES_ANSWER`, or a malformed answer.
+    /// `AuthError::AgentProtocolError` for a transport failure, an agent
+    /// that does not answer in time, a reply other than
+    /// `SSH_AGENT_IDENTITIES_ANSWER`, or a malformed answer.
     pub(crate) fn identities(&mut self) -> Result<Vec<Identity>, AuthError> {
+        self.answer_within(Some(self.listing_timeout))?;
         self.send(SSH_AGENTC_REQUEST_IDENTITIES, &[])?;
         let (kind, body) = self.receive()?;
         if kind != SSH_AGENT_IDENTITIES_ANSWER {
@@ -151,9 +170,14 @@ impl<S: Read + Write> Agent<S> {
         let mut identities = Vec::with_capacity(count);
         for _ in 0..count {
             let blob = take_string(&mut reader)?.to_vec();
-            let comment = String::from_utf8(take_string(&mut reader)?.to_vec())
-                .map_err(|e| protocol(format!("identity comment is not UTF-8: {e}")))?;
-            identities.push(Identity::parse(blob, comment)?);
+            // A comment is shown to the user and decides nothing.
+            let comment = String::from_utf8_lossy(take_string(&mut reader)?).into_owned();
+            match Identity::parse(blob, comment) {
+                Ok(identity) => identities.push(identity),
+                Err(error) => {
+                    tracing::debug!(%error, "an SSH agent key is not one this client reads");
+                }
+            }
         }
         if !reader.is_empty() {
             return Err(protocol(format!(
@@ -185,6 +209,7 @@ impl<S: Read + Write> Agent<S> {
         put_string(&mut request, &identity.blob)?;
         put_string(&mut request, data)?;
         request.extend_from_slice(&flags.to_be_bytes());
+        self.answer_within(None)?;
         self.send(SSH_AGENTC_SIGN_REQUEST, &request)?;
 
         let (kind, body) = self.receive()?;
@@ -289,7 +314,6 @@ fn put_string(out: &mut Vec<u8>, value: &[u8]) -> Result<(), AuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
 
     const ED25519: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl user@example.invalid";
     /// ssh-key 0.6.7's own 3072-bit RSA example key (`tests/examples/id_rsa_3072.pub`).
@@ -318,7 +342,7 @@ mod tests {
 
     /// Run `agent` on the far end of a socket pair: it reads one request
     /// message and answers with `reply`; the request is returned.
-    fn serve_one(reply: Vec<u8>) -> (Agent<UnixStream>, std::thread::JoinHandle<Vec<u8>>) {
+    fn serve_one(reply: Vec<u8>) -> (Agent, std::thread::JoinHandle<Vec<u8>>) {
         let (client, mut server) = UnixStream::pair().unwrap();
         let handle = std::thread::spawn(move || {
             let mut len = [0u8; 4];
@@ -328,7 +352,34 @@ mod tests {
             server.write_all(&reply).unwrap();
             request
         });
-        (Agent::new(client), handle)
+        (Agent::new(client, LISTING_TIMEOUT), handle)
+    }
+
+    /// A key this client does not parse, of a kind it does not know or with
+    /// a damaged blob, leaves the agent's other keys listed.
+    #[test]
+    fn an_unreadable_key_hides_no_other() {
+        let known = key_blob(ED25519);
+        let unknown = [string(b"ssh-future"), string(b"key")].concat();
+        let damaged = [string(b"ssh-ed25519"), string(b"short")].concat();
+        let answer = identities_answer(&[(&unknown, "new"), (&damaged, "bad"), (&known, "mine")]);
+        let (mut agent, server) = serve_one(answer);
+        let identities = agent.identities().unwrap();
+        server.join().unwrap();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].comment(), "mine");
+    }
+
+    /// An agent that accepts the connection and never answers a listing is
+    /// an error, not a wait without end.
+    #[test]
+    fn a_silent_agent_is_an_error() {
+        let (client, _silent) = UnixStream::pair().unwrap();
+        let mut agent = Agent::new(client, Duration::from_millis(50));
+        assert!(matches!(
+            agent.identities(),
+            Err(AuthError::AgentProtocolError(_))
+        ));
     }
 
     fn identities_answer(keys: &[(&[u8], &str)]) -> Vec<u8> {

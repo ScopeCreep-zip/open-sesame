@@ -6,15 +6,17 @@ use sesame_auth::v1::FactorProgress;
 use sesame_auth::v1::VaultAuthBackend as _;
 use sesame_bus::v1::dialler::Dialler;
 use sesame_bus::v1::transition;
-use sesame_layout::v1::Layout;
+use sesame_layout::v1::{Layout, VaultFile, file};
 use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
-    AuditHash, AuthCombineMode, AuthFactorId, AuthorizationInteraction, ProfileAvailability,
-    TrustProfileName, VaultsObserved,
+    AuditHash, AuthCombineMode, AuthFactorId, AuthorizationInteraction, Daemon,
+    ProfileAvailability, TrustProfileName, VaultsObserved,
 };
 
 use crate::v1::cli::AuthPolicyArg;
+use crate::v1::helpers::{account_units, journals};
 use crate::v1::ipc::Bus;
+use crate::v1::ssh::KeySource;
 
 /// Whether the keybinding step applies: not skipped, and a desktop build
 /// (the step reports a session without a keybinding backend).
@@ -98,53 +100,30 @@ fn run_reported(program: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The journals that state why `daemons` did not start or did not answer,
-/// as a remediation statement: each daemon's user unit, and, where the
-/// storage helper is installed and so has the system service manager run
-/// the daemons, each daemon's system unit and the helper's own.
-fn journals(layout: &Layout, daemons: &[sesame_types::v1::Daemon]) -> String {
-    let units = |named: Vec<String>| {
-        named
-            .iter()
-            .map(|unit| format!("-u {unit}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let user = units(daemons.iter().map(|daemon| daemon.unit()).collect());
-    let system = system_units(layout, daemons);
-    if system.is_empty() {
-        format!("Remediation: `journalctl --user {user}` states the failure.")
-    } else {
-        format!(
-            "Remediation: `journalctl --user {user}` and `journalctl {}` state the failure.",
-            units(system)
-        )
-    }
-}
-
-/// The system units `daemons` run as for this account where the storage
-/// helper is installed, then the helper's own; none where it is not. A
-/// helper whose installation is not read is taken as installed: its
-/// journal is then one of those that state the failure.
-#[cfg(target_os = "linux")]
-fn system_units(layout: &Layout, daemons: &[sesame_types::v1::Daemon]) -> Vec<String> {
-    use sesame_profile::v1::audit::remote::helper_installed;
-    if matches!(helper_installed(layout), Ok(false)) {
-        return Vec::new();
-    }
-    let uid = sesame_platform_unix::v1::process::effective_uid();
-    daemons
-        .iter()
-        .map(|daemon| daemon.account_unit(uid))
-        .chain(std::iter::once(
-            sesame_types::v1::LINUX_HELPER_SERVICE_UNIT.to_owned(),
-        ))
+/// The daemons of the desktop suite (`desktop`) or of the headless one.
+fn suite(desktop: bool) -> Vec<Daemon> {
+    Daemon::ALL
+        .into_iter()
+        .filter(|daemon| daemon.desktop() == desktop)
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn system_units(_layout: &Layout, _daemons: &[sesame_types::v1::Daemon]) -> Vec<String> {
-    Vec::new()
+/// The installed suites, as [`suite`] takes them: the headless one, which
+/// ships this command, and the desktop one where its package is.
+fn installed_suites() -> anyhow::Result<Vec<bool>> {
+    let listing = run_output(
+        "systemctl",
+        &[
+            "--user",
+            "list-unit-files",
+            Daemon::target_of(true),
+            "--no-pager",
+            "--no-legend",
+        ],
+    )?;
+    let mut suites = vec![false];
+    suites.extend((!listing.stdout.is_empty()).then_some(true));
+    Ok(suites)
 }
 
 /// The vault factors `sesame init` enrolls.
@@ -165,7 +144,7 @@ pub(crate) async fn cmd_init(
     bus: &mut Bus,
     no_keybinding: bool,
     org: Option<&str>,
-    ssh_key: Option<crate::v1::ssh::KeySource<'_>>,
+    ssh_key: Option<KeySource<'_>>,
     password: bool,
     auth_policy: AuthPolicyArg,
     interaction: AuthorizationInteraction,
@@ -213,11 +192,7 @@ pub(crate) async fn cmd_init(
     init_services(layout)?;
 
     step_header(5, total_steps, "Vault");
-    let ssh_fingerprint = match ssh_key {
-        Some(source) => Some(crate::v1::ssh::resolve_ssh_key(layout, source).await?),
-        None => None,
-    };
-    init_vault(bus, ssh_fingerprint, password, auth_policy, &crypto).await?;
+    init_vault(bus, ssh_key, password, auth_policy, &crypto).await?;
 
     if do_keybinding {
         step_header(6, total_steps, "Keybinding");
@@ -515,7 +490,12 @@ fn init_audit(
 /// its bus socket is bound and its endpoint published, and with the
 /// installation this command has written, once the audit log is opened.
 /// Naming that unit in the start is the wait for the bus; nothing is
-/// polled.
+/// polled. The secrets daemon's unit is named beside it, since the vault
+/// step asks it.
+///
+/// A target stays active while one of its daemons has failed, so a suite is
+/// running when each of its daemons is. The start of one that is not starts
+/// the daemons its target wants, those that run already left as they are.
 ///
 /// # Errors
 ///
@@ -523,19 +503,6 @@ fn init_audit(
 /// as [`failure`] states it, and the journals that state the failure, as
 /// [`journals`] names them for `layout`.
 fn init_services(layout: &Layout) -> anyhow::Result<()> {
-    use sesame_types::v1::Daemon;
-    let started = |what: &str, daemons: &[Daemon], units: &[&str]| -> anyhow::Result<()> {
-        let arguments: Vec<&str> = ["--user", "start"]
-            .into_iter()
-            .chain(units.iter().copied())
-            .collect();
-        run_required("systemctl", &arguments).map_err(|cause| {
-            anyhow::anyhow!(
-                "The {what} daemons did not start. {cause}. {}",
-                journals(layout, daemons)
-            )
-        })
-    };
     // `is-active` exits non-zero for an inactive unit.
     let active = |unit: &str| -> anyhow::Result<bool> {
         Ok(
@@ -544,64 +511,57 @@ fn init_services(layout: &Layout) -> anyhow::Result<()> {
                 .success(),
         )
     };
-    if active(Daemon::target_of(false))? && active(&Daemon::Profile.unit())? {
-        step_skip("Daemons running");
-        return Ok(());
-    }
-
     // daemon-reload to pick up any new/changed unit files.
     run_required("systemctl", &["--user", "daemon-reload"])?;
-
-    // Whether desktop units are installed decides what is reset and started.
-    let listing = run_output(
-        "systemctl",
-        &[
-            "--user",
-            "list-unit-files",
-            Daemon::target_of(true),
-            "--no-pager",
-            "--no-legend",
-        ],
-    )?;
-    let desktop_installed = !listing.stdout.is_empty();
-
-    // The failed state of each installed target and of each of its
-    // daemons' units is reset: a unit that reached its start limit is not
-    // started again until then. The start below verifies the outcome, so a
-    // reset that fails is reported and is not fatal.
-    let installed = |desktop: bool| desktop_installed || !desktop;
-    let reset_units = [false, true]
-        .into_iter()
-        .filter(|desktop| installed(*desktop))
-        .map(|desktop| Daemon::target_of(desktop).to_owned())
-        .chain(
-            Daemon::ALL
-                .into_iter()
-                .filter(|daemon| installed(daemon.desktop()))
-                .map(Daemon::unit),
-        );
-    for unit in reset_units {
-        run_reported("systemctl", &["--user", "reset-failed", &unit])?;
-    }
-
-    let headless: Vec<Daemon> = Daemon::ALL
-        .into_iter()
-        .filter(|daemon| !daemon.desktop())
-        .collect();
-    started(
-        "headless",
-        &headless,
-        &[Daemon::target_of(false), &Daemon::Profile.unit()],
-    )?;
-    step_done("Headless daemons started");
-
-    if desktop_installed {
-        let desktop: Vec<Daemon> = Daemon::ALL
-            .into_iter()
-            .filter(|daemon| daemon.desktop())
+    for desktop in installed_suites()? {
+        let daemons = suite(desktop);
+        let (named, needed) = if desktop {
+            ("Desktop", Vec::new())
+        } else {
+            (
+                "Headless",
+                vec![Daemon::Profile.unit(), Daemon::Secrets.unit()],
+            )
+        };
+        let target = Daemon::target_of(desktop).to_owned();
+        let units: Vec<String> = std::iter::once(target.clone())
+            .chain(daemons.iter().map(|daemon| daemon.unit()))
             .collect();
-        started("desktop", &desktop, &[Daemon::target_of(true)])?;
-        step_done("Desktop daemons started");
+        let mut running = true;
+        for unit in &units {
+            running = running && active(unit)?;
+        }
+        if running {
+            step_skip(&format!("{named} daemons running"));
+            continue;
+        }
+        // The desktop target is bound to the graphical session: its start
+        // from a session without one would start that session's target.
+        if desktop
+            && layout.environment().wayland_display.is_none()
+            && !active("graphical-session.target")?
+        {
+            println!("        Desktop daemons start with the graphical session");
+            continue;
+        }
+        // A unit that reached its start limit is not started again until
+        // its failed state is reset. The start below verifies the outcome,
+        // so a reset that fails is reported and is not fatal.
+        for unit in &units {
+            run_reported("systemctl", &["--user", "reset-failed", unit])?;
+        }
+        let arguments: Vec<&str> = ["--user", "start", &target]
+            .into_iter()
+            .chain(needed.iter().map(String::as_str))
+            .collect();
+        run_required("systemctl", &arguments).map_err(|cause| {
+            anyhow::anyhow!(
+                "The {} daemons did not start. {cause}. {}",
+                named.to_lowercase(),
+                journals(layout, &daemons)
+            )
+        })?;
+        step_done(&format!("{named} daemons started"));
     }
     Ok(())
 }
@@ -639,10 +599,57 @@ fn vault_factors(
     })
 }
 
+/// Whether `profile`'s vault exists: its metadata is published, the last
+/// file [`create_vault`] writes. A salt or an enrollment without it is a
+/// creation that did not finish, and no vault.
+///
+/// # Errors
+///
+/// A database without metadata: a vault no factor opens, which nothing is
+/// created over.
+fn vault_exists(layout: &Layout, profile: &TrustProfileName) -> anyhow::Result<bool> {
+    let metadata = layout.vault_file(profile, VaultFile::Metadata)?;
+    if file::exists(&metadata)? {
+        return Ok(true);
+    }
+    let database = layout.vault_file(profile, VaultFile::Database)?;
+    anyhow::ensure!(
+        !file::exists(&database)?,
+        "Vault '{profile}' has a database, {}, and no metadata, so no factor opens it. Nothing is \
+         created over it. Remediation: Restore {} from a backup, or destroy every vault: {}",
+        database.display(),
+        metadata.display(),
+        sesame_auth::v1::RESET
+    );
+    Ok(false)
+}
+
+/// Remove the enrollments a creation of `profile`'s vault that did not
+/// finish left: each wraps a master key that is gone. Its salt is replaced
+/// by the one the next creation makes.
+async fn discard_unfinished(layout: &Layout, profile: &TrustProfileName) -> anyhow::Result<()> {
+    let password = sesame_auth::v1::PasswordBackend::new();
+    let ssh = sesame_auth::v1::SshAgentBackend::new();
+    for backend in [
+        &password as &dyn sesame_auth::v1::VaultAuthBackend,
+        &ssh as &dyn sesame_auth::v1::VaultAuthBackend,
+    ] {
+        backend.revoke(profile, layout).await.with_context(|| {
+            format!(
+                "Failed to remove the unfinished {} enrollment of vault '{profile}'",
+                backend.name()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Create the default profile's vault: its metadata (the enrolled factors
 /// and the `crypto` algorithms its keys derive under), a random master key
 /// wrapped under every enrolled factor, and the factors submitted to
 /// the secrets daemon, which creates the vault database under the key.
+/// The metadata is published last of the files, so a creation that fails
+/// before it is begun again by the next run ([`vault_exists`]).
 async fn create_vault(
     owner: &sesame_types::v1::exact::driver::Governance,
     client: &Dialler,
@@ -665,6 +672,7 @@ async fn create_vault(
     };
     let meta = sesame_auth::v1::VaultMetadata::new(enrolled, factors.policy, crypto)?;
     let publication = super::enrollment::prepare(owner, layout, profile, &meta).await?;
+    discard_unfinished(layout, profile).await?;
     let keying = meta.keying(sesame_auth::v1::salt::create(layout, profile)?);
 
     let key_bytes = zeroize::Zeroizing::new(
@@ -717,14 +725,30 @@ async fn create_vault(
     anyhow::ensure!(
         progress.is_unlocked(),
         "The new vault did not unlock with its enrolled factors. {}",
-        journals(layout, &[sesame_types::v1::Daemon::Secrets])
+        journals(layout, &[Daemon::Secrets])
     );
     Ok(())
 }
 
+/// What a run that finds a vault says of the factors it was asked for,
+/// which are a new vault's: nothing where none was asked for.
+fn factors_kept(ssh_key: bool, password: bool) -> Option<String> {
+    let asked = [(ssh_key, "--ssh-key"), (password, "--password")]
+        .into_iter()
+        .filter_map(|(asked, flag)| asked.then_some(flag))
+        .collect::<Vec<_>>();
+    (!asked.is_empty()).then(|| {
+        format!(
+            "The vault keeps its factors: {} selects those of a new vault. `sesame ssh enroll` \
+             adds an SSH key to this one.",
+            asked.join(" with ")
+        )
+    })
+}
+
 async fn init_vault(
     bus: &mut Bus,
-    ssh_fingerprint: Option<String>,
+    ssh_key: Option<KeySource<'_>>,
     password: bool,
     auth_policy: AuthPolicyArg,
     crypto: &sesame_types::v1::CryptoConfig,
@@ -735,7 +759,7 @@ async fn init_vault(
 
     // Only an account that says the vault is unlocked skips it; an unknown
     // account or an unreadable inventory is not an unlocked vault, and the
-    // salt decides between unlocking and creating.
+    // vault's files decide between unlocking and creating.
     let unlocked = matches!(
         &crate::v1::status::hub_status(bus).await?.vaults,
         VaultsObserved::Observed {
@@ -744,15 +768,31 @@ async fn init_vault(
         } if state.get::<str>(&profile) == Some(&false)
     );
     let client = bus.joined().await?;
-    if unlocked {
-        step_skip("Vault already unlocked");
-    } else if sesame_auth::v1::salt::load(layout, &profile)?.is_some() {
+    if unlocked || vault_exists(layout, &profile)? {
         // An initialized vault keeps its key: it is unlocked, never
         // re-created.
         step_skip("Vault exists");
-        crate::v1::unlock::unlock_profile(&owner, client, layout, &profile).await?;
-        step_done("Secrets vault unlocked");
+        if let Some(kept) = factors_kept(ssh_key.is_some(), password) {
+            println!("        {kept}");
+        }
+        if unlocked {
+            step_skip("Secrets vault unlocked");
+        } else {
+            crate::v1::unlock::unlock_profile(&owner, client, layout, &profile).await?;
+            step_done("Secrets vault unlocked");
+        }
     } else {
+        // Before a password is asked for or a file is written.
+        let ssh_fingerprint = match ssh_key {
+            Some(source) => {
+                let fingerprint = crate::v1::ssh::resolve_ssh_key(layout, source).await?;
+                sesame_auth::v1::require_agent_key(layout, &fingerprint)
+                    .await
+                    .context("The vault is not created")?;
+                Some(fingerprint)
+            }
+            None => None,
+        };
         let factors = vault_factors(ssh_fingerprint, password, auth_policy)?;
         create_vault(&owner, client, layout, &profile, factors, crypto).await?;
         step_done("Secrets vault created and unlocked");
@@ -765,13 +805,7 @@ async fn init_vault(
         } else {
             "failed"
         };
-        let logs = journals(
-            layout,
-            &[
-                sesame_types::v1::Daemon::Profile,
-                sesame_types::v1::Daemon::Secrets,
-            ],
-        );
+        let logs = journals(layout, &[Daemon::Profile, Daemon::Secrets]);
         return Err(error).context(format!(
             "Activation of profile '{profile}' {outcome}. {logs}"
         ));
@@ -858,8 +892,115 @@ fn helper_held_history(
     std::future::ready(Ok(None))
 }
 
+/// How long the daemons have to end once they are asked to: longer than the
+/// longest `TimeoutStopSec` of a unit (`Daemon::service`), after which its
+/// manager kills it.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Stop every installed daemon and wait until each has ended, so none
+/// writes a file while it is destroyed or after. Each unit is named: a
+/// target's stop is complete before the stops of its daemons are. Where the
+/// storage helper runs the daemons, the user's units end first and the
+/// helper then stops the services.
+///
+/// # Errors
+///
+/// A manager cannot be asked, or a daemon has not ended in time.
+async fn stop_daemons(layout: &Layout) -> anyhow::Result<()> {
+    let suites = installed_suites()?;
+    let daemons: Vec<Daemon> = suites.iter().flat_map(|desktop| suite(*desktop)).collect();
+    let units: Vec<String> = daemons.iter().map(|daemon| daemon.unit()).collect();
+    let arguments: Vec<&str> = ["--user", "stop"]
+        .into_iter()
+        .chain(suites.iter().map(|desktop| Daemon::target_of(*desktop)))
+        .chain(units.iter().map(String::as_str))
+        .collect();
+    // Stopping a unit that is not loaded exits non-zero: what runs below
+    // decides.
+    run_reported("systemctl", &arguments)?;
+
+    let served = account_units(layout, &daemons);
+    let ended = |manager: &[&str], unit: &str| -> anyhow::Result<bool> {
+        let arguments: Vec<&str> = manager
+            .iter()
+            .copied()
+            .chain(["show", unit, "--property=ActiveState", "--value"])
+            .collect();
+        let out = run_output("systemctl", &arguments)?;
+        anyhow::ensure!(
+            out.status.success(),
+            "Nothing is destroyed. {}",
+            failure("systemctl", &arguments, &out)
+        );
+        let state = String::from_utf8_lossy(&out.stdout);
+        Ok(matches!(state.trim(), "inactive" | "failed"))
+    };
+    let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
+    loop {
+        let mut running = Vec::new();
+        for (manager, units) in [(&["--user"][..], &units), (&[], &served)] {
+            for unit in units {
+                if !ended(manager, unit)? {
+                    running.push(unit.as_str());
+                }
+            }
+        }
+        if running.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Nothing is destroyed. Cause: {} still run {} s after they were asked to stop. {}",
+            running.join(", "),
+            STOP_TIMEOUT.as_secs(),
+            journals(layout, &daemons)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// The profiles whose vaults, among the files `vaults`, have a KEK in the
+/// platform keyring.
+fn keyring_enrolled(vaults: &[std::path::PathBuf]) -> Vec<TrustProfileName> {
+    let kind = VaultFile::KeyringEnrollment.extension();
+    vaults
+        .iter()
+        .filter(|path| path.extension().is_some_and(|found| found == kind))
+        .filter_map(|path| path.file_stem()?.to_str())
+        .filter_map(|name| TrustProfileName::try_from(name).ok())
+        .collect()
+}
+
+/// Delete the KEK of each of `profiles` from the platform keyring. One that
+/// stays is stated: the enrollment it opens is destroyed with the vaults,
+/// so it opens nothing.
+async fn delete_keyring_keys(profiles: &[TrustProfileName]) {
+    if profiles.is_empty() {
+        return;
+    }
+    let store = sesame_daemon::v1::credential_store().await;
+    for profile in profiles {
+        let id = sesame_auth::v1::keyring_credential(profile);
+        let cause = match &store {
+            Some(store) => match store.delete(&id).await {
+                Ok(_) => {
+                    println!("  Deleting keyring credential {id} ... {}", "done".green());
+                    continue;
+                }
+                Err(error) => error.to_string(),
+            },
+            None => "the session reaches no credential store".to_owned(),
+        };
+        println!(
+            "  Retained: keyring credential {id}. Cause: {cause}. Impact: none, the enrollment \
+             it opens is destroyed. Remediation: delete it in the keyring."
+        );
+    }
+}
+
 pub(crate) async fn cmd_wipe(owner: &Governance, layout: &Layout) -> anyhow::Result<()> {
     let config_dir = layout.config_dir()?;
+    let cache_dir = layout.cache_dir()?;
     // Read before the trust that names it is removed.
     let helper_held = helper_held_history(owner, layout).await;
     let audit_path = layout.audit_file(sesame_layout::v1::AuditFile::Log)?;
@@ -875,37 +1016,31 @@ pub(crate) async fn cmd_wipe(owner: &Governance, layout: &Layout) -> anyhow::Res
     println!("    - Configuration:  {}/", config_dir.display());
     println!("    - Secrets vaults: {}/", vaults_dir.display());
     println!("    - Audit log:      {}", audit_path.display());
+    println!("    - Clipboard, MRU: {}/", cache_dir.display());
     match &runtime_dir {
         Ok(rt) => println!("    - Runtime state:  {}/", rt.display()),
         Err(e) => println!("    - Runtime state:  none, {e}"),
     }
     println!();
 
-    if crate::v1::prompt::text("  Type \"destroy all data\" to confirm")?.trim()
-        != "destroy all data"
-    {
-        println!("  Cancelled.");
-        return Ok(());
-    }
+    // A script that pipes another answer is told that nothing happened.
+    anyhow::ensure!(
+        crate::v1::prompt::text("  Type \"destroy all data\" to confirm")?.trim()
+            == "destroy all data",
+        "Nothing is destroyed: the confirmation is not \"destroy all data\"."
+    );
     println!();
 
-    // Stop daemons — desktop first, then headless. Stopping an absent
-    // target exits non-zero; that is reported, and the wipe proceeds.
-    run_reported(
-        "systemctl",
-        &["--user", "stop", "open-sesame-desktop.target"],
-    )?;
-    run_reported(
-        "systemctl",
-        &["--user", "stop", "open-sesame-headless.target"],
-    )?;
+    stop_daemons(layout).await?;
     println!("  Stopping daemons ... {}", "done".green());
 
-    // Overwrite vault files and the audit log with zeros before unlinking,
-    // so key material and vault data don't linger on disk. Every file is
-    // attempted; any failure aborts before removal so the wipe can be
-    // retried.
+    // Overwrite vault files, the audit log and the clipboard history with
+    // zeros before unlinking, so key material and secrets don't linger on
+    // disk. Every file is attempted; any failure aborts before removal so
+    // the wipe can be retried.
     let mut targets = files_in(&vaults_dir)?;
+    let keyring = keyring_enrolled(&targets);
+    targets.extend(files_in(&cache_dir)?);
     // The audit log, the writer's signing seed and the seed of a custody
     // the account keeps are zeroed; the genesis, the trust and the
     // checkpoints hold no secret and go with the configuration.
@@ -914,10 +1049,7 @@ pub(crate) async fn cmd_wipe(owner: &Governance, layout: &Layout) -> anyhow::Res
         layout.audit_file(sesame_layout::v1::AuditFile::Seed)?,
         layout.audit_file(sesame_layout::v1::AuditFile::CustodySeed)?,
     ] {
-        if path
-            .try_exists()
-            .with_context(|| format!("failed to check {}", path.display()))?
-        {
+        if file::exists(&path)? {
             targets.push(path);
         }
     }
@@ -936,7 +1068,9 @@ pub(crate) async fn cmd_wipe(owner: &Governance, layout: &Layout) -> anyhow::Res
     );
     println!("  Zeroizing sensitive files ... {}", "done".green());
 
-    for dir in std::iter::once(config_dir).chain(runtime_dir) {
+    delete_keyring_keys(&keyring).await;
+
+    for dir in [config_dir, cache_dir].into_iter().chain(runtime_dir) {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => println!("  Removing {} ... {}", dir.display(), "done".green()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -997,6 +1131,84 @@ mod tests {
         std::fs::write(&path, edited).unwrap();
         init_config(&layout).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    /// A vault that exists keeps its factors, and a run asked for others
+    /// says so. The profiles with a key in the keyring are the ones whose
+    /// enrollment file says it, by name.
+    #[test]
+    fn a_run_states_what_it_leaves_and_finds_every_keyring_key() {
+        assert_eq!(factors_kept(false, false), None);
+        let kept = factors_kept(true, true).unwrap();
+        assert!(kept.contains("--ssh-key with --password"), "{kept}");
+        assert!(!factors_kept(true, false).unwrap().contains("--password"));
+
+        let files = ["work.keyring-enrollment", "work.db", "home.ssh-enrollment"];
+        let files: Vec<_> = files.iter().map(std::path::PathBuf::from).collect();
+        let found = keyring_enrolled(&files);
+        assert_eq!(found, [TrustProfileName::try_from("work").unwrap()]);
+    }
+
+    /// Every daemon is in the one suite its target is of, and a stop is
+    /// waited for longer than any unit is given to stop.
+    #[test]
+    fn the_suites_hold_every_daemon_and_outwait_every_stop() {
+        let mut all = [suite(false), suite(true)].concat();
+        all.sort_unstable();
+        assert_eq!(all, Daemon::ALL);
+        for daemon in Daemon::ALL {
+            assert!(daemon.service().stop_within < STOP_TIMEOUT, "{daemon}");
+        }
+    }
+
+    /// A creation that stopped after its salt and an enrollment is no vault:
+    /// it is begun again with nothing of it left. One whose metadata is
+    /// published is a vault, and a database without metadata is an error,
+    /// so neither is created over.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_vault_exists_by_its_published_metadata_and_an_unfinished_one_is_begun_again() {
+        use sesame_auth::v1::{PasswordBackend, VaultMetadata, salt};
+
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let layout = Layout::under(root.path());
+        layout.bootstrap().unwrap();
+        let profile = TrustProfileName::try_from("default").unwrap();
+        assert!(!vault_exists(&layout, &profile).unwrap());
+
+        let metadata = VaultMetadata::new(
+            vec![(AuthFactorId::Password, "master password".to_owned())],
+            AuthCombineMode::Any,
+            &sesame_types::v1::CryptoConfig::default(),
+        )
+        .unwrap();
+        let keying = metadata.keying(salt::create(&layout, &profile).unwrap());
+        let mut password = sesame_crypto::v1::SecureVec::try_for_password().unwrap();
+        password.push_char('x').unwrap();
+        let backend = PasswordBackend::new().with_password(password);
+        let master = sesame_crypto::v1::SecureBytes::try_from_slice(&[7; 32]).unwrap();
+        backend
+            .enroll(&profile, &master, &layout, &keying, None)
+            .await
+            .unwrap();
+        assert!(!vault_exists(&layout, &profile).unwrap());
+        discard_unfinished(&layout, &profile).await.unwrap();
+        assert!(!backend.is_enrolled(&profile, &layout).unwrap());
+        discard_unfinished(&layout, &profile).await.unwrap();
+
+        let database = layout.vault_file(&profile, VaultFile::Database).unwrap();
+        std::fs::write(&database, b"").unwrap();
+        let refused = vault_exists(&layout, &profile).unwrap_err().to_string();
+        assert!(refused.contains("Nothing is created over it."), "{refused}");
+
+        let owner = Governance::start();
+        let publication = super::super::enrollment::prepare(&owner, &layout, &profile, &metadata)
+            .await
+            .unwrap();
+        super::super::enrollment::publish(publication)
+            .await
+            .unwrap();
+        assert!(vault_exists(&layout, &profile).unwrap());
     }
 
     /// The identity step publishes nothing: the installation file appears

@@ -217,8 +217,12 @@ The helper's units come first because a daemon's start asks the helper to run it
 restarted before the helper reaches the helper of the version being replaced, and its start job
 fails. `deb-systemd-invoke` reports that failure as `Could not execute systemctl`.
 
+A daemon that does not start for another reason is reported the same way: one is an installation the
+new release needs set up again.
+
 On a first install, the headless package also prints that first-time setup is `sesame init`, run as
-the user.
+the user. On an upgrade it prints that `sesame status`, run as each user, names any setup the release
+needs. The script names no release: what an installation lacks is that installation's own state.
 
 ### prerm
 

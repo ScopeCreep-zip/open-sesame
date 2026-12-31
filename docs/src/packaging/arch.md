@@ -134,7 +134,8 @@ Arch enables no unit on the administrator's behalf. The `.install` scripts print
   - then `sesame init` as the user.
 - `post_install` (desktop): `systemctl --user enable --now open-sesame-desktop.target`.
 - `post_upgrade`: `systemctl --user try-restart` of the package's target, which restarts only
-  running units.
+  running units. The headless package also names `sesame status`, run as each user, which states any
+  setup the release needs.
 - `post_remove` (headless): a note that each user's configuration remains in `~/.config/pds/`.
 
 The source and binary packages' `.install` scripts are one text. A test in `xtask`

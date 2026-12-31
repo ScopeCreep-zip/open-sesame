@@ -19,6 +19,7 @@ post_install() {
 post_upgrade() {
     echo ":: open-sesame: restart the running user services:"
     echo "     systemctl --user try-restart open-sesame-headless.target"
+    echo ":: open-sesame: run 'sesame status' as each user; it names any setup this release needs"
 }
 
 post_remove() {

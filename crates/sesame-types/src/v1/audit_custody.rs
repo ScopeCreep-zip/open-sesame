@@ -58,6 +58,12 @@ pub struct AuditCustody {
 }
 
 impl AuditCustody {
+    /// What an installation with no recorded custody lacks and what
+    /// provisions it: the profile daemon does not start for one, and a
+    /// command that finds no hub states it.
+    pub const UNPROVISIONED: &str =
+        "the audit installation trust is not provisioned: run `sesame init`";
+
     /// Whether this custody meets `floor`.
     #[must_use]
     pub const fn meets(self, floor: AuditCustodyFloor) -> bool {

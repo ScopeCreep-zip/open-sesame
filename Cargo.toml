@@ -103,10 +103,10 @@ sesame-workspace = { path = "crates/sesame-workspace" }
 sesame-cli = { path = "crates/sesame-cli", default-features = false }
 
 # -- The bus's transport (sesame-bus) --
-# Tip of rekindle's branch feat/transport-ipc-v4-open-sesame. Pinned by rev
+# Tip of rekindle's branch usrbinkat/perf/reorder-window. Pinned by rev
 # for nix build reproducibility: without it builtins.fetchGit resolves to
-# HEAD at fetch time.
-rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "b7a2b982a12c2365db77825767479192931d43e6" }
+# HEAD at fetch time. A changed rev changes its hash in nix/common.nix.
+rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git", rev = "aa35cde0c92e3b3ba4fa24324b57c723b8eb8aee" }
 # A delivery's payload as the transport hands it to a router.
 # >= 1.11.1 required: RUSTSEC-2026-0007.
 bytes = "1.11.1"

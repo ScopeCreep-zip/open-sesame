@@ -146,6 +146,45 @@ impl UnlockOutcome {
     }
 }
 
+/// A backend's enrollment as it stands before another replaces it: the
+/// bytes of its file, whatever they hold, and the key the platform's store
+/// keeps for it, where the backend has one.
+pub struct HeldEnrollment {
+    file: Vec<u8>,
+    pub(crate) kek: Option<SensitiveBytes>,
+}
+
+impl HeldEnrollment {
+    /// The enrollment whose file is at `path`, `None` where there is none.
+    ///
+    /// # Errors
+    ///
+    /// The file is there and is not read.
+    pub fn of_file(path: &std::path::Path) -> Result<Option<Self>, AuthError> {
+        match std::fs::read(path) {
+            Ok(file) => Ok(Some(Self { file, kek: None })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(AuthError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to read enrollment {}: {e}", path.display()),
+            ))),
+        }
+    }
+
+    /// Put the file back at `path`.
+    ///
+    /// # Errors
+    ///
+    /// The `sesame_layout::v1::file::write` errors.
+    pub fn write_file(&self, path: &std::path::Path) -> Result<(), AuthError> {
+        Ok(sesame_layout::v1::file::write(
+            path,
+            &self.file,
+            sesame_layout::v1::file::Mode::OwnerOnly,
+        )?)
+    }
+}
+
 /// A pluggable authentication backend for vault unlock.
 #[async_trait::async_trait]
 pub trait VaultAuthBackend: Send + Sync {
@@ -201,6 +240,10 @@ pub trait VaultAuthBackend: Send + Sync {
     /// (SSH agent: the key fingerprint, with or without `SHA256:`); a
     /// backend with one credential ignores it.
     ///
+    /// An enrollment already there is replaced. One that fails can leave
+    /// what it wrote: the caller takes [`held`](Self::held) first and puts
+    /// it back, or revokes where there was none.
+    ///
     /// # Errors
     ///
     /// The backend's credential, derivation, wrap, and write errors.
@@ -211,6 +254,30 @@ pub trait VaultAuthBackend: Send + Sync {
         layout: &Layout,
         keying: &VaultKeying,
         credential: Option<&str>,
+    ) -> Result<(), AuthError>;
+
+    /// This backend's enrollment as it stands, `None` where there is none:
+    /// what [`restore`](Self::restore) puts back.
+    ///
+    /// # Errors
+    ///
+    /// The enrollment is there and cannot be read whole.
+    async fn held(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+    ) -> Result<Option<HeldEnrollment>, AuthError>;
+
+    /// Put `held` back in place of the enrollment there is now.
+    ///
+    /// # Errors
+    ///
+    /// The backend's write errors.
+    async fn restore(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+        held: &HeldEnrollment,
     ) -> Result<(), AuthError>;
 
     /// Remove enrollment for this backend: the enrollment file is

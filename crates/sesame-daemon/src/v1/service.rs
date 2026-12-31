@@ -295,9 +295,15 @@ mod linux {
                 );
                 Ok(None)
             }
-            Err(error) => {
-                Err(error).with_context(|| format!("Failed to start {daemon} as a system service"))
-            }
+            // The helper states that the service did not start, and the
+            // service's own journal why.
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "Failed to start {daemon} as a system service. `journalctl -u {}` states the \
+                     failure",
+                    daemon.account_unit(sesame_platform_unix::v1::process::effective_uid())
+                )
+            }),
         }
     }
 

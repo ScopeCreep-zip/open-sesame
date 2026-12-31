@@ -119,6 +119,8 @@ pub(crate) async fn cmd_ssh_enroll(
     ssh_key: Option<&str>,
 ) -> anyhow::Result<()> {
     let fingerprint = resolve_ssh_key(bus.layout(), ssh_key.into()).await?;
+    // Before a password is asked for.
+    sesame_auth::v1::require_agent_key(bus.layout(), &fingerprint).await?;
     let backend = sesame_auth::v1::SshAgentBackend::new();
     for spec in specs {
         let profile = &spec.vault;

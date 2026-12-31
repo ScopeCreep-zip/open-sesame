@@ -16,7 +16,7 @@ use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWri
 use sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT;
 use sesame_types::v1::exact::{self, driver::Governance};
 use sesame_types::v1::{
-    AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditMeters, AuditSigner,
+    AgentId, AuditCustody, AuditCustodyFloor, AuditGenesis, AuditHash, AuditMeters, AuditSigner,
     InstallationUuid, Minimum,
 };
 
@@ -64,7 +64,7 @@ pub(crate) async fn open(
     let provisioned = files
         .load_trust()
         .await?
-        .context("the audit installation trust is not provisioned: run `sesame init`")?;
+        .context(AuditCustody::UNPROVISIONED)?;
     anyhow::ensure!(
         provisioned.installation_id == installation_id,
         "the audit installation trust is installation {}'s; this installation is {installation_id}",

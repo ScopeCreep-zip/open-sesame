@@ -85,7 +85,7 @@ in
       # The bus transport (one revision of the Rekindle repository serves
       # rekindle-aead, rekindle-transport-buff and rekindle-transport-ipc)
       # and its io_uring binding.
-      "rekindle-transport-ipc-0.1.0" = "sha256-ZQxXg6Vmb2nCcPxWJXBY504owik7m6f1peA/q6h9oww=";
+      "rekindle-transport-ipc-0.1.0" = "sha256-dpYLttwGa6Dq+KixeBmF/9CqASXk8g0vAltYlL4AIr8=";
       "io-uring-0.7.12" = "sha256-TFchTfdvuF+PWfHrGHgwe2Q9d9ibvaF8zOvov+YoIJM=";
     };
   };

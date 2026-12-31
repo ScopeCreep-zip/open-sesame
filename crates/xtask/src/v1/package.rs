@@ -50,6 +50,15 @@ const PREAMBLE: &str = "# Rendered by `cargo xtask package-inputs` from the daem
 /// What the debhelper fragments act on in each maintainer script phase.
 const DEB_CONFIGURE: &str = "if [ \"$1\" = \"configure\" ] || [ \"$1\" = \"abort-upgrade\" ] || [ \"$1\" = \"abort-deconfigure\" ] || [ \"$1\" = \"abort-remove\" ] ; then";
 
+/// What the headless package prints when it is first installed.
+const FIRST_INSTALL: &str = "open-sesame: first-time setup is 'sesame init', run as the user";
+
+/// What the headless package prints when it is upgraded. Whether a release
+/// needs setup again is each installation's own state, which `sesame
+/// status` reads: no script names a release.
+const UPGRADED: &str =
+    "open-sesame: run 'sesame status' as each user; it names any setup this release needs";
+
 /// The two packages and the daemons each ships.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Package {
@@ -269,10 +278,15 @@ fn deb_postinst(package: Package) -> String {
         quoted(&units)
     );
     if package == Package::Headless {
-        script.push_str(
-            "if [ \"$1\" = \"configure\" ] && [ -z \"$2\" ]; then\n\
-             \techo \"open-sesame: first-time setup is 'sesame init', run as the user\"\n\
-             fi\n\n",
+        let _ = write!(
+            script,
+            "if [ \"$1\" = \"configure\" ]; then\n\
+             \tif [ -z \"$2\" ]; then\n\
+             \t\techo \"{FIRST_INSTALL}\"\n\
+             \telse\n\
+             \t\techo \"{UPGRADED}\"\n\
+             \tfi\n\
+             fi\n\n"
         );
     }
     script.push_str("exit 0\n");
@@ -340,7 +354,9 @@ fn rpm_post(package: Package, system: Option<&HelperUnits>) -> String {
              fi\n\
              \n\
              if [ \"$1\" -eq 1 ]; then\n\
-             \techo \"open-sesame: first-time setup is 'sesame init', run as the user\"\n\
+             \techo \"{FIRST_INSTALL}\"\n\
+             else\n\
+             \techo \"{UPGRADED}\"\n\
              fi\n",
             units.tmpfiles, units.socket
         );
@@ -482,6 +498,25 @@ mod tests {
                 "{}: enable at {enable}, system units at {system}, user restart at {user}",
                 package.directory()
             );
+        }
+    }
+
+    /// An upgrade of the headless package says where the setup a release
+    /// needs is named, in every format, and names no release itself.
+    #[test]
+    fn an_upgrade_names_the_command_that_states_what_setup_is_needed() {
+        let arch = super::super::workspace_root()
+            .unwrap()
+            .join("aur/open-sesame/open-sesame.install");
+        for text in [
+            script("deb/headless/postinst"),
+            script("rpm/headless/post"),
+            fs::read_to_string(arch).unwrap(),
+        ] {
+            assert!(text.contains(UPGRADED), "{text}");
+        }
+        for path in ["deb/desktop/postinst", "rpm/desktop/post"] {
+            assert!(!script(path).contains(UPGRADED), "{path}");
         }
     }
 
