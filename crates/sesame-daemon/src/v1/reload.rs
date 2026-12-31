@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use anyhow::Context as _;
 use sesame_bus::v1::dialler::Dialler;
-use sesame_config::v1::{ConfigSnapshot, ConfigState};
+use sesame_config::v1::{ConfigSnapshot, ConfigState, ReconcileTrigger};
 use sesame_types::v1::{
     ApplicationFailure, ConfigApplication, ConfigAttempt, ConfigConsumerStatus, ConfigRevision,
     Event, PrivateCause, ReconcileStatus, RestartField,
@@ -29,17 +30,33 @@ impl Applied {
 }
 
 /// Readable consumer application state; only a reload acknowledgement publishes into it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConfigApplicationState {
     observed: ConfigState,
+    trigger: ReconcileTrigger,
     startup: sesame_config::v1::Config,
     applied: Arc<Mutex<Applied>>,
 }
 
+impl std::fmt::Debug for ConfigApplicationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigApplicationState")
+            .field("observed", &self.observed)
+            .field("startup", &self.startup)
+            .field("applied", &self.applied)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ConfigApplicationState {
-    pub(crate) fn new(observed: ConfigState, startup: sesame_config::v1::Config) -> Self {
+    pub(crate) fn new(
+        observed: ConfigState,
+        trigger: ReconcileTrigger,
+        startup: sesame_config::v1::Config,
+    ) -> Self {
         Self {
             observed,
+            trigger,
             startup,
             applied: Arc::new(Mutex::new(Applied {
                 snapshot: None,
@@ -55,6 +72,39 @@ impl ConfigApplicationState {
         self.applied
             .lock()
             .expect("configuration application lock poisoned")
+    }
+
+    /// Request and await the same reconciliation used by events and the timer.
+    ///
+    /// # Errors
+    ///
+    /// The reconciliation task stops or the on-disk configuration is rejected.
+    pub(crate) async fn reconcile(&self) -> anyhow::Result<()> {
+        let trigger = self.trigger.clone();
+        tokio::task::spawn_blocking(move || trigger.reconcile())
+            .await
+            .context("configuration reconciliation task failed")??;
+        Ok(())
+    }
+
+    /// Apply the configuration as it is on disk now, and announce it on
+    /// `client`'s session when that changes what is applied. For a request
+    /// decided by files its asker may just have written, which the watch
+    /// reports only later. A consumer calls it that prepares no resource
+    /// for a configuration: one that does applies candidates in its loop
+    /// (`ConfigWatch::reload`).
+    ///
+    /// # Errors
+    ///
+    /// The configuration on disk is unreadable, rejected or requires a
+    /// restart. What was applied stays applied, and [`policy`](Self::policy)
+    /// is unavailable.
+    pub async fn converge(&self, client: &Dialler) -> anyhow::Result<()> {
+        self.reconcile().await?;
+        if self.needs_retry()? {
+            self.begin()?.applied(client).await;
+        }
+        Ok(())
     }
 
     /// Whether the latest accepted observation still awaits application: a

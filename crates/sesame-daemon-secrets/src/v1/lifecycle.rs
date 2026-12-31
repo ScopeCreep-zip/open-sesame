@@ -78,11 +78,12 @@ async fn execute(
     if retained != TransitionStatus::Unknown {
         return Ok(retained);
     }
-    // The installation this daemon applied, never the file as it is now:
-    // a running daemon acts under the identity it accepted (a changed one
-    // requires restart, `ConfigApplicationState::restart_fields`), so a
-    // file since rewritten or made unreadable neither moves a profile's
-    // identity nor vetoes a revocation.
+    converge(ctx, intent, deadline).await;
+    // The installation this daemon applied: a running daemon acts under
+    // the identity it accepted (a changed one requires restart,
+    // `ConfigApplicationState::restart_fields`), so a file since
+    // rewritten or made unreadable neither moves a profile's identity nor
+    // vetoes a revocation.
     let installation = ctx
         .config
         .snapshot()
@@ -172,6 +173,30 @@ async fn execute(
         async |execution| operations.complete(execution, deadline).await,
     )
     .await
+}
+
+/// Apply the configuration on disk before `intent` is decided by it:
+/// `sesame init` writes the configuration and the installation and asks
+/// for the profile's activation at once, before the watch reports either.
+///
+/// A deactivation is decided by the applied installation alone, so once
+/// there is one it does not wait on the disk. A configuration that is not
+/// applied by `deadline` is logged, and the transition is decided by what
+/// is applied: an activation is then refused for want of a policy.
+async fn converge(ctx: &Context<'_>, intent: &TransitionIntent, deadline: tokio::time::Instant) {
+    let installed = ctx
+        .config
+        .snapshot()
+        .is_ok_and(|applied| applied.installation.is_some());
+    if installed && intent.desired == ProfileAvailability::Inactive {
+        return;
+    }
+    let converged = tokio::time::timeout_at(deadline, ctx.config.converge(ctx.client))
+        .await
+        .unwrap_or_else(|elapsed| Err(elapsed.into()));
+    if let Err(error) = converged {
+        tracing::warn!(%error, operation = %intent.operation_id, "the configuration on disk is not applied, so the transition is decided by the one applied before");
+    }
 }
 
 /// Whether `state` serves `profile`'s secrets now.

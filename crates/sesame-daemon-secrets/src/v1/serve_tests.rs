@@ -51,14 +51,21 @@ struct Harness {
 }
 
 impl Harness {
+    /// A daemon started after `sesame init`.
     async fn new() -> Self {
+        Self::over(|layout| {
+            std::fs::write(layout.config_file().unwrap(), CONFIG).unwrap();
+            sesame_config::v1::write_installation(layout, &installation(7)).unwrap();
+        })
+        .await
+    }
+
+    /// A daemon started over what `write` leaves in the layout.
+    async fn over(write: impl FnOnce(&Layout)) -> Self {
         let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
         let layout = Layout::under(root.path());
         layout.bootstrap().unwrap();
-        std::fs::write(layout.config_file().unwrap(), CONFIG).unwrap();
-        let installation =
-            sesame_config::v1::InstallationConfig::new(Uuid::from_u128(7), None, None);
-        sesame_config::v1::write_installation(&layout, &installation).unwrap();
+        write(&layout);
         let hub = Arc::new(
             Hub::open(
                 &Arc::new(sesame_types::v1::exact::driver::Governance::start()),
@@ -115,7 +122,7 @@ impl Harness {
             watch,
             told,
             rate_limiter: SecretRateLimiter::new(),
-            namespace: installation.namespace,
+            namespace: installation(7).namespace,
         }
     }
 
@@ -281,6 +288,11 @@ impl Harness {
         self.client.leave().await;
         self.hub.stop();
     }
+}
+
+/// The installation whose id is `id`.
+fn installation(id: u128) -> sesame_config::v1::InstallationConfig {
+    sesame_config::v1::InstallationConfig::new(Uuid::from_u128(id), None, None)
 }
 
 fn requester(principal: impl Into<Principal>) -> Requester {
@@ -959,7 +971,101 @@ async fn an_activation_of_a_locked_or_unconfigured_profile_is_rejected_and_recor
     daemon.end().await;
 }
 
-/// With the applied configuration rejected, an activation is refused
+/// `sesame init` writes the configuration and the installation under a
+/// running daemon and asks for its transition at once. The daemon has not
+/// applied either file when it is asked, and executes the transition.
+#[tokio::test]
+async fn a_transition_asked_as_the_installation_is_written_is_executed() {
+    for desired in [ProfileAvailability::Active, ProfileAvailability::Inactive] {
+        let mut daemon = Harness::over(|_| {}).await;
+        daemon.enroll(AuthCombineMode::Any);
+        let work = profile("work");
+        daemon.submit(&user(), AuthFactorId::Password, 1).await;
+        let layout = daemon.vault_state.layout.clone();
+        std::fs::write(layout.config_file().unwrap(), CONFIG).unwrap();
+        sesame_config::v1::write_installation(&layout, &installation(7)).unwrap();
+        let applied = daemon.watch.application().snapshot().unwrap();
+        assert!(applied.installation.is_none(), "nothing is applied yet");
+
+        let intent = daemon.intent("work", desired);
+        let status = daemon
+            .transition(&hub(), &intent, lifecycle::Asked::Execution)
+            .await;
+        assert!(
+            matches!(&status, Ok(TransitionStatus::Executed(execution))
+                if execution.outcome == TransitionOutcome::Applied
+                    && execution.actual == desired),
+            "{status:?}"
+        );
+        assert_eq!(
+            daemon.vault_state.active_profiles.contains(&work),
+            desired == ProfileAvailability::Active
+        );
+        daemon.end().await;
+    }
+}
+
+/// With no installation on disk either, a transition names no profile of
+/// one, and the record holds nothing of it.
+#[tokio::test]
+async fn a_transition_with_no_installation_is_invalid_and_unrecorded() {
+    let mut daemon = Harness::over(|_| {}).await;
+    let intent = daemon.intent("work", ProfileAvailability::Active);
+    for (asked, answer) in [
+        (
+            lifecycle::Asked::Execution,
+            Err(TransitionFailure::InvalidIntent),
+        ),
+        (lifecycle::Asked::Lookup, Ok(TransitionStatus::Unknown)),
+    ] {
+        assert_eq!(daemon.transition(&hub(), &intent, asked).await, answer);
+    }
+    daemon.end().await;
+}
+
+/// An installation rewritten under a running daemon requires its restart:
+/// no profile of either identity is activated, and a profile of the
+/// identity the daemon applied is still deactivated.
+#[tokio::test]
+async fn an_installation_rewritten_under_the_daemon_grants_nothing_and_vetoes_no_revocation() {
+    let mut daemon = Harness::new().await;
+    daemon.enroll(AuthCombineMode::Any);
+    let work = profile("work");
+    daemon.submit(&user(), AuthFactorId::Password, 1).await;
+    daemon.vault_state.prepare_vault(&work).await.unwrap();
+    daemon.vault_state.activate_profile(&work);
+    let path = daemon.vault_state.layout.installation_file().unwrap();
+    std::fs::remove_file(path).unwrap();
+    sesame_config::v1::write_installation(&daemon.vault_state.layout, &installation(8)).unwrap();
+
+    let activation = daemon.intent("work", ProfileAvailability::Active);
+    let mut other = daemon.intent("work", ProfileAvailability::Active);
+    other.target = ProfileId::of_profile(&installation(8).namespace, "work");
+    for (intent, refused) in [
+        (&activation, TransitionFailure::Unauthorized),
+        (&other, TransitionFailure::InvalidIntent),
+    ] {
+        assert_eq!(
+            daemon
+                .transition(&hub(), intent, lifecycle::Asked::Execution)
+                .await,
+            Err(refused)
+        );
+    }
+    let revocation = daemon.intent("work", ProfileAvailability::Inactive);
+    let status = daemon
+        .transition(&hub(), &revocation, lifecycle::Asked::Execution)
+        .await;
+    assert!(
+        matches!(&status, Ok(TransitionStatus::Executed(execution))
+            if execution.outcome == TransitionOutcome::Applied),
+        "{status:?}"
+    );
+    assert!(!daemon.vault_state.active_profiles.contains(&work));
+    daemon.end().await;
+}
+
+/// With the configuration on disk rejected, an activation is refused
 /// before it is admitted, so the record holds nothing of it, and the
 /// profile's deactivation is applied all the same.
 #[tokio::test]
@@ -974,10 +1080,8 @@ async fn without_an_applied_policy_an_activation_is_refused_unrecorded_and_a_dea
     );
     daemon.vault_state.prepare_vault(&work).await.unwrap();
     daemon.vault_state.activate_profile(&work);
-    daemon
-        .watch
-        .application()
-        .resource_lost(sesame_types::v1::ApplicationFailure::ResourceLost, None);
+    let config = daemon.vault_state.layout.config_file().unwrap();
+    std::fs::write(config, "[profiles.work").unwrap();
 
     let activation = daemon.intent("work", ProfileAvailability::Active);
     assert_eq!(
