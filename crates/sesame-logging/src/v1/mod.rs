@@ -225,7 +225,14 @@ pub fn capture_log<T>(level: tracing::Level, operation: impl FnOnce() -> T) -> (
 
 #[cfg(any(test, feature = "test-seams"))]
 fn capture_filtered<T>(directives: EnvFilter, operation: impl FnOnce() -> T) -> (T, String) {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tracing::{Dispatch, subscriber::NoSubscriber};
+
+    // While one subscriber is registered, `tracing_core::callsite` asks the
+    // thread that first reaches an event for its own subscriber, and caches
+    // the answer for the process. A thread with none would silence the event
+    // for the capture. With a second registered, every one is asked.
+    static SECOND: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
 
     #[derive(Clone)]
     struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -241,6 +248,7 @@ fn capture_filtered<T>(directives: EnvFilter, operation: impl FnOnce() -> T) -> 
             Ok(())
         }
     }
+    LazyLock::force(&SECOND);
     let buffer = Buffer(Arc::new(Mutex::new(Vec::new())));
     let writer = buffer.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -306,6 +314,20 @@ mod tests {
             logged(LevelFilter::OFF, Some("info")),
             "own-warn own-info transport-warn"
         );
+    }
+
+    /// An event is captured although a thread with no subscriber reached it
+    /// first, as another test of the process does.
+    #[test]
+    fn an_event_first_reached_on_another_thread_is_captured() {
+        fn reported() {
+            tracing::warn!("reported");
+        }
+        let ((), log) = capture_log(tracing::Level::WARN, || {
+            std::thread::spawn(reported).join().unwrap();
+            reported();
+        });
+        assert_eq!(log.trim(), "reported");
     }
 
     #[test]
