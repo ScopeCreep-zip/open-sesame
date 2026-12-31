@@ -10,9 +10,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "adler32furious"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
+checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "aead"
@@ -231,7 +231,7 @@ checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -433,7 +433,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -496,7 +496,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -651,7 +651,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -892,7 +892,7 @@ version = "1.0.0"
 source = "git+https://github.com/pop-os/libcosmic?rev=be7937d5#be7937d5c2495d002311709d0e68c3f8f845265a"
 dependencies = [
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -947,7 +947,7 @@ dependencies = [
  "palette",
  "ron",
  "serde",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -1240,7 +1240,7 @@ dependencies = [
  "jiff",
  "loom",
  "shuttle",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "unicode-normalization",
 ]
 
@@ -1251,7 +1251,7 @@ source = "git+https://github.com/sesameos/gdcbor?rev=0b3a6f9234a5858ab51dd17ea5e
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1282,7 +1282,7 @@ dependencies = [
  "defmt-parser",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1291,7 +1291,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -1380,7 +1380,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1726,7 +1726,7 @@ dependencies = [
  "gettext-rs",
  "log",
  "memchr",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "unicase",
  "xdg",
 ]
@@ -1802,7 +1802,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2377,7 +2377,7 @@ checksum = "79ca2ec664aea06d549444f9cd35546dd1732b2ea188b48159cea4fbf2a05848"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3082,7 +3082,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "smol_str",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "unicode-segmentation",
  "web-time",
  "window_clipboard",
@@ -3320,7 +3320,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3407,7 +3407,7 @@ checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
 dependencies = [
  "enumflags2",
  "libc",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4707,7 +4707,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4788,7 +4788,7 @@ dependencies = [
  "snow",
  "static_assertions",
  "subtle",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4883,7 +4883,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -5119,7 +5119,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -5143,7 +5143,7 @@ checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -5167,21 +5167,21 @@ dependencies = [
 
 [[package]]
 name = "sesame-arch-tests"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "cargo_metadata",
  "proc-macro2",
  "serde",
  "serde_json",
- "syn 3.0.14",
+ "syn 3.0.15",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "toml",
 ]
 
 [[package]]
 name = "sesame-auth"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "async-trait",
  "dcbor",
@@ -5191,7 +5191,7 @@ dependencies = [
  "sesame-types",
  "signature",
  "ssh-key",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "zeroize",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-bus"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -5211,7 +5211,7 @@ dependencies = [
  "sesame-logging",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "uuid",
@@ -5219,7 +5219,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-cli"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -5265,7 +5265,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-config"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "blake3",
  "notify 9.0.1",
@@ -5283,7 +5283,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-crypto"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5299,7 +5299,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "parking_lot 0.12.5",
@@ -5323,7 +5323,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-clipboard"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5347,7 +5347,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-input"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-launcher"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5389,7 +5389,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-profile"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5415,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-secrets"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5434,7 +5434,7 @@ dependencies = [
  "sesame-secrets",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "uuid",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-snippets"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5460,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-wm"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5490,15 +5490,15 @@ dependencies = [
 
 [[package]]
 name = "sesame-extension-host"
-version = "1.32.0"
+version = "1.32.1"
 
 [[package]]
 name = "sesame-extension-sdk"
-version = "1.32.0"
+version = "1.32.1"
 
 [[package]]
 name = "sesame-fuzzy"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "criterion",
  "frizbee",
@@ -5510,30 +5510,30 @@ dependencies = [
 
 [[package]]
 name = "sesame-layout"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dirs",
  "rustix 1.1.7",
  "sesame-platform-unix",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "whoami",
 ]
 
 [[package]]
 name = "sesame-logging"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "clap",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "sesame-memory"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "getrandom 0.4.4",
@@ -5545,7 +5545,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-linux"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "landlock",
  "libc",
@@ -5557,7 +5557,7 @@ dependencies = [
  "sesame-platform-unix",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "uuid",
  "zeroize",
@@ -5565,7 +5565,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-linux-bus"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "ashpd",
  "cosmic-client-toolkit",
@@ -5579,7 +5579,7 @@ dependencies = [
  "sesame-platform-linux",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "uuid",
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-macos"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "block2",
  "core-foundation",
@@ -5605,33 +5605,33 @@ dependencies = [
  "sesame-product-identity",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
 ]
 
 [[package]]
 name = "sesame-platform-unix"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "libc",
  "rustix 1.1.7",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "zeroize",
 ]
 
 [[package]]
 name = "sesame-platform-windows"
-version = "1.32.0"
+version = "1.32.1"
 
 [[package]]
 name = "sesame-product-identity"
-version = "1.32.0"
+version = "1.32.1"
 
 [[package]]
 name = "sesame-profile"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "ed25519-dalek",
@@ -5647,7 +5647,7 @@ dependencies = [
  "sesame-storage-tokio",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "uuid",
@@ -5656,14 +5656,14 @@ dependencies = [
 
 [[package]]
 name = "sesame-secrets"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "rusqlite",
  "sesame-crypto",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "uuid",
@@ -5672,19 +5672,19 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-backend"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "rustix 1.1.7",
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
 name = "sesame-storage-engine"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "blake3",
  "dcbor",
@@ -5693,7 +5693,7 @@ dependencies = [
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "trybuild",
  "uuid",
@@ -5701,20 +5701,20 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-enrollment"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "sesame-platform-unix",
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-helper"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "blake3",
  "dcbor",
@@ -5739,7 +5739,7 @@ dependencies = [
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "uuid",
@@ -5749,7 +5749,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-linux"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "rustix 1.1.7",
@@ -5762,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-macos"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "plist",
@@ -5773,39 +5773,39 @@ dependencies = [
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-mounter"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "sesame-logging",
  "sesame-storage-enrollment",
  "sesame-storage-macos",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-protocol"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "trybuild",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-session-enter"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "libc",
  "rustix 1.1.7",
@@ -5814,13 +5814,13 @@ dependencies = [
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-tokio"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "sesame-storage-protocol",
  "tokio",
@@ -5828,19 +5828,19 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-types"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "dcbor",
  "sesame-product-identity",
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "trybuild",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-types"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "blake3",
  "dcbor",
@@ -5850,7 +5850,7 @@ dependencies = [
  "sesame-memory",
  "sesame-product-identity",
  "sha2",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "toml",
  "trybuild",
  "uuid",
@@ -5859,7 +5859,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "crossbeam-channel",
  "dua-core 7.1.0",
@@ -5873,7 +5873,7 @@ dependencies = [
  "sesame-types",
  "sesame-workspace-types",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "toml",
  "tracing",
  "ureq",
@@ -5881,10 +5881,10 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace-types"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "sesame-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -6093,9 +6093,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.7"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
 name = "smithay-client-toolkit"
@@ -6113,7 +6113,7 @@ dependencies = [
  "memmap2",
  "pkg-config",
  "rustix 1.1.7",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -6142,7 +6142,7 @@ dependencies = [
  "memmap2",
  "pkg-config",
  "rustix 1.1.7",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wayland-client",
  "wayland-csd-frame",
  "wayland-cursor",
@@ -6281,7 +6281,7 @@ checksum = "36327c949ab43323a999740faa9e2ff723fff285b1e3837d8e3f0d2059d8d02b"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6376,9 +6376,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.14"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6393,7 +6393,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6462,11 +6462,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.28"
+version = "2.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
+checksum = "c1dfcc3ba68cfafb6c61ba4d65260ba1bc77fc3491e9f6f29de85a9f48131259"
 dependencies = [
- "thiserror-impl 2.0.28",
+ "thiserror-impl 2.0.29",
 ]
 
 [[package]]
@@ -6482,13 +6482,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.28"
+version = "2.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
+checksum = "eadf10195abdb4749cc4199321ffc9da4ec62c481aa6d067817aa9ae5b730a15"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "unicode-ident",
 ]
 
@@ -6607,7 +6607,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6706,7 +6706,7 @@ checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -7075,7 +7075,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "wasm-bindgen-shared",
 ]
 
@@ -7552,7 +7552,7 @@ dependencies = [
  "log",
  "os_pipe",
  "rustix 1.1.7",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tree_magic_mini",
  "wayland-backend",
  "wayland-client",
@@ -7638,7 +7638,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.32.0"
+version = "1.32.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -7686,15 +7686,15 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "synstructure",
 ]
 
 [[package]]
 name = "zbus"
-version = "6.11.1"
+version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f5d46d7b6e3404f3c333cd18f628991141ba5eb5af92f66fd4f358f2135ffca"
+checksum = "fd203c4e2f4b1ab4d0f23aa334d6efccbddb6d2b749602c57cf8a851a8fdc28f"
 dependencies = [
  "async-trait",
  "bitflags 2.13.4",
@@ -7721,26 +7721,26 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.11.1"
+version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "681247bdd0bae41f81cf1de7e53b4560b9d561fc9e40864ddab890b4f2cf1ba4"
+checksum = "bb4adef236520c0d218d9fa3bb383b48298a1b7e4985adca4c1645abf30065c5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "zbus_utils",
 ]
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.2"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5b2310dfa134c532b09cb7449ff9ffa9eae99b4bbfb405dc65d8a9e1dce0e9b"
+checksum = "3cdf7a966acbc1cdf6692f6c11bab4d3a014a0048f5c7bdd35cfe31a2be7c7b4"
 dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.14",
+ "syn 3.0.15",
  "winnow",
 ]
 
@@ -7796,7 +7796,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "synstructure",
 ]
 
@@ -7850,14 +7850,14 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
 name = "zgvariant"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5576e785f58266b3c26ef3b35d5914991981226733376d8ce34d185c0fccb240"
+checksum = "1dd2b698bea4c6217c505a57ec23de2e70d962a5a86e4cb1350c0a4d415a8150"
 dependencies = [
  "endi",
  "serde",
@@ -7870,13 +7870,13 @@ dependencies = [
 
 [[package]]
 name = "zgvariant_derive"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd6ca94bb7097734710aa30f08cc9979045b220e743ca3a5d6cda1bed58396e9"
+checksum = "df55932184f645d5ae17102286d2a5bd5716388d5e91d836eae92faacbd1214c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "zbus_utils",
 ]
 
