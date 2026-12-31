@@ -193,7 +193,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b60a01f4fbcba6a522ec4d285893bd0ce36f5987a8b3bf636e6aeb2d2acdf8ac"
 dependencies = [
  "async-trait",
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "futures-util",
  "getrandom 0.4.4",
  "serde",
@@ -299,9 +299,9 @@ checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 
 [[package]]
 name = "bitflags"
-version = "2.13.3"
+version = "2.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
+checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 dependencies = [
  "serde_core",
 ]
@@ -448,7 +448,7 @@ version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43b32313e937c8721c9d17ee9bf60699a6402b4b7c2cb6ac1bee0ffcaa4b4e5e"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "polling",
  "rustix 1.1.7",
  "tracing",
@@ -496,7 +496,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -861,7 +861,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97428958ad631c48d1f2fb63258a3f03eb44e071fec79e69f93ff469a11f9bda"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "cosmic-protocols",
  "libc",
  "smithay-client-toolkit 0.20.0",
@@ -901,7 +901,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa7c156d3b5815830a795eb35d6bac833a72cede4861e9eda935d4ffa37415ff"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -915,7 +915,7 @@ name = "cosmic-text"
 version = "0.19.0"
 source = "git+https://github.com/pop-os/cosmic-text?rev=b07cb90a872cb9fec7fea1c72d734f81907fe3ad#b07cb90a872cb9fec7fea1c72d734f81907fe3ad"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "fontdb",
  "harfrust",
  "linebender_resource_handle",
@@ -947,7 +947,7 @@ dependencies = [
  "palette",
  "ron",
  "serde",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -1071,7 +1071,7 @@ version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "crossterm_winapi",
  "document-features",
  "parking_lot 0.12.5",
@@ -1240,7 +1240,7 @@ dependencies = [
  "jiff",
  "loom",
  "shuttle",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "unicode-normalization",
 ]
 
@@ -1291,7 +1291,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -1397,7 +1397,7 @@ name = "dnd"
 version = "0.1.0"
 source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "mime",
  "raw-window-handle",
  "smithay-client-toolkit 0.20.0",
@@ -1726,7 +1726,7 @@ dependencies = [
  "gettext-rs",
  "log",
  "memchr",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "unicase",
  "xdg",
 ]
@@ -1941,7 +1941,7 @@ version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "libc",
  "libgit2-sys",
  "log",
@@ -2110,7 +2110,7 @@ version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7666081ef0ecc5e1dc54bc6ce16dac9d7b9490780f6c130393ef9e50c909d4a"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bstr",
  "gix-error",
  "gix-path",
@@ -2272,7 +2272,7 @@ version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48b4b3c2353cc9f9709a49d8c3b9c7a7a0188d43eeb756ac9a5a36bc397b013c"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bstr",
  "gix-fs",
  "gix-path",
@@ -2333,7 +2333,7 @@ version = "0.59.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0dd26a69f9f1dc3d41140472d1494cde938a34a5ace620c2945df99a4317b628"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bstr",
  "filetime",
  "fnv",
@@ -2386,7 +2386,7 @@ version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e37e0bf31f5cb183a031f3967eb9f4ad59d93db2b5fdd641dc0f15bc14e1e5ae"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "gix-commitgraph",
  "gix-date",
  "gix-error",
@@ -2520,7 +2520,7 @@ version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22f8e8267083ef4bbf074fa7e6f289aa9bb8ff9bc296ac05dbb4c8bfa335ff5c"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bstr",
  "gix-attributes",
  "gix-config-value",
@@ -2648,7 +2648,7 @@ version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5b38f169ca1d20c255d7e25d2d043bcf68765f30ba5ff7f6672af98284f528"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "gix-path",
  "libc",
  "windows-sys 0.61.2",
@@ -2756,7 +2756,7 @@ version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6add38e8233db45018e85ee540775fe6c26bbae16ca850aa96799364575826e9"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "gix-commitgraph",
  "gix-date",
  "gix-error",
@@ -2936,7 +2936,7 @@ version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bytemuck",
  "read-fonts 0.41.0",
  "smallvec",
@@ -3068,7 +3068,7 @@ name = "iced_core"
 version = "0.14.0"
 source = "git+https://github.com/pop-os/libcosmic?rev=be7937d5#be7937d5c2495d002311709d0e68c3f8f845265a"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "build_helpers",
  "bytes",
  "dnd",
@@ -3082,7 +3082,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "smol_str",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "unicode-segmentation",
  "web-time",
  "window_clipboard",
@@ -3221,16 +3221,16 @@ version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "inotify-sys",
  "libc",
 ]
 
 [[package]]
 name = "inotify-sys"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+checksum = "56d682c9eee8029e158d2940f6f62d5c44c2c17ad15cc30cf5072d1c5371e79f"
 dependencies = [
  "libc",
 ]
@@ -3260,7 +3260,7 @@ name = "io-uring"
 version = "0.7.12"
 source = "git+https://github.com/usrbinkat/io-uring?rev=e6787d6#e6787d63f05d4e3ec8a94223a4feb6793a2f6d85"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "cfg-if",
  "libc",
 ]
@@ -3350,9 +3350,9 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.108"
+version = "0.3.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
+checksum = "a1480b4ad6df5021934febb2496e2df2c0eaf8e9ae156d6abdf92aea7f95a111"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -3395,7 +3395,7 @@ version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "libc",
 ]
 
@@ -3407,7 +3407,7 @@ checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
 dependencies = [
  "enumflags2",
  "libc",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -3466,7 +3466,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e5310a2c5b6ffbc094b5f70a2ca7b79ed36ad90e6f90994b166489a1bce3fcc"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "libc",
  "libseccomp-sys",
  "pkg-config",
@@ -3735,7 +3735,7 @@ version = "8.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "inotify",
  "kqueue",
  "libc",
@@ -3754,7 +3754,7 @@ version = "9.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e881f5cf1b314c98756a76a7e169f7108228ab74654c749b1c7bcf9127ce257f"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "inotify",
  "kqueue",
  "libc",
@@ -3774,7 +3774,7 @@ version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
 ]
 
 [[package]]
@@ -3916,7 +3916,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
 ]
 
 [[package]]
@@ -4688,7 +4688,7 @@ version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
 ]
 
 [[package]]
@@ -4697,7 +4697,7 @@ version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
 ]
 
 [[package]]
@@ -4707,7 +4707,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -4768,7 +4768,7 @@ version = "0.1.0"
 source = "git+https://github.com/ScopeCreep-zip/Rekindle.git?rev=b7a2b982a12c2365db77825767479192931d43e6#b7a2b982a12c2365db77825767479192931d43e6"
 dependencies = [
  "aws-lc-rs",
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "blake3",
  "bytes",
  "crossbeam",
@@ -4788,7 +4788,7 @@ dependencies = [
  "snow",
  "static_assertions",
  "subtle",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4832,7 +4832,7 @@ version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97b3fe97c18ff24299ea56f802c5693eb34266fb0bc8317f4e101debc8a3ceaf"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "serde",
  "serde_derive",
  "typeid",
@@ -4883,7 +4883,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -4902,7 +4902,7 @@ version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "fallible-iterator",
  "fallible-streaming-iterator",
  "hashlink",
@@ -4931,7 +4931,7 @@ version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
@@ -4944,7 +4944,7 @@ version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
@@ -5049,7 +5049,7 @@ version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "core-foundation",
  "core-foundation-sys",
  "libc",
@@ -5167,7 +5167,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-arch-tests"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "cargo_metadata",
  "proc-macro2",
@@ -5175,13 +5175,13 @@ dependencies = [
  "serde_json",
  "syn 3.0.14",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "toml",
 ]
 
 [[package]]
 name = "sesame-auth"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "async-trait",
  "dcbor",
@@ -5191,7 +5191,7 @@ dependencies = [
  "sesame-types",
  "signature",
  "ssh-key",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "zeroize",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-bus"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5211,7 +5211,7 @@ dependencies = [
  "sesame-logging",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -5219,7 +5219,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-cli"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -5265,7 +5265,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-config"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "blake3",
  "notify 9.0.1",
@@ -5283,7 +5283,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-crypto"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5299,7 +5299,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "parking_lot 0.12.5",
@@ -5323,7 +5323,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-clipboard"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5347,7 +5347,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-input"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-launcher"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5389,7 +5389,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-profile"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5415,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-secrets"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5434,7 +5434,7 @@ dependencies = [
  "sesame-secrets",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-snippets"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5460,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-daemon-wm"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5490,15 +5490,15 @@ dependencies = [
 
 [[package]]
 name = "sesame-extension-host"
-version = "1.31.0"
+version = "1.32.0"
 
 [[package]]
 name = "sesame-extension-sdk"
-version = "1.31.0"
+version = "1.32.0"
 
 [[package]]
 name = "sesame-fuzzy"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "criterion",
  "frizbee",
@@ -5510,30 +5510,30 @@ dependencies = [
 
 [[package]]
 name = "sesame-layout"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dirs",
  "rustix 1.1.7",
  "sesame-platform-unix",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "whoami",
 ]
 
 [[package]]
 name = "sesame-logging"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "clap",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "sesame-memory"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "getrandom 0.4.4",
@@ -5545,7 +5545,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-linux"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "landlock",
  "libc",
@@ -5557,7 +5557,7 @@ dependencies = [
  "sesame-platform-unix",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "uuid",
  "zeroize",
@@ -5565,7 +5565,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-linux-bus"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "ashpd",
  "cosmic-client-toolkit",
@@ -5579,7 +5579,7 @@ dependencies = [
  "sesame-platform-linux",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-platform-macos"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "block2",
  "core-foundation",
@@ -5605,33 +5605,33 @@ dependencies = [
  "sesame-product-identity",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
 ]
 
 [[package]]
 name = "sesame-platform-unix"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "libc",
  "rustix 1.1.7",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "zeroize",
 ]
 
 [[package]]
 name = "sesame-platform-windows"
-version = "1.31.0"
+version = "1.32.0"
 
 [[package]]
 name = "sesame-product-identity"
-version = "1.31.0"
+version = "1.32.0"
 
 [[package]]
 name = "sesame-profile"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "ed25519-dalek",
@@ -5647,7 +5647,7 @@ dependencies = [
  "sesame-storage-tokio",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -5656,14 +5656,14 @@ dependencies = [
 
 [[package]]
 name = "sesame-secrets"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "rusqlite",
  "sesame-crypto",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -5672,19 +5672,19 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-backend"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "rustix 1.1.7",
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
 name = "sesame-storage-engine"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "blake3",
  "dcbor",
@@ -5693,7 +5693,7 @@ dependencies = [
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "trybuild",
  "uuid",
@@ -5701,20 +5701,20 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-enrollment"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "sesame-platform-unix",
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-helper"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "blake3",
  "dcbor",
@@ -5739,7 +5739,7 @@ dependencies = [
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
  "uuid",
@@ -5749,7 +5749,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-linux"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "rustix 1.1.7",
@@ -5762,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-macos"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "plist",
@@ -5773,39 +5773,39 @@ dependencies = [
  "sesame-storage-backend",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-mounter"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "sesame-logging",
  "sesame-storage-enrollment",
  "sesame-storage-macos",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-protocol"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "sesame-storage-types",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "trybuild",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-session-enter"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "libc",
  "rustix 1.1.7",
@@ -5814,13 +5814,13 @@ dependencies = [
  "sesame-storage-types",
  "sesame-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-storage-tokio"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "sesame-storage-protocol",
  "tokio",
@@ -5828,19 +5828,19 @@ dependencies = [
 
 [[package]]
 name = "sesame-storage-types"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "dcbor",
  "sesame-product-identity",
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "trybuild",
  "uuid",
 ]
 
 [[package]]
 name = "sesame-types"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "blake3",
  "dcbor",
@@ -5850,7 +5850,7 @@ dependencies = [
  "sesame-memory",
  "sesame-product-identity",
  "sha2",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "toml",
  "trybuild",
  "uuid",
@@ -5859,7 +5859,7 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "crossbeam-channel",
  "dua-core 7.1.0",
@@ -5873,7 +5873,7 @@ dependencies = [
  "sesame-types",
  "sesame-workspace-types",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "toml",
  "tracing",
  "ureq",
@@ -5881,10 +5881,10 @@ dependencies = [
 
 [[package]]
 name = "sesame-workspace-types"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "sesame-types",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -6103,7 +6103,7 @@ version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0512da38f5e2b31201a93524adb8d3136276fa4fe4aafab4e1f727a82b534cc0"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bytemuck",
  "calloop",
  "calloop-wayland-source",
@@ -6113,7 +6113,7 @@ dependencies = [
  "memmap2",
  "pkg-config",
  "rustix 1.1.7",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -6133,7 +6133,7 @@ version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74dc9ee14b0fdcb535f9556141bacac070c994a977d2240ee455d7438a617f00"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "bytemuck",
  "calloop",
  "calloop-wayland-source",
@@ -6142,7 +6142,7 @@ dependencies = [
  "memmap2",
  "pkg-config",
  "rustix 1.1.7",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "wayland-client",
  "wayland-csd-frame",
  "wayland-cursor",
@@ -6462,11 +6462,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
 dependencies = [
- "thiserror-impl 2.0.27",
+ "thiserror-impl 2.0.28",
 ]
 
 [[package]]
@@ -6482,9 +6482,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6971,9 +6971,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.30.0"
+version = "1.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
+checksum = "d565c3f46bc4b62bdbff868a5e8625e36af4ec6e6f1d95e4a0a224166335fdb7"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -7036,9 +7036,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
+checksum = "45cc1476b9a4c61ec1b19912bdf1ccd03c8a8e4484e12ee90bc00f2cff4c3cbb"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -7048,9 +7048,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.81"
+version = "0.4.82"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "251b574f4957d9436b8af2536b4a26570593b4d752187881b07d9e231d5e608c"
+checksum = "ea6b7d02f901da6ac4d265b1bbac82ff476baa0d71c44dc2d11b932ba7b40729"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -7058,9 +7058,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
+checksum = "442b7d8178db108ec5dda5f8e685c98e3b424dd1117af8e63273b572d6e8234c"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -7068,9 +7068,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
+checksum = "5ba427587579bf98179c14059d8e1d2e5812770a37f20a65aeda29b9df624922"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -7081,9 +7081,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
+checksum = "c9813275f14911f6a1794500ec1287dae4bfc2943f50e85aa6b1e9db1af7ed60"
 dependencies = [
  "unicode-ident",
 ]
@@ -7122,7 +7122,7 @@ version = "0.31.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "rustix 1.1.7",
  "wayland-backend",
  "wayland-scanner",
@@ -7134,7 +7134,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "625c5029dbd43d25e6aa9615e88b829a5cad13b2819c4ae129fdbb7c31ab4c7e"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "cursor-icon",
  "wayland-backend",
 ]
@@ -7156,7 +7156,7 @@ version = "0.32.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23d0c813de3daa2ed6520af85a3bd49b0e722a3078506899aa9686fea58dc4b6"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "wayland-backend",
  "wayland-client",
  "wayland-scanner",
@@ -7169,7 +7169,7 @@ version = "20250721.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40a1f863128dcaaec790d7b4b396cc9b9a7a079e878e18c47e6c2d2c5a8dcbb1"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -7182,7 +7182,7 @@ version = "20251230.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91c6c3e7178e553d093d46999032bc79aafea9dedd71dd702c8ace7bbc25cf13"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -7195,7 +7195,7 @@ version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -7208,7 +7208,7 @@ version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb04e52f7836d7c7976c78ca0250d61e33873c34156a2a1fc9474828ec268234"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -7233,7 +7233,7 @@ version = "0.31.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0dde9c29be0f723a573977de51ee455bf3dfa03652730a74f9dd3b337e374d75"
 dependencies = [
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "downcast-rs",
  "rustix 1.1.7",
  "wayland-backend",
@@ -7254,9 +7254,9 @@ dependencies = [
 
 [[package]]
 name = "web-sys"
-version = "0.3.108"
+version = "0.3.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+checksum = "7d71417e47eca67f937e5f3998ffa2986ee334c34c799d05c0fbdfaa47f866ff"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -7552,7 +7552,7 @@ dependencies = [
  "log",
  "os_pipe",
  "rustix 1.1.7",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
  "tree_magic_mini",
  "wayland-backend",
  "wayland-client",
@@ -7638,7 +7638,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7697,7 +7697,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f5d46d7b6e3404f3c333cd18f628991141ba5eb5af92f66fd4f358f2135ffca"
 dependencies = [
  "async-trait",
- "bitflags 2.13.3",
+ "bitflags 2.13.4",
  "endi",
  "futures-core",
  "hex",
