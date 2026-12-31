@@ -601,6 +601,7 @@ fn launch_failure(error: &AskError) -> LaunchFailure {
             ..
         }
         | AskError::Unanswered
+        | AskError::LetGo
         | AskError::SessionEnded(_) => LaunchFailure::Unconfirmed(LaunchUnconfirmed::Unanswered),
     }
 }
@@ -677,6 +678,7 @@ mod tests {
         for error in [
             refused(Refusal::ServerAbsent),
             AskError::Unanswered,
+            AskError::LetGo,
             AskError::SessionEnded(None),
         ] {
             assert_eq!(
