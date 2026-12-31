@@ -39,14 +39,14 @@ pub fn load(
     })
 }
 
-/// The salt of `profile`'s initialized vault.
+/// The salt of `profile`'s vault, whose metadata the caller has read: the
+/// salt is written before the metadata is, so one that is absent was lost.
 ///
 /// # Errors
 ///
-/// The [`load`] errors, and `AuthError::NotInitialized` when the profile has
-/// no salt (its vault was never initialized).
+/// The [`load`] errors, and `AuthError::SaltMissing` when there is none.
 pub fn require(layout: &Layout, profile: &TrustProfileName) -> Result<[u8; SALT_LEN], AuthError> {
-    load(layout, profile)?.ok_or_else(|| AuthError::NotInitialized(profile.to_string()))
+    load(layout, profile)?.ok_or_else(|| AuthError::SaltMissing(profile.to_string()))
 }
 
 /// Generate a random salt for `profile` and persist it owner-only.
@@ -82,7 +82,7 @@ mod tests {
         let (_root, layout) = layout();
         assert!(matches!(
             require(&layout, &test_profile()),
-            Err(AuthError::NotInitialized(p)) if p == "test-profile"
+            Err(AuthError::SaltMissing(p)) if p == "test-profile"
         ));
         let salt = create(&layout, &test_profile()).unwrap();
         assert_eq!(require(&layout, &test_profile()).unwrap(), salt);

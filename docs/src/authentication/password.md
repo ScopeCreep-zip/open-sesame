@@ -96,7 +96,7 @@ missing `vaults/` directory is created `0700`, and the file is written `0600` to
 Each profile has an independent 16-byte salt at `<config dir>/vaults/<profile>.salt`
 (`Layout::vault_file(profile, VaultFile::Salt)`). `core_auth::salt::create` draws it from the
 OS random source when `sesame init` creates the vault and writes it owner-only like the
-wrapped key. `salt::require` reads it; an absent salt is `AuthError::NotInitialized`, and a
+wrapped key. `salt::require` reads it; a vault whose salt is lost is `AuthError::SaltMissing`, and a
 salt of any other length is `AuthError::InvalidVaultFile` naming the file.
 
 The salt is the KDF salt of the password factor and the input of the SSH agent factor's

@@ -464,9 +464,10 @@ export HOST_SYSTEMCTL HOST_SYSTEMD_RUN
 export PATH="$ROOT/bin:$BIN:$PATH"
 
 # The systemctl stand-in: the calls `sesame init` makes, answered by
-# starting this tree's daemons as transient user services under their
-# shipped units' sandboxing. A target is active while every one of its
-# daemons runs; starting an active target is a no-op.
+# starting and stopping this tree's daemons as transient user services
+# under their shipped units' sandboxing. A target is active from its start
+# to its stop, whatever its daemons do; starting it starts those that do
+# not run.
 cat >"$ROOT/bin/systemctl" <<'STANDIN'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -480,10 +481,6 @@ fail() { echo "systemctl stand-in: $*" >&2; exit 1; }
 running() {
   local pidfile=$LIFECYCLE_ROOT/pids/$1
   [[ -e "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null
-}
-active() {
-  local daemon
-  for daemon in "$@"; do running "$daemon" || return 1; done
 }
 # The [Service] settings of daemon $1's shipped unit as systemd-run
 # --property arguments, one per line, with the specifiers %t, %E, %C, and
@@ -568,10 +565,15 @@ start() {
     running "$daemon" || spawn "$daemon"
   done
 }
+# Stop daemon $1's service, if it ran.
+halt() {
+  [[ -f "$LIFECYCLE_ROOT/units/$1" ]] || return 0
+  host "$HOST_SYSTEMCTL" --user stop "$(tail -n 1 "$LIFECYCLE_ROOT/units/$1")" 2>/dev/null || true
+}
 case "$*" in
   "--user list-units --all --output=json open-sesame-*")
     {
-      if [[ -e "$LIFECYCLE_ROOT/desktop-started" ]]; then
+      if [[ -e "$LIFECYCLE_ROOT/open-sesame-desktop.started" ]]; then
         echo '{"unit":"open-sesame-desktop.target","active":"active"}'
       fi
       for daemon in "${HEADLESS[@]}" "${DESKTOP[@]}"; do
@@ -588,23 +590,38 @@ case "$*" in
     [[ -f "$LIFECYCLE_ROOT/units/$daemon" ]] || fail "no transient unit for $daemon"
     unit=$(tail -n 1 "$LIFECYCLE_ROOT/units/$daemon")
     host "$HOST_SYSTEMCTL" --user show "$unit" "${@:4}" ;;
-  "--user is-active --quiet open-sesame-headless.target") active "${HEADLESS[@]}" ;;
-  "--user is-active --quiet open-sesame-profile.service") running sesame-daemon-profile ;;
+  "--user is-active --quiet open-sesame-"*.target)
+    # A target stays active while a daemon of its own has ended.
+    [[ -e "$LIFECYCLE_ROOT/${4%.target}.started" ]] ;;
+  "--user is-active --quiet open-sesame-"*.service)
+    daemon=sesame-daemon-${4#open-sesame-}
+    running "${daemon%.service}" ;;
   "--user daemon-reload") exit 0 ;;
   "--user list-unit-files open-sesame-desktop.target --no-pager --no-legend")
     if ((${#DESKTOP[@]})); then echo "open-sesame-desktop.target static"; fi ;;
   "--user reset-failed "*) exit 0 ;;
-  "--user start open-sesame-headless.target open-sesame-profile.service")
-    # The start `sesame init` asks for: the target, and the profile
-    # daemon's unit by name, whose start job is the wait for the bus. The
-    # other daemons are After=open-sesame-profile.service: they start once
-    # the profile daemon, which issues their keys, is ready.
+  "--user start open-sesame-headless.target open-sesame-profile.service open-sesame-secrets.service")
+    # The start `sesame init` asks for: the target, and by name the units
+    # it waits for, the profile daemon's, whose start job is the wait for
+    # the bus, and the secrets daemon's. The other daemons are
+    # After=open-sesame-profile.service: they start once the profile
+    # daemon, which issues their keys, is ready.
     start sesame-daemon-profile
-    start "${HEADLESS[@]}" ;;
+    start "${HEADLESS[@]}"
+    touch "$LIFECYCLE_ROOT/open-sesame-headless.started" ;;
   "--user start open-sesame-desktop.target")
     ((${#DESKTOP[@]})) || fail "desktop target is not installed in headless mode"
     start "${DESKTOP[@]}"
-    touch "$LIFECYCLE_ROOT/desktop-started" ;;
+    touch "$LIFECYCLE_ROOT/open-sesame-desktop.started" ;;
+  "--user stop open-sesame-headless.target "*)
+    # Every unit named; the bus clients before the profile daemon, as their
+    # After= orders a stop.
+    for daemon in "${DESKTOP[@]}" "${HEADLESS[@]}"; do
+      [[ $daemon != sesame-daemon-profile ]] || continue
+      halt "$daemon"
+    done
+    halt sesame-daemon-profile
+    rm -f "$LIFECYCLE_ROOT"/open-sesame-*.started ;;
   *) echo "systemctl stand-in: unexpected call: $*" >&2; exit 1 ;;
 esac
 STANDIN
@@ -790,7 +807,7 @@ ENFORCEMENT=${kernel##* landlock=}
 OUT=$(jq -r '.checks[] | select(.id == "platform.storage_helper") | "\(.status) \(.value)"' <<<"$PLATFORM_JSON" 2>&1 || true)
 expect_match "sesame status --doctor platform finds no storage helper installed: the run reads none of an installed Open Sesame" '^info state=not-installed$'
 
-systemctl --user start open-sesame-headless.target open-sesame-profile.service
+systemctl --user start open-sesame-headless.target open-sesame-profile.service open-sesame-secrets.service
 if [[ $MODE == desktop ]]; then
     systemctl --user start open-sesame-desktop.target
 fi
@@ -1175,6 +1192,19 @@ wait_for "$disconnected" 10 status
 expect_match "with the secrets daemon stopped, sesame status shows the last vault state" "^ +$PROFILE +unlocked$"
 expect_match "sesame status reports the disconnected session as the reason for 'not renewed'" "$disconnected"
 
+# Its target is active and the profile daemon runs: sesame init starts the
+# daemon that does not, and keeps the vault and its factors.
+sesame_with "$PASSWORD" init --no-keybinding --password
+expect_match "sesame init starts a stopped daemon whose target is active" "Headless daemons started"
+expect_match "sesame init says that a vault that exists keeps its factors" "The vault keeps its factors: --password"
+if alive "$SECRETS_DAEMON"; then
+    pass "$SECRETS_DAEMON runs again after sesame init"
+else
+    fail "$SECRETS_DAEMON runs again after sesame init" "$OUT"
+fi
+sesame_run secret get -p "$PROFILE" lifecycle-key
+expect_match "sesame secret get returns the value stored before the daemon was started again" "^lifecycle-value$"
+
 # -- Containment and shutdown -------------------------------------------------
 
 stop_daemons
@@ -1221,6 +1251,40 @@ if [[ $after == "$before" ]]; then
 else
     fail "sesame audit recover leaves a log that ends at its checkpoint unchanged" \
         "sha256 before: $before" "sha256 after:  $after"
+fi
+
+# An installation without its audit trust, as an upgrade to a release that
+# keeps the trust in another form leaves one: the profile daemon does not
+# start, and the command that finds no hub says why and what to run.
+mv "$XDG_CONFIG_HOME/pds/audit.installation" "$ROOT/audit.installation.saved"
+sesame_run status
+expect_match "without the audit trust, sesame status names the cause and sesame init" \
+    'the profile daemon does not start: the audit installation trust is not provisioned: run .sesame init.' 1
+mv "$ROOT/audit.installation.saved" "$XDG_CONFIG_HOME/pds/audit.installation"
+
+# The wipe, with the daemons running: another answer destroys nothing and
+# fails, and the confirmation stops every daemon before the directories go.
+systemctl --user start open-sesame-headless.target open-sesame-profile.service open-sesame-secrets.service
+sesame_with "yes" init --wipe-reset-destroy-all-data
+expect_match "sesame init --wipe-reset-destroy-all-data exits 1 without the confirmation" "Nothing is destroyed" 1
+if [[ -f "$XDG_CONFIG_HOME/pds/vaults/$PROFILE.vault-meta" ]] && alive "$PROFILE_DAEMON"; then
+    pass "without the confirmation the vault is kept and the daemons run"
+else
+    fail "without the confirmation the vault is kept and the daemons run" "$OUT"
+fi
+sesame_with "destroy all data" init --wipe-reset-destroy-all-data
+expect_match "sesame init --wipe-reset-destroy-all-data destroys the installation" "All data destroyed"
+left=""
+for daemon in "${DAEMONS_HEADLESS[@]}" "${DAEMONS_DESKTOP[@]}"; do
+    ! alive "$daemon" || left+=" $daemon"
+done
+for directory in "$XDG_CONFIG_HOME/pds" "$XDG_CACHE_HOME/open-sesame" "$XDG_RUNTIME_DIR/pds"; do
+    [[ ! -e $directory ]] || left+=" $directory"
+done
+if [[ -z $left ]]; then
+    pass "the wipe leaves no daemon running and no configuration, cache or runtime directory"
+else
+    fail "the wipe leaves no daemon running and no configuration, cache or runtime directory" "left:$left" "$OUT"
 fi
 
 # The audit record names the executable the kernel ran: the binaries'

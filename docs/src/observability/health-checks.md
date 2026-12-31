@@ -263,9 +263,12 @@ A failure reads `Policy: [global.audit] custody=require. Source: /etc/pds/policy
 account holds the audit checkpoints. The account is their only witness. Remediation: Install the
 storage helper and run sesame audit adopt-helper.`
 
-`sesame init --wipe-reset-destroy-all-data` removes the account's files and not the history the
-storage helper holds. It prints the history's path, `<state>/audit/<uid>/<installation>` under the
-helper's state directory, and the `sudo rm -r` command that removes it.
+`sesame init --wipe-reset-destroy-all-data` stops every daemon, waits until each has ended, and
+removes the account's configuration, cache and runtime directories and the vaults' keys in the
+platform keyring. It destroys nothing where a daemon still runs or the confirmation is another
+answer, and exits 1. It does not remove the history the storage helper holds. It prints the history's
+path, `<state>/audit/<uid>/<installation>` under the helper's state directory, and the `sudo rm -r`
+command that removes it.
 
 `witness=journal` means the host's journal has its socket and persistent storage. What the journal
 actually holds of a log is `sesame audit verify`'s to report ([Audit Chain](audit-chain.md)).
@@ -438,6 +441,12 @@ already reported default.
 
 `sesame status` exits non-zero with "cannot join the bus; is the profile daemon running?" when the
 hub's endpoint or the user's key is unreadable or the hub does not admit the key.
+
+An installation whose audit trust (`audit.installation`) is not provisioned is one the profile daemon
+does not start for. An upgrade to a release that keeps the trust in another form leaves one. Every
+command then says so in place of the question: "cannot join the bus; the profile daemon does not
+start: the audit installation trust is not provisioned: run `sesame init`". The journal of a user unit
+whose system service did not start names that service's own journal, which states the failure.
 
 ## systemd Integration
 

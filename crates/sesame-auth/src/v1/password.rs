@@ -9,7 +9,9 @@
 //! `unlock()` or `enroll()`.
 
 use crate::v1::AuthError;
-use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend, audit_metadata};
+use crate::v1::backend::{
+    AuthInteraction, HeldEnrollment, UnlockOutcome, VaultAuthBackend, audit_metadata,
+};
 use crate::v1::vault_meta::VaultKeying;
 use crate::v1::wrapped_key::WrappedKey;
 use sesame_crypto::v1::{EncryptionKey, SecureBytes, SecureVec};
@@ -125,6 +127,23 @@ impl VaultAuthBackend for PasswordBackend {
         WrappedKey::wrap(master_key, &self.kek(keying)?)?.save(layout, profile, FILE)?;
         tracing::info!(profile = %profile, "password enrollment created");
         Ok(())
+    }
+
+    async fn held(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+    ) -> Result<Option<HeldEnrollment>, AuthError> {
+        HeldEnrollment::of_file(&WrappedKey::path(layout, profile, FILE)?)
+    }
+
+    async fn restore(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+        held: &HeldEnrollment,
+    ) -> Result<(), AuthError> {
+        held.write_file(&WrappedKey::path(layout, profile, FILE)?)
     }
 
     async fn revoke(&self, profile: &TrustProfileName, layout: &Layout) -> Result<(), AuthError> {

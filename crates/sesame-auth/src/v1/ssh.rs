@@ -7,15 +7,16 @@
 //! `hkdf` (`KeyContext::SshChallenge`, `KeyContext::SshVaultKek`).
 
 use crate::v1::AuthError;
-use crate::v1::agent::Agent;
-use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend, audit_metadata};
+use crate::v1::agent::{Agent, Identity};
+use crate::v1::backend::{
+    AuthInteraction, HeldEnrollment, UnlockOutcome, VaultAuthBackend, audit_metadata,
+};
 use crate::v1::ssh_types::{EnrollmentBlob, SshKeyType};
 use crate::v1::vault_meta::VaultKeying;
 use sesame_crypto::v1::{EncryptionKey, KeyContext, SecureBytes};
 use sesame_layout::v1::{Layout, VaultFile};
 use sesame_types::v1::AuthFactorId;
 use sesame_types::v1::TrustProfileName;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -23,7 +24,9 @@ use zeroize::Zeroizing;
 /// prefix (as `ssh-add -l` prints it) is optional on either side.
 #[must_use]
 pub fn same_fingerprint(a: &str, b: &str) -> bool {
-    let bare = |fp: &str| fp.strip_prefix("SHA256:").unwrap_or(fp).to_owned();
+    fn bare(fingerprint: &str) -> &str {
+        fingerprint.strip_prefix("SHA256:").unwrap_or(fingerprint)
+    }
     bare(a) == bare(b)
 }
 
@@ -58,10 +61,9 @@ impl AgentKey {
 /// `AuthError::AgentUnavailable` when no agent is reachable, and
 /// `AuthError::AgentProtocolError` when the agent fails to list its keys.
 pub async fn eligible_agent_keys(layout: &Layout) -> Result<Vec<AgentKey>, AuthError> {
-    let candidates = layout.ssh_agent_sockets();
-    tokio::task::spawn_blocking(move || {
-        let identities = connect_agent(&candidates)?.identities()?;
-        Ok(identities
+    with_agent(layout, |agent| {
+        Ok(agent
+            .identities()?
             .iter()
             .filter_map(|id| {
                 SshKeyType::from_algorithm(&id.algorithm())
@@ -75,20 +77,66 @@ pub async fn eligible_agent_keys(layout: &Layout) -> Result<Vec<AgentKey>, AuthE
             .collect())
     })
     .await
-    .map_err(|e| AuthError::AgentUnavailable(format!("agent query task failed: {e}")))?
+}
+
+/// Run `session` with the first reachable agent, off the runtime: the
+/// client is synchronous (Unix socket I/O). The one way this backend
+/// reaches an agent.
+///
+/// # Errors
+///
+/// `AuthError::AgentUnavailable` when no agent is reachable, and the
+/// session's own errors. A session that did not run to its end is
+/// `AuthError::AgentProtocolError`: an agent was reached or not, unknown.
+async fn with_agent<T: Send + 'static>(
+    layout: &Layout,
+    session: impl FnOnce(&mut Agent) -> Result<T, AuthError> + Send + 'static,
+) -> Result<T, AuthError> {
+    let candidates = layout.ssh_agent_sockets();
+    tokio::task::spawn_blocking(move || session(&mut connect_agent(&candidates)?))
+        .await
+        .map_err(|e| AuthError::AgentProtocolError(format!("agent session interrupted: {e}")))?
+}
+
+/// The agent's key `wanted` names (`SHA256:` optional), and its type.
+///
+/// # Errors
+///
+/// `AuthError::KeyNotInAgent` when the agent does not hold it,
+/// `AuthError::UnsupportedKeyType` when it cannot be enrolled, and
+/// `AuthError::AgentProtocolError` when the agent fails to list its keys.
+fn enrollable(agent: &mut Agent, wanted: &str) -> Result<(Identity, SshKeyType), AuthError> {
+    let identity = agent
+        .identities()?
+        .into_iter()
+        .find(|id| same_fingerprint(&id.fingerprint(), wanted))
+        .ok_or_else(|| AuthError::KeyNotInAgent(wanted.to_owned()))?;
+    let key_type = SshKeyType::from_algorithm(&identity.algorithm())?;
+    Ok((identity, key_type))
+}
+
+/// Hold the agent to having the key `fingerprint` names and to its being
+/// one that can be enrolled, before anything is written or asked for it.
+///
+/// # Errors
+///
+/// `AuthError::AgentUnavailable` when no agent is reachable,
+/// `AuthError::KeyNotInAgent` when it does not hold the key,
+/// `AuthError::UnsupportedKeyType` when the key cannot be enrolled, and
+/// `AuthError::AgentProtocolError` when the agent fails to list its keys.
+pub async fn require_agent_key(layout: &Layout, fingerprint: &str) -> Result<(), AuthError> {
+    let wanted = fingerprint.to_owned();
+    with_agent(layout, move |agent| enrollable(agent, &wanted).map(drop)).await
 }
 
 /// Connect to the first reachable agent among `candidates`
 /// (`Layout::ssh_agent_sockets`, in discovery order).
 ///
-/// Intentionally synchronous — local Unix socket connect is sub-millisecond;
-/// callers run it inside `spawn_blocking`.
-///
 /// # Errors
 ///
 /// `AuthError::AgentUnavailable` naming every candidate and why it could
 /// not be reached, or that no candidate input is set.
-fn connect_agent(candidates: &[PathBuf]) -> Result<Agent<UnixStream>, AuthError> {
+fn connect_agent(candidates: &[PathBuf]) -> Result<Agent, AuthError> {
     if candidates.is_empty() {
         return Err(AuthError::AgentUnavailable(
             "neither $SSH_AUTH_SOCK nor $HOME is set".into(),
@@ -139,24 +187,16 @@ struct SignedKek {
 
 /// Sign `profile`'s challenge with the agent key `fingerprint` names
 /// (`SHA256:` optional) and derive the enrollment KEK from the signature.
-/// The agent client is synchronous (Unix socket I/O), so the session runs
-/// inside `spawn_blocking`; the signature is zeroized once the KEK exists.
+/// The signature is zeroized once the KEK exists.
 async fn agent_kek(
     layout: &Layout,
     profile: &TrustProfileName,
     keying: &VaultKeying,
     fingerprint: &str,
 ) -> Result<SignedKek, AuthError> {
-    let candidates = layout.ssh_agent_sockets();
     let (profile, keying, wanted) = (profile.clone(), *keying, fingerprint.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let mut agent = connect_agent(&candidates)?;
-        let identity = agent
-            .identities()?
-            .into_iter()
-            .find(|id| same_fingerprint(&id.fingerprint(), &wanted))
-            .ok_or(AuthError::KeyNotInAgent(wanted))?;
-        let key_type = SshKeyType::from_algorithm(&identity.algorithm())?;
+    with_agent(layout, move |agent| {
+        let (identity, key_type) = enrollable(agent, &wanted)?;
         let challenge = challenge(&keying, &profile)?;
         let signature = Zeroizing::new(agent.sign(&identity, challenge.as_bytes())?);
         Ok(SignedKek {
@@ -166,7 +206,6 @@ async fn agent_kek(
         })
     })
     .await
-    .map_err(|e| AuthError::AgentUnavailable(format!("agent signing task failed: {e}")))?
 }
 
 /// SSH-agent backed vault authentication.
@@ -246,21 +285,13 @@ impl VaultAuthBackend for SshAgentBackend {
         let Some(blob) = Self::read_enrollment(layout, profile)? else {
             return Ok(false);
         };
-        let fingerprint = blob.key_fingerprint.clone();
-        let candidates = layout.ssh_agent_sockets();
-        tokio::task::spawn_blocking(move || {
-            // An unreachable agent: this factor cannot unlock now. An agent
-            // that answers and fails the protocol: an error.
-            let Ok(mut agent) = connect_agent(&candidates) else {
-                return Ok(false);
-            };
-            Ok(agent
-                .identities()?
-                .iter()
-                .any(|id| id.fingerprint() == fingerprint))
-        })
-        .await
-        .map_err(|e| AuthError::AgentUnavailable(format!("agent query task failed: {e}")))?
+        // No agent, or one without the key: this factor cannot unlock now.
+        // An agent that answers and fails the protocol is an error.
+        match require_agent_key(layout, &blob.key_fingerprint).await {
+            Ok(()) => Ok(true),
+            Err(AuthError::AgentUnavailable(_) | AuthError::KeyNotInAgent(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn requires_interaction(&self) -> AuthInteraction {
@@ -333,6 +364,23 @@ impl VaultAuthBackend for SshAgentBackend {
         );
 
         Ok(())
+    }
+
+    async fn held(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+    ) -> Result<Option<HeldEnrollment>, AuthError> {
+        HeldEnrollment::of_file(&Self::enrollment_path(layout, profile)?)
+    }
+
+    async fn restore(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+        held: &HeldEnrollment,
+    ) -> Result<(), AuthError> {
+        held.write_file(&Self::enrollment_path(layout, profile)?)
     }
 
     async fn revoke(&self, profile: &TrustProfileName, layout: &Layout) -> Result<(), AuthError> {
@@ -447,6 +495,34 @@ mod tests {
             connect_agent(&[]),
             Err(AuthError::AgentUnavailable(m)) if m.contains("$SSH_AUTH_SOCK")
         ));
+    }
+
+    /// A key the agent does not hold is refused by name, from an agent that
+    /// answers with no keys and from none at all.
+    #[tokio::test]
+    async fn a_key_the_agent_does_not_hold_is_refused() {
+        use std::io::{Read, Write};
+        let (_root, layout) = layout();
+        let absent = require_agent_key(&layout, "SHA256:abc").await;
+        assert!(
+            matches!(absent, Err(AuthError::AgentUnavailable(_))),
+            "{absent:?}"
+        );
+        let socket = layout.ssh_agent_sockets().remove(0);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let agent = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            client.read_exact(&mut [0; 5]).unwrap();
+            // SSH_AGENT_IDENTITIES_ANSWER of no key.
+            client.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).unwrap();
+        });
+        let missing = require_agent_key(&layout, "SHA256:abc").await;
+        agent.join().unwrap();
+        assert!(
+            matches!(&missing, Err(AuthError::KeyNotInAgent(key)) if key == "SHA256:abc"),
+            "{missing:?}"
+        );
     }
 
     #[tokio::test]

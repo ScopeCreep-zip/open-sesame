@@ -26,6 +26,14 @@ mod publication;
 /// any other version is re-created by a factory reset.
 pub const VAULT_META_VERSION: u32 = 4;
 
+/// The command that destroys every vault and the installation with them:
+/// what is left to a user whose vault nothing opens.
+pub const RESET: &str = "sesame init --wipe-reset-destroy-all-data";
+
+/// What a user does with a vault this release does not read.
+const RECREATE: &str = "Remediation: Export its secrets with the release that wrote it, then \
+                        re-create the vault:";
+
 /// The one version a record of this release states, so a record of another
 /// is refused where it is read and none can be built.
 type Version = RangedU32<VAULT_META_VERSION, VAULT_META_VERSION>;
@@ -131,7 +139,8 @@ impl MetadataPublication {
 /// The file is no record of any version, or not a whole one of this version.
 #[derive(thiserror::Error)]
 #[error(
-    "vault metadata {path} is corrupt, or was written by a release before version {current}",
+    "vault metadata {path} is corrupt, or was written by a release before version {current}. \
+     {RECREATE} {RESET}",
     current = VAULT_META_VERSION
 )]
 pub struct MetadataError {
@@ -294,7 +303,7 @@ impl VaultMetadata {
         if version != VAULT_META_VERSION {
             return Err(AuthError::InvalidVaultFile(format!(
                 "vault metadata {} is version {version}; this release reads version \
-                 {VAULT_META_VERSION}. Re-create the vault: sesame init --wipe-reset-destroy-all-data",
+                 {VAULT_META_VERSION}. {RECREATE} {RESET}",
                 path.display()
             )));
         }
@@ -357,24 +366,35 @@ impl VaultMetadata {
         self.enrolled_factors.iter().any(|f| f.factor_id == factor)
     }
 
-    /// Add an enrolled factor. Does nothing if already enrolled with the same ID.
+    /// Record that `factor_id` is enrolled now, under `label`. A factor
+    /// enrolled again takes the place of its record: a vault has one
+    /// enrollment of each factor, and its record names the one there is.
     ///
     /// # Errors
     ///
     /// `AuthError::Clock` when the system clock is before the Unix epoch.
-    pub fn add_factor(&mut self, factor_id: AuthFactorId, label: String) -> Result<(), AuthError> {
-        if self.has_factor(factor_id) {
+    pub fn record_factor(
+        &mut self,
+        factor_id: AuthFactorId,
+        label: String,
+    ) -> Result<(), AuthError> {
+        let factor = EnrolledFactor {
+            factor_id,
+            label: label.into(),
+            enrolled_at: now_epoch()?,
+        };
+        if let Some(recorded) = self
+            .enrolled_factors
+            .iter_mut()
+            .find(|recorded| recorded.factor_id == factor_id)
+        {
+            *recorded = factor;
             return Ok(());
         }
-        let enrolled_at = now_epoch()?;
         self.enrolled_factors
             .try_reserve(1)
             .map_err(OutputError::from)?;
-        self.enrolled_factors.push(EnrolledFactor {
-            factor_id,
-            label: label.into(),
-            enrolled_at,
-        });
+        self.enrolled_factors.push(factor);
         Ok(())
     }
 
@@ -666,7 +686,9 @@ mod tests {
             let error = decode(&scope, &invalid, path).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "vault metadata metadata is corrupt, or was written by a release before version 4",
+                "vault metadata metadata is corrupt, or was written by a release before version 4. \
+                 Remediation: Export its secrets with the release that wrote it, then re-create \
+                 the vault: sesame init --wipe-reset-destroy-all-data",
                 "{invalid:02x?}"
             );
             assert_eq!(
@@ -739,7 +761,10 @@ mod tests {
                 pending(),
             ))
         };
-        assert!(matches!(load_keying(), Err(AuthError::NotInitialized(_))));
+        // A vault that lost its salt is not one `sesame init` creates.
+        let lost = load_keying().unwrap_err();
+        assert!(matches!(lost, AuthError::SaltMissing(_)));
+        assert!(lost.to_string().contains(RESET), "{lost}");
         let salt = crate::v1::salt::create(&layout, &profile).unwrap();
         let (meta, keying) = load_keying().unwrap();
         assert_eq!(keying, meta.keying(salt));
@@ -753,22 +778,21 @@ mod tests {
     }
 
     #[test]
-    fn add_factor_idempotent() {
+    fn a_factor_enrolled_again_is_recorded_as_the_enrollment_there_is() {
         let mut meta = password_vault(&CryptoConfig::default());
-
-        meta.add_factor(AuthFactorId::Password, "duplicate".into())
-            .unwrap();
-        assert_eq!(meta.enrolled_factors.len(), 1);
-
-        meta.add_factor(AuthFactorId::SshAgent, "SHA256:abc".into())
-            .unwrap();
-        assert_eq!(meta.enrolled_factors.len(), 2);
+        for label in ["SHA256:first", "SHA256:second"] {
+            meta.record_factor(AuthFactorId::SshAgent, label.into())
+                .unwrap();
+            assert_eq!(meta.enrolled_factors.len(), 2);
+            assert_eq!(meta.enrolled_factors[1].label.as_str(), label);
+        }
+        assert_eq!(meta.enrolled_factors[0].factor_id, AuthFactorId::Password);
     }
 
     #[test]
     fn remove_factor_works() {
         let mut meta = password_vault(&CryptoConfig::default());
-        meta.add_factor(AuthFactorId::SshAgent, "ssh".into())
+        meta.record_factor(AuthFactorId::SshAgent, "ssh".into())
             .unwrap();
         assert_eq!(meta.enrolled_factors.len(), 2);
 

@@ -44,6 +44,8 @@ adding new authentication methods. It requires `Send + Sync` and uses `#[async_t
 | `requires_interaction` | `fn(&self) -> AuthInteraction` | What kind of user interaction is needed |
 | `unlock` | `async fn(&self, profile, layout, keying) -> Result<UnlockOutcome, AuthError>` | Derive the KEK and unwrap the master key |
 | `enroll` | `async fn(&self, profile, master_key, layout, keying, credential) -> Result<(), AuthError>` | Wrap the master key and write the enrollment file |
+| `held` | `async fn(&self, profile, layout) -> Result<Option<HeldEnrollment>, AuthError>` | The enrollment as it stands, before another replaces it |
+| `restore` | `async fn(&self, profile, layout, held) -> Result<(), AuthError>` | Put a held enrollment back |
 | `revoke` | `async fn(&self, profile, layout) -> Result<(), AuthError>` | Zero-fill and remove the enrollment file; absence is not an error |
 
 `layout` is the `core_layout::Layout` every vault file path derives from. `keying` is the
@@ -188,6 +190,12 @@ can read, so they are refused the same way; the release that wrote one still ope
 it writes and syncs a temporary file with mode `0600`, renames it over the final name, and
 syncs the directory, so a reader never sees a partial file and the rename survives a crash.
 
+The published metadata is what makes a vault: `sesame init` writes it after the salt and every
+enrollment, and takes a profile with none for one whose vault is still to be created. A creation that
+stops before it is begun again by the next `sesame init`, which removes the enrollments it left and
+makes a new salt. An SSH key to enroll is held to the agent before a password is asked for or a file
+is written. A database without metadata is an error, and nothing is created over it.
+
 ### Construction and Keying
 
 - `new(factors, auth_policy, crypto)` -- One enrolled factor per `(AuthFactorId, label)` pair,
@@ -196,12 +204,13 @@ syncs the directory, so a reader never sees a partial file and the rename surviv
   policy times are audit evidence.
 - `keying(salt) -> VaultKeying` -- The vault's keying with `salt`.
 - `load_keying(layout, profile)` -- The metadata and its keying, with the vault's salt
-  (`salt::require`: an absent salt is `AuthError::NotInitialized`).
+  (`salt::require`: a vault whose salt is lost is `AuthError::SaltMissing`).
 
 ### Factor Management
 
 - `has_factor(factor_id) -> bool` -- Check enrollment.
-- `add_factor(factor_id, label) -> Result<()>` -- Idempotent add (no-op if already enrolled).
+- `record_factor(factor_id, label) -> Result<()>` -- Record the factor as enrolled now. One
+  enrolled again takes the place of its record, so the label names the enrollment there is.
 - `remove_factor(factor_id)` -- Remove by factor ID.
 - `contribution_type() -> FactorContribution` -- Returns `FactorPiece` for `All` mode,
   `CompleteMasterKey` for `Any`/`Policy`.
@@ -214,13 +223,15 @@ implementation, `open-sesame/src/enrollment.rs`.
 Enrollment is a transaction:
 
 1. The vault password derives the master key (`PasswordBackend::unlock`).
-2. The factor's backend enrolls (`enroll`).
+2. The enrollment the factor already has, if any, is held (`held`), and the backend enrolls
+   (`enroll`).
 3. The new enrollment is proven: the backend unlocks with it, and the key it yields must be
    the vault's master key.
-4. Only then is the factor recorded in the vault metadata (`add_factor`, `publish`).
+4. Only then is the factor recorded in the vault metadata (`record_factor`, `publish`).
 
-A failure after step 2 revokes what the backend wrote, so no half-made enrollment remains;
-the error says whether the rollback succeeded.
+A failure from step 2 on puts back the enrollment that was replaced (`restore`), since the
+vault's policy can require it, or revokes what the backend wrote where there was none. No
+half-made enrollment remains; the error says whether the rollback succeeded.
 
 Revocation removes the factor's metadata record and its enrollment together, whichever of the
 two exists, so a factor left half-enrolled is repaired. A vault's last factor is never

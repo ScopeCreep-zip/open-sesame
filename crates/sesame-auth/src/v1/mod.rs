@@ -27,16 +27,19 @@ mod vault_meta;
 mod wrapped_key;
 
 pub use backend::{
-    AuthInteraction, FactorContribution, UnlockOutcome, VaultAuthBackend, combine_factor_pieces,
+    AuthInteraction, FactorContribution, HeldEnrollment, UnlockOutcome, VaultAuthBackend,
+    combine_factor_pieces,
 };
 pub use dispatcher::AuthDispatcher;
 pub use keyring::{KEYRING_SERVICE, PlatformKeyringBackend, keyring_credential};
 pub use password::PasswordBackend;
 pub use progress::{FactorProgress, ResponseError, remaining_factors};
-pub use ssh::{AgentKey, SshAgentBackend, eligible_agent_keys, same_fingerprint};
+pub use ssh::{
+    AgentKey, SshAgentBackend, eligible_agent_keys, require_agent_key, same_fingerprint,
+};
 pub use ssh_types::{ENROLLMENT_VERSION, EnrollmentBlob, SshKeyType};
 pub use vault_meta::{
-    EnrolledFactor, MetadataPublication, VAULT_META_VERSION, VaultAlgorithms, VaultKeying,
+    EnrolledFactor, MetadataPublication, RESET, VAULT_META_VERSION, VaultAlgorithms, VaultKeying,
     VaultMetadata,
 };
 pub use wrapped_key::{WRAPPED_KEY_VERSION, WrappedKey};
@@ -51,8 +54,14 @@ pub enum AuthError {
     BackendNotApplicable(String),
     #[error("enrollment not found for profile '{0}'")]
     NotEnrolled(String),
-    #[error("vault '{0}' is not initialized: it has no salt (run `sesame init`)")]
-    NotInitialized(String),
+    /// A published vault without the salt its keys derive from: no factor
+    /// opens it, and `sesame init` creates nothing over it.
+    #[error(
+        "vault '{0}' has no salt, so no factor opens it. Remediation: Restore the salt from a \
+         backup, or destroy every vault: {reset}",
+        reset = vault_meta::RESET
+    )]
+    SaltMissing(String),
     #[error("SSH agent unavailable: {0}")]
     AgentUnavailable(String),
     #[error("unsupported key type: {0}")]
@@ -143,7 +152,7 @@ impl AuthError {
             | Self::InvalidVaultFile(_)
             | Self::BackendNotApplicable(_)
             | Self::NotEnrolled(_)
-            | Self::NotInitialized(_)
+            | Self::SaltMissing(_)
             | Self::UnsupportedKeyType(_)
             | Self::InvalidBlob(_)
             | Self::MalformedKek(_)
@@ -163,7 +172,7 @@ impl AuthError {
             Self::InvalidVaultFile(_) | Self::Metadata(_) => EnrollmentFailure::Invalid,
             Self::BackendNotApplicable(_)
             | Self::NotEnrolled(_)
-            | Self::NotInitialized(_)
+            | Self::SaltMissing(_)
             | Self::AgentUnavailable(_)
             | Self::UnsupportedKeyType(_)
             | Self::UnwrapFailed

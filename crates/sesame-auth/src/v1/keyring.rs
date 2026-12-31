@@ -13,7 +13,9 @@
 //! password, so there is nothing to brute-force offline.
 
 use crate::v1::AuthError;
-use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend, audit_metadata};
+use crate::v1::backend::{
+    AuthInteraction, HeldEnrollment, UnlockOutcome, VaultAuthBackend, audit_metadata,
+};
 use crate::v1::vault_meta::VaultKeying;
 use crate::v1::wrapped_key::WrappedKey;
 use sesame_crypto::v1::{EncryptionKey, SecureBytes};
@@ -47,6 +49,15 @@ impl PlatformKeyringBackend {
     #[must_use]
     pub fn new(store: Arc<dyn CredentialStore>) -> Self {
         Self { store }
+    }
+
+    /// Store `kek` as `profile`'s, replacing the one there.
+    async fn store_kek(&self, profile: &TrustProfileName, kek: &[u8]) -> Result<(), AuthError> {
+        let label = format!("Open Sesame vault key ({profile})");
+        Ok(self
+            .store
+            .set(&keyring_credential(profile), &label, kek)
+            .await?)
     }
 
     /// The KEK of `profile`'s vault from the store.
@@ -131,21 +142,42 @@ impl VaultAuthBackend for PlatformKeyringBackend {
     ) -> Result<(), AuthError> {
         let kek = Zeroizing::new(sesame_crypto::v1::random_bytes::<32>()?);
         let wrapped = WrappedKey::wrap(master_key, &EncryptionKey::from_bytes(&kek))?;
-        let id = keyring_credential(profile);
         // The KEK is stored before the file is written: a file without its
-        // KEK would be an enrollment no unlock can use. A file that cannot
-        // be written takes the stored KEK back out.
-        self.store
-            .set(&id, &format!("Open Sesame vault key ({profile})"), &*kek)
-            .await?;
-        if let Err(e) = wrapped.save(layout, profile, FILE) {
-            if let Err(rollback) = self.store.delete(&id).await {
-                tracing::error!(profile = %profile, credential = %id, error = %rollback, "the KEK of a failed enrollment stays in the keyring");
-            }
-            return Err(e);
-        }
-        tracing::info!(profile = %profile, store = self.store.vendor(), credential = %id, "platform keyring enrollment created");
+        // KEK would be an enrollment no unlock can use.
+        self.store_kek(profile, &*kek).await?;
+        wrapped.save(layout, profile, FILE)?;
+        tracing::info!(profile = %profile, store = self.store.vendor(), credential = %keyring_credential(profile), "platform keyring enrollment created");
         Ok(())
+    }
+
+    /// Both halves. A file whose KEK the store does not hold is held as it
+    /// is, without one: enrolling again is what repairs it.
+    async fn held(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+    ) -> Result<Option<HeldEnrollment>, AuthError> {
+        let Some(mut held) = HeldEnrollment::of_file(&WrappedKey::path(layout, profile, FILE)?)?
+        else {
+            return Ok(None);
+        };
+        held.kek = self.store.get(&keyring_credential(profile)).await?;
+        Ok(Some(held))
+    }
+
+    async fn restore(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+        held: &HeldEnrollment,
+    ) -> Result<(), AuthError> {
+        match &held.kek {
+            Some(kek) => self.store_kek(profile, kek.as_bytes()).await?,
+            None => {
+                self.store.delete(&keyring_credential(profile)).await?;
+            }
+        }
+        held.write_file(&WrappedKey::path(layout, profile, FILE)?)
     }
 
     /// The enrollment file is destroyed first, so the factor stops working
@@ -296,6 +328,40 @@ mod tests {
             );
         }
         assert_ne!(keks[0], keks[1]);
+    }
+
+    /// An enrollment that another replaced opens the vault again once it is
+    /// put back: its file and its KEK are restored together, and one whose
+    /// KEK was gone is put back without the replacement's.
+    #[tokio::test]
+    async fn a_replaced_enrollment_is_put_back_with_its_kek() {
+        let (_root, layout) = layout();
+        let profile = test_profile();
+        let store = Arc::new(MemoryStore::default());
+        let backend = PlatformKeyringBackend::new(store.clone());
+        assert!(backend.held(&profile, &layout).await.unwrap().is_none());
+        let enroll = async |byte: u8| {
+            let key = SecureBytes::try_from_slice(&[byte; 32]).unwrap();
+            backend
+                .enroll(&profile, &key, &layout, &keying(), None)
+                .await
+                .unwrap();
+        };
+        enroll(1).await;
+        let held = backend.held(&profile, &layout).await.unwrap().unwrap();
+        enroll(2).await;
+        backend.restore(&profile, &layout, &held).await.unwrap();
+        let outcome = backend.unlock(&profile, &layout, &keying()).await.unwrap();
+        assert_eq!(outcome.master_key.as_bytes(), &[1; 32]);
+
+        store.items.lock().unwrap().clear();
+        let held = backend.held(&profile, &layout).await.unwrap().unwrap();
+        enroll(2).await;
+        backend.restore(&profile, &layout, &held).await.unwrap();
+        assert!(matches!(
+            backend.unlock(&profile, &layout, &keying()).await,
+            Err(AuthError::KeyringEntryMissing(_))
+        ));
     }
 
     #[tokio::test]

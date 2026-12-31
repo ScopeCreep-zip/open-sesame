@@ -246,7 +246,8 @@ sudo dnf install -y open-sesame open-sesame-desktop
 ```
 
 On first installation the storage helper's socket is enabled by its system preset. Then each user
-runs `sesame init`.
+runs `sesame init`. After an upgrade each user runs `sesame status`, which names any setup the
+release needs; the headless package's `%post` prints both.
 
 ### Signing
 

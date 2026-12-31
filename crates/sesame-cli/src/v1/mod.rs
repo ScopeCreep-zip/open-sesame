@@ -491,9 +491,11 @@ mod tests {
             diagnostic(&error),
             format!(
                 "unlock: vault metadata {} is corrupt, or was written by a release before \
-                 version {}",
+                 version {}. Remediation: Export its secrets with the release that wrote it, \
+                 then re-create the vault: {}",
                 path.display(),
-                sesame_auth::v1::VAULT_META_VERSION
+                sesame_auth::v1::VAULT_META_VERSION,
+                sesame_auth::v1::RESET
             )
         );
     }

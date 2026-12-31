@@ -182,9 +182,12 @@ The `connect_agent()` function in `core-auth/src/ssh.rs` attempts two socket pat
    user services a stable path to the forwarded agent, since `$SSH_AUTH_SOCK` points to a
    per-session temporary directory that changes on each login.
 
-The function is intentionally synchronous -- local Unix socket connect is sub-millisecond.
-All agent operations in the async `VaultAuthBackend` methods are wrapped in
-`tokio::task::spawn_blocking` to avoid blocking the tokio runtime.
+Every agent operation runs through `with_agent()`, which connects and runs its session inside
+`tokio::task::spawn_blocking`: the client uses synchronous Unix socket I/O.
+
+An agent has 5 seconds to list its keys. A signature has no limit, since an agent may ask its
+user to confirm one. A listed key that the client does not parse is left out and logged at
+debug level, and the agent's other keys stay usable.
 
 ## Agent Forwarding
 

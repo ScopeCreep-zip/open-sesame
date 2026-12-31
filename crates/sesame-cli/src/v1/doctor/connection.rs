@@ -24,6 +24,7 @@ use sesame_types::v1::{
 
 use super::probe;
 use super::{Check, Status};
+use crate::v1::helpers::journals;
 
 const CATEGORY: &str = "connection";
 const BUS: &str = "connection.bus";
@@ -40,7 +41,13 @@ const SSH_AGENT: &str = "connection.ssh_agent";
 /// of the daemon, each rotation of its key and each session it lost and
 /// dialled again admits it once more. `daemon.<name>.restarts` states its
 /// restarts.
-fn bus_verdict(expected: &[Daemon], measured: &Connections) -> Check {
+///
+/// `journals` states where the failures of the daemons it is given are.
+fn bus_verdict(
+    expected: &[Daemon],
+    measured: &Connections,
+    journals: impl FnOnce(&[Daemon]) -> String,
+) -> Check {
     const EXPECTED: &str = "Expected: every expected daemon in session with the hub. Fail: an \
                             expected daemon with no session.";
     let expected: Vec<Daemon> = expected
@@ -55,9 +62,13 @@ fn bus_verdict(expected: &[Daemon], measured: &Connections) -> Check {
             .find(|session| session.daemon == daemon)
     };
     let names = |daemons: Vec<String>| daemons.join(",");
-    let absent: Vec<String> = expected
+    let missing: Vec<Daemon> = expected
         .iter()
-        .filter(|daemon| session(**daemon).is_none())
+        .copied()
+        .filter(|daemon| session(*daemon).is_none())
+        .collect();
+    let absent: Vec<String> = missing
+        .iter()
         .map(|daemon| daemon.short_name().to_owned())
         .collect();
     let readmitted: Vec<String> = expected
@@ -101,9 +112,9 @@ fn bus_verdict(expected: &[Daemon], measured: &Connections) -> Check {
         value,
         format!(
             "{EXPECTED} Cause: {} holds no session with the hub. Impact: a request such a daemon \
-             serves is refused. Remediation: `systemctl --user status` and `journalctl --user -u` \
-             of the daemon's unit state why.",
-            names(absent)
+             serves is refused. {}",
+            names(absent),
+            journals(&missing)
         ),
     )
 }
@@ -119,7 +130,13 @@ fn bus_verdict(expected: &[Daemon], measured: &Connections) -> Check {
 /// the helper's to state (`connection.helper`, `idle-closed`): a
 /// connection idle for the bound or longer is described as one the helper
 /// closes, and is not reported closed.
-fn custody_verdict(audit: Option<&AuditConnections>, idle_bound_secs: Option<u64>) -> Check {
+///
+/// `journals` states where the profile daemon's failures are.
+fn custody_verdict(
+    audit: Option<&AuditConnections>,
+    idle_bound_secs: Option<u64>,
+    journals: &str,
+) -> Check {
     const EXPECTED: &str = "Expected: every exchange with the storage helper answered within \
                             half the exchange bound. Warn: slowest-exchange at or over half the \
                             bound. Fail: failed over 0.";
@@ -153,11 +170,6 @@ fn custody_verdict(audit: Option<&AuditConnections>, idle_bound_secs: Option<u64
         measured.fields(),
         bound.as_secs(),
         idle_bound_secs.map_or_else(String::new, |idle| format!(" idle-bound={idle}s"))
-    );
-    let journals = format!(
-        "Remediation: `journalctl --user -u {}` and the storage helper's journal state each \
-         failure.",
-        Daemon::Profile.unit()
     );
     if measured.failed > 0 {
         return Check::new(
@@ -202,8 +214,9 @@ fn custody_verdict(audit: Option<&AuditConnections>, idle_bound_secs: Option<u64
 
 /// `connection.witness`: the audit log's connection to the system journal,
 /// as the profile daemon measured it. `None` where no audit log is open,
-/// which `connection.custody` states.
-fn witness_verdict(audit: Option<&AuditConnections>) -> Option<Check> {
+/// which `connection.custody` states. `journals` states where the profile
+/// daemon's failures are.
+fn witness_verdict(audit: Option<&AuditConnections>, journals: &str) -> Option<Check> {
     const EXPECTED: &str = "Expected: every acknowledged checkpoint sent to the system journal. \
                             Warn: failed over 0.";
     let audit = audit?;
@@ -229,10 +242,9 @@ fn witness_verdict(audit: Option<&AuditConnections>) -> Option<Check> {
             format!(
                 "{EXPECTED} Cause: {} checkpoints were not sent to the system journal since the \
                  profile daemon started. Impact: the journal's witness trails the audit log by \
-                 those checkpoints. Remediation: `journalctl --user -u {}` states each refusal, \
-                 and `sesame audit verify` states how far the witness trails.",
-                measured.failed,
-                Daemon::Profile.unit()
+                 those checkpoints. {journals} `sesame audit verify` states how far the witness \
+                 trails.",
+                measured.failed
             ),
         )
     })
@@ -386,14 +398,19 @@ pub(super) async fn checks(
         Ok(hub) => {
             let connections = &hub.connections;
             let bus = match units.expected().await {
-                Ok(expected) => bus_verdict(expected, connections),
+                Ok(expected) => {
+                    bus_verdict(expected, connections, |absent| journals(layout, absent))
+                }
                 Err(error) => Check::probe_failed(BUS, CATEGORY, error),
             };
+            let profile = journals(layout, &[Daemon::Profile]);
             let audit = connections.audit.as_ref();
             let idle_bound = measured.map(|measured| measured.listener.idle_bound_secs);
             std::iter::once(bus)
-                .chain(std::iter::once(custody_verdict(audit, idle_bound)))
-                .chain(witness_verdict(audit))
+                .chain(std::iter::once(custody_verdict(
+                    audit, idle_bound, &profile,
+                )))
+                .chain(witness_verdict(audit, &profile))
                 .collect()
         }
     };
@@ -408,6 +425,17 @@ mod tests {
     use sesame_types::v1::{ConnectionMeasured, CustodyHolder, Exchanges, SessionMeasured};
 
     use super::*;
+
+    /// Where the failures are, as the verdicts are given it.
+    const JOURNALS: &str = "Remediation: the journals.";
+
+    fn custody_verdict(audit: Option<&AuditConnections>, idle: Option<u64>) -> Check {
+        super::custody_verdict(audit, idle, JOURNALS)
+    }
+
+    fn witness_verdict(audit: Option<&AuditConnections>) -> Option<Check> {
+        super::witness_verdict(audit, JOURNALS)
+    }
 
     fn session(daemon: Daemon, age_ms: u64, admissions: u64) -> SessionMeasured {
         SessionMeasured {
@@ -453,7 +481,7 @@ mod tests {
             user_sessions: 1,
             audit: None,
         };
-        let held = bus_verdict(&expected, &all);
+        let held = bus_verdict(&expected, &all, |_| panic!("no daemon is absent"));
         assert_eq!(held.status, Status::Pass, "{held:?}");
         assert_eq!(
             held.value,
@@ -463,7 +491,11 @@ mod tests {
             sessions: vec![session(Daemon::Launcher, 9_500, 1)],
             ..all
         };
-        let absent = bus_verdict(&expected, &lost);
+        let absent = bus_verdict(&expected, &lost, |daemons| {
+            assert_eq!(daemons, [Daemon::Secrets]);
+            JOURNALS.to_owned()
+        });
+        assert!(absent.description.ends_with(JOURNALS), "{absent:?}");
         assert_eq!(absent.status, Status::Fail, "{absent:?}");
         assert_eq!(
             absent.value,

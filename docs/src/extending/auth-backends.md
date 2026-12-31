@@ -36,6 +36,17 @@ pub trait VaultAuthBackend: Send + Sync {
         keying: &VaultKeying,
         credential: Option<&str>,
     ) -> Result<(), AuthError>;
+    async fn held(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+    ) -> Result<Option<HeldEnrollment>, AuthError>;
+    async fn restore(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+        held: &HeldEnrollment,
+    ) -> Result<(), AuthError>;
     async fn revoke(&self, profile: &TrustProfileName, layout: &Layout) -> Result<(), AuthError>;
 }
 ```
@@ -101,6 +112,12 @@ enrollment file. `credential` names which of the backend's credentials to
 enroll: the SSH agent backend requires the key fingerprint (with or without
 the `SHA256:` prefix) and fails with `AuthError::BackendNotApplicable`
 without one. A backend with a single credential ignores it.
+
+#### `held(profile, layout)` and `restore(profile, layout, held)`
+
+The enrollment as it stands before `enroll()` replaces it, and putting it
+back when the new one fails. `HeldEnrollment` holds the enrollment file's
+bytes and, for the platform keyring, the key the store keeps.
 
 #### `revoke(profile, layout)`
 
@@ -213,7 +230,7 @@ SSH agent backend's `EnrollmentBlob` records the key fingerprint and type.
 The factor's command enrolls and revokes it through
 `open-sesame/src/enrollment.rs`: the enrollment is proven by unlocking with it
 before the vault metadata records the factor, and a failed enrollment is
-revoked ([Factor Architecture](../authentication/factor-architecture.md#enrollment-and-revocation)).
+undone ([Factor Architecture](../authentication/factor-architecture.md#enrollment-and-revocation)).
 
 ## Example: Skeleton FIDO2 Backend
 
@@ -309,6 +326,23 @@ impl VaultAuthBackend for Fido2Backend {
         let blob = Fido2Enrollment { credential_id, nonce, ciphertext };
         file::write(&Self::enrollment_path(layout, profile)?, &blob.serialize()?, Mode::OwnerOnly)?;
         Ok(())
+    }
+
+    async fn held(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+    ) -> Result<Option<HeldEnrollment>, AuthError> {
+        HeldEnrollment::of_file(&Self::enrollment_path(layout, profile)?)
+    }
+
+    async fn restore(
+        &self,
+        profile: &TrustProfileName,
+        layout: &Layout,
+        held: &HeldEnrollment,
+    ) -> Result<(), AuthError> {
+        held.write_file(&Self::enrollment_path(layout, profile)?)
     }
 
     async fn revoke(&self, profile: &TrustProfileName, layout: &Layout) -> Result<(), AuthError> {

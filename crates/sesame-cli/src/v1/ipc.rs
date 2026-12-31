@@ -12,12 +12,12 @@ use anyhow::Context;
 use dcbor::TryClone;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AskError, Attempts, Dialler};
-use sesame_layout::v1::Layout;
+use sesame_layout::v1::{AuditFile, Layout};
 use sesame_types::v1::Principal;
 use sesame_types::v1::secret_env::{env_var_name, is_protected_env_var};
 use sesame_types::v1::{
-    GuardedRecord, REPLY_TIMEOUT, Reply, Request, SecretKeys, SecretRead, SecretsRequest,
-    SecurityLevel, TrustProfileName, own_text,
+    AuditCustody, Daemon, GuardedRecord, REPLY_TIMEOUT, Reply, Request, SecretKeys, SecretRead,
+    SecretsRequest, SecurityLevel, TrustProfileName, own_text,
 };
 
 use super::cli::ProfileSpecs;
@@ -72,10 +72,7 @@ impl Bus {
                 Attempts::ACROSS_A_ROTATION,
             )
             .await
-            .context(
-                "cannot join the bus; is the profile daemon running? \
-                     (systemctl --user status open-sesame-profile)",
-            )?,
+            .with_context(|| not_joined(&self.layout))?,
         };
         Ok(self.joined.insert(session))
     }
@@ -87,6 +84,46 @@ impl Bus {
             session.leave().await;
         }
     }
+}
+
+/// Why no session was joined, as far as this installation's own files say:
+/// the one explanation of an absent hub, for every command. An installation
+/// whose audit trust is not provisioned is one the profile daemon does not
+/// start for, which an upgrade can leave.
+fn not_joined(layout: &Layout) -> String {
+    let present = |path: Result<std::path::PathBuf, sesame_layout::v1::Error>| {
+        path.ok().and_then(|path| path.try_exists().ok())
+    };
+    if present(layout.installation_file()) == Some(true)
+        && present(layout.audit_file(AuditFile::Installation)) == Some(false)
+    {
+        format!(
+            "cannot join the bus; the profile daemon does not start: {}",
+            AuditCustody::UNPROVISIONED
+        )
+    } else {
+        format!(
+            "cannot join the bus; is the profile daemon running? (systemctl --user status {})",
+            Daemon::Profile.unit()
+        )
+    }
+}
+
+#[test]
+fn an_absent_hub_is_explained_by_the_installations_own_files() {
+    let root = tempfile::tempdir().unwrap();
+    let layout = Layout::under(root.path());
+    layout.bootstrap().unwrap();
+    let asks = "is the profile daemon running?";
+    assert!(not_joined(&layout).contains(asks), "nothing is installed");
+    std::fs::write(layout.installation_file().unwrap(), "").unwrap();
+    let unprovisioned = not_joined(&layout);
+    assert!(
+        unprovisioned.ends_with(AuditCustody::UNPROVISIONED),
+        "{unprovisioned}"
+    );
+    std::fs::write(layout.audit_file(AuditFile::Installation).unwrap(), "").unwrap();
+    assert!(not_joined(&layout).contains(asks), "the trust is recorded");
 }
 
 /// Ask `request` at `security_level` and wait [`REPLY_TIMEOUT`] for its
@@ -112,8 +149,8 @@ pub(crate) async fn rpc(
 /// `sesame_types::v1::Error::Timeout` (exit status 2) when no answer
 /// arrives within `timeout`, whether or not the request was acted on;
 /// `AskError::LetGo` under the request's name when its server let go of it
-/// unanswered; the refusal class without the peer's diagnostic when the request was refused;
-/// the session's and the wire's errors.
+/// unanswered; the refusal class without the peer's diagnostic when the
+/// request was refused; the session's and the wire's errors.
 pub(crate) async fn rpc_within(
     client: &Dialler,
     request: impl Into<Request>,
