@@ -329,25 +329,39 @@ mod tests {
         refuses::<Node>(b"\x82\x01\xa3\x00\x00\x01\x00\x02\x19\x10\x00");
     }
 
-    /// The root directory is root's, a device node is no directory, and
-    /// neither observation follows a link.
+    /// A directory is observed with its owner, its group and its mode, the
+    /// sticky bit included; a link to it is a link, and a device node is no
+    /// directory.
     #[cfg(unix)]
     #[test]
     fn a_stat_is_observed_as_a_directory_or_as_its_kind() {
         use rustix::fs::{AtFlags, CWD, statat};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-        let root = statat(CWD, "/", AtFlags::SYMLINK_NOFOLLOW).unwrap();
-        assert!(matches!(
-            Node::observed(&root).unwrap(),
-            Node::Directory { uid: 0, mode, .. } if mode == permission_mode(&root).unwrap()
-        ));
-        let null = statat(CWD, "/dev/null", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let observe = |path: &Path| {
+            Node::observed(&statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW).unwrap()).unwrap()
+        };
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o1750)).unwrap();
+        let made = std::fs::symlink_metadata(&directory).unwrap();
         assert_eq!(
-            Node::observed(&null).unwrap(),
-            Node::Other {
-                file_type: NonDirectory::CharacterDevice,
+            observe(&directory),
+            Node::Directory {
+                uid: made.uid(),
+                gid: made.gid(),
+                mode: PermissionMode::new(0o1750).unwrap(),
             }
         );
+        let link = parent.path().join("link");
+        symlink(&directory, &link).unwrap();
+        for (path, file_type) in [
+            (link.as_path(), NonDirectory::Symlink),
+            (Path::new("/dev/null"), NonDirectory::CharacterDevice),
+        ] {
+            assert_eq!(observe(path), Node::Other { file_type });
+        }
     }
 
     /// `{0: 501, 1: 20}`: evidence states the account as its two numbers.

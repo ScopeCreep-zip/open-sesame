@@ -5678,6 +5678,7 @@ dependencies = [
  "rustix 1.1.7",
  "sesame-storage-types",
  "sesame-types",
+ "tempfile",
  "thiserror 2.0.27",
 ]
 

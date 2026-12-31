@@ -25,3 +25,4 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 sesame-types = { workspace = true, features = ["test-seams"] }
+tempfile = { workspace = true }
