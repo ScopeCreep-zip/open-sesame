@@ -12,10 +12,12 @@
 //! hold and closes its end. A hold that closes without a record is a
 //! helper that ended: the asker knows nothing of the service's result.
 
-use serde::{Deserialize, Serialize};
+use dcbor::deranged::RangedU8;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_types::v1::Daemon;
 use sesame_types::v1::exact::driver::Contract;
+use sesame_types::v1::exact::identifier::{ServiceUnit, Text};
 
 impl Contract for ServiceEnd {
     const BYTES: usize = 1024;
@@ -26,141 +28,193 @@ secret_debug!(RunServiceRequest);
 /// Run `daemon` as a service of the system's service manager under the
 /// asker's uid and gid. A service of that daemon and uid that already
 /// runs is stopped first, so one asker's service runs at a time.
-/// Wire keys: 0 daemon, 1 authorization.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct RunServiceRequest {
+    #[cbor(n = 0)]
     pub daemon: Daemon,
     /// Whether the helper's authority may interact with the user.
+    #[cbor(n = 1)]
     pub authorization: AuthorizationEvidence,
 }
 
 /// The service's start job is done: its process reported ready. The
 /// record carrying this reply also carries the hold.
-/// Wire keys: 0 unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct RunServiceResponse {
     /// The unit's name in the system's service manager, for the journal
-    /// and for diagnostics. It grants nothing.
-    #[serde(with = "sesame_types::v1::exact::identifier::service")]
-    pub unit: String,
+    /// and for diagnostics: a concrete service, never a template. It
+    /// grants nothing.
+    #[cbor(n = 0)]
+    pub unit: ServiceUnit,
 }
 
 /// Have the asker's running service of `daemon` reload.
-/// Wire keys: 0 daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ReloadServiceRequest {
+    #[cbor(n = 0)]
     pub daemon: Daemon,
 }
 
 /// The reload job is done.
-/// Wire keys: 0 unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ReloadServiceResponse {
-    #[serde(with = "sesame_types::v1::exact::identifier::service")]
-    pub unit: String,
+    #[cbor(n = 0)]
+    pub unit: ServiceUnit,
 }
 
+/// The status of a main process that did not exit with zero: one that did
+/// is [`ServiceEnd::Success`], so no end states a failure of status zero.
+pub type FailureStatus = RangedU8<1, { u8::MAX }>;
+
 /// How a service ended, as its unit's manager states it.
-/// Wire variants: 0 Success, 1 Exited (0 status), 2 Failed (0 result).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum ServiceEnd {
     /// The unit is inactive with the result `success`.
-    Success = 0,
-    /// The main process exited with `status`, which is not zero.
-    Exited { status: u8 } = 1,
+    #[cbor(n = 0)]
+    Success,
+    /// The main process exited with `status`.
+    #[cbor(n = 1)]
+    Exited {
+        #[cbor(n = 0)]
+        status: FailureStatus,
+    },
     /// Any other result: the manager's name for it (`signal`, `watchdog`,
     /// `timeout`, `oom-kill`, ...).
+    #[cbor(n = 2)]
     Failed {
-        /// Preserve the manager's exact UTF-8 spelling, including unknown results.
-        #[serde(with = "sesame_types::v1::exact::opaque")]
-        result: String,
-    } = 2,
+        /// The manager's exact spelling, unknown results included.
+        #[cbor(n = 0)]
+        result: Text,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sesame_types::v1::exact::driver::Governance;
+    use sesame_types::v1::exact::test_seams::{
+        BYTES, TEXT, complete, finished, refuses, string, vector, wire_cases,
+    };
+    use sesame_types::v1::exact::{Held, driver::Scope};
+    use std::future::pending;
+
+    fn encode(
+        end: &ServiceEnd,
+        scope: &Scope<'_, ServiceEnd>,
+    ) -> Result<Vec<u8>, crate::v1::RecordError> {
+        finished(end.encode_async(scope, pending())).unwrap()
+    }
+
+    fn decode(
+        scope: &Scope<'_, ServiceEnd>,
+        record: &[u8],
+    ) -> Result<Held<ServiceEnd>, crate::v1::RecordError> {
+        finished(ServiceEnd::decode_async(scope, record, pending())).unwrap()
+    }
 
     /// A request holds the daemon and the interaction and refuses every
     /// other field, an executable or an environment among them.
     #[test]
     fn a_run_request_names_a_daemon_and_takes_no_other_field() {
-        let request = RunServiceRequest {
-            daemon: Daemon::Secrets,
-            authorization: AuthorizationEvidence::default(),
-        };
-        let wire = serde_json::to_value(&request).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "daemon": "Secrets",
-                "authorization": { "proof": null, "interaction": "Refused" }
-            })
+        // `{0: 1, 1: {1: 0}}`: the secrets daemon, no interaction.
+        complete(
+            &[0xa2, 0x00, 0x01, 0x01, 0xa1, 0x01, 0x00],
+            |request: &RunServiceRequest| {
+                assert_eq!(request.daemon, Daemon::Secrets);
+                assert_eq!(request.authorization, AuthorizationEvidence::default());
+            },
         );
-        for extra in ["executable", "environment", "arguments", "unit", "home"] {
-            let mut with = wire.clone();
-            with[extra] = serde_json::json!("/bin/sh");
-            assert!(
-                sesame_types::v1::archive::decode::<RunServiceRequest>(with.to_string().as_bytes())
-                    .is_err(),
-                "{extra}"
-            );
+        for refused in [
+            // An executable beside the daemon, a daemon past the last, a
+            // daemon by name, and no authorization.
+            &b"\xa3\x00\x01\x01\xa1\x01\x00\x02\x47/bin/sh"[..],
+            &[0xa2, 0x00, 0x07, 0x01, 0xa1, 0x01, 0x00],
+            b"\xa2\x00\x73sesame-daemon-other\x01\xa1\x01\x00",
+            &[0xa1, 0x00, 0x01],
+        ] {
+            refuses::<RunServiceRequest>(refused);
         }
-        assert!(
-            sesame_types::v1::archive::decode::<RunServiceRequest>(
-                br#"{
-                "daemon": "sesame-daemon-other",
-                "authorization": { "proof": null, "interaction": "Refused" }
-            }"#
-            )
-            .is_err()
-        );
+        // `{0: 6}`: a reload names its daemon alone.
+        complete(&[0xa1, 0x00, 0x06], |request: &ReloadServiceRequest| {
+            assert_eq!(request.daemon, Daemon::Snippets);
+        });
+        refuses::<ReloadServiceRequest>(&[0xa2, 0x00, 0x06, 0x01, 0xa1, 0x01, 0x00]);
     }
 
     #[test]
     fn running_and_reloaded_require_concrete_service_units() {
-        use sesame_types::v1::archive;
-        let literal = br#"{"unit":"a@1.service"}"#;
-        for bytes in [
-            br#"{"unit":"a@.service"}"#.as_slice(),
-            br#"{"unit":"a.scope"}"#,
-            br#"{"unit":"a\u000ab.service"}"#,
-            br#"{"unit":"a/b.service"}"#,
+        // `{0: "a@1.service"}`.
+        let stated = |unit: &str| [&[0xa1, 0x00][..], &string(TEXT, unit.as_bytes())].concat();
+        let unit = |name: &str| ServiceUnit::new(name).unwrap();
+        vector(
+            &RunServiceResponse {
+                unit: unit("a@1.service"),
+            },
+            &stated("a@1.service"),
+        );
+        vector(
+            &ReloadServiceResponse {
+                unit: unit("a@1.service"),
+            },
+            &stated("a@1.service"),
+        );
+        let longest = format!("{}.service", "a".repeat(247));
+        vector(
+            &RunServiceResponse {
+                unit: unit(&longest),
+            },
+            &stated(&longest),
+        );
+        let over = format!("{}.service", "a".repeat(248));
+        for refused in [
+            "a@.service",
+            "a.scope",
+            "a\nb.service",
+            "a/b.service",
+            &over,
         ] {
-            assert!(archive::decode::<RunServiceResponse>(bytes).is_err());
-            assert!(archive::decode::<ReloadServiceResponse>(bytes).is_err());
+            assert!(ServiceUnit::new(refused).is_err(), "{refused:?}");
+            refuses::<RunServiceResponse>(&stated(refused));
+            refuses::<ReloadServiceResponse>(&stated(refused));
         }
-        assert_eq!(
-            archive::decode::<RunServiceResponse>(literal).unwrap().unit,
-            "a@1.service"
+        // A unit's name is a text, never bytes.
+        refuses::<RunServiceResponse>(
+            &[&[0xa1, 0x00][..], &string(BYTES, b"a@1.service")].concat(),
         );
-        assert_eq!(
-            archive::decode::<ReloadServiceResponse>(literal)
-                .unwrap()
-                .unit,
-            "a@1.service"
-        );
-        for length in [247, 248] {
-            let unit = format!("{}.service", "a".repeat(length));
-            let wire = format!(r#"{{"unit":"{unit}"}}"#);
-            let run = RunServiceResponse { unit: unit.clone() };
-            let reload = ReloadServiceResponse { unit };
-            if length == 247 {
-                assert_eq!(serde_json::to_string(&run).unwrap(), wire);
-                assert_eq!(serde_json::to_string(&reload).unwrap(), wire);
-            } else {
-                assert!(serde_json::to_string(&run).is_err());
-                assert!(serde_json::to_string(&reload).is_err());
-                assert!(archive::decode::<RunServiceResponse>(wire.as_bytes()).is_err());
-                assert!(archive::decode::<ReloadServiceResponse>(wire.as_bytes()).is_err());
-            }
+    }
+
+    fn failed(result: &str) -> ServiceEnd {
+        ServiceEnd::Failed {
+            result: Text::from(result),
+        }
+    }
+
+    #[test]
+    fn a_service_end_is_its_number_and_a_failure_is_never_of_status_zero() {
+        // `[1, {0: 255}]` and `[2, {0: h'7369676e616c'}]`.
+        wire_cases(&[
+            (&[0x00][..], ServiceEnd::Success),
+            (
+                &[0x82, 0x01, 0xa1, 0x00, 0x18, 0xff],
+                ServiceEnd::Exited {
+                    status: FailureStatus::MAX,
+                },
+            ),
+            (b"\x82\x02\xa1\x00\x46signal", failed("signal")),
+        ]);
+        assert_eq!(FailureStatus::new(0), None);
+        for refused in [
+            // A failure of status zero, one past a byte, a second field, a
+            // result that is a text, and two ends.
+            &[0x82, 0x01, 0xa1, 0x00, 0x00][..],
+            &[0x82, 0x01, 0xa1, 0x00, 0x19, 0x01, 0x00],
+            &[0x82, 0x01, 0xa2, 0x00, 0x02, 0x01, 0x01],
+            b"\x82\x02\xa1\x00\x66signal",
+            &[0x00, 0x00],
+        ] {
+            refuses::<ServiceEnd>(refused);
         }
     }
 
@@ -173,43 +227,38 @@ mod tests {
         let scope = owner.scope::<ServiceEnd>();
         for end in [
             ServiceEnd::Success,
-            ServiceEnd::Exited { status: u8::MAX },
-            ServiceEnd::Failed {
-                result: "r".repeat(256),
+            ServiceEnd::Exited {
+                status: FailureStatus::MAX,
             },
+            failed(&"r".repeat(256)),
         ] {
-            let record = end.encode(&scope).unwrap();
+            let record = encode(&end, &scope).unwrap();
             assert!(record.len() <= scope.bytes(), "{}", record.len());
-            assert_eq!(ServiceEnd::decode(&scope, &record).unwrap(), end);
+            assert_eq!(*decode(&scope, &record).unwrap(), end);
         }
     }
 
     #[test]
-    fn service_records_are_closed_and_bounded_after_escaping() {
-        use crate::v1::RecordError;
+    fn service_records_are_closed_and_bounded() {
         let owner = Governance::start();
         let scope = owner.scope::<ServiceEnd>();
-        let room = scope.bytes() - br#"{"Failed":{"result":""}}"#.len();
-        let failure = |extra| ServiceEnd::Failed {
-            result: format!("\0{}", "x".repeat(room - 6 + extra)),
-        };
-        let exact = failure(0).encode(&scope).unwrap();
+        // `[2, {0: bytes}]` around a string whose head is three bytes.
+        let room = scope.bytes() - 4 - 3;
+        let failure = |extra| failed(&format!("\0{}", "x".repeat(room - 1 + extra)));
+        let exact = encode(&failure(0), &scope).unwrap();
         assert_eq!(exact.len(), scope.bytes());
-        assert_eq!(ServiceEnd::decode(&scope, &exact).unwrap(), failure(0));
+        assert_eq!(*decode(&scope, &exact).unwrap(), failure(0));
         assert_eq!(
-            failure(1).encode(&scope).unwrap_err().class(),
+            encode(&failure(1), &scope).unwrap_err().class(),
             "record exceeds size limit"
         );
-        assert_eq!(
-            ServiceEnd::Exited { status: 0 }.encode(&scope).unwrap_err(),
-            RecordError::INVALID
-        );
-        for invalid in [
-            r#"{"Exited":{"status":0}}"#,
-            r#"{"Exited":{"status":2,"extra":1}}"#,
-            r#""Success" "Success""#,
+        let over = [&exact[..], &[0]].concat();
+        for (record, class) in [
+            (&over[..], "record exceeds size limit"),
+            (&[0x00, 0x00], "trailing data after record"),
+            (&[0x82, 0x01, 0xa1, 0x00, 0x00], "malformed record"),
         ] {
-            assert!(ServiceEnd::decode(&scope, invalid.as_bytes()).is_err());
+            assert_eq!(decode(&scope, record).unwrap_err().class(), class);
         }
     }
 }

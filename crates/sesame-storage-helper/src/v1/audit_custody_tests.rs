@@ -5,7 +5,8 @@ use sesame_platform_unix::v1::test_seams::CustodyRoot;
 use sesame_profile::v1::audit::attestation::AuditAuthority;
 use sesame_profile::v1::audit::history::link_digest;
 use sesame_storage_engine::v1::authentication::AuthorizationRefusal;
-use sesame_types::v1::{AuditHash, AuthorizationInteraction};
+use sesame_types::v1::log_frame::Frame;
+use sesame_types::v1::{AuditHash, AuditLogId, AuthorizationInteraction};
 use zeroize::Zeroizing;
 
 use super::*;
@@ -80,8 +81,13 @@ fn reopen(temporary: &CustodyRoot) -> AuditCustodian {
 }
 
 fn history(signer: &AuditAuthority) -> (AuditGenesis, AuditCheckpoint) {
-    let genesis =
-        AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), signer).unwrap();
+    let genesis = AuditGenesis::create(
+        AuditHash::Blake3,
+        AuditLogId::new(Uuid::new_v4()).unwrap(),
+        InstallationUuid::from_uuid(Uuid::new_v4()),
+        signer,
+    )
+    .unwrap();
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), signer).unwrap();
     (genesis, initial)
 }
@@ -90,8 +96,8 @@ fn enroll(genesis: &AuditGenesis, initial: &AuditCheckpoint) -> AuditCustodyRequ
     request(
         genesis,
         CustodyOperation::Enroll {
-            genesis: genesis.clone(),
-            initial: initial.clone(),
+            genesis: *genesis,
+            initial: *initial,
             authorization: interactive(),
         },
     )
@@ -102,6 +108,21 @@ fn request(genesis: &AuditGenesis, operation: CustodyOperation) -> AuditCustodyR
         installation_id: genesis.installation_id,
         operation,
     }
+}
+
+/// The stored admission record: inline fields alone, so what is kept is the
+/// copy of what the codec lent.
+fn stored_enrollment(
+    scope: &sesame_types::v1::exact::driver::Scope<'_, Wire>,
+    bytes: &[u8],
+) -> Wire {
+    scope
+        .decode(bytes, |wire: &Wire| Wire {
+            owner_uid: wire.owner_uid,
+            genesis: wire.genesis,
+            custody_authority: wire.custody_authority,
+        })
+        .unwrap()
 }
 
 /// The directory where `uid`'s history of that installation is stored.
@@ -211,7 +232,7 @@ fn an_enrollment_is_authorized_about_the_admitted_uid_and_answered_with_what_is_
         [(
             effective_uid(),
             AuthorizationAsk::AuditEnrollment {
-                installation: genesis.installation_id
+                installation: genesis.installation_id.into()
             },
             interactive()
         )]
@@ -266,7 +287,7 @@ fn a_history_is_stored_under_its_owner_and_reached_by_no_other_uid() {
     let (temporary, service, _signer, genesis, initial) = fixture();
     let owner = effective_uid();
     let other = owner.wrapping_add(1);
-    let names = ["custody.seed", "enrollment.json", "checkpoints.jsonl"];
+    let names = [FILES.seed, ENROLLMENT, FILES.journal];
     let directory = stored(&temporary, owner, &genesis);
     let before = names.map(|name| std::fs::read(directory.join(name)).unwrap());
     assert!(
@@ -295,7 +316,7 @@ fn a_history_is_stored_under_its_owner_and_reached_by_no_other_uid() {
     };
     assert!(
         stored(&temporary, other, &genesis)
-            .join("enrollment.json")
+            .join(ENROLLMENT)
             .exists()
     );
     let CustodyResult::Retained {
@@ -370,7 +391,7 @@ fn an_account_at_its_bound_enrolls_no_further_installation() {
 fn an_enrollment_asked_again_is_answered_alike_and_another_genesis_is_refused() {
     let (temporary, service, signer, genesis, initial) = fixture();
     let directory = stored(&temporary, effective_uid(), &genesis);
-    let names = ["custody.seed", "enrollment.json", "checkpoints.jsonl"];
+    let names = [FILES.seed, ENROLLMENT, FILES.journal];
     let before = names.map(|name| std::fs::read(directory.join(name)).unwrap());
     let enrollment = enroll(&genesis, &initial);
     let first = service
@@ -379,13 +400,18 @@ fn an_enrollment_asked_again_is_answered_alike_and_another_genesis_is_refused() 
     let second = service
         .execute(&principal(effective_uid()), &enrollment)
         .unwrap();
-    assert_eq!(
-        serde_json::to_vec(&first).unwrap(),
-        serde_json::to_vec(&second).unwrap()
-    );
+    let held = |result: CustodyResult| match result {
+        CustodyResult::Retained {
+            genesis,
+            custody_authority,
+            checkpoint,
+        } => (genesis, custody_authority, checkpoint),
+        other => panic!("an enrollment is answered with {}", other.kind()),
+    };
+    assert_eq!(held(first), held(second));
     let foreign = AuditGenesis::create(
         AuditHash::Blake3,
-        Uuid::new_v4(),
+        AuditLogId::new(Uuid::new_v4()).unwrap(),
         genesis.installation_id,
         &signer,
     )
@@ -404,6 +430,97 @@ fn an_enrollment_asked_again_is_answered_alike_and_another_genesis_is_refused() 
     );
 }
 
+/// An upgraded installation, its earlier history's seed and journal in
+/// custody: the journal's digest is answered to its owner alone, a genesis
+/// that names none or another is refused, and one that names it is enrolled
+/// under the same custody key. The earlier files are never changed.
+#[test]
+fn an_earlier_history_in_custody_is_named_by_the_genesis_that_follows_it() {
+    let (temporary, service) = custodian(Authority::answering(granted));
+    let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
+    let (unnamed, unnamed_initial) = history(&signer);
+    let uid = effective_uid();
+    let client = principal(uid);
+    let asked = |client: &AuthenticatedClient| {
+        let answer = service
+            .execute(
+                client,
+                &request(
+                    &unnamed,
+                    CustodyOperation::Sealed {
+                        hash: AuditHash::Blake3,
+                    },
+                ),
+            )
+            .unwrap();
+        let CustodyResult::Sealed { journal } = answer else {
+            panic!("the question is answered with {}", answer.kind());
+        };
+        journal
+    };
+    assert_eq!(asked(&client), None);
+    assert!(
+        !temporary.path().join(uid.to_string()).exists(),
+        "asking creates nothing"
+    );
+
+    let root = temporary.held();
+    let directory = root
+        .create_directory(&uid.to_string(), root.policy())
+        .unwrap()
+        .create_directory(&unnamed.installation_id.to_string(), root.policy())
+        .unwrap();
+    let (seed, journal) = ([9; 32], b"{\"sequence\":0}\n");
+    directory.create_file(FILES.seed, &seed).unwrap();
+    directory.create_file(SEALED_JOURNAL, journal).unwrap();
+    let mut digester = sesame_types::v1::Digester::new(AuditHash::Blake3);
+    digester.update(journal);
+    let digest = *digester.finish().as_bytes();
+    assert_eq!(asked(&client), Some(digest.into()));
+    assert_eq!(asked(&principal(uid.wrapping_add(1))), None);
+
+    let naming = |sealed| {
+        let genesis = AuditGenesis::succeeding(
+            AuditHash::Blake3,
+            unnamed.log_id,
+            unnamed.installation_id,
+            Some(sealed),
+            &signer,
+        )
+        .unwrap();
+        let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &signer).unwrap();
+        (genesis, initial)
+    };
+    for (genesis, initial) in [(unnamed, unnamed_initial), naming([0; 32])] {
+        assert!(matches!(
+            service.execute(&client, &enroll(&genesis, &initial)),
+            Err(CustodyServiceError::Enrollment(_))
+        ));
+        assert!(!directory.exists(FILES.journal).unwrap());
+        assert!(!directory.exists(ENROLLMENT).unwrap());
+    }
+    let (genesis, initial) = naming(digest);
+    let CustodyResult::Retained {
+        custody_authority, ..
+    } = service
+        .execute(&client, &enroll(&genesis, &initial))
+        .unwrap()
+    else {
+        panic!("an enrollment is answered with what is retained");
+    };
+    let earlier =
+        sesame_profile::v1::audit::attestation::CustodyAuthority::from_seed(Zeroizing::new(seed));
+    assert_eq!(
+        *custody_authority.as_array(),
+        sesame_types::v1::AuditSigner::public_key(&earlier)
+    );
+    // Asked again, as an interrupted `sesame init` does.
+    assert_eq!(asked(&client), Some(digest.into()));
+    let held = |name| directory.read_file(name, 64).unwrap().unwrap();
+    assert_eq!(held(SEALED_JOURNAL), journal);
+    assert_eq!(held(FILES.seed), seed);
+}
+
 /// An enrollment whose genesis is another installation's than the request
 /// names is refused before anything is asked or written.
 #[test]
@@ -412,14 +529,14 @@ fn an_enrollment_of_another_installations_genesis_is_refused() {
     let (temporary, service) = custodian(Arc::clone(&authority));
     let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let (genesis, initial) = history(&signer);
-    let named = Uuid::new_v4();
+    let named = InstallationUuid::from_uuid(Uuid::new_v4());
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
             &AuditCustodyRequest {
                 installation_id: named,
                 operation: CustodyOperation::Enroll {
-                    genesis: genesis.clone(),
+                    genesis,
                     initial,
                     authorization: interactive(),
                 },
@@ -440,9 +557,10 @@ fn enrollment_rejects_a_changed_log_id_and_matches_custody() {
         .read_file(ENROLLMENT, scope.file_bytes())
         .unwrap()
         .unwrap();
-    let mut wire: Wire = sesame_types::v1::archive::decode_local(&scope, &original).unwrap();
+    let mut wire = stored_enrollment(&scope, &original);
     let retained = Enrollment::try_from(&wire).unwrap();
-    wire.genesis.log_id = Uuid::nil();
+    // Another history's name under this genesis's signature.
+    wire.genesis.log_id = AuditLogId::new(Uuid::new_v4()).unwrap();
     assert!(matches!(
         Enrollment::try_from(&wire),
         Err(CustodyServiceError::Evidence(_))
@@ -462,7 +580,7 @@ fn enrollment_rejects_a_changed_log_id_and_matches_custody() {
     };
     assert_eq!(retained.genesis, held);
     assert_eq!(retained.origin, held.digest());
-    assert_eq!(retained.custody_authority, custody_authority);
+    assert_eq!(retained.custody_authority, *custody_authority.as_array());
 }
 
 #[test]
@@ -487,25 +605,21 @@ fn enrollment_limits_output_and_never_reflects_rejected_fields() {
         .read_file(ENROLLMENT, scope.file_bytes())
         .unwrap()
         .unwrap();
-    let record: Wire = sesame_types::v1::archive::decode_local(&scope, &original).unwrap();
-    let mut buffer = vec![0; original.len()];
-    assert_eq!(
-        sesame_types::v1::archive::encode_into(&record, &mut buffer).unwrap(),
-        original
-    );
-    let short = sesame_types::v1::archive::encode_into(&record, &mut buffer[1..])
-        .map_err(CustodyServiceError::from)
+    let record = stored_enrollment(&scope, &original);
+    let encode = sesame_types::v1::exact::encode_bounded;
+    assert_eq!(encode(&scope, &record).unwrap(), original);
+    // One byte short of the record is a local refusal, and states no class
+    // of a record read.
+    let short = encode(&scope.within_transport(original.len() - 1), &record)
+        .map_err(|error| CustodyServiceError::Encoding(PrivateCause::new(error)))
         .unwrap_err();
-    assert!(matches!(short, CustodyServiceError::Encoding(_)));
-    assert_eq!(
-        sesame_types::v1::PrivateCause::decoder_position(&short),
-        None
-    );
-    for size in [31, 33] {
-        let mut document: serde_json::Value = sesame_types::v1::archive::decode(&original).unwrap();
-        document["custody_authority"] = serde_json::json!(vec![0; size]);
+    assert_eq!(PrivateCause::decode_class(&short), None);
+    // {…, 2: h'authority'}: the record ends with its 32-byte authority.
+    let (fields, authority) = original.split_at(original.len() - 34);
+    assert_eq!(authority[..2], [0x58, 0x20]);
+    for (head, size) in [([0x58, 0x1f], 31), ([0x58, 0x21], 33)] {
         directory
-            .replace_file(ENROLLMENT, &serde_json::to_vec(&document).unwrap())
+            .replace_file(ENROLLMENT, &[fields, &head, &vec![0; size]].concat())
             .unwrap();
         assert!(matches!(
             service.execute(
@@ -515,8 +629,9 @@ fn enrollment_limits_output_and_never_reflects_rejected_fields() {
             Err(CustodyServiceError::Encoding(_))
         ));
     }
+    // {"private-field": true}: a record of this format and no enrollment.
     directory
-        .replace_file(ENROLLMENT, br#"{"private-field":true}"#)
+        .replace_file(ENROLLMENT, b"\xa1\x6dprivate-field\xf5")
         .unwrap();
     let read = || {
         service
@@ -534,20 +649,19 @@ fn enrollment_limits_output_and_never_reflects_rejected_fields() {
     let private = std::error::Error::source(&error).unwrap();
     assert!(private.is::<sesame_types::v1::PrivateCause>());
     assert!(private.source().is_none());
-    let (class, line, column) = sesame_types::v1::PrivateCause::decoder_position(&error).unwrap();
-    assert_eq!(class, sesame_types::v1::archive::Class::Data);
-    assert_eq!(line, 1);
-    assert!(column > 0);
+    // All the refusal states is its class, logged once where it is handled.
+    assert_eq!(
+        PrivateCause::decode_class(&error),
+        Some(DecodeError::Malformed)
+    );
     assert_eq!(log.lines().count(), 1);
-    assert!(log.contains("class=Data"));
-    assert!(log.contains("line=1"));
-    assert!(log.contains(&format!("column={column}")));
+    assert!(log.contains(&DecodeError::Malformed.to_string()), "{log}");
     assert!(!log.contains("private"));
     assert_eq!(error.to_string(), "invalid audit custody enrollment record");
     assert!(!format!("{error:?} {error}").contains("private"));
     assert_eq!(
-        serde_json::to_string(&reply).unwrap(),
-        r#"{"code":"Internal"}"#
+        reply.code,
+        sesame_storage_protocol::v1::HelperErrorCode::Internal
     );
     directory.replace_file(ENROLLMENT, &original).unwrap();
     service
@@ -564,7 +678,9 @@ fn checkpoint_decode_failure_reaches_only_the_handling_boundary() {
     let owner = effective_uid();
     let directory = history_directory(&temporary, &genesis);
     drop(service);
-    let invalid = b"{\"private-checkpoint\":!}\n";
+    // One whole record holding the text "private-checkpoint".
+    let record = Frame::holding(b"\x72private-checkpoint", u64::MAX).unwrap();
+    let invalid = record.stored();
     directory.replace_file(FILES.journal, invalid).unwrap();
     let service = reopen(&temporary);
     let client = principal(owner);
@@ -574,12 +690,13 @@ fn checkpoint_decode_failure_reaches_only_the_handling_boundary() {
             .unwrap_err()
     });
     assert_eq!(silent, "");
-    let (class, line, column) = sesame_types::v1::PrivateCause::decoder_position(&error).unwrap();
+    let class = PrivateCause::decode_class(&error).unwrap();
+    assert_eq!(class, DecodeError::Malformed);
     let (reply, log) = sesame_logging::v1::capture_log(tracing::Level::WARN, || {
         crate::v1::session::handle_custody_failure(&client, &error)
     });
     assert_eq!(log.lines().count(), 1);
-    assert!(log.contains(&format!("class={class:?} line={line} column={column}")));
+    assert!(log.contains(&class.to_string()), "{log}");
     assert_eq!(
         reply.code,
         sesame_storage_protocol::v1::HelperErrorCode::Conflict
@@ -657,7 +774,7 @@ fn retained_checkpoint_is_native_principal_bound_before_and_after_cache_admissio
 #[test]
 fn an_unenrolled_history_and_the_nil_installation_are_refused_by_their_class() {
     let (_temporary, service, _signer, _genesis, _initial) = fixture();
-    let absent = Uuid::new_v4();
+    let absent = InstallationUuid::from_uuid(Uuid::new_v4());
     assert!(matches!(
         service.execute(
             &principal(effective_uid()),
@@ -672,7 +789,7 @@ fn an_unenrolled_history_and_the_nil_installation_are_refused_by_their_class() {
         service.execute(
             &principal(effective_uid()),
             &AuditCustodyRequest {
-                installation_id: Uuid::nil(),
+                installation_id: InstallationUuid::from_uuid(Uuid::nil()),
                 operation: CustodyOperation::Retained,
             }
         ),
@@ -688,7 +805,7 @@ fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
     let commit = request(
         &genesis,
         CustodyOperation::Commit {
-            expected: initial.clone(),
+            expected: initial,
             next,
         },
     );
@@ -698,7 +815,7 @@ fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
     else {
         panic!("expected durable acknowledgement");
     };
-    let path = stored(&temporary, effective_uid(), &genesis).join("checkpoints.jsonl");
+    let path = stored(&temporary, effective_uid(), &genesis).join(FILES.journal);
     let length = std::fs::metadata(&path).unwrap().len();
     drop(service);
     let service = reopen(&temporary);
@@ -730,12 +847,13 @@ fn lost_acknowledgement_retries_after_restart_without_a_duplicate_checkpoint() {
 #[test]
 fn partial_checkpoint_tail_is_rejected_and_preserved_without_reenrollment() {
     let (temporary, service, _signer, genesis, initial) = fixture();
-    let path = stored(&temporary, effective_uid(), &genesis).join("checkpoints.jsonl");
+    let path = stored(&temporary, effective_uid(), &genesis).join(FILES.journal);
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap();
-    file.write_all(b"{partial").unwrap();
+    // A record's header, cut short.
+    file.write_all(b"\x10\0\0").unwrap();
     file.sync_all().unwrap();
     let original = std::fs::read(&path).unwrap();
     drop(service);

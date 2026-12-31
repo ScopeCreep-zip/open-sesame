@@ -7,20 +7,27 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use dcbor::{
+    CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, RuledText, State,
+    Step as Symbols, ValueRule,
+};
 
 /// A storage operation step, independent of the backend and its native arguments.
-/// Wire variants: 0 `Inspect`, 1 `DerivePlan`, 2 `PlanActions`, 3 `InspectCondition`,
-/// 4 `ApplyAction`, 5 `VerifyFinal`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum Step {
-    Inspect = 0,
-    DerivePlan = 1,
-    PlanActions = 2,
-    InspectCondition = 3,
-    ApplyAction = 4,
-    VerifyFinal = 5,
+    #[cbor(n = 0)]
+    Inspect,
+    #[cbor(n = 1)]
+    DerivePlan,
+    #[cbor(n = 2)]
+    PlanActions,
+    #[cbor(n = 3)]
+    InspectCondition,
+    #[cbor(n = 4)]
+    ApplyAction,
+    #[cbor(n = 5)]
+    VerifyFinal,
 }
 
 impl Step {
@@ -42,16 +49,32 @@ impl Step {
 pub const MAX_ACTION_ID_LENGTH: usize = 128;
 
 /// Stable identifier of one action within an operation's intent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct ActionId(String);
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
+pub struct ActionId(RuledText<ActionIdRule>);
 
-impl TryFrom<&Self> for ActionId {
-    type Error = std::collections::TryReserveError;
+/// 1 to [`MAX_ACTION_ID_LENGTH`] of `[A-Za-z0-9._-]`.
+pub enum ActionIdRule {}
 
-    fn try_from(id: &Self) -> Result<Self, Self::Error> {
-        sesame_types::v1::own_text(id.as_str()).map(Self)
-    }
+impl ValueRule for ActionIdRule {
+    const RULE: Rule = Rule::new(&[State::ending(&[
+        Symbols::chars('-', '.', 0),
+        Symbols::chars('0', '9', 0),
+        Symbols::chars('A', 'Z', 0),
+        Symbols::chars('_', '_', 0),
+        Symbols::chars('a', 'z', 0),
+    ])])
+    .length(1, MAX_ACTION_ID_LENGTH);
 }
 
 /// Why an action identifier was rejected.
@@ -70,25 +93,18 @@ impl ActionId {
     ///
     /// Rejects empty, overlong, or non-`[A-Za-z0-9._-]` identifiers.
     pub fn new(value: impl Into<String>) -> Result<Self, ActionIdError> {
-        let value = value.into();
-        if value.is_empty() {
-            return Err(ActionIdError::Empty);
-        }
-        if value.len() > MAX_ACTION_ID_LENGTH {
-            return Err(ActionIdError::TooLong);
-        }
-        if !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err(ActionIdError::Character);
-        }
-        Ok(Self(value))
+        RuledText::new(value)
+            .map(Self)
+            .map_err(|error| match error {
+                dcbor::Error::RuleLength { length: 0, .. } => ActionIdError::Empty,
+                dcbor::Error::RuleLength { .. } => ActionIdError::TooLong,
+                _ => ActionIdError::Character,
+            })
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -101,73 +117,77 @@ impl TryFrom<String> for ActionId {
 
 impl From<ActionId> for String {
     fn from(value: ActionId) -> Self {
-        value.0
+        value.0.into_string()
     }
 }
 
 impl fmt::Display for ActionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
-/// Wire variants: 0 plan consumption, 1 verification, 2 unmet postconditions,
-/// 3 manual intervention, 4 application, 5 fresh authorization,
-/// 6 indeterminate, 7 inspection, 8 changed precondition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Why an operation stopped, without a narrative.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum OperationFailure {
-    PlanConsumption = 0,
-    Verification = 1,
-    PostconditionsUnmet = 2,
-    ManualIntervention = 3,
-    Application = 4,
-    FreshAuthorization = 5,
-    Indeterminate = 6,
-    Inspection = 7,
-    PreconditionChanged = 8,
+    #[cbor(n = 0)]
+    PlanConsumption,
+    #[cbor(n = 1)]
+    Verification,
+    #[cbor(n = 2)]
+    PostconditionsUnmet,
+    #[cbor(n = 3)]
+    ManualIntervention,
+    #[cbor(n = 4)]
+    Application,
+    #[cbor(n = 5)]
+    FreshAuthorization,
+    #[cbor(n = 6)]
+    Indeterminate,
+    #[cbor(n = 7)]
+    Inspection,
+    #[cbor(n = 8)]
+    PreconditionChanged,
 }
 
 /// Durable state of one operation.
-/// Wire variants: 0 `Established`, 1 `PendingAuthorization` (0 `action_id`),
-/// 2 `Recovering` (0 `action_id`), 3 `RecoveryRequired` (0 `reason`),
-/// 4 `Completed`, 5 `Failed` (0 `reason`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum OperationState {
     /// Complete intent is durable; actions may be executing.
-    Established = 0,
+    #[cbor(n = 0)]
+    Established,
     /// Recovery paused before `action_id` until an authenticated
     /// client supplies fresh authorization.
-    PendingAuthorization { action_id: ActionId } = 1,
+    #[cbor(n = 1)]
+    PendingAuthorization {
+        #[cbor(n = 0)]
+        action_id: ActionId,
+    },
     /// Fresh authorization was validated; `action_id` is executing.
-    Recovering { action_id: ActionId } = 2,
+    #[cbor(n = 2)]
+    Recovering {
+        #[cbor(n = 0)]
+        action_id: ActionId,
+    },
     /// Execution stopped in a state that needs recovery.
-    RecoveryRequired { reason: OperationFailure } = 3,
+    #[cbor(n = 3)]
+    RecoveryRequired {
+        #[cbor(n = 0)]
+        reason: OperationFailure,
+    },
     /// Every postcondition and final verification holds.
-    Completed = 4,
+    #[cbor(n = 4)]
+    Completed,
     /// The operation failed with verified postconditions.
-    Failed { reason: OperationFailure } = 5,
-}
-
-impl TryFrom<&Self> for OperationState {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(state: &Self) -> Result<Self, Self::Error> {
-        Ok(match state {
-            Self::Established => Self::Established,
-            Self::Completed => Self::Completed,
-            Self::PendingAuthorization { action_id } => Self::PendingAuthorization {
-                action_id: ActionId::try_from(action_id)?,
-            },
-            Self::Recovering { action_id } => Self::Recovering {
-                action_id: ActionId::try_from(action_id)?,
-            },
-            Self::RecoveryRequired { reason } => Self::RecoveryRequired { reason: *reason },
-            Self::Failed { reason } => Self::Failed { reason: *reason },
-        })
-    }
+    #[cbor(n = 5)]
+    Failed {
+        #[cbor(n = 0)]
+        reason: OperationFailure,
+    },
 }
 
 impl OperationState {
@@ -204,18 +224,20 @@ impl OperationState {
 }
 
 /// Durable status of one operation as reported by the helper.
-/// Wire keys: 0 `operation_id`, 1 `state`, 2 `pending_interruption`, 3 `authorization`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct OperationStatus {
+    #[cbor(n = 0)]
     pub operation_id: super::plan::OperationId,
+    #[cbor(n = 1)]
     pub state: OperationState,
     /// Interruption owed by deferred actions already recorded.
+    #[cbor(n = 2)]
     pub pending_interruption: super::plan::InterruptionRequirement,
     /// Authorization class the paused action needs, derived by the
     /// helper from its persisted effect. `None` unless `state` is
     /// `PendingAuthorization`. The client obtains evidence for exactly
     /// this class; it never selects one.
+    #[cbor(n = 3)]
     pub authorization: super::plan::AuthorizationRequirement,
 }
 
@@ -273,6 +295,7 @@ pub fn legal_transition(from: Option<&OperationState>, to: &OperationState) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dcbor::bounded::{Ceilings, governance::Governor};
 
     fn a(id: &str) -> ActionId {
         ActionId::new(id).unwrap()
@@ -311,6 +334,7 @@ mod tests {
 
     #[test]
     fn retained_states_own_every_identifier_and_reason() {
+        use dcbor::TryClone;
         fn text(state: &OperationState) -> Option<&str> {
             match state {
                 OperationState::Established
@@ -322,7 +346,7 @@ mod tests {
             }
         }
         for state in every_state() {
-            let retained = OperationState::try_from(&state).unwrap();
+            let retained = state.try_clone().unwrap();
             assert_eq!(retained, state);
             if let Some(original) = text(&state) {
                 assert_ne!(text(&retained).unwrap().as_ptr(), original.as_ptr());
@@ -332,7 +356,8 @@ mod tests {
 
     #[test]
     fn both_failure_states_refuse_narratives_and_unknown_classes() {
-        use sesame_types::v1::{archive, exact};
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
         for (code, class) in [
             (0, OperationFailure::PlanConsumption),
             (1, OperationFailure::Verification),
@@ -344,30 +369,32 @@ mod tests {
             (7, OperationFailure::Inspection),
             (8, OperationFailure::PreconditionChanged),
         ] {
-            assert_eq!(class as u8, code);
-            assert_eq!(
-                exact::decode::<OperationState>(&[3, code]).unwrap(),
-                OperationState::RecoveryRequired { reason: class }
-            );
-            assert_eq!(
-                exact::decode::<OperationState>(&[5, code]).unwrap(),
-                OperationState::Failed { reason: class }
-            );
-        }
-        for tag in [3, 5] {
-            for invalid in [&[tag][..], &[tag, 9], &[tag, 1, 1], &[tag, 1, b'x']] {
-                assert!(exact::decode::<OperationState>(invalid).is_err());
+            for (variant, state) in [
+                (3, OperationState::RecoveryRequired { reason: class }),
+                (5, OperationState::Failed { reason: class }),
+            ] {
+                let wire = [0x82, variant, 0xa1, 0x00, code];
+                assert_eq!(scope.encode(&state).unwrap().as_ref(), wire);
+                assert_eq!(
+                    scope.decode::<OperationState>(&wire).unwrap().value(),
+                    &state
+                );
             }
         }
-        for invalid in [
-            br#"{"Failed":{"reason":"private"}}"#.as_slice(),
-            br#"{"RecoveryRequired":{"reason":"private"}}"#,
-            br#"{"RecoveryRequired":{"reason":null}}"#,
-            br#"{"RecoveryRequired":{}}"#,
-            br#"{"Failed":{"reason":null}}"#,
-            br#"{"Failed":{}}"#,
-        ] {
-            assert!(archive::decode::<OperationState>(invalid).is_err());
+        for variant in [3, 5] {
+            // No reason, an unknown one, none at all, a null, a text, a
+            // second field and a suffix.
+            for invalid in [
+                &[variant][..],
+                &[0x82, variant, 0xa1, 0x00, 9],
+                &[0x82, variant, 0xa0],
+                &[0x82, variant, 0xa1, 0x00, 0xf6],
+                &[0x82, variant, 0xa1, 0x00, 0x61, b'x'],
+                &[0x82, variant, 0xa2, 0x00, 1, 0x01, 1],
+                &[0x82, variant, 0xa1, 0x00, 1, 0],
+            ] {
+                assert!(scope.decode::<OperationState>(invalid).is_err());
+            }
         }
     }
 
@@ -460,10 +487,14 @@ mod tests {
             ActionId::new("a".repeat(MAX_ACTION_ID_LENGTH + 1)),
             Err(ActionIdError::TooLong)
         );
-        assert!(sesame_types::v1::archive::decode::<ActionId>(br#""../x""#).is_err());
-        assert_eq!(
-            sesame_types::v1::archive::decode::<ActionId>(br#""create-volume.0""#).unwrap(),
-            a("create-volume.0")
-        );
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let wire = b"\x6fcreate-volume.0";
+        let id = a("create-volume.0");
+        assert_eq!(scope.encode(&id).unwrap().as_ref(), wire);
+        assert_eq!(scope.decode::<ActionId>(wire).unwrap().value(), &id);
+        for invalid in [&b"\x64../x"[..], b"\x60", b"\x63a b", b"\x41a"] {
+            assert!(scope.decode::<ActionId>(invalid).is_err());
+        }
     }
 }

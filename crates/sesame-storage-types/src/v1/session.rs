@@ -1,6 +1,6 @@
 //! Shared session status. Membership, launch outcome, and client reports differ.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
 use super::identity::WorkloadScope;
 use super::ids::{BootId, Generation, IdempotencyKey, LeaseId, SessionId};
@@ -14,47 +14,66 @@ impl sesame_types::v1::exact::driver::Contract for LeaseRecord {
     const BYTES: usize = 16 * 1024;
 }
 
-/// Wire variants: 0 retries exhausted, 1 retry deadline overflow, 2 keeper stopped,
-/// 3 scope unavailable, 4 unsupported scope, 5 membership unrecorded,
-/// 6 attachment consumed without evidence of membership.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum SuspensionReason {
-    RetriesExhausted = 0,
-    DeadlineOverflow = 1,
-    KeeperStopped = 2,
-    ScopeUnavailable = 3,
-    UnsupportedScope = 4,
-    MembershipUnrecorded = 5,
-    MembershipUnknown = 6,
+    #[cbor(n = 0)]
+    RetriesExhausted,
+    /// The retry deadline overflowed.
+    #[cbor(n = 1)]
+    DeadlineOverflow,
+    #[cbor(n = 2)]
+    KeeperStopped,
+    #[cbor(n = 3)]
+    ScopeUnavailable,
+    #[cbor(n = 4)]
+    UnsupportedScope,
+    #[cbor(n = 5)]
+    MembershipUnrecorded,
+    /// The attachment was consumed without evidence of membership.
+    #[cbor(n = 6)]
+    MembershipUnknown,
 }
 
-/// Wire variants: 0 `Pending`, 1 `Attaching`, 2 `FifoSuspended` (0 `reason`),
-/// 3 `Attached` (0 `scope`), 4 `Suspended` (0 `scope`, 1 `reason`), 5 `Expired`,
-/// 6 `Released`, 7 `MembershipEnded`, 8 `InvalidatedByBoot`, 9 `OwnershipAbandoned`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LeaseState {
-    Pending = 0,
+    #[cbor(n = 0)]
+    Pending,
     /// The token is durably consumed; native membership is unresolved.
-    Attaching = 1,
+    #[cbor(n = 1)]
+    Attaching,
     /// Observation failed before the token was consumed.
+    #[cbor(n = 2)]
     FifoSuspended {
+        #[cbor(n = 0)]
         reason: SuspensionReason,
-    } = 2,
+    },
+    #[cbor(n = 3)]
     Attached {
+        #[cbor(n = 0)]
         scope: WorkloadScope,
-    } = 3,
+    },
+    /// The scope's key is absent where no membership was established.
+    #[cbor(n = 4)]
     Suspended {
+        #[cbor(n = 0)]
         scope: Option<WorkloadScope>,
+        #[cbor(n = 1)]
         reason: SuspensionReason,
-    } = 4,
-    Expired = 5,
-    Released = 6,
-    MembershipEnded = 7,
-    InvalidatedByBoot = 8,
-    OwnershipAbandoned(OperatorAttestation) = 9,
+    },
+    #[cbor(n = 5)]
+    Expired,
+    #[cbor(n = 6)]
+    Released,
+    #[cbor(n = 7)]
+    MembershipEnded,
+    #[cbor(n = 8)]
+    InvalidatedByBoot,
+    #[cbor(n = 9)]
+    OwnershipAbandoned(OperatorAttestation),
 }
 
 impl LeaseState {
@@ -152,43 +171,70 @@ impl LeaseState {
     }
 }
 
-/// Wire variants: 0 `NotAttempted`, 1 `Attempted`, 2 `FailedBeforeExec` (0 `errno`), 3 `Unknown`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LaunchOutcome {
-    NotAttempted = 0,
-    Attempted = 1,
-    FailedBeforeExec { errno: i32 } = 2,
-    Unknown = 3,
+    #[cbor(n = 0)]
+    NotAttempted,
+    #[cbor(n = 1)]
+    Attempted,
+    #[cbor(n = 2)]
+    FailedBeforeExec {
+        #[cbor(n = 0)]
+        errno: i32,
+    },
+    #[cbor(n = 3)]
+    Unknown,
 }
 
-/// Wire variants: 0 `Exited` (0 `code`), 1 `Signalled` (0 `signal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum ExitStatus {
-    Exited { code: i32 } = 0,
-    Signalled { signal: i32 } = 1,
+    #[cbor(n = 0)]
+    Exited {
+        #[cbor(n = 0)]
+        code: i32,
+    },
+    #[cbor(n = 1)]
+    Signalled {
+        #[cbor(n = 0)]
+        signal: i32,
+    },
 }
 
-/// Wire variants: 0 `ObservedBySupervisor`, 1 `ReportedByClient`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ResultProvenance {
-    ObservedBySupervisor = 0,
-    ReportedByClient = 1,
+    #[cbor(n = 0)]
+    ObservedBySupervisor,
+    #[cbor(n = 1)]
+    ReportedByClient,
 }
 
-/// Wire keys: 0 `session_id`, 1 `lease_id`, 2 `boot_id`, 3 `state`, 4 `launch`, 5 `exit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "SessionStatusRepresentation")]
+/// A closed record; the exit's key is absent until one is reported.
+///
+/// A retained scope belongs to the session's boot, which relates two fields
+/// and no field's own type states: whoever decodes a status holds it to
+/// [`Self::validate`] before reading it.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct SessionStatus {
+    #[cbor(n = 0)]
     pub session_id: SessionId,
+    #[cbor(n = 1)]
     pub lease_id: LeaseId,
+    #[cbor(n = 2)]
     pub boot_id: BootId,
+    #[cbor(n = 3)]
     pub state: LeaseState,
+    #[cbor(n = 4)]
     pub launch: LaunchOutcome,
+    #[cbor(n = 5)]
     pub exit: Option<ReportedExit>,
 }
 
@@ -214,90 +260,190 @@ impl SessionStatus {
     }
 }
 
-impl TryFrom<&Self> for SessionStatus {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(source: &Self) -> Result<Self, Self::Error> {
-        let state = match &source.state {
-            LeaseState::Pending => LeaseState::Pending,
-            LeaseState::Attaching => LeaseState::Attaching,
-            LeaseState::FifoSuspended { reason } => LeaseState::FifoSuspended { reason: *reason },
-            LeaseState::Attached { scope } => LeaseState::Attached {
-                scope: WorkloadScope::try_from(scope)?,
-            },
-            LeaseState::Suspended { scope, reason } => LeaseState::Suspended {
-                scope: scope.as_ref().map(WorkloadScope::try_from).transpose()?,
-                reason: *reason,
-            },
-            LeaseState::Expired => LeaseState::Expired,
-            LeaseState::Released => LeaseState::Released,
-            LeaseState::MembershipEnded => LeaseState::MembershipEnded,
-            LeaseState::InvalidatedByBoot => LeaseState::InvalidatedByBoot,
-            LeaseState::OwnershipAbandoned(operator) => {
-                LeaseState::OwnershipAbandoned(OperatorAttestation {
-                    authenticated_operator: (&operator.authenticated_operator).try_into()?,
-                    reason: operator.reason,
-                })
-            }
-        };
-        Ok(Self { state, ..*source })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionStatusRepresentation {
-    session_id: SessionId,
-    lease_id: LeaseId,
-    boot_id: BootId,
-    state: LeaseState,
-    launch: LaunchOutcome,
-    exit: Option<ReportedExit>,
-}
-
-impl TryFrom<SessionStatusRepresentation> for SessionStatus {
-    type Error = SessionBootMismatch;
-
-    fn try_from(value: SessionStatusRepresentation) -> Result<Self, Self::Error> {
-        let status = Self {
-            session_id: value.session_id,
-            lease_id: value.lease_id,
-            boot_id: value.boot_id,
-            state: value.state,
-            launch: value.launch,
-            exit: value.exit,
-        };
-        status.validate()?;
-        Ok(status)
-    }
-}
-
 /// Admission identifies intent without transmitting commands or environments.
 /// The native launcher and authenticated coordinator own workload attachment.
-/// Wire keys: 0 `idempotency_key`, 1 `target`, 2 `enrollment_digest`, 3 `generation`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct SessionAdmission {
+    #[cbor(n = 0)]
     pub idempotency_key: IdempotencyKey,
+    #[cbor(n = 1)]
     pub target: super::scope::AccountTarget,
+    #[cbor(n = 2)]
     pub enrollment_digest: super::digest::ContentDigest,
+    #[cbor(n = 3)]
     pub generation: Generation,
 }
 
 /// A lease reference includes the issuance generation. Reusing a lease UUID
 /// cannot accidentally refer to a newer issuance after durable-state recovery.
-/// Wire keys: 0 `lease_id`, 1 `generation`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 pub struct LeaseReference {
+    #[cbor(n = 0)]
     pub lease_id: LeaseId,
+    #[cbor(n = 1)]
     pub generation: Generation,
 }
 
-/// Wire keys: 0 `status`, 1 `provenance`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// How a workload ended and who says so: a closed record.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 pub struct ReportedExit {
+    #[cbor(n = 0)]
     pub status: ExitStatus,
+    #[cbor(n = 1)]
     pub provenance: ResultProvenance,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sesame_types::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
+
+    /// The identifier `…000n`, encoded.
+    fn id(last: u8) -> Vec<u8> {
+        let mut wire = vec![0x50];
+        wire.extend_from_slice(&[0; 15]);
+        wire.push(last);
+        wire
+    }
+
+    #[test]
+    fn reasons_outcomes_and_exits_are_their_numbers() {
+        use SuspensionReason::{
+            DeadlineOverflow, KeeperStopped, MembershipUnknown, MembershipUnrecorded,
+            RetriesExhausted, ScopeUnavailable, UnsupportedScope,
+        };
+        wire_cases(&[
+            (&[0x00][..], RetriesExhausted),
+            (&[0x01], DeadlineOverflow),
+            (&[0x02], KeeperStopped),
+            (&[0x03], ScopeUnavailable),
+            (&[0x04], UnsupportedScope),
+            (&[0x05], MembershipUnrecorded),
+            (&[0x06], MembershipUnknown),
+        ]);
+        // `[2, {0: -13}]`: an errno is signed.
+        wire_cases(&[
+            (&[0x00][..], LaunchOutcome::NotAttempted),
+            (&[0x01], LaunchOutcome::Attempted),
+            (
+                &[0x82, 0x02, 0xa1, 0x00, 0x2c],
+                LaunchOutcome::FailedBeforeExec { errno: -13 },
+            ),
+            (&[0x03], LaunchOutcome::Unknown),
+        ]);
+        wire_cases(&[
+            (
+                &[0x82, 0x00, 0xa1, 0x00, 0x07][..],
+                ExitStatus::Exited { code: 7 },
+            ),
+            (
+                &[0x82, 0x01, 0xa1, 0x00, 0x09],
+                ExitStatus::Signalled { signal: 9 },
+            ),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], ResultProvenance::ObservedBySupervisor),
+            (&[0x01], ResultProvenance::ReportedByClient),
+        ]);
+        // `{0: [1, {0: 9}], 1: 0}`.
+        vector(
+            &ReportedExit {
+                status: ExitStatus::Signalled { signal: 9 },
+                provenance: ResultProvenance::ObservedBySupervisor,
+            },
+            &[0xa2, 0x00, 0x82, 0x01, 0xa1, 0x00, 0x09, 0x01, 0x00],
+        );
+        for refused in [
+            // A code past 32 bits, a narrative beside the errno, and a bare
+            // failure.
+            &[0x82, 0x00, 0xa1, 0x00, 0x1a, 0x80, 0x00, 0x00, 0x00][..],
+            b"\x82\x02\xa2\x00\x2c\x01\x66detail",
+            &[0x02],
+        ] {
+            refuses::<ExitStatus>(refused);
+            refuses::<LaunchOutcome>(refused);
+        }
+    }
+
+    #[test]
+    fn a_lease_reference_names_its_issuance() {
+        // `{0: h'…01', 1: 3}`.
+        let wire = [&[0xa2, 0x00][..], &id(1), &[0x01, 0x03]].concat();
+        complete(&wire, |reference: &LeaseReference| {
+            assert_eq!(*reference.lease_id.as_uuid(), uuid::Uuid::from_u128(1));
+            assert_eq!(reference.generation.value(), 3);
+        });
+        // The nil lease, no generation, and a third field.
+        refuses::<LeaseReference>(&[&[0xa2, 0x00][..], &id(0), &[0x01, 0x03]].concat());
+        refuses::<LeaseReference>(&[&[0xa1, 0x00][..], &id(1)].concat());
+        refuses::<LeaseReference>(&[&[0xa3, 0x00][..], &id(1), &[0x01, 0x03, 0x02, 0x00]].concat());
+    }
+
+    /// `{0: session, 1: lease, 2: boot, 3: state, 4: 0}`: a status that never
+    /// launched, in `state`.
+    fn status(state: &[u8]) -> Vec<u8> {
+        [
+            &[0xa5, 0x00][..],
+            &id(1),
+            &[0x01],
+            &id(2),
+            &[0x02],
+            &id(3),
+            &[0x03],
+            state,
+            &[0x04, 0x00],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_status_states_every_part_but_an_exit_not_yet_reported() {
+        complete(&status(&[0x00]), |status: &SessionStatus| {
+            assert_eq!(status.state, LeaseState::Pending);
+            assert_eq!(status.launch, LaunchOutcome::NotAttempted);
+            assert_eq!(status.exit, None);
+            assert_eq!(status.validate(), Ok(()));
+        });
+        // `[2, {0: 0}]` and `[4, {1: 6}]`: suspended before and after the
+        // token was consumed, the latter with no scope.
+        complete(
+            &status(&[0x82, 0x02, 0xa1, 0x00, 0x00]),
+            |status: &SessionStatus| {
+                assert_eq!(
+                    status.state,
+                    LeaseState::FifoSuspended {
+                        reason: SuspensionReason::RetriesExhausted
+                    }
+                );
+            },
+        );
+        complete(
+            &status(&[0x82, 0x04, 0xa1, 0x01, 0x06]),
+            |status: &SessionStatus| {
+                assert_eq!(
+                    status.state,
+                    LeaseState::Suspended {
+                        scope: None,
+                        reason: SuspensionReason::MembershipUnknown
+                    }
+                );
+            },
+        );
+        for refused in [
+            // A state past the last, an attachment without its scope, a
+            // suspension with a null scope, and a reason as text.
+            &[0x0a][..],
+            &[0x82, 0x03, 0xa0],
+            &[0x82, 0x04, 0xa2, 0x00, 0xf6, 0x01, 0x06],
+            b"\x82\x02\xa1\x00\x67timeout",
+        ] {
+            refuses::<SessionStatus>(&status(refused));
+        }
+    }
 }

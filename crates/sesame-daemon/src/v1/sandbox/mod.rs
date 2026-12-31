@@ -477,7 +477,7 @@ fn apply_capabilities(
         architecture: Architecture::Aarch64,
         capabilities: reported,
         kernel,
-        required: required.protections().to_vec(),
+        required: required.protections(),
         allowed_calls,
     })
 }
@@ -520,7 +520,7 @@ pub fn apply(
         %daemon,
         architecture = enforcement.architecture.name(),
         landlock = %enforcement.kernel.landlock,
-        unenforced = ?enforcement.kernel.unenforced,
+        unenforced = %sesame_types::v1::names(enforcement.kernel.unenforced),
         ?capabilities,
         allowed_calls = enforcement.allowed_calls,
         "sandbox applied"

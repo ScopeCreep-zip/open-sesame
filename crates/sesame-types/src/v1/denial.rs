@@ -1,181 +1,228 @@
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
+use super::exact::identifier::{BusName, Identifier, ServiceUnit, Text, Variable};
 use super::profile::TrustProfileName;
 
 pub use sesame_product_identity::v1::MAX_UNIT_NAME_LENGTH;
 
-use super::exact::identifier::{ruled_field, service};
-
-ruled_field!(bus, "a well-known D-Bus name", |name: &str| {
-    name.len() <= 255
-        && name.contains('.')
-        && name.split('.').all(|part| {
-            !part.is_empty()
-                && part.bytes().enumerate().all(|(index, byte)| {
-                    byte.is_ascii_alphabetic()
-                        || matches!(byte, b'_' | b'-')
-                        || (index != 0 && byte.is_ascii_digit())
-                })
-        })
-});
-
-// This denial carries the normalized output of secret_env::env_var_name.
-ruled_field!(protected, "a protected launch variable", |name: &str| {
-    name.bytes()
-        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        && crate::v1::secret_env::is_protected_env_var(name)
-});
-
 /// Why an unlock request was rejected.
-/// Wire variant: 0 `AlreadyUnlocked`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum UnlockRejectedReason {
     /// System is already unlocked. Distinct from wrong password.
-    AlreadyUnlocked = 0,
+    #[cbor(n = 0)]
+    AlreadyUnlocked,
 }
 
 /// Why a secret operation was denied (typed denial, replaces ambiguous empty responses).
-/// Wire variants: 0 `Locked`, 1 `ProfileNotActive`, 2 `AccessDenied`, 3 `RateLimited`,
-/// 4 `NotFound`, 5 `VaultError` (0 `class`), 6 `PolicyUnavailable` (0 `class`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum SecretDenialReason {
-    Locked = 0,
-    ProfileNotActive = 1,
-    AccessDenied = 2,
-    RateLimited = 3,
-    NotFound = 4,
-    VaultError(super::ErrorClass) = 5,
+    #[cbor(n = 0)]
+    Locked,
+    #[cbor(n = 1)]
+    ProfileNotActive,
+    #[cbor(n = 2)]
+    AccessDenied,
+    #[cbor(n = 3)]
+    RateLimited,
+    #[cbor(n = 4)]
+    NotFound,
+    #[cbor(n = 5)]
+    VaultError(super::ErrorClass),
     /// No accepted, applicable authorization policy is available at admission.
-    PolicyUnavailable(super::ErrorClass) = 6,
+    #[cbor(n = 6)]
+    PolicyUnavailable(super::ErrorClass),
 }
 
-/// Wire variants: 0 `Missing`, 1 `PathEncoding`, 2 `Empty`, 3 `Assignment`,
-/// 4 `Nul`, 5 `UnmatchedQuote`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    thiserror::Error,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ExecError {
     #[error("the entry has no Exec")]
-    Missing = 0,
+    #[cbor(n = 0)]
+    Missing,
     #[error("the entry's file path is not UTF-8")]
-    PathEncoding = 1,
+    #[cbor(n = 1)]
+    PathEncoding,
     #[error("the command is empty")]
-    Empty = 2,
+    #[cbor(n = 2)]
+    Empty,
     #[error("the command starts with a variable assignment")]
-    Assignment = 3,
+    #[cbor(n = 3)]
+    Assignment,
     #[error("an argument holds a NUL character")]
-    Nul = 4,
+    #[cbor(n = 4)]
+    Nul,
     #[error("an unmatched double quote")]
-    UnmatchedQuote = 5,
+    #[cbor(n = 5)]
+    UnmatchedQuote,
 }
 
-/// Wire variants: 0 `NoSession`, 1 `NoProcessInfo`, 2 `Connection`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    thiserror::Error,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ManagerFailure {
     #[error("no session bus")]
-    NoSession = 0,
+    #[cbor(n = 0)]
+    NoSession,
     #[error("no process information filesystem")]
-    NoProcessInfo = 1,
+    #[cbor(n = 1)]
+    NoProcessInfo,
     #[error("user service manager connection failed")]
-    Connection = 2,
+    #[cbor(n = 2)]
+    Connection,
 }
 
 /// Why a launch was denied. Machine-readable so the WM can take action
 /// (e.g. prompt for vault unlock when `VaultsLocked`).
-/// Wire variants: 0 `VaultsLocked` (0 `locked_profiles`), 1 `SecretNotFound` (0 `missing_count`),
-/// 2 `RateLimited`, 3 `ProfileNotFound` (0 `profile`), 4 `LaunchProfileNotFound` (0 `profile`,
-/// 1 `launch_profile`), 5 `EntryNotFound`, 6 `EntryAmbiguous` (0 `candidates`), 7 `ProtectedVariable`
-/// (0 `variable`), 8 `NotShownIn` (0 `desktops`), 9 `TryExecMissing` (0 `program`),
-/// 10 `ActionNotFound` (0 `action`), 11 `ExecInvalid` (0 `reason`, 1 `terminal` entry ID),
-/// 12 `UriInvalid` (0 `uri` opaque UTF-8, 1 `reason`),
-/// 13 `ProgramNotFound` (0 `program`), 14 `ProgramNotExecutable` (0 `path`),
-/// 15 `TerminalUnavailable`, 16 `ServiceManagerUnavailable` (0 `reason`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LaunchDenial {
     /// One or more required vaults are locked. The WM can offer inline unlock.
+    #[cbor(n = 0)]
     VaultsLocked {
+        #[cbor(n = 0)]
         locked_profiles: Vec<TrustProfileName>,
-    } = 0,
+    },
     /// Required secrets were not found (configuration error, not lock state).
     /// Count is opaque to avoid revealing which secrets exist.
-    SecretNotFound { missing_count: u32 } = 1,
+    #[cbor(n = 1)]
+    SecretNotFound {
+        #[cbor(n = 0)]
+        missing_count: u32,
+    },
     /// Rate limiting on secret access.
-    RateLimited = 2,
+    #[cbor(n = 2)]
+    RateLimited,
     /// A trust profile referenced by a tag does not exist in config.
-    ProfileNotFound { profile: TrustProfileName } = 3,
-    /// A launch profile referenced by a tag does not exist.
-    LaunchProfileNotFound {
+    #[cbor(n = 3)]
+    ProfileNotFound {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        #[serde(with = "super::exact::identifier")]
-        launch_profile: String,
-    } = 4,
+    },
+    /// A launch profile referenced by a tag does not exist.
+    #[cbor(n = 4)]
+    LaunchProfileNotFound {
+        #[cbor(n = 0)]
+        profile: TrustProfileName,
+        #[cbor(n = 1)]
+        launch_profile: Identifier,
+    },
     /// Desktop entry not found in the launcher cache.
-    EntryNotFound = 5,
+    #[cbor(n = 5)]
+    EntryNotFound,
     /// The requested id matches no entry exactly and more than one entry
     /// loosely (case-insensitive id or last dot-separated segment).
     /// `candidates` lists the matching entry ids, sorted.
+    #[cbor(n = 6)]
     EntryAmbiguous {
-        #[serde(with = "super::exact::identifier::list")]
-        candidates: Vec<String>,
-    } = 6,
+        #[cbor(n = 0)]
+        candidates: Vec<Identifier>,
+    },
     /// A launch profile secret maps to an environment variable no secret
     /// may set (`secret_env::is_protected_env_var`).
+    #[cbor(n = 7)]
     ProtectedVariable {
-        #[serde(with = "protected")]
-        variable: String,
-    } = 7,
+        #[cbor(n = 0)]
+        variable: Variable,
+    },
     /// The entry's `OnlyShowIn`/`NotShowIn` excludes every desktop of
     /// `$XDG_CURRENT_DESKTOP` (`desktops`, in order).
+    #[cbor(n = 8)]
     NotShownIn {
-        #[serde(with = "super::exact::identifier::list")]
-        desktops: Vec<String>,
-    } = 8,
+        #[cbor(n = 0)]
+        desktops: Vec<Identifier>,
+    },
     /// The entry's `TryExec` program is not installed.
+    #[cbor(n = 9)]
     TryExecMissing {
-        #[serde(with = "super::exact::opaque")]
-        program: String,
-    } = 9,
+        #[cbor(n = 0)]
+        program: Text,
+    },
     /// The entry names no desktop action `action`.
+    #[cbor(n = 10)]
     ActionNotFound {
-        #[serde(with = "super::exact::identifier")]
-        action: String,
-    } = 10,
+        #[cbor(n = 0)]
+        action: Identifier,
+    },
     /// The entry's `Exec` (or the action's) is not a valid command line.
+    #[cbor(n = 11)]
     ExecInvalid {
+        #[cbor(n = 0)]
         reason: ExecError,
-        #[serde(with = "super::exact::identifier::optional")]
-        terminal: Option<String>,
-    } = 11,
+        /// The terminal's entry, when it is the terminal's command line.
+        #[cbor(n = 1)]
+        terminal: Option<Identifier>,
+    },
     /// A file to open is a `file:` URI that names no local path
     /// (`file_uri_to_path`); `reason` says why.
+    #[cbor(n = 12)]
     UriInvalid {
-        #[serde(with = "super::exact::opaque")]
-        uri: String,
+        #[cbor(n = 0)]
+        uri: Text,
+        #[cbor(n = 1)]
         reason: super::FileUriError,
-    } = 12,
+    },
     /// The program a command line runs is not in the executable search
     /// path (or, named by a path, does not exist).
+    #[cbor(n = 13)]
     ProgramNotFound {
-        #[serde(with = "super::exact::opaque")]
-        program: String,
-    } = 13,
+        #[cbor(n = 0)]
+        program: Text,
+    },
     /// The program a command line runs exists at `path` without
     /// permission to execute it.
+    #[cbor(n = 14)]
     ProgramNotExecutable {
-        #[serde(with = "super::exact::opaque")]
-        path: String,
-    } = 14,
+        #[cbor(n = 0)]
+        path: Text,
+    },
     /// The entry runs in a terminal (`Terminal=true`) and no terminal
     /// is installed.
-    TerminalUnavailable = 15,
+    #[cbor(n = 15)]
+    TerminalUnavailable,
     /// No user service manager starts applications in this session;
     /// `reason` says why (no session bus, or a manager refusing or
     /// predating transient application services).
-    ServiceManagerUnavailable { reason: ManagerFailure } = 16,
+    #[cbor(n = 16)]
+    ServiceManagerUnavailable {
+        #[cbor(n = 0)]
+        reason: ManagerFailure,
+    },
+}
+
+/// `items` with `separator` between them.
+fn joined(
+    f: &mut std::fmt::Formatter<'_>,
+    items: impl IntoIterator<Item = impl std::fmt::Display>,
+    separator: &str,
+) -> std::fmt::Result {
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            f.write_str(separator)?;
+        }
+        write!(f, "{item}")?;
+    }
+    Ok(())
 }
 
 impl std::fmt::Display for LaunchDenial {
@@ -186,13 +233,7 @@ impl std::fmt::Display for LaunchDenial {
             }
             Self::VaultsLocked { locked_profiles } => {
                 f.write_str("vault locked: ")?;
-                for (i, profile) in locked_profiles.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{profile}")?;
-                }
-                Ok(())
+                joined(f, locked_profiles, ", ")
             }
             Self::SecretNotFound { missing_count } => {
                 write!(f, "{missing_count} required secret(s) not found")
@@ -208,16 +249,17 @@ impl std::fmt::Display for LaunchDenial {
             ),
             Self::EntryNotFound => f.write_str("application not found"),
             Self::EntryAmbiguous { candidates } => {
-                write!(f, "ambiguous application: {}", candidates.join(", "))
+                f.write_str("ambiguous application: ")?;
+                joined(f, candidates, ", ")
             }
             Self::ProtectedVariable { variable } => {
                 write!(f, "a secret maps to protected variable {variable}")
             }
-            Self::NotShownIn { desktops } => write!(
-                f,
-                "application is not shown in this desktop ({})",
-                desktops.join(":")
-            ),
+            Self::NotShownIn { desktops } => {
+                f.write_str("application is not shown in this desktop (")?;
+                joined(f, desktops, ":")?;
+                f.write_str(")")
+            }
             Self::TryExecMissing { program } => {
                 write!(f, "application is not installed: {program} not found")
             }
@@ -249,133 +291,178 @@ impl std::fmt::Display for LaunchDenial {
 }
 
 /// What the launcher observed after the helper's report connection closed.
-/// Wire variants: 0 `Running`, 1 `Ended`, 2 `Unobserved`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ProcessState {
     /// The process was present and neither dead nor a zombie.
-    Running = 0,
+    #[cbor(n = 0)]
+    Running,
     /// The process ended; EOF alone cannot distinguish exit from a pre-exec kill.
-    Ended = 1,
+    #[cbor(n = 1)]
+    Ended,
     /// The PID was not visible, or its state could not be read.
-    Unobserved = 2,
+    #[cbor(n = 2)]
+    Unobserved,
 }
 
 /// One process a launch started: the process that was about to execute
 /// the application's program and reported no failure.
-/// Wire keys: 0 `pid`, 1 `unit` (systemd identifier), 2 `uris` (opaque UTF-8), 3 `state`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct LaunchedProcess {
     /// The process's id as sesame-daemon-launcher sees it, read from the kernel;
     /// `None` for a process in a PID namespace it does not see (a
     /// sandboxed wrapper ran it).
+    #[cbor(n = 0)]
     pub pid: Option<u32>,
     /// The transient systemd service the launch started. The process runs
     /// in it unless a wrapper ran the application elsewhere (a terminal
     /// handing the command to an instance already running).
-    #[serde(with = "service")]
-    pub unit: String,
+    #[cbor(n = 1)]
+    pub unit: ServiceUnit,
     /// The files or URIs this process was given.
-    #[serde(with = "super::exact::opaque::list")]
-    pub uris: Vec<String>,
+    #[cbor(n = 2)]
+    pub uris: Vec<Text>,
     /// The process observation when its report closed.
+    #[cbor(n = 3)]
     pub state: ProcessState,
 }
 
-/// Wire variants: 0 `AtCapacity`, 1 `Configuration`, 2 `Deadline`, 3 `Storage`,
-/// 4 `SpecTooLarge`, 5 `SpecInvalid`, 6 `SpecVersion`, 7 `SpecRead`, 8 `MissingProgram`,
-/// 9 `Environment`, 10 `ExecutionTable`, 11 `Execution` (0 `path`, opaque UTF-8),
-/// 12 `ReportSocket`, 13 `ReportTooLarge`, 14 `NotSent`, 15 `Refused`,
-/// 16 `SecretRead`, 17 `SecretEncoding`, 18 `Activation`, 19 `WorkingDirectory`,
-/// 20 `WrapperStop` (0 `unit`, systemd identifier, 1 `reason`, 2 `application`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    thiserror::Error,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LaunchFault {
     #[error("launcher at capacity")]
-    AtCapacity = 0,
+    #[cbor(n = 0)]
+    AtCapacity,
     #[error("launch configuration unavailable")]
-    Configuration = 1,
+    #[cbor(n = 1)]
+    Configuration,
     #[error("launch deadline passed before execution")]
-    Deadline = 2,
+    #[cbor(n = 2)]
+    Deadline,
     #[error("launch storage unavailable")]
-    Storage = 3,
+    #[cbor(n = 3)]
+    Storage,
     #[error("launch spec too large")]
-    SpecTooLarge = 4,
+    #[cbor(n = 4)]
+    SpecTooLarge,
     #[error("invalid launch spec")]
-    SpecInvalid = 5,
+    #[cbor(n = 5)]
+    SpecInvalid,
     #[error("unsupported launch spec version")]
-    SpecVersion = 6,
+    #[cbor(n = 6)]
+    SpecVersion,
     #[error("launch spec unreadable")]
-    SpecRead = 7,
+    #[cbor(n = 7)]
+    SpecRead,
     #[error("the launch spec has no program")]
-    MissingProgram = 8,
+    #[cbor(n = 8)]
+    MissingProgram,
     #[error("invalid launch environment")]
-    Environment = 9,
+    #[cbor(n = 9)]
+    Environment,
     #[error("invalid or unavailable execution table")]
-    ExecutionTable = 10,
+    #[cbor(n = 10)]
+    ExecutionTable,
     #[error("{path} did not execute")]
+    #[cbor(n = 11)]
     Execution {
-        #[serde(with = "super::exact::opaque")]
-        path: String,
-    } = 11,
+        #[cbor(n = 0)]
+        path: Text,
+    },
     #[error("report socket unavailable")]
-    ReportSocket = 12,
+    #[cbor(n = 12)]
+    ReportSocket,
     #[error("helper failure exceeds report limit")]
-    ReportTooLarge = 13,
+    #[cbor(n = 13)]
+    ReportTooLarge,
     #[error("launch request not sent")]
-    NotSent = 14,
+    #[cbor(n = 14)]
+    NotSent,
     #[error("launch refused")]
-    Refused = 15,
+    #[cbor(n = 15)]
+    Refused,
     #[error("required secret unavailable")]
-    SecretRead = 16,
+    #[cbor(n = 16)]
+    SecretRead,
     #[error("required secret is not UTF-8")]
-    SecretEncoding = 17,
+    #[cbor(n = 17)]
+    SecretEncoding,
     #[error("activation started nothing and the entry has no Exec")]
-    Activation = 18,
+    #[cbor(n = 18)]
+    Activation,
     #[error("working directory unavailable")]
-    WorkingDirectory = 19,
+    #[cbor(n = 19)]
+    WorkingDirectory,
     #[error("{application}; wrapper unit {unit}: {reason}")]
+    #[cbor(n = 20)]
     WrapperStop {
-        #[serde(with = "service")]
-        unit: String,
+        #[cbor(n = 0)]
+        unit: ServiceUnit,
+        #[cbor(n = 1)]
         reason: StopFailure,
+        #[cbor(n = 2)]
         application: HelperReport,
-    } = 20,
+    },
 }
 
 /// The only failures a process helper can establish. It has no authority
 /// to request a vault unlock or to report the state of a service unit.
-/// Wire variants: 0 `Storage`, 1 `SpecTooLarge`, 2 `SpecInvalid`, 3 `SpecVersion`,
-/// 4 `SpecRead`, 5 `MissingProgram`, 6 `Environment`, 7 `ExecutionTable`,
-/// 8 `Execution` (0 `path`), 9 `ReportTooLarge`, 10 `ProgramNotFound` (0 `program`),
-/// 11 `ProgramNotExecutable` (0 `path`). Paths and programs are opaque UTF-8.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum HelperReport {
-    Storage = 0,
-    SpecTooLarge = 1,
-    SpecInvalid = 2,
-    SpecVersion = 3,
-    SpecRead = 4,
-    MissingProgram = 5,
-    Environment = 6,
-    ExecutionTable = 7,
+    #[cbor(n = 0)]
+    Storage,
+    #[cbor(n = 1)]
+    SpecTooLarge,
+    #[cbor(n = 2)]
+    SpecInvalid,
+    #[cbor(n = 3)]
+    SpecVersion,
+    #[cbor(n = 4)]
+    SpecRead,
+    #[cbor(n = 5)]
+    MissingProgram,
+    #[cbor(n = 6)]
+    Environment,
+    #[cbor(n = 7)]
+    ExecutionTable,
+    #[cbor(n = 8)]
     Execution {
-        #[serde(with = "super::exact::opaque")]
-        path: String,
-    } = 8,
-    ReportTooLarge = 9,
+        #[cbor(n = 0)]
+        path: Text,
+    },
+    #[cbor(n = 9)]
+    ReportTooLarge,
+    #[cbor(n = 10)]
     ProgramNotFound {
-        #[serde(with = "super::exact::opaque")]
-        program: String,
-    } = 10,
+        #[cbor(n = 0)]
+        program: Text,
+    },
+    #[cbor(n = 11)]
     ProgramNotExecutable {
-        #[serde(with = "super::exact::opaque")]
-        path: String,
-    } = 11,
+        #[cbor(n = 0)]
+        path: Text,
+    },
+}
+
+impl super::exact::Payload for HelperReport {
+    type Storage = Vec<u8>;
+}
+
+/// What a helper writes on its report socket, once and whole.
+impl super::exact::driver::Contract for HelperReport {
+    const BYTES: usize = 64 * 1024;
 }
 
 impl From<HelperReport> for LaunchFailure {
@@ -420,90 +507,134 @@ impl std::fmt::Display for HelperReport {
     }
 }
 
-/// Wire variants: 0 `Manager`, 1 `Deadline`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    thiserror::Error,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum StopFailure {
     #[error("stop failed; the unit may still run")]
-    Manager = 0,
+    #[cbor(n = 0)]
+    Manager,
     #[error("stop timed out; the unit may still run")]
-    Deadline = 1,
+    #[cbor(n = 1)]
+    Deadline,
 }
 
-/// Wire variants: 0 `Deadline`, 1 `Manager`, 2 `Socket`, 3 `Send`, 4 `Wrapper`,
-/// 5 `Observation`, 6 `Malformed`, 7 `Read`, 8 `TooLarge`, 9 `Storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    thiserror::Error,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ReportFailure {
     #[error("no application report by the deadline")]
-    Deadline = 0,
+    #[cbor(n = 0)]
+    Deadline,
     #[error("service start not confirmed")]
-    Manager = 1,
+    #[cbor(n = 1)]
+    Manager,
     #[error("report socket failed")]
-    Socket = 2,
+    #[cbor(n = 2)]
+    Socket,
     #[error("launch spec delivery not confirmed")]
-    Send = 3,
+    #[cbor(n = 3)]
+    Send,
     #[error("wrapper service failed before an application report")]
-    Wrapper = 4,
+    #[cbor(n = 4)]
+    Wrapper,
     #[error("wrapper service result unavailable")]
-    Observation = 5,
+    #[cbor(n = 5)]
+    Observation,
     #[error("invalid helper failure report")]
-    Malformed = 6,
+    #[cbor(n = 6)]
+    Malformed,
     #[error("helper report unreadable")]
-    Read = 7,
+    #[cbor(n = 7)]
+    Read,
     #[error("helper report exceeds its size limit")]
-    TooLarge = 8,
+    #[cbor(n = 8)]
+    TooLarge,
     #[error("helper report storage unavailable")]
-    Storage = 9,
+    #[cbor(n = 9)]
+    Storage,
 }
 
-/// Wire variants: 0 `Unanswered`, 1 `UnexpectedReply`, 2 `Activation`,
-/// 3 `ActivationTimeout`, 4 `Stopped` (0 `unit`, 1 `reason`),
-/// 5 `StopUnknown` (0 `unit`, 1 `reason`, 2 `stop`). Units are systemd identifiers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    thiserror::Error,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LaunchUnconfirmed {
     #[error("launcher gave no outcome")]
-    Unanswered = 0,
+    #[cbor(n = 0)]
+    Unanswered,
     #[error("unexpected launcher reply")]
-    UnexpectedReply = 1,
+    #[cbor(n = 1)]
+    UnexpectedReply,
     #[error("D-Bus activation completion unknown")]
-    Activation = 2,
+    #[cbor(n = 2)]
+    Activation,
     #[error("D-Bus activation timed out")]
-    ActivationTimeout = 3,
+    #[cbor(n = 3)]
+    ActivationTimeout,
     #[error("{reason}; unit {unit} is stopped")]
+    #[cbor(n = 4)]
     Stopped {
-        #[serde(with = "service")]
-        unit: String,
+        #[cbor(n = 0)]
+        unit: ServiceUnit,
+        #[cbor(n = 1)]
         reason: ReportFailure,
-    } = 4,
+    },
     #[error("{reason}; unit {unit}: {stop}")]
+    #[cbor(n = 5)]
     StopUnknown {
-        #[serde(with = "service")]
-        unit: String,
+        #[cbor(n = 0)]
+        unit: ServiceUnit,
+        #[cbor(n = 1)]
         reason: ReportFailure,
+        #[cbor(n = 2)]
         stop: StopFailure,
-    } = 5,
+    },
 }
 
 /// Why a launch, or one start of an application's process within it, did
 /// not produce what it was to: the one form of a launch's failure, in a
-/// helper's report, a start's result and a launch's outcome.
-/// Wire variants: 0 `Denied`, 1 `Failed`, 2 `Unconfirmed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// start's result and a launch's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LaunchFailure {
     /// Refused for a reason the requester can act on (a locked vault, a
     /// program that is not installed or not this user's to execute): the
     /// application's program did not execute.
-    Denied(LaunchDenial) = 0,
+    #[cbor(n = 0)]
+    Denied(LaunchDenial),
     /// A step failed before the application's program executed, or its
     /// execution failed.
-    Failed(LaunchFault) = 1,
+    #[cbor(n = 1)]
+    Failed(LaunchFault),
     /// Launching again may start the application a second time.
-    Unconfirmed(LaunchUnconfirmed) = 2,
+    #[cbor(n = 2)]
+    Unconfirmed(LaunchUnconfirmed),
 }
 
 impl From<LaunchDenial> for LaunchFailure {
@@ -518,15 +649,6 @@ impl From<LaunchFault> for LaunchFailure {
     }
 }
 
-impl super::exact::Payload for LaunchFailure {
-    type Storage = Vec<u8>;
-}
-
-// Standalone helper report. The enclosing bus reply owns its own ceiling.
-impl super::exact::driver::Contract for LaunchFailure {
-    const BYTES: usize = 64 * 1024;
-}
-
 impl std::fmt::Display for LaunchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -538,53 +660,87 @@ impl std::fmt::Display for LaunchFailure {
 }
 
 /// The outcome of a `LaunchExecute` request.
-/// Wire variants: 0 `Launched` (0 `processes`), 1 `PartiallyLaunched` (0 `processes`,
-/// 1 `failure`), 2 `Activated` (0 `bus_name` identifier), 3 `NotLaunched` (0 `failure`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LaunchOutcome {
     /// Every invocation of the application's command line started a
     /// process: one each (an entry taking one file at a time runs once
     /// per file).
-    Launched { processes: Vec<LaunchedProcess> } = 0,
+    #[cbor(n = 0)]
+    Launched {
+        #[cbor(n = 0)]
+        processes: Vec<LaunchedProcess>,
+    },
     /// Some invocations started (`processes`) before one did not, or was
     /// not confirmed to (`failure`); the invocations after it were not
     /// attempted. Launching the request again starts the started ones a
     /// second time.
+    #[cbor(n = 1)]
     PartiallyLaunched {
+        #[cbor(n = 0)]
         processes: Vec<LaunchedProcess>,
+        #[cbor(n = 1)]
         failure: LaunchFailure,
-    } = 1,
+    },
     /// The application accepted an activation over D-Bus on its well-known
     /// name `bus_name` (`DBusActivatable=true`). An activation carries no
     /// environment: neither `SESAME_PROFILE`, `SESAME_APP_ID` and
     /// `SESAME_SOCKET` nor anything else of the launch reaches the
     /// application, which may have been running already.
+    #[cbor(n = 2)]
     Activated {
-        #[serde(with = "bus")]
-        bus_name: String,
-    } = 2,
+        #[cbor(n = 0)]
+        bus_name: BusName,
+    },
     /// No invocation was confirmed to start, and nothing was activated:
     /// the [`LaunchFailure`] says whether nothing started or whether that
     /// is unknown.
-    NotLaunched(LaunchFailure) = 3,
+    #[cbor(n = 3)]
+    NotLaunched(LaunchFailure),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{BorrowedReply, FileUriError, MessageStorage, Reply, exact};
+    use crate::v1::exact::{self, driver};
+    use crate::v1::{FileUriError, Reply, SecretChange};
 
+    /// Admits what these cases encode and decode.
     struct Answer;
-    impl exact::driver::Contract for Answer {
+    impl driver::Contract for Answer {
         const BYTES: usize = 1024;
     }
-    impl exact::driver::Carries<crate::v1::PublicMessage<'_, Reply>> for Answer {}
+    impl exact::Payload for LaunchFailure {
+        type Storage = Vec<u8>;
+    }
+    impl driver::Carries<Reply> for Answer {}
+    impl driver::Carries<LaunchFailure> for Answer {}
+    impl driver::Carries<LaunchedProcess> for Answer {}
+    impl driver::Carries<LaunchOutcome> for Answer {}
+    impl driver::Carries<LaunchDenial> for Answer {}
+    impl driver::Carries<SecretDenialReason> for Answer {}
+    impl driver::Carries<UnlockRejectedReason> for Answer {}
 
-    fn launch_vector(failure: LaunchFailure, report: &[u8]) {
-        let owner = exact::driver::Governance::start();
-        let scope = owner.scope::<LaunchFailure>();
+    /// `[23, {0: [3, report]}]`: the report inside the launch's reply.
+    fn answered(report: &[u8]) -> Vec<u8> {
+        [b"\x82\x17\xa1\x00\x82\x03", report].concat()
+    }
+
+    fn accepted<P: exact::Decode>(bytes: &[u8]) -> bool
+    where
+        Answer: driver::Carries<P>,
+    {
+        let owner = driver::Governance::start();
+        let scope = owner.scope::<Answer>();
+        let decoded = scope.decode(bytes, |_: &P| ());
+        assert_eq!(scope.inspect::<P>(bytes).map(|_| ()), decoded);
+        decoded.is_ok()
+    }
+
+    fn launch_vector(failure: impl Into<LaunchFailure>, report: &[u8]) {
+        let failure = failure.into();
+        let owner = driver::Governance::start();
+        let scope = owner.scope::<Answer>();
         assert_eq!(
             exact::encode_bounded(&scope.within_transport(report.len()), &failure).unwrap(),
             report
@@ -593,24 +749,22 @@ mod tests {
             exact::encode_bounded(&scope.within_transport(report.len() - 1), &failure),
             Err(exact::EncodeError::TooLarge)
         ));
-        assert_eq!(exact::decode::<LaunchFailure>(report).unwrap(), failure);
-        let frame = [&[23, 3][..], report].concat();
-        let reply = Reply::LaunchExecute {
-            outcome: LaunchOutcome::NotLaunched(failure),
-        };
-        let MessageStorage::Public(payload) = reply.storage() else {
-            panic!("launch failures contain only public fields")
-        };
-        let answer = owner.scope::<Answer>().within_transport(frame.len());
-        assert_eq!(exact::encode_bounded(&answer, &payload).unwrap(), frame);
-        let BorrowedReply::LaunchExecute { outcome } = BorrowedReply::inspect(&frame).unwrap()
-        else {
-            panic!("expected launch answer")
-        };
-        let Reply::LaunchExecute { outcome: expected } = &reply else {
-            panic!("expected launch fixture")
-        };
-        assert_eq!(&outcome, expected);
+        scope
+            .decode(report, |decoded: &LaunchFailure| {
+                assert_eq!(decoded, &failure);
+            })
+            .unwrap();
+        scope
+            .decode(&answered(report), |reply: &Reply| {
+                let Reply::LaunchExecute {
+                    outcome: LaunchOutcome::NotLaunched(decoded),
+                } = reply
+                else {
+                    panic!("expected a launch answer")
+                };
+                assert_eq!(decoded, &failure);
+            })
+            .unwrap();
         for end in 0..report.len() {
             reject_launch(&report[..end]);
         }
@@ -618,96 +772,111 @@ mod tests {
     }
 
     fn reject_launch(report: &[u8]) {
-        assert!(
-            exact::decode::<LaunchFailure>(report).is_err(),
-            "{report:?}"
-        );
-        let frame = [&[23, 3][..], report].concat();
-        assert!(BorrowedReply::inspect(&frame).is_err(), "{frame:?}");
+        assert!(!accepted::<LaunchFailure>(report), "{report:02x?}");
+        assert!(!accepted::<Reply>(&answered(report)), "{report:02x?}");
+    }
+
+    fn unit() -> ServiceUnit {
+        ServiceUnit::new("a.service").unwrap()
     }
 
     #[test]
     fn denial_names_must_match_the_launch_domain() {
         for (name, bytes) in [
-            ("PATH", b"\0\x07\x04PATH".as_slice()),
-            ("XDG_ACTIVATION_TOKEN", b"\0\x07\x14XDG_ACTIVATION_TOKEN"),
-            ("DESKTOP_STARTUP_ID", b"\0\x07\x12DESKTOP_STARTUP_ID"),
+            ("PATH", b"\x82\x00\x82\x07\xa1\x00\x64PATH".as_slice()),
+            (
+                "XDG_ACTIVATION_TOKEN",
+                b"\x82\x00\x82\x07\xa1\x00\x74XDG_ACTIVATION_TOKEN",
+            ),
         ] {
             launch_vector(
                 LaunchDenial::ProtectedVariable {
-                    variable: name.into(),
-                }
-                .into(),
+                    variable: Variable::new(name).unwrap(),
+                },
                 bytes,
             );
         }
         launch_vector(
             LaunchDenial::LaunchProfileNotFound {
                 profile: TrustProfileName::try_from("a").unwrap(),
-                launch_profile: "e\u{301}".into(),
-            }
-            .into(),
-            b"\0\x04\x01a\x03e\xcc\x81",
+                launch_profile: Identifier::new("e\u{301}").unwrap(),
+            },
+            b"\x82\x00\x82\x04\xa2\x00\x61a\x01\x43e\xcc\x81",
         );
         for bytes in [
-            b"\0\x03\x01-".as_slice(),
-            b"\0\x04\x01_\x01x",
-            b"\0\x04\x01a\0",
-            b"\0\x07\x04path",
-            b"\0\x07\x03API",
-            b"\0\x07\x08SESAME_=",
+            // Profile names, an empty launch profile, one sent as a text.
+            b"\x82\x00\x82\x03\xa1\x00\x61-".as_slice(),
+            b"\x82\x00\x82\x04\xa2\x00\x61_\x01\x41x",
+            b"\x82\x00\x82\x04\xa2\x00\x61a\x01\x40",
+            b"\x82\x00\x82\x04\xa2\x00\x61a\x01\x61x",
+            // Variables no key maps to.
+            b"\x82\x00\x82\x07\xa1\x00\x64path",
+            b"\x82\x00\x82\x07\xa1\x00\x68SESAME_=",
+            b"\x82\x00\x82\x07\xa1\x00\x60",
+            // A field no launch denial has, and one it lacks.
+            b"\x82\x00\x82\x07\xa2\x00\x64PATH\x01\x00",
+            b"\x82\x00\x82\x07\xa0",
         ] {
             reject_launch(bytes);
         }
-        let invalid = LaunchFailure::Denied(LaunchDenial::ProtectedVariable {
-            variable: "SESAME_\n".into(),
-        });
-        assert!(matches!(
-            exact::encode_bounded(
-                &exact::driver::Governance::start().scope::<LaunchFailure>(),
-                &invalid
-            ),
-            Err(exact::EncodeError::Codec(_))
-        ));
     }
 
     #[test]
     fn activation_only_reports_well_known_bus_names() {
-        for (name, length, allowed) in [
-            ("a.b-c_1", &[7][..], true),
-            ("a", &[1], false),
-            (":1.2", &[4], false),
-            ("a..b", &[4], false),
-            ("a.1", &[3], false),
-            ("a.é", &[4], false),
-            (&format!("a.{}", "x".repeat(253)), &[255, 1], true),
-            (&format!("a.{}", "x".repeat(254)), &[128, 2], false),
-        ] {
-            let frame = [&[23, 2][..], length, name.as_bytes()].concat();
-            let reply = Reply::LaunchExecute {
-                outcome: LaunchOutcome::Activated {
-                    bus_name: name.into(),
-                },
-            };
-            let MessageStorage::Public(payload) = reply.storage() else {
-                panic!("expected public activation")
-            };
-            let owner = exact::driver::Governance::start();
-            let encoded = exact::encode_bounded(
-                &owner.scope::<Answer>().within_transport(frame.len()),
-                &payload,
-            );
-            if allowed {
-                assert_eq!(encoded.unwrap(), frame);
-                assert!(BorrowedReply::inspect(&frame).is_ok());
-            } else {
-                assert!(matches!(encoded, Err(exact::EncodeError::Codec(_))));
-                assert_eq!(
-                    BorrowedReply::inspect(&frame).unwrap_err(),
-                    exact::DecodeError::Malformed
-                );
-            }
+        let named = |name: &str| {
+            let length = u8::try_from(name.len()).unwrap();
+            [
+                b"\x82\x17\xa1\x00\x82\x02\xa1\x00".as_slice(),
+                &[0x60 | length],
+                name.as_bytes(),
+            ]
+            .concat()
+        };
+        assert!(accepted::<Reply>(&named("a.b-c_1")));
+        for name in ["a", ":1.2", "a..b", "a.1", "a.\u{e9}", ""] {
+            assert!(!accepted::<Reply>(&named(name)), "{name:?}");
         }
+    }
+
+    #[test]
+    fn an_outcome_states_every_process_it_started() {
+        use crate::v1::exact::test_seams::wire_cases;
+
+        let process = |pid, uris, state| LaunchedProcess {
+            pid,
+            unit: unit(),
+            uris,
+            state,
+        };
+        wire_cases(&[
+            (
+                &b"\x82\x00\xa1\x00\x81\xa4\x00\x07\x01\x69a.service\x02\x81\x41u\x03\x00"[..],
+                LaunchOutcome::Launched {
+                    processes: vec![process(Some(7), vec!["u".into()], ProcessState::Running)],
+                },
+            ),
+            (
+                b"\x82\x01\xa2\x00\x81\xa3\x01\x69a.service\x02\x80\x03\x02\
+                  \x01\x82\x00\x82\x0d\xa1\x00\x41v",
+                LaunchOutcome::PartiallyLaunched {
+                    processes: vec![process(None, vec![], ProcessState::Unobserved)],
+                    failure: LaunchDenial::ProgramNotFound {
+                        program: "v".into(),
+                    }
+                    .into(),
+                },
+            ),
+            (
+                b"\x82\x02\xa1\x00\x63a.b",
+                LaunchOutcome::Activated {
+                    bus_name: BusName::new("a.b").unwrap(),
+                },
+            ),
+            (
+                b"\x82\x03\x82\x01\x00",
+                LaunchOutcome::NotLaunched(LaunchFault::AtCapacity.into()),
+            ),
+        ]);
     }
 
     #[test]
@@ -724,18 +893,16 @@ mod tests {
                 LaunchDenial::ExecInvalid {
                     reason,
                     terminal: None,
-                }
-                .into(),
-                &[0, 11, code, 0],
+                },
+                &[0x82, 0, 0x82, 11, 0xa1, 0, code],
             );
         }
         launch_vector(
             LaunchDenial::ExecInvalid {
                 reason: ExecError::Missing,
-                terminal: Some("t".into()),
-            }
-            .into(),
-            &[0, 11, 0, 1, 1, b't'],
+                terminal: Some(Identifier::new("t").unwrap()),
+            },
+            b"\x82\x00\x82\x0b\xa2\x00\x00\x01\x41t",
         );
         for (code, reason) in [
             (0, FileUriError::AnotherHost),
@@ -748,9 +915,8 @@ mod tests {
                 LaunchDenial::UriInvalid {
                     uri: "u".into(),
                     reason,
-                }
-                .into(),
-                &[0, 12, 1, b'u', code],
+                },
+                &[0x82, 0, 0x82, 12, 0xa2, 0, 0x41, b'u', 1, code],
             );
         }
         for (code, reason) in [
@@ -759,15 +925,16 @@ mod tests {
             (2, ManagerFailure::Connection),
         ] {
             launch_vector(
-                LaunchDenial::ServiceManagerUnavailable { reason }.into(),
-                &[0, 16, code],
+                LaunchDenial::ServiceManagerUnavailable { reason },
+                &[0x82, 0, 0x82, 16, 0xa1, 0, code],
             );
         }
         for bytes in [
-            &[0, 11, 6, 0][..],
-            &[0, 12, 1, b'u', 5],
-            &[0, 16, 3],
-            b"\0\x10\x07private",
+            b"\x82\x00\x82\x0b\xa1\x00\x06".as_slice(),
+            b"\x82\x00\x82\x0c\xa2\x00\x41u\x01\x05",
+            b"\x82\x00\x82\x10\xa1\x00\x03",
+            b"\x82\x00\x82\x10\xa1\x00\x67private",
+            b"\x82\x00\x11",
         ] {
             reject_launch(bytes);
         }
@@ -796,62 +963,48 @@ mod tests {
             (18, LaunchFault::Activation),
             (19, LaunchFault::WorkingDirectory),
         ] {
-            launch_vector(fault.into(), &[1, code]);
+            launch_vector(fault, &[0x82, 1, code]);
         }
         launch_vector(
             LaunchFault::Execution {
                 path: "/e\u{301}".into(),
-            }
-            .into(),
-            b"\x01\x0b\x04/e\xcc\x81",
+            },
+            b"\x82\x01\x82\x0b\xa1\x00\x44/e\xcc\x81",
         );
-        for bytes in [&[1, 21][..], &[1, 11, 1, 255], b"\x01\x07private"] {
+        for bytes in [
+            b"\x82\x01\x15".as_slice(),
+            b"\x82\x01\x82\x0b\xa1\x00\x41\xff",
+            b"\x82\x01\x67private",
+            // A variant with a payload sent without one, and the reverse.
+            b"\x82\x01\x0b",
+            b"\x82\x01\x82\x00\xa0",
+        ] {
             reject_launch(bytes);
         }
     }
 
     #[test]
-    fn launch_units_require_a_concrete_service_in_both_directions() {
-        for (name, length, allowed) in [
-            ("a.service", &[9][..], true),
-            ("a\\x2db@1.service", &[16], true),
-            (".service", &[8], false),
-            ("@a.service", &[10], false),
-            ("a@.service", &[10], false),
-            ("a/b.service", &[11], false),
-            ("a\nb.service", &[11], false),
-            ("a.scope", &[7], false),
-            (&format!("{}.service", "a".repeat(247)), &[255, 1], true),
-            (&format!("{}.service", "a".repeat(248)), &[128, 2], false),
-        ] {
-            let bytes = [&[2, 4][..], length, name.as_bytes(), &[0]].concat();
-            let failure = LaunchFailure::Unconfirmed(LaunchUnconfirmed::Stopped {
-                unit: name.into(),
-                reason: ReportFailure::Deadline,
-            });
-            if allowed {
-                launch_vector(failure, &bytes);
-            } else {
-                reject_launch(&bytes);
-                assert!(matches!(
-                    exact::encode_bounded(
-                        &exact::driver::Governance::start().scope::<LaunchFailure>(),
-                        &failure
-                    ),
-                    Err(exact::EncodeError::Codec(_))
-                ));
+    fn launch_units_require_a_concrete_service() {
+        for name in ["u", ".service", "@a.service", "a@.service", "a.scope"] {
+            let length = u8::try_from(name.len()).unwrap();
+            let unit = [&[0x60 | length][..], name.as_bytes()].concat();
+            for (before, after) in [
+                (&b"\x82\x02\x82\x04\xa2\x00"[..], &b"\x01\x00"[..]),
+                (b"\x82\x02\x82\x05\xa3\x00", b"\x01\x00\x02\x00"),
+                (b"\x82\x01\x82\x14\xa3\x00", b"\x01\x00\x02\x00"),
+            ] {
+                reject_launch(&[before, &unit, after].concat());
             }
+            assert!(!accepted::<LaunchedProcess>(
+                &[&b"\xa3\x01"[..], &unit, b"\x02\x80\x03\x00"].concat()
+            ));
         }
-        for bytes in [
-            b"\x01\x14\x01u\x00\x00".as_slice(),
-            b"\x02\x05\x01u\x00\x00",
-        ] {
-            reject_launch(bytes);
-        }
-        assert_eq!(
-            exact::decode::<LaunchedProcess>(b"\x00\x01u\x00\x00"),
-            Err(exact::DecodeError::Malformed)
-        );
+        assert!(accepted::<LaunchedProcess>(
+            b"\xa3\x01\x69a.service\x02\x80\x03\x00"
+        ));
+        assert!(accepted::<LaunchedProcess>(
+            b"\xa4\x00\x07\x01\x69a.service\x02\x81\x43e\xcc\x81\x03\x01"
+        ));
     }
 
     #[test]
@@ -862,7 +1015,7 @@ mod tests {
             (2, LaunchUnconfirmed::Activation),
             (3, LaunchUnconfirmed::ActivationTimeout),
         ] {
-            launch_vector(LaunchFailure::Unconfirmed(reason), &[2, code]);
+            launch_vector(LaunchFailure::Unconfirmed(reason), &[0x82, 2, code]);
         }
         for (code, reason) in [
             (0, ReportFailure::Deadline),
@@ -878,41 +1031,45 @@ mod tests {
         ] {
             launch_vector(
                 LaunchFailure::Unconfirmed(LaunchUnconfirmed::Stopped {
-                    unit: "a.service".into(),
+                    unit: unit(),
                     reason,
                 }),
-                &[b"\x02\x04\x09a.service".as_slice(), &[code]].concat(),
+                &[&b"\x82\x02\x82\x04\xa2\x00\x69a.service\x01"[..], &[code]].concat(),
             );
         }
         for (code, stop) in [(0, StopFailure::Manager), (1, StopFailure::Deadline)] {
             launch_vector(
                 LaunchFailure::Unconfirmed(LaunchUnconfirmed::StopUnknown {
-                    unit: "a.service".into(),
+                    unit: unit(),
                     reason: ReportFailure::Wrapper,
                     stop,
                 }),
-                &[b"\x02\x05\x09a.service\x04".as_slice(), &[code]].concat(),
+                &[
+                    &b"\x82\x02\x82\x05\xa3\x00\x69a.service\x01\x04\x02"[..],
+                    &[code],
+                ]
+                .concat(),
             );
             launch_vector(
                 LaunchFault::WrapperStop {
-                    unit: "a.service".into(),
+                    unit: unit(),
                     reason: stop,
                     application: HelperReport::Execution { path: "/a".into() },
-                }
-                .into(),
+                },
                 &[
-                    b"\x01\x14\x09a.service".as_slice(),
-                    &[code, 8, 2, b'/', b'a'],
+                    &b"\x82\x01\x82\x14\xa3\x00\x69a.service\x01"[..],
+                    &[code],
+                    b"\x02\x82\x08\xa1\x00\x42/a",
                 ]
                 .concat(),
             );
         }
         for bytes in [
-            &[2, 6][..],
-            b"\x02\x04\x09a.service\x0a",
-            b"\x02\x05\x09a.service\x04\x02",
-            b"\x01\x14\x09a.service\x02",
-            b"\x02\x07private",
+            b"\x82\x02\x06".as_slice(),
+            b"\x82\x02\x82\x04\xa2\x00\x69a.service\x01\x0a",
+            b"\x82\x02\x82\x05\xa3\x00\x69a.service\x01\x04\x02\x02",
+            b"\x82\x01\x82\x14\xa2\x00\x69a.service\x01\x00",
+            b"\x82\x02\x67private",
         ] {
             reject_launch(bytes);
         }
@@ -920,37 +1077,26 @@ mod tests {
 
     #[test]
     fn denials_accept_only_known_variants_and_closed_causes() {
-        use crate::v1::{ErrorClass, exact::decode};
-        assert_eq!(decode(&[0]), Ok(UnlockRejectedReason::AlreadyUnlocked));
-        assert!(decode::<UnlockRejectedReason>(&[1]).is_err());
-        assert_eq!(
-            decode(&[5, 17]),
-            Ok(SecretDenialReason::VaultError(ErrorClass::Validation))
-        );
-        assert_eq!(
-            decode(&[6, 5]),
-            Ok(SecretDenialReason::PolicyUnavailable(
-                ErrorClass::PolicyUnavailable
-            ))
-        );
-        for bytes in [b"\x05\x15".as_slice(), b"\x06\x07private", b"\x07"] {
-            assert!(decode::<SecretDenialReason>(bytes).is_err());
+        assert!(accepted::<UnlockRejectedReason>(&[0]));
+        assert!(!accepted::<UnlockRejectedReason>(&[1]));
+        assert!(accepted::<SecretDenialReason>(&[0x82, 6, 5]));
+        for bytes in [b"\x82\x05\x15".as_slice(), b"\x82\x06\x67private", b"\x07"] {
+            assert!(!accepted::<SecretDenialReason>(bytes));
         }
-        assert_eq!(decode(&[15]), Ok(LaunchDenial::TerminalUnavailable));
-        assert!(decode::<LaunchDenial>(&[17]).is_err());
-        assert_eq!(decode(&[2]), Ok(ProcessState::Unobserved));
-        assert!(decode::<ProcessState>(&[3]).is_err());
-        let denied = LaunchFailure::Denied(LaunchDenial::EntryNotFound);
-        assert_eq!(decode::<LaunchFailure>(&[0, 5]).unwrap(), denied);
-        assert!(decode::<LaunchFailure>(&[3]).is_err());
-        assert_eq!(decode(&[3, 0, 5]), Ok(LaunchOutcome::NotLaunched(denied)));
-        assert!(decode::<LaunchOutcome>(&[4]).is_err());
+        assert!(accepted::<LaunchDenial>(&[15]));
+        assert!(!accepted::<LaunchDenial>(&[17]));
+        assert!(accepted::<LaunchOutcome>(&[0x82, 3, 0x82, 0, 5]));
+        assert!(!accepted::<LaunchOutcome>(&[4]));
+        launch_vector(LaunchDenial::EntryNotFound, &[0x82, 0, 5]);
+        reject_launch(&[3]);
     }
 
     #[test]
     fn vault_denials_bind_wire_numbers_to_public_labels() {
         use crate::v1::ErrorClass;
 
+        let owner = driver::Governance::start();
+        let scope = owner.scope::<Answer>();
         for (number, class, label) in [
             (0, ErrorClass::Ipc, "ipc"),
             (1, ErrorClass::AuditCustody, "audit-custody"),
@@ -974,33 +1120,28 @@ mod tests {
             (19, ErrorClass::Io, "io"),
             (20, ErrorClass::Other, "other"),
         ] {
-            let bytes = [2, 0, 1, 5, number];
-            let reply = Reply::SecretDelete {
-                success: false,
-                denial: Some(SecretDenialReason::VaultError(class)),
-            };
-            let MessageStorage::Public(payload) = reply.storage() else {
-                panic!("a deletion refusal contains only public fields")
-            };
-            assert_eq!(exact::encode(&payload).unwrap(), bytes);
-            let BorrowedReply::SecretDelete {
-                success: false,
-                denial: Some(SecretDenialReason::VaultError(decoded)),
-            } = BorrowedReply::inspect(&bytes).unwrap()
-            else {
-                panic!("expected a vault refusal")
-            };
-            assert_eq!(decoded, class);
-            assert_eq!(decoded.label(), label);
-            assert_eq!(decoded.to_string(), label);
+            // [2, [1, [5, number]]]
+            let bytes = [0x82, 2, 0x82, 1, 0x82, 5, number];
+            scope
+                .decode(&bytes, |reply: &Reply| {
+                    let Reply::SecretDelete(SecretChange::Denied(SecretDenialReason::VaultError(
+                        decoded,
+                    ))) = reply
+                    else {
+                        panic!("expected a vault refusal")
+                    };
+                    assert_eq!(*decoded, class);
+                    assert_eq!(decoded.to_string(), label);
+                })
+                .unwrap();
         }
         for invalid in [
-            &[2, 0, 1, 5][..],
-            &[2, 0, 1, 5, 21],
-            &[2, 0, 1, 5, 19, 0],
-            b"\x02\x00\x01\x05\x07private",
+            b"\x82\x02\x82\x01\x82\x05".as_slice(),
+            b"\x82\x02\x82\x01\x82\x05\x15",
+            b"\x82\x02\x82\x01\x82\x05\x13\x00",
+            b"\x82\x02\x82\x01\x82\x05\x67private",
         ] {
-            assert!(BorrowedReply::inspect(invalid).is_err());
+            assert!(!accepted::<Reply>(invalid));
         }
     }
 
@@ -1008,6 +1149,7 @@ mod tests {
     fn launch_denials_name_what_was_refused() {
         let work = TrustProfileName::try_from("work").unwrap();
         let ops = TrustProfileName::try_from("ops").unwrap();
+        let named = |name: &str| Identifier::new(name).unwrap();
         for (denial, text) in [
             (
                 LaunchDenial::VaultsLocked {
@@ -1023,13 +1165,19 @@ mod tests {
             ),
             (
                 LaunchDenial::EntryAmbiguous {
-                    candidates: vec!["a.b".into(), "c.b".into()],
+                    candidates: vec![named("a.b"), named("c.b")],
                 },
                 "ambiguous application: a.b, c.b",
             ),
             (
+                LaunchDenial::NotShownIn {
+                    desktops: vec![named("COSMIC"), named("KDE")],
+                },
+                "application is not shown in this desktop (COSMIC:KDE)",
+            ),
+            (
                 LaunchDenial::ProtectedVariable {
-                    variable: "LD_PRELOAD".into(),
+                    variable: Variable::new("LD_PRELOAD").unwrap(),
                 },
                 "a secret maps to protected variable LD_PRELOAD",
             ),

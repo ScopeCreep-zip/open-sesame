@@ -5,6 +5,6 @@ mod named_and_redacted;
 pub enum Message {
     Write { value: String },
 }
-named_and_redacted!(@describe Message { Write { value => BORROWED } } { Write { value } });
+named_and_redacted!(@describe Message as Operation { Write } { Write });
 
 fn main() {}

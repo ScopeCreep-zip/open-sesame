@@ -168,7 +168,7 @@ mod tests {
                 .iter()
                 .map(|d| (d.line, d.rule.as_str()))
                 .collect::<Vec<_>>(),
-            [(2, "postcard-boundary"), (3, "runtime-path")]
+            [(2, "binary-codec"), (3, "runtime-path")]
         );
     }
 
@@ -201,7 +201,7 @@ mod tests {
                 ),
                 (
                     "local",
-                    "impl Store { fn commit(&self) { wire::reply(bytes); } }",
+                    "impl Store { fn commit(&self) { archive::decode(bytes); } }",
                 ),
             ] {
                 findings.extend(super::super::anti_seams::inspect(

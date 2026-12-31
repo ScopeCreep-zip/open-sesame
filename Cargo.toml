@@ -112,10 +112,12 @@ rekindle-transport-ipc = { git = "https://github.com/ScopeCreep-zip/Rekindle.git
 bytes = "1.11.1"
 
 # -- Serialization --
+# The governed deterministic CBOR codec of every internal contract: the head
+# of sesameos/gdcbor's branch feat/accounting-authority. Pinned by rev for nix
+# build reproducibility, as rekindle-transport-ipc is. A changed rev changes its
+# hash in nix/common.nix.
+dcbor = { git = "https://github.com/sesameos/gdcbor", rev = "0b3a6f9234a5858ab51dd17ea5e974d0428d7688", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-# Default features add heapless 0.7 (RUSTSEC-2026-0574..0582); the bus
-# only encodes to and decodes from Vec<u8>.
-postcard = { version = "1", default-features = false, features = ["use-std"] }
 toml = "1"
 # Format-preserving config writes (sesame_config::v1::edit).
 toml_edit = "0.25"
@@ -124,7 +126,8 @@ serde_json = "1"
 # -- Types & Errors --
 thiserror = "2"
 anyhow = "1"
-uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+# Members that read or write an external document opt into `serde`.
+uuid = { version = "1", features = ["v4", "v5", "v7"] }
 
 # -- Async --
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "time", "signal", "fs"] }
@@ -223,7 +226,8 @@ cosmic-protocols = "0.2.0"
 cosmic-theme = { git = "https://github.com/pop-os/libcosmic", rev = "be7937d5", package = "cosmic-theme", default-features = false }
 cosmic-config = { git = "https://github.com/pop-os/libcosmic", rev = "be7937d5", package = "cosmic-config", default-features = false, features = ["macro"] }
 # tokio: connections run on the daemons' runtime; proxy: Proxy and #[proxy].
-zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy"] }
+# >= 6.10 required: RUSTSEC-2026-0724, RUSTSEC-2026-0740.
+zbus = { version = "6.10", default-features = false, features = ["tokio", "proxy"] }
 # The GlobalShortcuts portal (sesame_platform_linux_bus::v1::global_shortcuts), on the same
 # zbus 6 and tokio runtime.
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "global_shortcuts"] }
@@ -274,7 +278,6 @@ freedesktop-desktop-entry = "0.8"
 
 # -- Testing --
 trybuild = "1.0.128"
-proptest = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 assert_cmd = "2"
@@ -306,8 +309,16 @@ allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 
 # ============================================================================
-# Release Profiles
+# Profiles
 # ============================================================================
+
+# The codec admits every value as a step of its own, and the tests encode and
+# replay records at their limits (4 MiB transcripts, a 64 MiB journal). Without
+# optimization those tests alone take most of an hour. The codec is generic, so
+# it is compiled in the crates that use it: an override for its package alone
+# would not reach it.
+[profile.dev]
+opt-level = 1
 
 [profile.release]
 lto = "thin"

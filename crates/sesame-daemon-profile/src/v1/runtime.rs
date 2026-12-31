@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use clap::Parser;
 use sesame_bus::v1::carried::Refusal;
-use sesame_bus::v1::dialler::Asked;
+use sesame_bus::v1::dialler::Served;
 use sesame_bus::v1::hub::{Hub, Inboxes};
-use sesame_bus::v1::serve::Served;
 use sesame_config::v1::Config;
 use sesame_daemon::v1::{ConfigWatch, Reload, Shutdown, Watchdog};
 use sesame_layout::v1::Layout;
@@ -17,7 +16,7 @@ use sesame_profile::v1::ContextSignal;
 use sesame_types::v1::Principal;
 use sesame_types::v1::{
     AgentId, AuditMeters, Confinement, Daemon, DaemonEnforcement, DaemonRequest, Event, HubRequest,
-    Reply, TrustProfileName, VaultsObserved,
+    HubStatus, Reply, Request, TrustProfileName, VaultsObserved,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -249,7 +248,7 @@ impl BusService {
 /// mode answers first.
 struct Installed {
     reload: Reload,
-    pending: Option<Asked<Served<HubRequest>>>,
+    pending: Option<Served<HubRequest, Request>>,
 }
 
 /// The installation identity, waiting for `sesame init` to write it while
@@ -327,7 +326,7 @@ async fn await_installation(
                 }
             }
             Some(told) = hub.told() => {
-                if let Event::DaemonStarted { announcement, .. } = &told.event {
+                if let Event::DaemonStarted { announcement, .. } = &*told.event {
                     enforcements.record(told.publisher, announcement);
                 }
                 tracing::debug!(event = told.event.name(), publisher = %told.publisher, "event told before installation");
@@ -336,7 +335,7 @@ async fn await_installation(
                 tracing::warn!(
                     audit = "access-denied",
                     sender = %refused.sender,
-                    sender_name = ?refused.principal,
+                    sender_principal = ?refused.principal,
                     what = ?refused.what,
                     "the bus refused what an end may not send (before installation: no audit log holds it)"
                 );
@@ -375,17 +374,37 @@ async fn await_installation(
 /// has it (the request is then full mode's) and a refusal when it does
 /// not.
 async fn answer_before_installation(
-    asked: Asked<Served<HubRequest>>,
+    question: Served<HubRequest, Request>,
     config_watch: &mut ConfigWatch,
     hub: &Hub,
     default_profile: &TrustProfileName,
     enforcements: &Enforcements,
 ) -> anyhow::Result<Option<Installed>> {
-    let name = asked.request().name();
-    tracing::info!(request = name, asker = %asked.asker().name, "request received before installation");
+    let name = question.name();
+    let received = |asker: Principal| {
+        tracing::info!(
+            request = name,
+            asker = asker.name(),
+            "request received before installation"
+        );
+    };
+    let asked = match question {
+        Served::Own(asked) => asked,
+        Served::OfItself(asked) => {
+            received(asked.asker().principal());
+            let DaemonRequest::ConfigStatus = asked.request();
+            let status = Reply::ConfigStatus {
+                daemon: Daemon::Profile,
+                status: config_watch.application().status()?,
+            };
+            given(asked.reply(&status).await, name);
+            return Ok(None);
+        }
+    };
+    received(asked.asker().principal());
     match asked.request() {
-        Served::Own(HubRequest::Status) => {
-            let status = Reply::Status {
+        HubRequest::Status => {
+            let status = Reply::Status(HubStatus {
                 default_profile: default_profile.clone(),
                 daemon_uptimes_ms: vec![],
                 vaults: VaultsObserved::Unknown {
@@ -393,24 +412,15 @@ async fn answer_before_installation(
                 },
                 enforcement: enforcements.report(&hub.connected()),
                 connections: hub.connections(None),
-            };
+            });
             given(asked.reply(&status).await, name);
         }
-        Served::OfItself(DaemonRequest::ConfigStatus) => {
-            let status = Reply::ConfigStatus {
-                daemon: Daemon::Profile,
-                status: config_watch.application().status()?,
-            };
-            given(asked.reply(&status).await, name);
-        }
-        Served::Own(
-            HubRequest::ProfileTransition { .. }
-            | HubRequest::ProfileTransitionLookup { .. }
-            | HubRequest::ProfileReceiptLookup { .. }
-            | HubRequest::ProfileList
-            | HubRequest::SetDefaultProfile { .. }
-            | HubRequest::KeyRotation,
-        ) => match configuration_now(config_watch).await {
+        HubRequest::ProfileTransition { .. }
+        | HubRequest::ProfileTransitionLookup { .. }
+        | HubRequest::ProfileReceiptLookup { .. }
+        | HubRequest::ProfileList
+        | HubRequest::SetDefaultProfile { .. }
+        | HubRequest::KeyRotation => match configuration_now(config_watch).await {
             Ok(reload) if reload.snapshot.installation.is_some() => {
                 tracing::info!(
                     request = name,
@@ -420,7 +430,7 @@ async fn answer_before_installation(
                 sesame_platform_linux::v1::notify::notify_reloading();
                 return Ok(Some(Installed {
                     reload,
-                    pending: Some(asked),
+                    pending: Some(Served::Own(asked)),
                 }));
             }
             Ok(reload) => {
@@ -583,7 +593,7 @@ async fn open_audit(
         owner,
         layout,
         agent,
-        installation.id,
+        sesame_types::v1::InstallationUuid::from_uuid(installation.id),
         audit_hash,
         &config.global.audit.custody,
     )
@@ -718,7 +728,7 @@ async fn orchestrate(
 #[cfg(test)]
 mod tests {
     use sesame_bus::v1::dialler::{AskError, Attempts, Dialler};
-    use sesame_types::v1::{NoiseCipher, NoiseHash, Request, SecurityLevel};
+    use sesame_types::v1::{NoiseCipher, NoiseHash, SecurityLevel};
 
     use super::*;
 
@@ -788,9 +798,9 @@ mod tests {
                         transport_io: sesame_types::v1::TransportIo::Ring,
                         user_namespace: sesame_types::v1::UserNamespace::Unsupported,
                         custody_home: None,
-                        unit_unenforced: vec![],
-                        process_unenforced: vec![],
-                        helper_unenforced: vec![],
+                        unit_unenforced: sesame_types::v1::UnitProtections::EMPTY,
+                        process_unenforced: sesame_types::v1::ProcessProtections::EMPTY,
+                        helper_unenforced: sesame_types::v1::HelperProtections::EMPTY,
                     },
                 }),
             }
@@ -901,10 +911,10 @@ mod tests {
                 .expect("still in the hub's inbox")
                 .expect("the hub is open"),
         };
-        assert!(matches!(
-            left.request(),
-            Served::Own(HubRequest::ProfileList)
-        ));
+        let Served::Own(left) = left else {
+            panic!("the request is the hub's own");
+        };
+        assert!(matches!(left.request(), HubRequest::ProfileList));
         pre.hub.stop();
     }
 }

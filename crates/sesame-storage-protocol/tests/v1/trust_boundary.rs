@@ -25,10 +25,15 @@ use sesame_storage_types::v1::{
     specification::{PermissionMode, VolumeName},
 };
 use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::identifier::{Build, Identifier};
 use sesame_types::v1::{
-    AuditCheckpoint, AuditGenesis, AuditHash, AuthorizationInteraction, Daemon,
+    AuditCheckpoint, AuditGenesis, AuditHash, AuthorizationInteraction, Daemon, InstallationUuid,
 };
-use uuid::Uuid;
+
+#[expect(dead_code, reason = "each test of the protocol states a part of them")]
+#[path = "literals.rs"]
+mod literals;
+use literals::{EVIDENCE, SPEC, envelope, numbered};
 
 // Exhaustive patterns force review of additional fields after macro expansion.
 // Moving the fields checks their concrete types without reference coercions.
@@ -64,13 +69,13 @@ const _: fn(HelperRequest) = |request| {
         request_id,
         operation,
     } = request;
-    let _: String = request_id;
+    let _: Identifier = request_id;
     match operation {
         HelperOperation::Negotiate(r) => fields!(
             r,
             ClientHello {
                 protocol_version: u32,
-                client_version: String
+                client_version: Build
             }
         ),
         HelperOperation::Inspect(r) => fields!(
@@ -126,16 +131,13 @@ const _: fn(HelperRequest) = |request| {
                 token: AttachToken
             }
         ),
-        HelperOperation::AuditCustody(r) => {
-            let boxed: Box<AuditCustodyRequest> = r;
-            fields!(
-                *boxed,
-                AuditCustodyRequest {
-                    installation_id: Uuid,
-                    operation: CustodyOperation
-                }
-            );
-        }
+        HelperOperation::AuditCustody(r) => fields!(
+            r,
+            AuditCustodyRequest {
+                installation_id: InstallationUuid,
+                operation: CustodyOperation
+            }
+        ),
         HelperOperation::IssueLease(r) => fields!(
             r,
             IssueLeaseRequest {
@@ -222,24 +224,46 @@ const _: fn(CustodyOperation) = |operation| match operation {
     CustodyOperation::Acknowledge { checkpoint } => {
         let _: AuditCheckpoint = checkpoint;
     }
+    CustodyOperation::Sealed { hash } => {
+        let _: AuditHash = hash;
+    }
 };
 
 #[test]
 fn storage_requests_reject_nested_native_instructions() {
     let owner = Governance::start();
     let scope = owner.scope();
-    for operation in ["Inspect", "Prepare"] {
-        let spec = WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap());
-        let request =
-            serde_json::json!({"request_id": "r", "operation": {(operation): {"spec": spec}}});
-        HelperRequest::decode(&scope, request.to_string().as_bytes())
-            .expect("valid storage request");
-        for field in ["mount_point", "encryption"] {
-            let mut altered = request.clone();
-            altered["operation"][operation]["spec"][field]["executable"] =
-                serde_json::json!("/bin/sh");
+    // The specification's mount point ends at byte 13 and its encryption
+    // policy, `{0: 1, 1: 0}`, lies in bytes 21 to 26. Each is restated as a
+    // record that also names an executable.
+    let mount = [
+        &SPEC[..2],
+        b"\xa2\x00\x4a/workspace\x01\x47/bin/sh",
+        &SPEC[13..],
+    ]
+    .concat();
+    let encryption = [
+        &SPEC[..21],
+        b"\xa3\x00\x01\x01\x00\x02\x47/bin/sh",
+        &SPEC[26..],
+    ]
+    .concat();
+    // 1 inspects and 2 prepares: `[n, {0: spec}]`.
+    for operation in [1, 2] {
+        let asking = |spec: &[u8]| envelope(&numbered(operation, &[&[0xa1, 0x00], spec]));
+        let held = HelperRequest::decode(&scope, &asking(SPEC)).expect("valid storage request");
+        let (HelperOperation::Inspect(InspectRequest { spec })
+        | HelperOperation::Prepare(PrepareRequest { spec })) = &held.operation
+        else {
+            panic!("expected a storage request");
+        };
+        assert_eq!(
+            *spec,
+            WorkspaceStorageSpec::default_for_user(AccountName::new("alice").unwrap())
+        );
+        for (field, altered) in [("mount_point", &mount), ("encryption", &encryption)] {
             assert!(
-                HelperRequest::decode(&scope, altered.to_string().as_bytes()).is_err(),
+                HelperRequest::decode(&scope, &asking(altered)).is_err(),
                 "{operation}: {field}"
             );
         }
@@ -250,24 +274,29 @@ fn storage_requests_reject_nested_native_instructions() {
 fn service_selection_rejects_native_instructions_inside_the_envelope() {
     let owner = Governance::start();
     let scope = owner.scope();
-    for operation in ["RunService", "ReloadService"] {
-        let mut payload = serde_json::json!({"daemon": "Secrets"});
-        if operation == "RunService" {
-            payload["authorization"] = serde_json::json!(AuthorizationEvidence::default());
-        }
-        let request = serde_json::json!({"request_id": "r", "operation": {(operation): payload}});
-        HelperRequest::decode(&scope, request.to_string().as_bytes())
-            .expect("valid service request");
-        for (key, value) in [
-            ("executable", serde_json::json!("/bin/sh")),
-            ("command", serde_json::json!("echo unexpected")),
-            ("environment", serde_json::json!({"PATH": "/tmp"})),
+    // 12 runs the secrets daemon, `{0: 1, 1: evidence}`, and 13 reloads
+    // it, `{0: 1}`.
+    let run = [&[0x00, 0x01, 0x01][..], EVIDENCE].concat();
+    for (operation, count, fields) in [(12, 2_u8, &run[..]), (13, 1, &[0x00, 0x01])] {
+        // The request's own fields, or those and one more under the next key.
+        let asking = |more: &[u8]| {
+            let payload = if more.is_empty() {
+                [&[0xa0 | count][..], fields].concat()
+            } else {
+                [&[0xa0 | (count + 1)][..], fields, &[count], more].concat()
+            };
+            envelope(&numbered(operation, &[&payload]))
+        };
+        HelperRequest::decode(&scope, &asking(&[])).expect("valid service request");
+        for (named, value) in [
+            // An executable, a command, and an environment `{"PATH": "/tmp"}`.
+            ("executable", &b"\x47/bin/sh"[..]),
+            ("command", b"\x6fecho unexpected"),
+            ("environment", b"\xa1\x64PATH\x64/tmp"),
         ] {
-            let mut altered = request.clone();
-            altered["operation"][operation][key] = value;
             assert!(
-                HelperRequest::decode(&scope, altered.to_string().as_bytes()).is_err(),
-                "{operation}: {key}"
+                HelperRequest::decode(&scope, &asking(value)).is_err(),
+                "{operation}: {named}"
             );
         }
     }

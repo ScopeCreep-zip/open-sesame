@@ -1,0 +1,23 @@
+error[E0080]: evaluation panicked: assertion failed: Kind::EVERY.count_ones() as usize == Kind::ALL.len() &&
+                  Kind::EVERY.trailing_ones() == Kind::EVERY.count_ones()
+  --> tests/ui/../../src/v1/members.rs
+   |
+   |           const _: () = assert!(
+   |  _______________________^
+   | |             $member::EVERY.count_ones() as usize == $member::ALL.len()
+   | |                 && $member::EVERY.trailing_ones() == $member::EVERY.count_ones()
+   | |         );
+   | |_________^ evaluation of `_` failed here
+   |
+  ::: tests/ui/skipped_member_code.rs:11:1
+   |
+11 | / members! {
+12 | |     Kinds,
+13 | |     Kind,
+14 | |     "kind",
+15 | |     Read = 0 => "read",
+16 | |     Write = 2 => "write",
+17 | | }
+   | |_- in this macro invocation
+   |
+   = note: this error originates in the macro `assert` which comes from the expansion of the macro `members` (in Nightly builds, run with -Z macro-backtrace for more info)

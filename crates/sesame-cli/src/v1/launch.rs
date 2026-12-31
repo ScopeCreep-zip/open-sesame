@@ -3,14 +3,22 @@
 use std::path::Path;
 
 use crate::v1::style::Paint as _;
+use anyhow::Context;
+use sesame_types::v1::exact::identifier::{Identifier, Text};
 use sesame_types::v1::{
     ForgetResult, ForgetTarget, LAUNCH_REPLY_TIMEOUT, LaunchExecuteRequest, LaunchFailure,
-    LaunchOutcome, LaunchTarget, LaunchedProcess, LauncherRequest, ProcessState, Reply,
-    SecurityLevel, TrustProfileName, UsageResult, path_to_file_uri, uri_scheme,
+    LaunchForget, LaunchOutcome, LaunchQuery, LaunchTarget, LaunchUsage, LaunchedProcess,
+    LauncherRequest, ProcessState, Reply, SecurityLevel, TrustProfileName, UsageResult,
+    path_to_file_uri, uri_scheme,
 };
 
 use super::helpers::{table, unexpected};
 use super::ipc::{Bus, rpc, rpc_within};
+
+/// `name`, a `what` of the command line, as the launcher names it.
+pub(crate) fn named(what: &'static str, name: &str) -> anyhow::Result<Identifier> {
+    Identifier::new(name).with_context(|| format!("{what} is not an identifier"))
+}
 
 /// `sesame launch search`: the applications `query` matches and, for each
 /// of `windows` (window app ids), the standing that ranks its windows in
@@ -23,32 +31,36 @@ pub(crate) async fn cmd_launch_search(
     profile: Option<TrustProfileName>,
     windows: Vec<String>,
 ) -> anyhow::Result<()> {
+    let window_app_ids = windows
+        .iter()
+        .map(|app_id| named("the window app id", app_id))
+        .collect::<anyhow::Result<_>>()?;
     let client = bus.joined().await?;
-    let request = LauncherRequest::LaunchQuery {
-        query: query.to_owned(),
+    let request = LauncherRequest::LaunchQuery(LaunchQuery {
+        query: query.into(),
         max_results,
         profile,
-        window_app_ids: windows.clone(),
+        window_app_ids,
+    });
+    let reply = rpc(client, request, SecurityLevel::Internal).await?;
+    let Reply::LaunchQuery {
+        results,
+        matched,
+        total,
+        standings,
+    } = &*reply
+    else {
+        return Err(unexpected(&reply));
     };
-    let (results, matched, total, standings) =
-        match rpc(client, request, SecurityLevel::Internal).await? {
-            Reply::LaunchQuery {
-                results,
-                matched,
-                total,
-                standings,
-            } => (results, matched, total, standings),
-            other => return Err(unexpected(&other)),
-        };
     if results.is_empty() {
         println!("{}", "No results.".dimmed());
     } else {
         let mut table = table(&["Name", "ID", "Actions", "Score"]);
-        for r in &results {
+        for r in results {
             let actions: Vec<&str> = r.actions.iter().map(|a| a.id.as_str()).collect();
             table.add_row(vec![
-                r.name.clone(),
-                r.entry_id.clone(),
+                r.name.to_string(),
+                r.entry_id.to_string(),
                 actions.join(", "),
                 format!("{:.2}", f64::from(r.rank.score)),
             ]);
@@ -66,7 +78,9 @@ pub(crate) async fn cmd_launch_search(
     if !windows.is_empty() {
         let mut table = table(&["Window app id", "Chosen", "Frecency"]);
         for app_id in &windows {
-            let standing = standings.iter().find(|standing| &standing.app_id == app_id);
+            let standing = standings
+                .iter()
+                .find(|standing| standing.app_id.as_str() == app_id);
             table.add_row(match standing {
                 Some(standing) => vec![
                     app_id.clone(),
@@ -93,13 +107,14 @@ pub(crate) async fn cmd_launch_usage(
     profile: Option<TrustProfileName>,
 ) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    let request = LauncherRequest::LaunchUsage {
+    let ranked_for_query = query.is_some();
+    let request = LauncherRequest::LaunchUsage(LaunchUsage {
         profile,
-        query: query.clone(),
-    };
-    let (profile, usage) = match rpc(client, request, SecurityLevel::Internal).await? {
-        Reply::LaunchUsage { profile, usage } => (profile, usage),
-        other => return Err(unexpected(&other)),
+        query: query.map(Text::from),
+    });
+    let reply = rpc(client, request, SecurityLevel::Internal).await?;
+    let Reply::LaunchUsage { profile, usage } = &*reply else {
+        return Err(unexpected(&reply));
     };
     let usage = match usage {
         UsageResult::Entries(entries) => entries,
@@ -112,15 +127,15 @@ pub(crate) async fn cmd_launch_usage(
         println!("{}", format!("No usage recorded in {profile}.").dimmed());
         return Ok(());
     }
-    let headers: &[&str] = if query.is_some() {
+    let headers: &[&str] = if ranked_for_query {
         &["ID", "Chosen", "Frecency"]
     } else {
         &["ID", "Frecency"]
     };
     let mut table = table(headers);
-    for entry in &usage {
-        let mut row = vec![entry.entry_id.clone()];
-        if query.is_some() {
+    for entry in usage {
+        let mut row = vec![entry.entry_id.to_string()];
+        if ranked_for_query {
             row.push(format!("{:.2}", f64::from(entry.chosen)));
         }
         row.push(format!("{:.2}", f64::from(entry.frecency)));
@@ -141,8 +156,8 @@ pub(crate) async fn cmd_launch_forget(
     profile: Option<TrustProfileName>,
 ) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    let request = LauncherRequest::LaunchForget { profile, target };
-    match rpc(client, request, SecurityLevel::Internal).await? {
+    let request = LauncherRequest::LaunchForget(LaunchForget { profile, target });
+    match &*rpc(client, request, SecurityLevel::Internal).await? {
         Reply::LaunchForget {
             profile,
             forgotten: ForgetResult::Forgotten(count),
@@ -168,7 +183,7 @@ pub(crate) async fn cmd_launch_forget(
             profile,
             forgotten: ForgetResult::Unavailable,
         } => anyhow::bail!("nothing forgotten in {profile}: storage unavailable"),
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -202,36 +217,41 @@ fn print_processes(entry_id: &str, processes: &[LaunchedProcess]) {
 }
 
 pub(crate) async fn cmd_launch_run(bus: &mut Bus, run: Run<'_>) -> anyhow::Result<()> {
+    let id = named("the application", run.entry_id)?;
     let target = match run.action {
         Some(action) => LaunchTarget::Action {
-            id: run.entry_id.to_owned(),
-            action: action.to_owned(),
+            id,
+            action: named("the action", action)?,
         },
-        None => LaunchTarget::Entry {
-            id: run.entry_id.to_owned(),
-        },
+        None => LaunchTarget::Entry { id },
     };
+    let tags = run
+        .tags
+        .iter()
+        .map(|tag| {
+            tag.parse()
+                .with_context(|| format!("'{tag}' names no launch profile"))
+        })
+        .collect::<anyhow::Result<_>>()?;
     let cwd = std::env::current_dir()?;
     let uris = run
         .files
         .iter()
-        .map(|arg| commandline_uri(arg, &cwd))
+        .map(|arg| commandline_uri(arg, &cwd).map(Text::from))
         .collect::<anyhow::Result<_>>()?;
     let client = bus.joined().await?;
-    let request = LauncherRequest::LaunchExecute {
-        request: LaunchExecuteRequest {
-            target,
-            profile: run.profile,
-            tags: run.tags.to_vec(),
-            launch_args: Vec::new(),
-            uris,
-            // No surface of its own: the compositor decides the new
-            // window's focus.
-            activation_token: None,
-            // Named on the command line, not chosen from a search.
-            query: None,
-        },
-    };
+    let request = LauncherRequest::LaunchExecute(LaunchExecuteRequest {
+        target,
+        profile: run.profile,
+        tags,
+        launch_args: Vec::new(),
+        uris,
+        // No surface of its own: the compositor decides the new window's
+        // focus.
+        activation_token: None,
+        // Named on the command line, not chosen from a search.
+        query: None,
+    });
     let reply = rpc_within(
         client,
         request,
@@ -239,17 +259,16 @@ pub(crate) async fn cmd_launch_run(bus: &mut Bus, run: Run<'_>) -> anyhow::Resul
         LAUNCH_REPLY_TIMEOUT,
     )
     .await?;
-    let outcome = match reply {
-        Reply::LaunchExecute { outcome } => outcome,
-        other => return Err(unexpected(&other)),
+    let Reply::LaunchExecute { outcome } = &*reply else {
+        return Err(unexpected(&reply));
     };
     match outcome {
         LaunchOutcome::Launched { processes } => {
-            print_processes(run.entry_id, &processes);
+            print_processes(run.entry_id, processes);
             Ok(())
         }
         LaunchOutcome::PartiallyLaunched { processes, failure } => {
-            print_processes(run.entry_id, &processes);
+            print_processes(run.entry_id, processes);
             anyhow::bail!("launch incomplete: {failure}")
         }
         LaunchOutcome::Activated { bus_name } => {

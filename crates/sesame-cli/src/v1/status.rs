@@ -2,8 +2,9 @@
 //! profiles, and the enforcement of every daemon; and the key rotation.
 
 use crate::v1::style::Paint as _;
+use sesame_types::v1::exact::Held;
 use sesame_types::v1::{
-    Connections, Daemon, DaemonEnforcement, EnforcementReport, HubRequest, Reply, SecurityLevel,
+    Daemon, DaemonEnforcement, EnforcementReport, HubRequest, HubStatus, Reply, SecurityLevel,
     TrustProfileName, VaultsObserved,
 };
 
@@ -14,34 +15,17 @@ use super::ipc::{Bus, rpc};
 
 mod report;
 
-/// What the hub answers `HubRequest::Status` with.
-pub(crate) struct HubStatus {
-    pub(crate) default_profile: TrustProfileName,
-    pub(crate) vaults: VaultsObserved,
-    pub(crate) enforcement: Vec<EnforcementReport>,
-    pub(crate) connections: Connections,
-}
-
-/// The hub's status: the one request `sesame status` and every category of
-/// `sesame status --doctor` read it from.
-pub(crate) async fn hub_status(bus: &mut Bus) -> anyhow::Result<HubStatus> {
+/// The hub's status: the one request `sesame status`, every category of
+/// `sesame status --doctor` and `sesame init` read it from.
+pub(crate) async fn hub_status(bus: &mut Bus) -> anyhow::Result<Held<Reply, HubStatus>> {
     let client = bus.joined().await?;
-    let response = rpc(client, HubRequest::Status, SecurityLevel::Internal).await?;
-    match response {
-        Reply::Status {
-            default_profile,
-            vaults,
-            enforcement,
-            connections,
-            ..
-        } => Ok(HubStatus {
-            default_profile,
-            vaults,
-            enforcement,
-            connections,
-        }),
-        other => Err(unexpected(&other)),
-    }
+    rpc(client, HubRequest::Status, SecurityLevel::Internal)
+        .await?
+        .narrow(|reply| match reply {
+            Reply::Status(status) => Some(status),
+            _ => None,
+        })
+        .map_err(|other| unexpected(&other))
 }
 
 /// `sesame status`: the hub's status and the storage helper's, in
@@ -56,7 +40,7 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
     let hub = hub_status(bus).await;
     match format {
         StatusFormat::Text => {
-            match &hub {
+            match hub.as_deref() {
                 Ok(HubStatus {
                     default_profile,
                     vaults,
@@ -108,7 +92,7 @@ pub(crate) async fn cmd_status(bus: &mut Bus, format: StatusFormat) -> anyhow::R
                 not(any(target_os = "linux", target_os = "macos")),
                 expect(unused_mut, reason = "no storage helper exists on this platform")
             )]
-            let mut document = match &hub {
+            let mut document = match hub.as_deref() {
                 Ok(HubStatus {
                     default_profile,
                     vaults,
@@ -257,15 +241,18 @@ fn sandbox_line(
     (status, line)
 }
 
-/// Each vault of `lock_state` with whether it is locked, as of `age`.
+/// Each vault of `lock_state` with whether it is locked, as of `age`, by name.
+/// The map's own order is its encoding's, which puts a shorter name first.
 fn print_vaults(lock_state: &sesame_types::v1::VaultLocks, age: &str) {
     println!("Vaults ({}):", age.dimmed());
-    let width = lock_state
+    let mut vaults: Vec<_> = lock_state.iter().collect();
+    vaults.sort_unstable_by(|(one, _), (other, _)| one.as_ref().cmp(other.as_ref()));
+    let width = vaults
         .iter()
-        .map(|(name, _)| name.len())
+        .map(|(name, _)| name.as_ref().len())
         .max()
         .unwrap_or_default();
-    for (profile, locked) in lock_state.iter() {
+    for (profile, locked) in vaults {
         let state = if *locked {
             "locked".red().bold().to_string()
         } else {
@@ -290,7 +277,7 @@ fn status_json(
 /// `sesame status --rotate-keys`: start a key rotation of every principal.
 pub(crate) async fn cmd_rotate_keys(bus: &mut Bus) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    match rpc(client, HubRequest::KeyRotation, SecurityLevel::Internal).await? {
+    match &*rpc(client, HubRequest::KeyRotation, SecurityLevel::Internal).await? {
         Reply::KeyRotation { error: None } => {
             println!(
                 "{} Key rotation initiated; it is finalized after its grace period.",
@@ -299,14 +286,16 @@ pub(crate) async fn cmd_rotate_keys(bus: &mut Bus) -> anyhow::Result<()> {
             Ok(())
         }
         Reply::KeyRotation { error: Some(error) } => anyhow::bail!("key rotation failed: {error}"),
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sesame_types::v1::Confinement;
+    use sesame_types::v1::{
+        Confinement, HelperProtections, ProcessProtections, SandboxProtections, UnitProtections,
+    };
 
     /// A daemon in the initial user namespace with custody's home bound
     /// and every protection enforced.
@@ -316,10 +305,12 @@ mod tests {
             process: sesame_types::v1::ProcessEnforcement {
                 transport_io: sesame_types::v1::TransportIo::Ring,
                 user_namespace: sesame_types::v1::UserNamespace::Initial,
-                custody_home: Some("/home/alice".into()),
-                unit_unenforced: vec![],
-                process_unenforced: vec![],
-                helper_unenforced: vec![],
+                custody_home: Some(
+                    sesame_types::v1::exact::NativePath::new("/home/alice").unwrap(),
+                ),
+                unit_unenforced: UnitProtections::EMPTY,
+                process_unenforced: ProcessProtections::EMPTY,
+                helper_unenforced: HelperProtections::EMPTY,
             },
         }
     }
@@ -336,12 +327,13 @@ mod tests {
     fn sandbox_lines_carry_the_doctors_verdict() {
         use sesame_types::v1::ProcessProtection::Untraceable;
         use sesame_types::v1::UnitProtection::Home;
-        let floors = |unit: &[_], process: &[_]| sesame_config::v1::SandboxConfig {
-            require_unit: sesame_types::v1::Floor::from(unit),
-            require_process: sesame_types::v1::Floor::from(process),
-            ..sesame_config::v1::SandboxConfig::default()
-        };
-        let none = floors(&[], &[]);
+        let floors =
+            |unit: UnitProtections, process: ProcessProtections| sesame_config::v1::SandboxConfig {
+                require_unit: sesame_types::v1::Floor::stated(unit),
+                require_process: sesame_types::v1::Floor::stated(process),
+                ..sesame_config::v1::SandboxConfig::default()
+            };
+        let none = floors(UnitProtections::EMPTY, ProcessProtections::EMPTY);
         let sandboxed = || {
             Confinement::Sandboxed(sesame_types::v1::SandboxEnforcement {
                 architecture: sesame_types::v1::Architecture::X86_64,
@@ -351,9 +343,9 @@ mod tests {
                 .unwrap(),
                 kernel: sesame_types::v1::KernelEnforcement {
                     landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
-                    unenforced: vec![],
+                    unenforced: SandboxProtections::EMPTY,
                 },
-                required: vec![],
+                required: SandboxProtections::EMPTY,
                 allowed_calls: 1,
             })
         };
@@ -365,7 +357,7 @@ mod tests {
             )
         );
         let mut traceable = reported(sandboxed());
-        traceable.process.process_unenforced = vec![Untraceable];
+        traceable.process.process_unenforced = Untraceable.into();
         assert_eq!(
             sandbox_line(Daemon::Secrets, Some(&traceable), &none).0,
             Status::Warn
@@ -374,7 +366,7 @@ mod tests {
             sandbox_line(
                 Daemon::Secrets,
                 Some(&traceable),
-                &floors(&[], &[Untraceable])
+                &floors(UnitProtections::EMPTY, Untraceable.into())
             )
             .0,
             Status::Fail
@@ -403,25 +395,29 @@ mod tests {
         // A writable home is no finding where Landlock controls file
         // access, and fails below a floor that names it.
         let mut writable_home = reported(sandboxed());
-        writable_home.process.unit_unenforced = vec![Home];
+        writable_home.process.unit_unenforced = Home.into();
         assert_eq!(
             sandbox_line(Daemon::Secrets, Some(&writable_home), &none).0,
             Status::Pass
         );
         assert_eq!(
-            sandbox_line(Daemon::Secrets, Some(&writable_home), &floors(&[Home], &[])).0,
+            sandbox_line(
+                Daemon::Secrets,
+                Some(&writable_home),
+                &floors(Home.into(), ProcessProtections::EMPTY)
+            )
+            .0,
             Status::Fail
         );
+        let served = HelperProtections::from(sesame_types::v1::HelperProtection::Serving);
         let mut helperless = reported(sandboxed());
-        helperless.process.helper_unenforced = vec![sesame_types::v1::HelperProtection::Serving];
+        helperless.process.helper_unenforced = served;
         assert_eq!(
             sandbox_line(Daemon::Secrets, Some(&helperless), &none).0,
             Status::Info
         );
         let serving = sesame_config::v1::SandboxConfig {
-            require_helper: sesame_types::v1::Floor::from(
-                [sesame_types::v1::HelperProtection::Serving].as_slice(),
-            ),
+            require_helper: sesame_types::v1::Floor::stated(served),
             ..sesame_config::v1::SandboxConfig::default()
         };
         assert_eq!(
@@ -443,9 +439,9 @@ mod tests {
             .unwrap(),
             kernel: sesame_types::v1::KernelEnforcement {
                 landlock: sesame_types::v1::LandlockEnforcement::FullyEnforced,
-                unenforced: vec![],
+                unenforced: SandboxProtections::EMPTY,
             },
-            required: vec![],
+            required: SandboxProtections::EMPTY,
             allowed_calls: 2,
         };
         let report = [
@@ -501,14 +497,12 @@ mod tests {
         assert!(wm["confinement"].is_null());
         assert!(wm["process"].is_null());
 
+        let mut locks = sesame_types::v1::VaultLocks::default();
+        locks.insert(work.clone(), true).unwrap();
         let observed = VaultsObserved::Observed {
             observed_ms_ago: 1500,
             active_profiles: vec![],
-            lock_state: sesame_types::v1::VaultInventory::Known(
-                std::collections::BTreeMap::from([(work.clone(), true)])
-                    .try_into()
-                    .unwrap(),
-            ),
+            lock_state: sesame_types::v1::VaultInventory::Known(locks),
             unrenewed: Some(sesame_types::v1::AccountFailure::Disconnected),
         };
         let document = status_json(&observed, &work, &[]).unwrap();

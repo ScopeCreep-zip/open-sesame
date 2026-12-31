@@ -5,36 +5,36 @@ use crate::v1::style::Paint as _;
 use anyhow::Context;
 use sesame_bus::v1::dialler::Dialler;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::Held;
+use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{OverlayRequest, Reply, SecurityLevel, Window, WindowManagerRequest};
 
 use super::helpers::{table, unexpected};
 use super::ipc::{Bus, rpc};
 
 /// The windows the window manager tracks, most recently used first.
-async fn list_windows(client: &Dialler) -> anyhow::Result<Vec<Window>> {
-    match rpc(
-        client,
-        WindowManagerRequest::WmListWindows,
-        SecurityLevel::Internal,
-    )
-    .await?
-    {
-        Reply::WmListWindows { windows } => Ok(windows),
-        other => Err(unexpected(&other)),
-    }
+async fn list_windows(client: &Dialler) -> anyhow::Result<Held<Reply, Vec<Window>>> {
+    let request = WindowManagerRequest::WmListWindows;
+    rpc(client, request, SecurityLevel::Internal)
+        .await?
+        .narrow(|reply| match reply {
+            Reply::WmListWindows { windows } => Some(windows),
+            _ => None,
+        })
+        .map_err(|other| unexpected(&other))
 }
 
 /// Ask the window manager to activate `window_id` (a window ID or app ID).
 async fn activate(client: &Dialler, window_id: &str) -> anyhow::Result<()> {
     let request = WindowManagerRequest::WmActivateWindow {
-        window_id: window_id.to_owned(),
+        window_id: Identifier::new(window_id).context("the window is named by no identifier")?,
     };
-    match rpc(client, request, SecurityLevel::Internal).await? {
+    match &*rpc(client, request, SecurityLevel::Internal).await? {
         Reply::WmActivateWindow { success: true } => Ok(()),
         Reply::WmActivateWindow { success: false } => {
             anyhow::bail!("the window manager could not activate window '{window_id}'")
         }
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -42,9 +42,9 @@ async fn activate(client: &Dialler, window_id: &str) -> anyhow::Result<()> {
 /// request was taken, not that the overlay is shown.
 async fn activate_overlay(client: &Dialler, activation: OverlayRequest) -> anyhow::Result<()> {
     let request = WindowManagerRequest::WmActivateOverlay { activation };
-    match rpc(client, request, SecurityLevel::Internal).await? {
+    match &*rpc(client, request, SecurityLevel::Internal).await? {
         Reply::WmActivateOverlay => Ok(()),
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -56,7 +56,7 @@ pub(crate) async fn cmd_wm_list(bus: &mut Bus) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut table = table(&["ID", "App", "Title", "Focused"]);
-    for w in &windows {
+    for w in &*windows {
         let focused = if w.is_focused {
             "yes".green().to_string()
         } else {
@@ -65,7 +65,7 @@ pub(crate) async fn cmd_wm_list(bus: &mut Bus) -> anyhow::Result<()> {
         table.add_row(vec![
             w.id.to_string(),
             w.app_id.to_string(),
-            w.title.clone(),
+            w.title.to_string(),
             focused,
         ]);
     }
@@ -77,31 +77,26 @@ pub(crate) async fn cmd_wm_list(bus: &mut Bus) -> anyhow::Result<()> {
 /// its keys, what it is, and whether a key focuses it or launches it.
 pub(crate) async fn cmd_wm_hints(bus: &mut Bus) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    let hints = match rpc(
-        client,
-        WindowManagerRequest::WmHints,
-        SecurityLevel::Internal,
-    )
-    .await?
-    {
-        Reply::WmHints { hints } => hints,
-        other => return Err(unexpected(&other)),
+    let request = WindowManagerRequest::WmHints;
+    let reply = rpc(client, request, SecurityLevel::Internal).await?;
+    let Reply::WmHints { hints } = &*reply else {
+        return Err(unexpected(&reply));
     };
     if hints.is_empty() {
         println!("{}", "No hint keys assigned.".dimmed());
         return Ok(());
     }
     let mut table = table(&["Keys", "App", "Title", "Key"]);
-    for hint in &hints {
+    for hint in hints {
         let action = if hint.open {
             "focuses".green().to_string()
         } else {
             "launches".to_string()
         };
         table.add_row(vec![
-            hint.keys.to_uppercase(),
-            hint.app.clone(),
-            hint.title.clone(),
+            hint.keys.as_str().to_uppercase(),
+            hint.app.to_string(),
+            hint.title.to_string(),
             action,
         ]);
     }
@@ -128,7 +123,11 @@ pub(crate) async fn cmd_wm_switch(bus: &mut Bus, backward: bool) -> anyhow::Resu
         return Ok(());
     };
     activate(client, &target.id.to_string()).await?;
-    println!("Switched to: {} ({})", target.title.green(), target.app_id);
+    println!(
+        "Switched to: {} ({})",
+        target.title.as_str().green(),
+        target.app_id
+    );
     Ok(())
 }
 
@@ -348,14 +347,15 @@ mod tests {
     };
 
     fn window(title: &str) -> Window {
-        Window::new(WindowId::new(), AppId::new(title), title.into(), false)
+        Window::new(WindowId::new(), AppId::new(title).unwrap(), title, false)
     }
 
     #[test]
     fn switch_targets_previous_forward_and_oldest_backward() {
         let windows = [window("focused"), window("previous"), window("oldest")];
-        assert_eq!(switch_target(&windows, false).unwrap().title, "previous");
-        assert_eq!(switch_target(&windows, true).unwrap().title, "oldest");
+        let title = |backward| switch_target(&windows, backward).unwrap().title.as_str();
+        assert_eq!(title(false), "previous");
+        assert_eq!(title(true), "oldest");
         assert!(switch_target(&windows[..1], false).is_none());
         assert!(switch_target(&[], true).is_none());
     }

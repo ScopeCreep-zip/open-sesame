@@ -353,7 +353,10 @@ async fn run_launch(bus: &mut Bus, sub: LaunchCmd) -> anyhow::Result<()> {
             profile,
         } => {
             let target = match name {
-                Some(name) if !all => sesame_types::v1::ForgetTarget::App { name, query },
+                Some(name) if !all => sesame_types::v1::ForgetTarget::App {
+                    name: launch::named("the application", &name)?,
+                    query: query.map(Into::into),
+                },
                 _ => sesame_types::v1::ForgetTarget::All,
             };
             launch::cmd_launch_forget(bus, target, profile).await
@@ -464,24 +467,34 @@ mod tests {
         let path = sesame_auth::v1::VaultMetadata::path(&layout, &profile).unwrap();
         sesame_layout::v1::file::write(
             &path,
-            br#"{"version":3,"enrolled_factors":[],"auth_policy":"Any","created_at":0,
-                "policy_changed_at":0,"kdf":"Argon2id","hkdf":"Blake3","private-field":true}"#,
+            // This version, then a field its record does not have.
+            b"\xa2\x00\x04\x18\x63\x6dprivate-field",
             sesame_layout::v1::file::Mode::OwnerOnly,
         )
         .unwrap();
+        let owner = Governance::start();
         let cause =
-            sesame_auth::v1::VaultMetadata::load(&Governance::start().scope(), &layout, &profile)
-                .unwrap_err();
+            sesame_types::v1::exact::test_seams::finished(sesame_auth::v1::VaultMetadata::load(
+                &owner.scope(),
+                &layout,
+                &profile,
+                std::future::pending(),
+            ))
+            .unwrap_err();
         let error = anyhow::Error::new(cause).context("unlock");
-        let (class, line, column) =
-            sesame_types::v1::PrivateCause::decoder_position(error.as_ref()).unwrap();
-        assert_eq!(class, sesame_types::v1::archive::Class::Data);
-        assert_eq!(line, 2);
-        assert!(column > 0);
+        assert_eq!(
+            sesame_types::v1::PrivateCause::decode_class(error.as_ref()),
+            Some(sesame_types::v1::exact::DecodeError::Malformed)
+        );
         assert!(!format!("{error:#} {error:?}").contains("private-field"));
         assert_eq!(
             diagnostic(&error),
-            format!("unlock: corrupt vault metadata {}", path.display())
+            format!(
+                "unlock: vault metadata {} is corrupt, or was written by a release before \
+                 version {}",
+                path.display(),
+                sesame_auth::v1::VAULT_META_VERSION
+            )
         );
     }
 

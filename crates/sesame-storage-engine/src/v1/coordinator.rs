@@ -33,6 +33,7 @@
 
 use std::sync::{Arc, Mutex, TryLockError};
 
+use dcbor::{TryClone, TryReserveError};
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::operation::{
     ActionId, OperationFailure, OperationState, OperationStatus,
@@ -157,7 +158,7 @@ pub enum CoordinatorError {
     #[error("operation journal failed")]
     Journal(#[from] JournalAppendError),
     #[error("operation outcome storage unavailable")]
-    OutcomeStorage(#[from] std::collections::TryReserveError),
+    OutcomeStorage(#[from] TryReserveError),
     #[error("operation {operation_id} requires recovery")]
     RecoveryRequired {
         operation_id: OperationId,
@@ -228,6 +229,7 @@ impl<B: StorageBackend> Coordinator<B> {
 
     fn executor(&self) -> JournalDriver<'_, B> {
         JournalDriver {
+            owner: &self.owner,
             backend: self.backend.as_ref(),
             journal: self.journal.as_ref(),
             clock: self.clock.as_ref(),
@@ -260,6 +262,12 @@ impl<B: StorageBackend> Coordinator<B> {
             })
     }
 
+    /// The digest of the backend's evidence, at preparation and again at
+    /// apply.
+    fn evidence_digest(&self, evidence: &B::Evidence) -> Result<Digest, CoordinatorError> {
+        plan_digest::<NativeEvidence<B::Evidence>, _>(&self.owner, evidence)
+    }
+
     fn derive(
         &self,
         spec: &WorkspaceStorageSpec,
@@ -288,14 +296,13 @@ impl<B: StorageBackend> Coordinator<B> {
         let (state, evidence) = self.inspection(spec)?;
         check_conflict(&state)?;
         let derived = self.derive(spec, &evidence)?;
-        let spec_digest = plan_digest(&self.owner, &Specification(spec))?;
-        let evidence_digest = plan_digest(&self.owner, &NativeEvidence(&evidence))?;
-        let effect_digest = plan_digest(&self.owner, &OrderedEffects(&derived.effects))?;
+        let spec_digest = plan_digest::<Specification, _>(&self.owner, spec)?;
+        let evidence_digest = self.evidence_digest(&evidence)?;
+        let effect_digest = effect_digest(&self.owner, &derived.effects)?;
         let prepared = self.plan_store.prepare(
             client,
             PreparePlan {
-                canonical_spec: WorkspaceStorageSpec::try_from(spec)
-                    .map_err(PlanStoreError::Storage)?,
+                canonical_spec: spec.try_clone().map_err(PlanStoreError::Storage)?,
                 payload: PreparedPayload {
                     evidence,
                     native_plan: derived.native_plan,
@@ -392,7 +399,7 @@ impl<B: StorageBackend> Coordinator<B> {
         }
         drop(state);
         let (reserved, evidence_digest) =
-            reserved.retryable(|_| plan_digest(&self.owner, &NativeEvidence(&evidence)))?;
+            reserved.retryable(|_| self.evidence_digest(&evidence))?;
         let record = reserved.record();
         if evidence_digest != record.evidence_digest || evidence != record.payload.evidence {
             reserved.cancel()?;
@@ -413,7 +420,7 @@ impl<B: StorageBackend> Coordinator<B> {
         current: DerivedPlan<B::NativePlan>,
     ) -> Result<OperationId, CoordinatorError> {
         let (reserved, digest) =
-            reserved.retryable(|_| plan_digest(&self.owner, &OrderedEffects(&current.effects)))?;
+            reserved.retryable(|_| effect_digest(&self.owner, &current.effects))?;
         let record = reserved.record();
         if digest != record.effect_digest {
             reserved.cancel()?;
@@ -455,14 +462,14 @@ impl<B: StorageBackend> Coordinator<B> {
                 operation_id,
                 plan_id: record.plan_id,
                 recovery_principal: client.recovery_principal(),
-                canonical_spec: WorkspaceStorageSpec::try_from(&record.canonical_spec)?,
+                canonical_spec: record.canonical_spec.try_clone()?,
                 spec_digest: record.spec_digest,
                 evidence_digest: record.evidence_digest,
                 effect_digest: record.effect_digest,
                 effects,
                 storage_identity,
                 protocol_version: record.protocol_version,
-                backend_version: sesame_types::v1::own_text(&record.backend_version)?,
+                backend_version: record.backend_version.try_clone()?,
                 actions,
             })
         })?;
@@ -632,8 +639,8 @@ impl<B: StorageBackend> Coordinator<B> {
         operation: &FoldedOperation<B::Action, B::Condition>,
         action_id: &ActionId,
     ) -> Result<ActionId, CoordinatorError> {
-        let pending = ActionId::try_from(action_id)?;
-        let reply = ActionId::try_from(action_id)?;
+        let pending = action_id.try_clone()?;
+        let reply = action_id.try_clone()?;
         let operation_id = operation.intent.operation_id;
         if let OperationState::Recovering { action_id: current } = &operation.state
             && current != action_id
@@ -790,11 +797,11 @@ impl<B: StorageBackend> Coordinator<B> {
 #[derive(Debug)]
 enum VerifiedOutcomeError {
     Incomplete,
-    Storage(std::collections::TryReserveError),
+    Storage(TryReserveError),
 }
 
-impl From<std::collections::TryReserveError> for VerifiedOutcomeError {
-    fn from(error: std::collections::TryReserveError) -> Self {
+impl From<TryReserveError> for VerifiedOutcomeError {
+    fn from(error: TryReserveError) -> Self {
         Self::Storage(error)
     }
 }
@@ -905,54 +912,56 @@ pub(super) fn observed_identity<A: NativeIntent, C: NativeIntent>(
 #[path = "coordinator_tests.rs"]
 mod tests;
 
-// Transparent projections preserve the compact JSON commitments through
-// reinspection. Each purpose has independent admission, including when a
-// backend's evidence happens to have the same shape as the specification.
-// The journal bounds the complete intent frame independently of these
-// transcripts, even when the byte ceilings coincide.
-#[derive(serde::Serialize)]
-#[serde(transparent)]
-struct Specification<'a>(&'a WorkspaceStorageSpec);
+// What a plan commits to, each a transcript of its own: the specification,
+// the backend's evidence, and the effects in their order. Each purpose has
+// independent admission, including when a backend's evidence happens to
+// have the same shape as the specification. The journal bounds the complete
+// intent frame independently of these transcripts, even when the byte
+// ceilings coincide.
+enum Specification {}
 
-impl exact::Payload for Specification<'_> {
-    type Storage = Vec<u8>;
-}
-
-impl Contract for Specification<'_> {
+impl Contract for Specification {
     const BYTES: usize = 4 * 1024 * 1024;
 }
 
-#[derive(serde::Serialize)]
-#[serde(transparent)]
-struct OrderedEffects<'a>(&'a [StorageEffect]);
+impl exact::Commits<WorkspaceStorageSpec> for Specification {}
 
-impl exact::Payload for OrderedEffects<'_> {
-    type Storage = Vec<u8>;
-}
+/// The effects as a list: their order is part of what is committed to.
+enum OrderedEffects {}
 
-impl Contract for OrderedEffects<'_> {
+impl Contract for OrderedEffects {
     const BYTES: usize = 4 * 1024 * 1024;
 }
 
-#[derive(serde::Serialize)]
-#[serde(transparent)]
-struct NativeEvidence<'a, T>(&'a T);
+impl exact::Commits<[StorageEffect]> for OrderedEffects {}
 
-impl<T: exact::Payload> exact::Payload for NativeEvidence<'_, T> {
-    type Storage = T::Storage;
-}
+/// The transcript contract of a backend's evidence `T`, whatever its shape.
+/// Never a value: it names the scope the evidence is committed under.
+pub struct NativeEvidence<T>(std::marker::PhantomData<fn() -> T>);
 
-impl<T> Contract for NativeEvidence<'_, T> {
+impl<T> Contract for NativeEvidence<T> {
     const BYTES: usize = 4 * 1024 * 1024;
 }
 
-/// Commit the compact JSON transcript without retaining a second copy.
-/// A serializer can fail after writing a prefix; only finalize on success.
-fn plan_digest(
+impl<T: exact::Encode> exact::Commits<T> for NativeEvidence<T> {}
+
+/// The digest of `effects` in their order, at preparation and again at
+/// apply.
+fn effect_digest(
     owner: &Governance,
-    value: &(impl exact::Payload<Storage = Vec<u8>> + exact::Encode + Contract),
+    effects: &[StorageEffect],
 ) -> Result<Digest, CoordinatorError> {
-    sesame_types::v1::archive::commitment(&owner.scope(), value)
+    plan_digest::<OrderedEffects, _>(owner, effects)
+}
+
+/// The digest of `value` under the transcript contract `C`: of its one
+/// encoding, so a value reinspected equal has the digest it had. Nothing is
+/// committed to where the value does not encode within the contract.
+fn plan_digest<C: exact::Commits<T>, T: exact::Encode + ?Sized>(
+    owner: &Governance,
+    value: &T,
+) -> Result<Digest, CoordinatorError> {
+    exact::commitment(&owner.scope::<C>(), value)
         .map(Digest::from_bytes)
         .map_err(|_| CoordinatorError::Digest)
 }

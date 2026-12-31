@@ -1,7 +1,8 @@
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
 use std::fmt;
 
 use super::error::{Error, Result};
+use super::exact::identifier::Identifier;
 
 /// OCI-style content-addressable reference for extensions and policies.
 ///
@@ -10,22 +11,18 @@ use super::error::{Error, Result};
 /// Examples:
 /// - `registry.example.com/org/extension:1.0.0`
 /// - `registry.example.com/org/extension:1.0.0@sha256:abc123`
-///
-/// Wire keys: 0 `registry`, 1 `principal`, 2 `scope`, 3 `revision`,
-/// 4 `provenance`. Each component is a spelling-sensitive identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct OciReference {
-    #[serde(with = "super::exact::identifier")]
-    pub registry: String,
-    #[serde(with = "super::exact::identifier")]
-    pub principal: String,
-    #[serde(with = "super::exact::identifier")]
-    pub scope: String,
-    #[serde(with = "super::exact::identifier")]
-    pub revision: String,
-    #[serde(with = "super::exact::identifier::optional")]
-    pub provenance: Option<String>,
+    #[cbor(n = 0)]
+    pub registry: Identifier,
+    #[cbor(n = 1)]
+    pub principal: Identifier,
+    #[cbor(n = 2)]
+    pub scope: Identifier,
+    #[cbor(n = 3)]
+    pub revision: Identifier,
+    #[cbor(n = 4)]
+    pub provenance: Option<Identifier>,
 }
 
 impl OciReference {
@@ -35,10 +32,20 @@ impl OciReference {
     ///
     /// # Errors
     ///
-    /// Returns `Error::Validation` if the input is empty or malformed.
+    /// Returns `Error::Validation` if the input is empty or malformed, naming
+    /// the component and nothing of its text.
     pub fn parse(input: &str) -> Result<Self> {
         input.parse()
     }
+}
+
+/// The component `name`, which is neither empty nor holds a control character.
+fn component(name: &str, value: &str) -> Result<Identifier> {
+    value.parse().map_err(|_| {
+        Error::Validation(format!(
+            "OCI reference {name} must be nonempty and hold no control character"
+        ))
+    })
 }
 
 impl std::str::FromStr for OciReference {
@@ -48,61 +55,28 @@ impl std::str::FromStr for OciReference {
         if s.is_empty() {
             return Err(Error::Validation("OCI reference must not be empty".into()));
         }
-        super::exact::identifier::admit(s)
-            .map_err(|_| Error::Validation("invalid OCI reference".into()))?;
-
-        // Split off provenance (@...)
         let (main, provenance) = match s.rsplit_once('@') {
-            Some((m, p)) if !p.is_empty() => (m, Some(p.to_owned())),
-            Some((_, _)) => {
-                return Err(Error::Validation(
-                    "OCI reference has empty provenance after '@'".into(),
-                ));
-            }
+            Some((main, provenance)) => (main, Some(component("provenance", provenance)?)),
             None => (s, None),
         };
-
-        // Split off revision (:...)
-        let (path, revision) = match main.rsplit_once(':') {
-            Some((p, r)) if !r.is_empty() => (p, r.to_owned()),
-            Some((_, _)) => {
-                return Err(Error::Validation(
-                    "OCI reference has empty revision after ':'".into(),
-                ));
-            }
-            None => {
-                return Err(Error::Validation(
-                    "OCI reference missing ':revision'".into(),
-                ));
-            }
+        let (path, revision) = main
+            .rsplit_once(':')
+            .ok_or_else(|| Error::Validation("OCI reference missing ':revision'".into()))?;
+        // A scope may hold '/' itself.
+        let mut segments = path.splitn(3, '/');
+        let (Some(registry), Some(principal), Some(scope)) =
+            (segments.next(), segments.next(), segments.next())
+        else {
+            return Err(Error::Validation(
+                "OCI reference path must have at least 3 segments (registry/principal/scope)"
+                    .into(),
+            ));
         };
-
-        // Split path into registry/principal/scope (at least 3 segments)
-        let segments: Vec<&str> = path.splitn(3, '/').collect();
-        if segments.len() < 3 {
-            return Err(Error::Validation(format!(
-                "OCI reference path must have at least 3 segments (registry/principal/scope), got {}",
-                segments.len()
-            )));
-        }
-
-        for (name, val) in [
-            ("registry", segments[0]),
-            ("principal", segments[1]),
-            ("scope", segments[2]),
-        ] {
-            if val.is_empty() {
-                return Err(Error::Validation(format!(
-                    "OCI reference {name} must not be empty"
-                )));
-            }
-        }
-
         Ok(Self {
-            registry: segments[0].to_owned(),
-            principal: segments[1].to_owned(),
-            scope: segments[2].to_owned(),
-            revision,
+            registry: component("registry", registry)?,
+            principal: component("principal", principal)?,
+            scope: component("scope", scope)?,
+            revision: component("revision", revision)?,
             provenance,
         })
     }
@@ -115,9 +89,82 @@ impl fmt::Display for OciReference {
             "{}/{}/{}:{}",
             self.registry, self.principal, self.scope, self.revision
         )?;
-        if let Some(ref prov) = self.provenance {
-            write!(f, "@{prov}")?;
+        if let Some(provenance) = &self.provenance {
+            write!(f, "@{provenance}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::exact::test_seams::{refuses, vector};
+
+    #[test]
+    fn a_reference_is_its_components_in_text_and_on_the_wire() {
+        for (text, provenance, wire) in [
+            (
+                "r.io/org/ext:1.0@sha256:abc",
+                Some("sha256:abc"),
+                &b"\xa5\x00\x44r.io\x01\x43org\x02\x43ext\x03\x431.0\x04\x4asha256:abc"[..],
+            ),
+            (
+                "r.io/org/ext:1.0",
+                None,
+                b"\xa4\x00\x44r.io\x01\x43org\x02\x43ext\x03\x431.0",
+            ),
+        ] {
+            let reference = OciReference::parse(text).unwrap();
+            assert_eq!(reference.registry.as_str(), "r.io");
+            assert_eq!(reference.principal.as_str(), "org");
+            assert_eq!(reference.scope.as_str(), "ext");
+            assert_eq!(reference.revision.as_str(), "1.0");
+            assert_eq!(
+                reference.provenance.as_ref().map(Identifier::as_str),
+                provenance
+            );
+            assert_eq!(reference.to_string(), text);
+            vector(&reference, wire);
+        }
+        for wire in [
+            // An empty registry, no revision, and a null provenance.
+            &b"\xa4\x00\x40\x01\x43org\x02\x43ext\x03\x431.0"[..],
+            b"\xa3\x00\x44r.io\x01\x43org\x02\x43ext",
+            b"\xa5\x00\x44r.io\x01\x43org\x02\x43ext\x03\x431.0\x04\xf6",
+        ] {
+            refuses::<OciReference>(wire);
+        }
+    }
+
+    #[test]
+    fn a_malformed_reference_is_refused_without_its_text() {
+        let long = "a".repeat(65536);
+        for text in [
+            "",
+            " ",
+            "/",
+            "//",
+            ":",
+            "@",
+            "a@",
+            "@a",
+            "a:b@c",
+            "\0",
+            "\0\0\0",
+            &long,
+            "r.io/org/ext",
+            "r.io/ext:1.0",
+            "r.io/org/ext:",
+            "r.io//ext:1.0",
+            "r.io/org/ext:1.0@",
+            "r.io/org/e\0t:1.0",
+            "///:",
+            ":@",
+        ] {
+            assert!(OciReference::parse(text).is_err(), "{text:?}");
+        }
+        let error = OciReference::parse("private-marker/org:1").unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("private-marker"));
     }
 }

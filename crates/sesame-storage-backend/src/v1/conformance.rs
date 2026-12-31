@@ -249,7 +249,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use serde::{Deserialize, Serialize};
+    use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, TryClone, TryReserveError};
     use sesame_storage_types::v1::plan::InterruptionRequirement;
     use sesame_storage_types::v1::recovery::{ConvergencePolicy, RecoveryPolicy};
     use sesame_storage_types::v1::scope::AccountName;
@@ -258,9 +258,12 @@ mod tests {
         StorageHealth, StorageIdentityState, WorkspaceStorageCapabilities, WorkspaceStorageState,
     };
 
-    use super::super::{ConditionResult, DerivedPlan, InvalidIntent, NativeAction, NativeIntent};
+    use super::super::{
+        ConditionResult, DerivedPlan, InvalidIntent, NativeAction, NativeIntent, ReplayError,
+        StoredAction,
+    };
     use super::*;
-    use sesame_types::v1::{archive, exact::Payload};
+    use sesame_types::v1::exact::{self, EncodeError, Payload};
 
     /// One clause the model backend breaks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,16 +292,18 @@ mod tests {
         Made(bool),
     }
 
-    #[derive(PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(transparent)]
+    /// The durable form of both intents: a number.
+    #[derive(PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
     struct Code(u8);
 
     impl Payload for Code {
         type Storage = Vec<u8>;
     }
+
     impl Payload for Make {
         type Storage = Vec<u8>;
     }
+
     impl Payload for Is {
         type Storage = Vec<u8>;
     }
@@ -308,7 +313,7 @@ mod tests {
         static REMAINING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
-    fn acquire() -> Result<(), std::collections::TryReserveError> {
+    fn acquire() -> Result<(), TryReserveError> {
         if let Some(left) = REMAINING.take() {
             if left == 0 {
                 return Vec::<u8>::new().try_reserve_exact(usize::MAX);
@@ -365,14 +370,14 @@ mod tests {
 
     #[test]
     fn refusal_reclaims_only_the_acquired_native_fields() {
-        let source = [Model::action("first"), Model::action("second")];
+        let source = vec![Model::action("first"), Model::action("second")];
         for admitted in 0..6 {
             RELEASES.set(0);
             REMAINING.set(Some(admitted));
-            assert!(NativeAction::retain_all(&source).is_err());
+            assert!(source.try_clone().is_err());
             assert_eq!(RELEASES.get(), admitted);
             assert_eq!(REMAINING.get(), None);
-            let retained = NativeAction::retain_all(&source).unwrap();
+            let retained = source.try_clone().unwrap();
             assert_eq!(retained, source);
             for (copy, original) in retained.into_iter().zip(&source) {
                 assert_ne!(
@@ -385,20 +390,34 @@ mod tests {
         }
     }
 
-    impl NativeIntent for Make {
-        type Durable = Code;
-
-        fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
+    impl TryClone for Make {
+        fn try_clone(&self) -> Result<Self, TryReserveError> {
             acquire()?;
             Ok(Self::Thing)
         }
+    }
+
+    impl TryClone for Is {
+        fn try_clone(&self) -> Result<Self, TryReserveError> {
+            acquire()?;
+            let Self::Made(value) = self;
+            Ok(Self::Made(*value))
+        }
+    }
+
+    impl NativeIntent for Make {
+        type Durable = Code;
 
         fn durable(&self) -> &Code {
             &Code(2)
         }
 
-        fn replay(value: Code) -> Result<Self, InvalidIntent> {
-            (value.0 == 2).then_some(Self::Thing).ok_or(InvalidIntent)
+        fn replay(stored: &Code) -> Result<Self, ReplayError> {
+            if stored.0 == 2 {
+                Ok(Self::Thing)
+            } else {
+                Err(InvalidIntent.into())
+            }
         }
 
         fn reclaim(self) {
@@ -409,12 +428,6 @@ mod tests {
     impl NativeIntent for Is {
         type Durable = Code;
 
-        fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
-            acquire()?;
-            let Self::Made(value) = self;
-            Ok(Self::Made(*value))
-        }
-
         fn durable(&self) -> &Code {
             match self {
                 Self::Made(false) => &Code(0),
@@ -422,11 +435,11 @@ mod tests {
             }
         }
 
-        fn replay(value: Code) -> Result<Self, InvalidIntent> {
-            match value.0 {
+        fn replay(stored: &Code) -> Result<Self, ReplayError> {
+            match stored.0 {
                 0 => Ok(Self::Made(false)),
                 1 => Ok(Self::Made(true)),
-                _ => Err(InvalidIntent),
+                _ => Err(InvalidIntent.into()),
             }
         }
 
@@ -439,51 +452,71 @@ mod tests {
         const BYTES: usize = 1024;
     }
 
+    /// `{0: "make", 1: 0, 2: 2, 3: 0, 4: 1, 5: 1,
+    ///   6: {0: {0: 0, 1: 0}, 1: {0: 0, 1: 0}}}`: [`Model::action`] named
+    /// `make`, its intents the codes 2, 0 and 1 at bytes 10, 12 and 14.
+    const RECORDED: &[u8] = b"\xa7\x00\x64make\x01\x00\x02\x02\x03\x00\x04\x01\x05\x01\
+        \x06\xa2\x00\xa2\x00\x00\x01\x00\x01\xa2\x00\x00\x01\x00";
+
+    /// An action is recorded as its intents' durable forms, within its
+    /// bound. A record is lent: the native action is replayed from it into
+    /// storage of its own, and an intent outside its domain replays to
+    /// nothing, reclaiming what was replayed before it.
     #[test]
-    fn non_serde_intent_round_trips_only_through_its_bounded_representation() {
+    fn an_intent_is_recorded_in_its_durable_form_and_replayed_from_a_lent_record() {
+        use sesame_types::v1::exact::test_seams::{complete, refuses};
+
         let action = Model::action("make");
         let owner = sesame_types::v1::exact::driver::Governance::start();
         let scope = owner.scope::<NativeAction<Make, Is>>();
-        let bytes = archive::encode_public(&scope, &action).unwrap();
-        let length = bytes.len();
+        assert_eq!(exact::encode_bounded(&scope, &action).unwrap(), RECORDED);
+        let length = RECORDED.len();
         assert_eq!(
-            archive::encode_public(&scope.within_transport(length), &action).unwrap(),
-            bytes
+            exact::encode_bounded(&scope.within_transport(length), &action).unwrap(),
+            RECORDED
         );
         assert!(matches!(
-            archive::encode_public(&scope.within_transport(length - 1), &action),
-            Err(archive::PublicError::Output(
-                sesame_types::v1::OutputError::TooLarge
-            ))
+            exact::encode_bounded(&scope.within_transport(length - 1), &action),
+            Err(EncodeError::TooLarge)
         ));
-        let replayed: NativeAction<Make, Is> = archive::decode(&bytes).unwrap();
-        assert_eq!(replayed, action);
-        RELEASES.set(0);
-        drop(replayed);
-        assert_eq!(RELEASES.get(), 3);
-        let text = std::str::from_utf8(&bytes).unwrap();
-        for (count, (field, code)) in [("action", 2), ("precondition", 0), ("postcondition", 1)]
-            .into_iter()
-            .enumerate()
+        complete(RECORDED, |stored: &StoredAction<Make, Is>| {
+            let replayed = NativeAction::<Make, Is>::replay(stored).unwrap();
+            assert_eq!(replayed, action);
+            assert_ne!(
+                replayed.action_id.as_str().as_ptr(),
+                stored.action_id.as_str().as_ptr()
+            );
+            RELEASES.set(0);
+            drop(replayed);
+            assert_eq!(RELEASES.get(), 3);
+        });
+        for (replayed_before, (field, at)) in
+            [("action", 10), ("precondition", 12), ("postcondition", 14)]
+                .into_iter()
+                .enumerate()
         {
-            let invalid = text.replace(&format!("\"{field}\":{code}"), &format!("\"{field}\":3"));
-            assert_ne!(invalid, text);
-            RELEASES.set(0);
-            assert!(archive::decode::<NativeAction<Make, Is>>(invalid.as_bytes()).is_err());
-            assert_eq!(RELEASES.get(), count, "{field}");
-            RELEASES.set(0);
-            let list = format!("[{text},{invalid}]");
-            assert!(archive::decode::<Vec<NativeAction<Make, Is>>>(list.as_bytes()).is_err());
-            assert_eq!(RELEASES.get(), 3 + count, "{field}");
+            let mut invalid = RECORDED.to_vec();
+            invalid[at] = 3;
+            complete(&invalid, |stored: &StoredAction<Make, Is>| {
+                RELEASES.set(0);
+                assert!(
+                    matches!(
+                        NativeAction::<Make, Is>::replay(stored),
+                        Err(ReplayError::Invalid(InvalidIntent))
+                    ),
+                    "{field}"
+                );
+                assert_eq!(RELEASES.get(), replayed_before, "{field}");
+            });
         }
-        RELEASES.set(0);
-        let interrupted = format!("[{text},");
-        assert!(archive::decode::<Vec<NativeAction<Make, Is>>>(interrupted.as_bytes()).is_err());
-        assert_eq!(RELEASES.get(), 3);
-        let late = br#"{"postcondition":1,"action":2,"precondition":0,"extra":0}"#;
-        RELEASES.set(0);
-        assert!(archive::decode::<NativeAction<Make, Is>>(late).is_err());
-        assert_eq!(RELEASES.get(), 3);
+        // An eighth key, and a record with no convergence.
+        let mut extended = RECORDED.to_vec();
+        extended[0] = 0xa8;
+        extended.extend([0x07, 0x00]);
+        refuses::<StoredAction<Make, Is>>(&extended);
+        let mut cut = RECORDED[..15 + 2].to_vec();
+        cut[0] = 0xa6;
+        refuses::<StoredAction<Make, Is>>(&cut);
     }
 
     /// The smallest backend that holds the contract: one thing, made or
@@ -549,7 +582,7 @@ mod tests {
         }
     }
 
-    #[derive(PartialEq, Eq, Serialize)]
+    #[derive(PartialEq, Eq, CBORBoundedEncodable)]
     struct Observation(bool);
 
     impl sesame_types::v1::exact::Payload for Observation {
@@ -592,7 +625,8 @@ mod tests {
                 interruption: InterruptionRequirement::None,
                 native_plan: makes,
                 storage_identity: None,
-                backend_version: "model".into(),
+                backend_version: sesame_types::v1::exact::identifier::Build::new("model")
+                    .expect("a fixed label"),
             })
         }
 

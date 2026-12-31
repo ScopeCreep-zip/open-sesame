@@ -228,6 +228,41 @@ mod tests {
     }
 
     #[test]
+    fn addresses_and_spellings_on_the_default_port() {
+        let identity = |host: &str, repository: &str| {
+            RemoteIdentity::new(
+                GitHost::new(host).unwrap(),
+                NamespacePath::new("Org").unwrap(),
+                RepositoryName::from_spelling(repository).unwrap(),
+            )
+        };
+        for (host, repository, https, ssh) in [
+            (
+                "192.0.2.40",
+                "compiler",
+                "https://192.0.2.40/Org/compiler",
+                "git@192.0.2.40:Org/compiler.git",
+            ),
+            (
+                "::1",
+                "repo",
+                "https://[::1]/Org/repo",
+                "git@[::1]:Org/repo.git",
+            ),
+            (
+                "github.com",
+                "Repo.git",
+                "https://github.com/Org/Repo.git",
+                "git@github.com:Org/Repo.git.git",
+            ),
+        ] {
+            let identity = identity(host, repository);
+            assert_eq!(RemoteEndpoint::https(identity.clone()).to_url(), https);
+            assert_eq!(RemoteEndpoint::ssh(identity).to_url(), ssh);
+        }
+    }
+
+    #[test]
     fn identity_preserved() {
         let id = github_identity();
         let ep = RemoteEndpoint::https(id.clone());

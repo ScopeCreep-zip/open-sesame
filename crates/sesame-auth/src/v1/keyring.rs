@@ -13,13 +13,12 @@
 //! password, so there is nothing to brute-force offline.
 
 use crate::v1::AuthError;
-use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend};
+use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend, audit_metadata};
 use crate::v1::vault_meta::VaultKeying;
 use crate::v1::wrapped_key::WrappedKey;
 use sesame_crypto::v1::{EncryptionKey, SecureBytes};
 use sesame_layout::v1::{Layout, VaultFile};
 use sesame_types::v1::{AuthFactorId, CredentialId, CredentialStore, TrustProfileName};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -114,10 +113,10 @@ impl VaultAuthBackend for PlatformKeyringBackend {
         let master_key = wrapped.unwrap(&self.kek(profile).await?)?;
         Ok(UnlockOutcome {
             master_key,
-            audit_metadata: BTreeMap::from([
-                ("backend".into(), "platform-keyring".into()),
-                ("store".into(), self.store.vendor().into()),
-            ]),
+            audit_metadata: audit_metadata([
+                ("backend", self.backend_id()),
+                ("store", self.store.vendor()),
+            ])?,
             factor_id: AuthFactorId::PlatformKeyring,
         })
     }
@@ -272,7 +271,8 @@ mod tests {
             GuardedRecord::try_from(master_key().as_bytes()).unwrap()
         );
         assert_eq!(outcome.factor_id, AuthFactorId::PlatformKeyring);
-        assert_eq!(outcome.audit_metadata["store"], "memory");
+        let store = outcome.audit_metadata.get("store").unwrap();
+        assert_eq!(store.as_str(), "memory");
     }
 
     #[tokio::test]

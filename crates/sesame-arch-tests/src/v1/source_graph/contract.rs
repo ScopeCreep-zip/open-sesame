@@ -30,12 +30,10 @@ pub(super) fn inspect(
     check.visit_file(file);
 }
 
-// Inspect the same family table that generates dispatch. Storage parameters
-// (B and T) are not families and must not classify unrelated generic arguments.
+// Inspect the same family table that generates dispatch.
 struct RequestTypes {
     names: BTreeSet<String>,
     records: BTreeSet<String>,
-    aliases: BTreeSet<String>,
 }
 
 fn request_types() -> &'static RequestTypes {
@@ -64,12 +62,10 @@ fn request_types() -> &'static RequestTypes {
             })
             .collect();
         let mut records = BTreeSet::new();
-        let mut aliases = BTreeSet::new();
-        // The generated envelope is the input of Serves::of. Its owned
-        // alias and the explicit target are declared in the same macro.
-        names.extend(["RequestBody", "Request", "DaemonRequest"].map(String::from));
+        // The generated envelope is the input of Serves::of. The explicit
+        // target's request is a field of it.
+        names.extend(["Request", "DaemonRequest"].map(String::from));
         for source in [
-            include_str!("../../../../sesame-types/src/v1/events/borrowed.rs"),
             include_str!("../../../../sesame-bus/src/v1/carried.rs"),
             include_str!("../../../../sesame-bus/src/v1/dialler.rs"),
             include_str!("../../../../sesame-bus/src/v1/serve.rs"),
@@ -98,12 +94,6 @@ fn request_types() -> &'static RequestTypes {
                     {
                         names.insert(spelling(&record.ident));
                     }
-                    syn::Item::Type(alias)
-                        if type_name(&alias.ty).is_some_and(|name| names.contains(&name)) =>
-                    {
-                        aliases.insert(spelling(&alias.ident));
-                        names.insert(spelling(&alias.ident));
-                    }
                     _ => {}
                 }
             }
@@ -115,11 +105,7 @@ fn request_types() -> &'static RequestTypes {
                 names.insert(spelling(&alias.ident));
             }
         }
-        RequestTypes {
-            names,
-            records,
-            aliases,
-        }
+        RequestTypes { names, records }
     })
 }
 
@@ -128,6 +114,14 @@ fn copies(name: &str) -> bool {
         name,
         "clone" | "cloned" | "to_owned" | "to_string" | "to_vec" | "into"
     )
+}
+
+/// Whether calling `name` of a request's type makes a value of its arguments
+/// alone: a conversion, or a tuple variant, which the compiler's own lint
+/// holds to an initial capital.
+fn makes(name: &proc_macro2::Ident) -> bool {
+    let name = spelling(name);
+    name == "from" || name.starts_with(char::is_uppercase)
 }
 
 struct Contracts<'a> {
@@ -148,58 +142,28 @@ struct Bindings {
 
 impl Contracts<'_> {
     fn owner_type(&self, ty: &syn::Type) -> bool {
-        type_path(ty).is_some_and(|path| {
-            path.segments.last().is_some_and(|segment| {
-                let name = spelling(&segment.ident);
-                self.names.owners.contains(&name)
-                    || (path.segments.len() > 1 && request_types().aliases.contains(&name))
-            })
-        })
+        type_name(ty).is_some_and(|name| self.names.owners.contains(&name))
     }
 
     fn bindings<'a>(&mut self, items: impl Iterator<Item = &'a syn::Item>) {
         let mut aliases = Vec::new();
-        let mut imported = Vec::new();
         for item in items {
-            // A carrier alias can share its spelling with a local type. Only
-            // the unqualified binding is shadowed; a qualified use still resolves.
-            let declared = match item {
-                syn::Item::Struct(item) => Some(&item.ident),
-                syn::Item::Enum(item) => Some(&item.ident),
-                syn::Item::Union(item) => Some(&item.ident),
-                syn::Item::Type(item) => Some(&item.ident),
-                _ => None,
-            };
-            if let Some(id) = declared
-                && request_types().aliases.contains(&spelling(id))
-            {
-                self.names.owners.remove(&spelling(id));
-            }
             match item {
                 syn::Item::Use(item) => {
                     for (path, binding) in imports(&item.tree) {
                         if let (Some(name), Some(alias)) = (path.last(), binding) {
-                            if path.len() > 1 && request_types().aliases.contains(name) {
-                                imported.push(alias.clone());
-                            }
                             aliases.push((name.clone(), alias));
                         }
                     }
                 }
                 syn::Item::Type(item) => {
                     if let Some(name) = type_name(&item.ty) {
-                        if type_path(&item.ty).is_some_and(|path| path.segments.len() > 1)
-                            && request_types().aliases.contains(&name)
-                        {
-                            imported.push(spelling(&item.ident));
-                        }
                         aliases.push((name, spelling(&item.ident)));
                     }
                 }
                 _ => {}
             }
         }
-        self.names.owners.extend(imported);
         for names in [
             &mut self.names.codecs,
             &mut self.names.owners,
@@ -256,7 +220,7 @@ impl Contracts<'_> {
                 // Constructing an outgoing envelope does not receive a request.
                 // A conversion of an admitted borrow still carries its provenance.
                 self.owner_pattern(&path.path)
-                    && (path.path.segments.last().is_none_or(|s| s.ident != "from")
+                    && (path.path.segments.last().is_none_or(|s| !makes(&s.ident))
                         || call.args.iter().any(|arg| self.request(arg)))
             }
             _ => false,
@@ -304,7 +268,7 @@ impl Contracts<'_> {
             self.path,
             span.start().line,
             "codec-bound",
-            "use exact::Encode, Decode or DecodeOwned for internal representation bounds",
+            "bind an internal representation by exact::Encode or exact::Decode",
         ));
     }
 
@@ -640,22 +604,17 @@ async fn serve(memory: Memory, refused: RefusedWhat, hub: Hub) {
     }
 
     #[test]
-    fn local_selection_does_not_shadow_qualified_request_projections() {
+    fn a_received_request_is_followed_through_renamed_and_aliased_carriers() {
         let file = syn::parse_file(
             r"
-use sesame_bus::v1::serve::Selection as Received;
-type Lent = sesame_bus::v1::serve::Selection<'static, R, B, T>;
-fn record(selection: &Selection<'_>, received: Received, lent: Lent) {
-    let entry = selection.entry(profile, timestamp, sensitivity, preview);
-    rusqlite::params![entry.entry_id.as_uuid().to_string()];
-    let entry = received.entry();
-    rusqlite::params![entry.entry_id.as_uuid().to_string()];
-    lent.clone();
+use sesame_bus::v1::dialler::Served as Received;
+type Lent = sesame_bus::v1::dialler::Asked<R>;
+fn record(selection: &Selection<'_>, received: Received<R>, lent: Lent) {
+    selection.text.to_string();
+    received.request().profile.to_string();
+    lent.request().clone();
 }
 struct Selection<'a> { text: &'a str }
-fn serve(body: &sesame_bus::v1::serve::Selection<'_, R, B, T>) {
-    body.clone();
-}
 ",
         )
         .unwrap();
@@ -668,7 +627,7 @@ fn serve(body: &sesame_bus::v1::serve::Selection<'_, R, B, T>) {
         );
         assert_eq!(
             diagnostics.iter().map(|d| d.line).collect::<Vec<_>>(),
-            [8, 9, 13]
+            [6, 7]
         );
     }
 
@@ -730,6 +689,10 @@ fn aliases(q: Asked<R>) {
     let wrapped = Request::from(SecretsRequest::SecretList { profile: q.request().profile });
     wrapped.clone();
 }
+fn variants(q: Asked<R>) {
+    LauncherRequest::LaunchUsage(LaunchUsage { profile: None }).into();
+    LauncherRequest::LaunchUsage(q.request()).into();
+}
 ",
         )
         .unwrap();
@@ -737,7 +700,7 @@ fn aliases(q: Asked<R>) {
         inspect(Path::new("mod.rs"), "sesame-types", &file, &mut diagnostics);
         assert_eq!(
             diagnostics.iter().map(|d| d.line).collect::<Vec<_>>(),
-            [6, 7, 8, 9, 10, 13, 14, 19, 20, 21, 22, 24]
+            [6, 7, 8, 9, 10, 13, 14, 19, 20, 21, 22, 24, 28]
         );
     }
 
@@ -746,8 +709,8 @@ fn aliases(q: Asked<R>) {
         let file = syn::parse_file(
             r"
 use std::string::String as Text;
-use sesame_types::v1::SecretsBody as Body;
-fn receive(body: &Body<B>, unrelated: &str) {
+use sesame_types::v1::SecretsRequest as Body;
+fn receive(body: &Body, unrelated: &str) {
     if let Body::SecretGet { key, .. } = body {
         key.to_owned();
         key.to_string();

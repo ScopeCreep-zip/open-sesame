@@ -1,15 +1,21 @@
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 use std::fmt;
 
-/// Wire variants: 0 `Missing`, 1 `Invalid`, 2 `Unreadable`, 3 `Changed`, 4 `Unconfirmed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+use super::exact::Positive;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum EnrollmentFailure {
-    Missing = 0,
-    Invalid = 1,
-    Unreadable = 2,
-    Changed = 3,
-    Unconfirmed = 4,
+    #[cbor(n = 0)]
+    Missing,
+    #[cbor(n = 1)]
+    Invalid,
+    #[cbor(n = 2)]
+    Unreadable,
+    #[cbor(n = 3)]
+    Changed,
+    #[cbor(n = 4)]
+    Unconfirmed,
 }
 
 impl EnrollmentFailure {
@@ -33,26 +39,32 @@ impl fmt::Display for EnrollmentFailure {
     }
 }
 
-/// Wire variants: 0 `StoreUnreachable`, 1 `Enrollment` (0 `failure`), 2 `FactorRefused`,
-/// 3 `TimedOut`, 4 `StorageUnavailable`, 5 `AtCapacity`, 6 `Unconfirmed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum KeyringFailure {
     #[error("platform credential store unreachable")]
-    StoreUnreachable = 0,
+    #[cbor(n = 0)]
+    StoreUnreachable,
     #[error("{0}")]
-    Enrollment(EnrollmentFailure) = 1,
+    #[cbor(n = 1)]
+    Enrollment(EnrollmentFailure),
     #[error("platform keyring factor refused")]
-    FactorRefused = 2,
+    #[cbor(n = 2)]
+    FactorRefused,
     #[error("platform keyring request timed out before submission")]
-    TimedOut = 3,
+    #[cbor(n = 3)]
+    TimedOut,
     #[error("factor submission storage unavailable")]
-    StorageUnavailable = 4,
+    #[cbor(n = 4)]
+    StorageUnavailable,
     #[error("launcher at capacity")]
-    AtCapacity = 5,
+    #[cbor(n = 5)]
+    AtCapacity,
     #[error("factor submission unconfirmed")]
-    Unconfirmed = 6,
+    #[cbor(n = 6)]
+    Unconfirmed,
 }
 
 impl KeyringFailure {
@@ -70,35 +82,50 @@ impl KeyringFailure {
     }
 }
 
-/// Wire variants: 0 `Enrollment` (0 `failure`), 1 `PolicyUnavailable`, 2 `RegulationUnavailable`,
-/// 3 `Regulated` (0 `seconds`), 4 `NotEnrolled` (0 `factor`), 5 `MemoryUnavailable`,
-/// 6 `VerificationUnavailable`, 7 `KeyRejected`, 8 `CombinedKeyRejected`, 9 `Expired`, 10 `Lost`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum FactorFailure {
     #[error("{0}")]
-    Enrollment(EnrollmentFailure) = 0,
+    #[cbor(n = 0)]
+    Enrollment(EnrollmentFailure),
     #[error("no authorization policy is applied, so no vault is unlocked")]
-    PolicyUnavailable = 1,
+    #[cbor(n = 1)]
+    PolicyUnavailable,
     #[error("unlock attempts are not regulated, so no factor is taken")]
-    RegulationUnavailable = 2,
+    #[cbor(n = 2)]
+    RegulationUnavailable,
     #[error("unlock attempts are refused for {seconds} more seconds after repeated failures")]
-    Regulated { seconds: std::num::NonZeroU64 } = 3,
+    #[cbor(n = 3)]
+    Regulated {
+        #[cbor(n = 0)]
+        seconds: Positive,
+    },
     #[error("factor {factor} is not enrolled")]
-    NotEnrolled { factor: AuthFactorId } = 4,
+    #[cbor(n = 4)]
+    NotEnrolled {
+        #[cbor(n = 0)]
+        factor: AuthFactorId,
+    },
     #[error("protected memory unavailable; no attempt counted")]
-    MemoryUnavailable = 5,
+    #[cbor(n = 5)]
+    MemoryUnavailable,
     #[error("vault verification unavailable; no attempt counted")]
-    VerificationUnavailable = 6,
+    #[cbor(n = 6)]
+    VerificationUnavailable,
     #[error("the factor's key does not open the vault")]
-    KeyRejected = 7,
+    #[cbor(n = 7)]
+    KeyRejected,
     #[error("the submitted factors do not open the vault")]
-    CombinedKeyRejected = 8,
+    #[cbor(n = 8)]
+    CombinedKeyRejected,
     #[error("partial unlock expired; submit the factors again")]
-    Expired = 9,
+    #[cbor(n = 9)]
+    Expired,
     #[error("the partial unlock is no longer held")]
-    Lost = 10,
+    #[cbor(n = 10)]
+    Lost,
 }
 
 // ============================================================================
@@ -111,26 +138,43 @@ pub enum FactorFailure {
 /// Future backends (FIDO2, `YubiKey`, TPM, biometrics) are defined here
 /// to allow forward-compatible policy configuration before their backends
 /// are implemented.
-/// Wire variants: 0 `Password`, 1 `SshAgent`, 2 `PlatformKeyring`, 3 `Fido2`,
-/// 4 `Tpm`, 5 `Fingerprint`, 6 `Yubikey`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum AuthFactorId {
     /// Password-based authentication (Argon2id KDF).
-    Password = 0,
+    #[cbor(n = 0)]
+    Password,
     /// SSH agent key-based authentication (deterministic signature → KEK).
-    SshAgent = 1,
+    #[cbor(n = 1)]
+    SshAgent,
     /// The operating system's credential store holds a random KEK
     /// (`CredentialStore`): the Secret Service on Linux.
-    PlatformKeyring = 2,
+    #[cbor(n = 2)]
+    PlatformKeyring,
     /// FIDO2/WebAuthn hardware token.
-    Fido2 = 3,
+    #[cbor(n = 3)]
+    Fido2,
     /// TPM 2.0 or vTPM sealed key.
-    Tpm = 4,
+    #[cbor(n = 4)]
+    Tpm,
     /// Fingerprint biometric sensor.
-    Fingerprint = 5,
+    #[cbor(n = 5)]
+    Fingerprint,
     /// `YubiKey` OTP or challenge-response.
-    Yubikey = 6,
+    #[cbor(n = 6)]
+    Yubikey,
 }
 
 configuration_names!(AuthFactorId {
@@ -153,22 +197,25 @@ impl fmt::Display for AuthFactorId {
 ///
 /// Determines both the key wrapping scheme at init time and the unlock
 /// policy evaluation at unlock time.
-/// Wire variants: 0 `Any`, 1 `All`, 2 `Policy` (0 `policy`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum AuthCombineMode {
     /// Master key is random; independently wrapped under each factor's KEK.
     /// ANY single enrolled factor can unlock alone.
     #[default]
-    Any = 0,
+    #[cbor(n = 0)]
+    Any,
     /// Master key is derived from chaining ALL enrolled factors.
     /// Every enrolled factor must be provided at unlock time.
-    All = 1,
+    #[cbor(n = 1)]
+    All,
     /// Policy expression: some factors are always required, plus N additional
     /// from remaining enrolled factors. Key wrapping uses independent wraps
     /// (same as `Any`); policy enforcement is at the daemon level.
-    Policy(AuthPolicy) = 2,
+    #[cbor(n = 2)]
+    Policy(AuthPolicy),
 }
 
 /// Policy expression for multi-factor unlock requirements.
@@ -178,42 +225,20 @@ pub enum AuthCombineMode {
 /// enrolled factor (same as `Any`), but sesame-daemon-secrets requires that ALL
 /// `required` factors succeed plus `additional_required` from the remaining
 /// enrolled factors before releasing the master key.
-/// Wire keys: 0 `required`, 1 `additional_required`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct AuthPolicy {
     /// Factors that must ALWAYS succeed for every unlock attempt.
+    #[cbor(n = 0)]
     pub required: Vec<AuthFactorId>,
     /// How many ADDITIONAL enrolled factors (beyond `required`) must also succeed.
+    #[cbor(n = 1)]
     pub additional_required: u32,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{BorrowedReply, MessageStorage, Reply, TrustProfileName, exact};
-
-    fn check(reply: &Reply, bytes: &[u8]) {
-        let MessageStorage::Public(body) = reply.storage() else {
-            panic!("expected a public refusal")
-        };
-        assert_eq!(exact::encode(&body).unwrap(), bytes);
-        let wire = BorrowedReply::inspect(bytes).unwrap();
-        let retained = wire
-            .protect::<std::collections::TryReserveError>(
-                |_| panic!("unexpected secret"),
-                |_| panic!("unexpected preview"),
-            )
-            .unwrap();
-        drop(wire);
-        let MessageStorage::Public(body) = retained.storage() else {
-            panic!("retention changed storage")
-        };
-        assert_eq!(exact::encode(&body).unwrap(), bytes);
-        for end in 0..bytes.len() {
-            assert!(BorrowedReply::inspect(&bytes[..end]).is_err());
-        }
-    }
+    use crate::v1::exact::test_seams::{refuses, vector, wire_cases};
 
     #[test]
     fn enrollment_has_one_code_in_queries_and_submissions() {
@@ -244,100 +269,85 @@ mod tests {
                 "vault enrollment could not be confirmed; submit the factors again",
             ),
         ] {
-            assert_eq!(error.description(), description);
-            check(
-                &Reply::VaultAuthFailed {
-                    profile: TrustProfileName::try_from("p").unwrap(),
-                    error,
-                },
-                &[13, 1, b'p', number],
-            );
-            check_factor(FactorFailure::Enrollment(error), &[0, number]);
-            check_keyring(KeyringFailure::Enrollment(error), &[1, number]);
+            assert_eq!(error.to_string(), description);
+            vector(&error, &[number]);
+            vector(&FactorFailure::Enrollment(error), &[0x82, 0, number]);
+            vector(&KeyringFailure::Enrollment(error), &[0x82, 1, number]);
         }
-        for refused in [
-            b"\x0d\x01p\x05".as_slice(),
-            b"\x0d\x01p\x07private",
-            b"\x0d\x01p\x00private",
-            b"\x0b\x00\x00\x00\x00\x01p\x01\x00\x05",
-            b"\x0b\x00\x00\x00\x00\x01p\x01\x03\x00",
-            b"\x0b\x00\x00\x00\x00\x01p\x01\x04\x07",
-            b"\x0b\x00\x00\x00\x00\x01p\x01\x0b",
-            b"\x0b\x00\x00\x00\x00\x01p\x01\x07private",
-        ] {
-            assert!(BorrowedReply::inspect(refused).is_err());
-        }
-    }
-
-    fn check_keyring(reason: KeyringFailure, code: &[u8]) {
-        let reply = Reply::KeyringUnlockFailed {
-            profile: TrustProfileName::try_from("p").unwrap(),
-            reason,
-        };
-        check(&reply, &[&[24, 1, b'p'][..], code].concat());
+        refuses::<EnrollmentFailure>(&[5]);
+        refuses::<EnrollmentFailure>(b"\x67private");
+        refuses::<FactorFailure>(&[0x82, 0, 5]);
+        refuses::<KeyringFailure>(&[0x82, 1, 5]);
     }
 
     #[test]
     fn keyring_failures_reject_free_text_and_unknown_codes() {
         use KeyringFailure as K;
-        for (code, reason) in [
-            (0, K::StoreUnreachable),
-            (2, K::FactorRefused),
-            (3, K::TimedOut),
-            (4, K::StorageUnavailable),
-            (5, K::AtCapacity),
-            (6, K::Unconfirmed),
-        ] {
-            check_keyring(reason, &[code]);
+        wire_cases(&[
+            (&[0], K::StoreUnreachable),
+            (&[0x82, 1, 0], K::Enrollment(EnrollmentFailure::Missing)),
+            (&[2], K::FactorRefused),
+            (&[3], K::TimedOut),
+            (&[4], K::StorageUnavailable),
+            (&[5], K::AtCapacity),
+            (&[6], K::Unconfirmed),
+        ]);
+        for wire in [b"\x67private".as_slice(), b"\x82\x02\x62io", b"\x01"] {
+            refuses::<K>(wire);
         }
-        for input in [
-            b"\x18\x01p\x07".as_slice(),
-            b"\x18\x01p\x01\x05",
-            b"\x18\x01p\x07private",
-            b"\x18\x01p\x02io",
-        ] {
-            assert!(BorrowedReply::inspect(input).is_err());
-        }
-    }
-
-    fn check_factor(error: FactorFailure, code: &[u8]) {
-        let reply = Reply::Factor {
-            accepted: false,
-            unlock_complete: false,
-            remaining_factors: vec![],
-            remaining_additional: 0,
-            profile: TrustProfileName::try_from("p").unwrap(),
-            error: Some(error),
-        };
-        check(&reply, &[&[11, 0, 0, 0, 0, 1, b'p', 1][..], code].concat());
     }
 
     #[test]
     fn factor_refusals_preserve_the_duration_and_factor_without_free_text() {
         use FactorFailure as F;
-        for (failure, bytes) in [
-            (F::PolicyUnavailable, &[1][..]),
-            (F::RegulationUnavailable, &[2]),
+        wire_cases(&[
+            (&[0x82, 0, 0], F::Enrollment(EnrollmentFailure::Missing)),
+            (&[1], F::PolicyUnavailable),
+            (&[2], F::RegulationUnavailable),
             (
+                &[0x82, 3, 0xa1, 0, 0x18, 128],
                 F::Regulated {
-                    seconds: 128_u64.try_into().unwrap(),
+                    seconds: Positive::new_static::<128>(),
                 },
-                &[3, 128, 1],
             ),
             (
+                &[0x82, 4, 0xa1, 0, 1],
                 F::NotEnrolled {
                     factor: AuthFactorId::SshAgent,
                 },
-                &[4, 1],
             ),
-            (F::MemoryUnavailable, &[5]),
-            (F::VerificationUnavailable, &[6]),
-            (F::KeyRejected, &[7]),
-            (F::CombinedKeyRejected, &[8]),
-            (F::Expired, &[9]),
-            (F::Lost, &[10]),
-        ] {
-            check_factor(failure, bytes);
-        }
+            (&[5], F::MemoryUnavailable),
+            (&[6], F::VerificationUnavailable),
+            (&[7], F::KeyRejected),
+            (&[8], F::CombinedKeyRejected),
+            (&[9], F::Expired),
+            (&[10], F::Lost),
+        ]);
+        // No refusal lasts no time, and no factor has number 7.
+        refuses::<F>(&[0x82, 3, 0xa1, 0, 0]);
+        refuses::<F>(&[0x82, 4, 0xa1, 0, 7]);
+        assert_eq!(
+            F::Regulated {
+                seconds: Positive::new_static::<2>()
+            }
+            .to_string(),
+            "unlock attempts are refused for 2 more seconds after repeated failures"
+        );
+    }
+
+    #[test]
+    fn a_policy_states_its_factors_by_number() {
+        wire_cases(&[
+            (&[0], AuthCombineMode::Any),
+            (&[1], AuthCombineMode::All),
+            (
+                &[0x82, 2, 0xa2, 0, 0x82, 0, 6, 1, 1],
+                AuthCombineMode::Policy(AuthPolicy {
+                    required: vec![AuthFactorId::Password, AuthFactorId::Yubikey],
+                    additional_required: 1,
+                }),
+            ),
+        ]);
+        refuses::<AuthCombineMode>(&[0x82, 2, 0xa1, 0, 0x80]);
     }
 }

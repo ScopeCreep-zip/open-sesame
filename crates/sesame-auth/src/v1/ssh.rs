@@ -8,14 +8,13 @@
 
 use crate::v1::AuthError;
 use crate::v1::agent::Agent;
-use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend};
+use crate::v1::backend::{AuthInteraction, UnlockOutcome, VaultAuthBackend, audit_metadata};
 use crate::v1::ssh_types::{EnrollmentBlob, SshKeyType};
 use crate::v1::vault_meta::VaultKeying;
 use sesame_crypto::v1::{EncryptionKey, KeyContext, SecureBytes};
 use sesame_layout::v1::{Layout, VaultFile};
 use sesame_types::v1::AuthFactorId;
 use sesame_types::v1::TrustProfileName;
-use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
@@ -283,11 +282,11 @@ impl VaultAuthBackend for SshAgentBackend {
             .map_err(AuthError::of_unwrap)?;
         Ok(UnlockOutcome {
             master_key,
-            audit_metadata: BTreeMap::from([
-                ("backend".into(), "ssh-agent".into()),
-                ("ssh_fingerprint".into(), blob.key_fingerprint.clone()),
-                ("key_type".into(), blob.key_type.wire_name().into()),
-            ]),
+            audit_metadata: audit_metadata([
+                ("backend", self.backend_id()),
+                ("ssh_fingerprint", blob.key_fingerprint.as_str()),
+                ("key_type", blob.key_type.wire_name()),
+            ])?,
             factor_id: AuthFactorId::SshAgent,
         })
     }

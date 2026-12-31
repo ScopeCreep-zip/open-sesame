@@ -23,8 +23,10 @@ sesame-platform-unix = { workspace = true }
 # Descriptor-relative inspection and repair (openat2, fstatat, mkdirat,
 # fchown, fchmod).
 rustix = { workspace = true, features = ["fs"] }
-serde = { workspace = true }
+# The encoding bindings of the evidence, actions and conditions it records.
+dcbor = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-serde_json = { workspace = true }
+# Checks of a record against bytes written by hand.
+sesame-types = { workspace = true, features = ["test-seams"] }
 tempfile = { workspace = true }

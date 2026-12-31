@@ -32,7 +32,7 @@ const KERNEL_EXPECTED: &str = "Expected: the kernel enforces every sandbox prote
 /// and one that lacks none passes.
 #[cfg(target_os = "linux")]
 fn landlock_verdict(
-    gaps: &[sesame_types::v1::SandboxProtection],
+    gaps: sesame_types::v1::SandboxProtections,
     require: &sesame_types::v1::Floor<sesame_types::v1::SandboxProtection>,
 ) -> (Status, String) {
     use sesame_types::v1::describe;
@@ -62,8 +62,8 @@ fn kernel_check(layout: &Layout) -> anyhow::Result<Check> {
         let config =
             sesame_config::v1::load_config(layout).context("Failed to load configuration")?;
         let gaps = sesame_platform_linux::v1::sandbox::kernel_gaps();
-        let (status, description) = landlock_verdict(&gaps, &config.global.sandbox.require);
-        let enforcement = sesame_platform_linux::v1::sandbox::landlock_enforcement(&gaps);
+        let (status, description) = landlock_verdict(gaps, &config.global.sandbox.require);
+        let enforcement = sesame_platform_linux::v1::sandbox::landlock_enforcement(gaps);
         (
             status,
             format!("release={release} landlock={enforcement}"),
@@ -339,7 +339,7 @@ pub(crate) enum StorageHelper {
     /// One is installed and this host's kernel lacks what it serves a
     /// connection with: the members it does not run without. Its units
     /// are conditioned on the kernel, so nothing is bound.
-    Unserved(Vec<sesame_types::v1::PeerAttestation>),
+    Unserved(sesame_types::v1::PeerAttestations),
     /// One is installed, the kernel has what it needs, and its socket is
     /// not bound: its socket unit is not started. A package that enables
     /// the unit and starts none, and one that leaves both to the
@@ -371,7 +371,9 @@ pub(crate) fn storage_helper_verdict(
     observed: &StorageHelper,
     floor: &sesame_types::v1::Floor<sesame_types::v1::HelperProtection>,
 ) -> Check {
-    use sesame_types::v1::{Condition, HelperProtection, describe, enforced, names};
+    use sesame_types::v1::{
+        Condition, HelperProtection, HelperProtections, describe, enforced, names,
+    };
     const ID: &str = "platform.storage_helper";
     const EXPECTED: &str = "Expected: state=serving with every helper protection enforced. \
                             Fail: state=failed, or a protection below the [global.sandbox] \
@@ -379,7 +381,8 @@ pub(crate) fn storage_helper_verdict(
     // The measured cause of each state, stated before what is off.
     let measured = match observed {
         StorageHelper::Serving(hello) => {
-            format!("Storage helper {} is serving.", hello.helper_version)
+            let version: &str = hello.helper_version.as_ref();
+            format!("Storage helper {version} is serving.")
         }
         StorageHelper::NotInstalled => "The storage helper is not installed.".to_owned(),
         StorageHelper::Unserved(_) => measured_kernel(),
@@ -392,33 +395,33 @@ pub(crate) fn storage_helper_verdict(
         StorageHelper::Serving(hello) => {
             let capabilities = hello
                 .capabilities
-                .iter()
+                .members()
                 .map(|capability| format!("{capability:?}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            let version: &str = hello.helper_version.as_ref();
             (
                 format!(
-                    "state=serving version={} capabilities={capabilities} {}",
-                    hello.helper_version,
-                    enforced("helper", &HelperProtection::ALL, &hello.unenforced)
+                    "state=serving version={version} capabilities={capabilities} {}",
+                    enforced("helper", HelperProtections::ALL, hello.unenforced)
                 ),
-                hello.unenforced.clone(),
-                describe(&hello.unenforced),
+                hello.unenforced,
+                describe(hello.unenforced),
             )
         }
         StorageHelper::NotInstalled => (
             "state=not-installed".to_owned(),
-            HelperProtection::ALL.to_vec(),
-            describe(&[HelperProtection::Serving]),
+            HelperProtections::ALL,
+            describe(HelperProtections::from(HelperProtection::Serving)),
         ),
         StorageHelper::Unserved(absent) => (
-            format!("state=unsupported lacks={}", names(absent)),
-            HelperProtection::ALL.to_vec(),
-            describe(absent),
+            format!("state=unsupported lacks={}", names(*absent)),
+            HelperProtections::ALL,
+            describe(*absent),
         ),
         StorageHelper::NotStarted => (
             "state=not-started".to_owned(),
-            HelperProtection::ALL.to_vec(),
+            HelperProtections::ALL,
             format!(
                 "{}: not enforced. Control: {}.{}",
                 HelperProtection::Serving.name(),
@@ -441,7 +444,7 @@ pub(crate) fn storage_helper_verdict(
             );
         }
     };
-    match floor.hold(&unenforced, &measured) {
+    match floor.hold(unenforced, &measured) {
         Err(below) => Check::new(ID, CATEGORY, Status::Fail, value, below),
         Ok(()) if description.is_empty() => Check::new(ID, CATEGORY, Status::Pass, value, EXPECTED),
         Ok(()) => Check::new(
@@ -537,7 +540,7 @@ pub(crate) async fn observed_storage_helper(
 /// a kernel that lacks what it serves with, or installed and not started.
 #[cfg(target_os = "linux")]
 fn unbound_storage_helper(layout: &Layout) -> StorageHelper {
-    use sesame_types::v1::PeerAttestation;
+    use sesame_types::v1::{PeerAttestation, PeerAttestations};
     let Some(executable) = layout.storage_helper_executable() else {
         return StorageHelper::NotInstalled;
     };
@@ -548,9 +551,9 @@ fn unbound_storage_helper(layout: &Layout) -> StorageHelper {
             return StorageHelper::NotServing(format!("{}: {error}", executable.display()));
         }
     }
-    let lacking: Vec<PeerAttestation> = sesame_platform_linux::v1::peer::credentials::absent()
-        .into_iter()
-        .filter(|member| member.required())
+    let lacking: PeerAttestations = sesame_platform_linux::v1::peer::credentials::absent()
+        .members()
+        .filter(|member| PeerAttestation::required(*member))
         .collect();
     if lacking.is_empty() {
         StorageHelper::NotStarted
@@ -636,13 +639,13 @@ mod tests {
     /// A helper of version 1.2.3 that serves with `unenforced` off.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn serving(unenforced: &[sesame_types::v1::HelperProtection]) -> StorageHelper {
-        use sesame_storage_protocol::v1::{HelperCapability, HelperHello};
+        use sesame_storage_protocol::v1::HelperHello;
+        use sesame_types::v1::{HelperCapabilities, HelperCapability};
+        let offered =
+            HelperCapabilities::of(&[HelperCapability::AuditCustody, HelperCapability::Service]);
         StorageHelper::Serving(HelperHello {
-            unenforced: unenforced.to_vec(),
-            ..HelperHello::offering(
-                "1.2.3",
-                vec![HelperCapability::AuditCustody, HelperCapability::Service],
-            )
+            unenforced: sesame_types::v1::HelperProtections::of(unenforced),
+            ..HelperHello::offering("1.2.3", offered).unwrap()
         })
     }
 
@@ -650,11 +653,11 @@ mod tests {
     /// requires.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn unsupported() -> StorageHelper {
-        use sesame_types::v1::PeerAttestation;
-        StorageHelper::Unserved(vec![
+        use sesame_types::v1::{PeerAttestation, PeerAttestations};
+        StorageHelper::Unserved(PeerAttestations::of(&[
             PeerAttestation::Pidfs,
             PeerAttestation::PidfdInformation,
-        ])
+        ]))
     }
 
     /// What the doctor states for `descriptor-refusal` not enforced.
@@ -822,9 +825,11 @@ mod tests {
     #[test]
     fn the_storage_helper_check_fails_where_the_floor_names_a_protection_that_is_off() {
         use sesame_types::v1::HelperProtection::{DescriptorRefusal, ListenerOptions, Serving};
-        use sesame_types::v1::{Floor, HelperProtection};
+        use sesame_types::v1::{Floor, HelperProtection, HelperProtections};
         let unsupported = unsupported();
-        let floor = |protections: &[HelperProtection]| Floor::from(protections);
+        let floor = |protections: &[HelperProtection]| {
+            Floor::<HelperProtection>::stated(HelperProtections::of(protections))
+        };
         let held = |observed: &StorageHelper, protections: &[HelperProtection]| {
             storage_helper_verdict(observed, &floor(protections))
         };
@@ -887,12 +892,12 @@ mod tests {
             format!(
                 "release={} landlock={}",
                 kernel_release().unwrap(),
-                landlock_enforcement(&gaps)
+                landlock_enforcement(gaps)
             )
         );
         assert_eq!(
             (check.status, check.description),
-            landlock_verdict(&gaps, &sesame_types::v1::Floor::default())
+            landlock_verdict(gaps, &sesame_types::v1::Floor::default())
         );
     }
 
@@ -900,10 +905,12 @@ mod tests {
     #[test]
     fn a_kernel_below_the_floor_fails_and_one_without_a_floor_warns() {
         use sesame_types::v1::SandboxProtection::{Filesystem, PathnameSockets, Scopes, Udp};
-        use sesame_types::v1::{Floor, SandboxProtection};
-        let floor = |protections: &[SandboxProtection]| Floor::from(protections);
-        let (status, description) =
-            landlock_verdict(&[PathnameSockets, Udp], &floor(&[PathnameSockets]));
+        use sesame_types::v1::{Floor, SandboxProtection, SandboxProtections};
+        let floor = |protections: &[SandboxProtection]| {
+            Floor::<SandboxProtection>::stated(SandboxProtections::of(protections))
+        };
+        let lacking = SandboxProtections::of(&[Udp, PathnameSockets]);
+        let (status, description) = landlock_verdict(lacking, &floor(&[PathnameSockets]));
         assert_eq!(status, Status::Fail);
         let kernel = measured_kernel();
         let sockets = "pathname-sockets: not enforced. Control: Landlock limits the daemon to \
@@ -918,7 +925,7 @@ mod tests {
             )
         );
 
-        let (status, description) = landlock_verdict(&[PathnameSockets, Udp], &floor(&[Scopes]));
+        let (status, description) = landlock_verdict(lacking, &floor(&[Scopes]));
         assert_eq!(status, Status::Warn);
         assert_eq!(
             description,
@@ -930,20 +937,20 @@ mod tests {
         );
 
         assert_eq!(
-            landlock_verdict(&SandboxProtection::ALL, &Floor::default()).0,
+            landlock_verdict(SandboxProtections::ALL, &Floor::default()).0,
             Status::Warn,
             "no Landlock and no floor"
         );
         assert_eq!(
-            landlock_verdict(&[], &Floor::default()),
+            landlock_verdict(SandboxProtections::EMPTY, &Floor::default()),
             (Status::Pass, KERNEL_EXPECTED.to_owned())
         );
         assert_eq!(
-            landlock_verdict(&SandboxProtection::ALL, &floor(&[Filesystem])).0,
+            landlock_verdict(SandboxProtections::ALL, &floor(&[Filesystem])).0,
             Status::Fail
         );
         assert_eq!(
-            landlock_verdict(&[], &floor(&[Filesystem, Udp])).0,
+            landlock_verdict(SandboxProtections::EMPTY, &floor(&[Filesystem, Udp])).0,
             Status::Pass
         );
     }

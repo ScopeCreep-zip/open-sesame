@@ -15,15 +15,20 @@ async fn historical_position_returns_original_signature_without_advancing_custod
     let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let custodian = CustodyAuthority::from_seed(Zeroizing::new([8; 32]));
     let public = custodian.public_key();
-    let genesis =
-        AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer).unwrap();
+    let genesis = AuditGenesis::create(
+        AuditHash::Blake3,
+        sesame_types::v1::AuditLogId::new(Uuid::new_v4()).unwrap(),
+        sesame_types::v1::InstallationUuid::from_uuid(Uuid::new_v4()),
+        &signer,
+    )
+    .unwrap();
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &signer).unwrap();
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut custody = FileCheckpointCustody::enroll(
         &owner,
         &io,
         file.reopen().unwrap(),
-        initial.clone(),
+        initial,
         signer.public_key(),
         custodian,
     )

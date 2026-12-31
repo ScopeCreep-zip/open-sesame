@@ -36,10 +36,10 @@ without additional sanitization.
 | Frecency database | `launcher/{name}.frecency.db` |
 
 `TrustProfileName` implements `TryFrom<String>` and `TryFrom<&str>`,
-returning `Error::Validation` on failure. It serializes transparently
-(via `#[serde(transparent)]`) as a plain string and deserializes with
-validation. All boundary-facing code -- CLI argument parsers, IPC
-message handlers, config file loaders -- validates at entry.
+returning `Error::Validation` on failure. In a message or a stored record
+it is a CBOR text, held to the same rule as it is decoded. All
+boundary-facing code -- CLI argument parsers, IPC message handlers,
+config file loaders -- validates at entry.
 
 ## Profile Scoping
 
@@ -55,11 +55,9 @@ Each trust profile isolates the following resources:
 | **Audit** | Audit entries record which profile was involved in each operation via `ProfileId` fields. |
 | **Launch profiles** | Launch profile definitions live under `profiles.<name>.launch_profiles` in configuration. |
 
-The `IsolatedResource` enum in `core-profile/src/lib.rs` defines the
+The `IsolatedResource` enum in `sesame-profile/src/v1/model.rs` defines the
 five isolatable resource types: `Clipboard`, `Secrets`, `Frecency`,
-`Extensions`, `WindowList`. It is serialized with
-`#[serde(rename_all = "lowercase")]` for configuration and audit log
-entries.
+`Extensions`, `WindowList`. An audit log entry records it as its number.
 
 ## Profile State Machine
 
@@ -81,8 +79,11 @@ An activation or deactivation is a transition: an intent with its own
 operation id, which the hub (sesame-daemon-profile) records in the audit
 log and the secrets daemon executes
 (`crates/sesame-daemon-secrets/src/v1/lifecycle.rs`). The secrets daemon
-keeps a durable record of each one in `~/.config/pds/operations/lifecycle.db`
-(`sesame_secrets::v1::lifecycle::LifecycleStore`):
+keeps a durable record of each one in
+`~/.config/pds/operations/transitions.db`
+(`sesame_secrets::v1::lifecycle::LifecycleStore`). The database states its
+schema (`PRAGMA user_version`, 2), and one of another schema is refused and
+left as it is:
 
 1. The intent is admitted: recorded before anything is changed. A profile
    has one admission without a completion at a time.
@@ -189,7 +190,7 @@ is set by:
 Default profile changes are:
 
 - Audited via `AuditAction::DefaultProfileChanged`.
-- Broadcast on the IPC bus as `EventKind::DefaultProfileChanged`.
+- Published on the IPC bus as `Event::DefaultProfileChanged`.
 - Reported by `sesame status`.
 
 ## Profile Inheritance

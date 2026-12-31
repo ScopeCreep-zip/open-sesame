@@ -11,33 +11,39 @@
 //! The type states which a message is and which daemon serves it. No
 //! envelope field and no table beside the types does.
 //!
-//! Every enum is externally tagged (serde's default): postcard encodes the
-//! variant index and then every field positionally, so each field is
-//! always present and a message is decoded only by binaries built from the
-//! same source.
+//! Each message is one type. Its codec binding and its view over a frame
+//! ([`RequestView`], [`EventView`]) are generated from that type, so an end
+//! that only routes a message reads it where it lies, and the end that serves
+//! it constructs it, a secret going straight into the storage its field
+//! declares. What is decided for a message is decided on its kind
+//! ([`RequestRoute`], [`ReplyKind`], [`EventKind`]), which both forms give.
 
-use serde::{Deserialize, Serialize};
-use std::fmt;
-use uuid::Uuid;
+use dcbor::bounded::decode::construction::in_place::CanonicalMap;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 
-use super::auth::{AuthCombineMode, AuthFactorId};
+use super::auth::{
+    AuthCombineMode, AuthFactorId, EnrollmentFailure, FactorFailure, KeyringFailure,
+};
 use super::config::{ConfigConsumerStatus, ConfigRevision};
 use super::connection::Connections;
 use super::constants::Timestamp;
-use super::daemon::{Daemon, DaemonAnnouncement};
+use super::daemon::{Daemon, DaemonAnnouncement, Principal};
 use super::default_apps::ResolvedApps;
 use super::denial::{LaunchOutcome, SecretDenialReason, UnlockRejectedReason};
+use super::exact::Classified;
+use super::exact::identifier::{Identifier, Operation, SecretKey, Text};
 use super::ids::{
-    AgentId, AppId, ClipboardEntryId, CompositorWorkspaceId, DaemonId, MonitorId, ProfileId,
-    WindowId,
+    AgentId, AppId, AuthorizationRequestId, ClipboardEntryId, CompositorWorkspaceId, DaemonId,
+    DelegationId, FederationSessionId, MonitorId, ProfileId, TransitionId, WindowId,
 };
 use super::lifecycle::{TransitionFailure, TransitionIntent, TransitionResult};
 use super::oci::OciReference;
 use super::overlay::OverlayRequest;
 use super::profile::TrustProfileName;
 use super::rpc::{
-    AppStanding, ClipboardEntry, ForgetTarget, HintEntry, InputLayerInfo, LaunchExecuteRequest,
-    LaunchResult, ProfileSummary, SnippetInfo, UsageResult, VaultsObserved,
+    AppStanding, ClipboardEntry, ForgetResult, ForgetTarget, HintEntry, InputLayerInfo,
+    LaunchExecuteRequest, LaunchResult, ProfileSummary, SnippetInfo, UsageResult, VaultInventory,
+    VaultsObserved,
 };
 use super::sandbox::DaemonEnforcement;
 use super::security::{
@@ -47,63 +53,22 @@ use super::security::{
 use super::sensitive::{GuardedText, SensitiveBytes};
 use super::window::Window;
 
-mod acquisition;
 mod audit;
-mod borrowed;
 #[cfg(test)]
 mod carriers;
 mod reasons;
 mod rotation;
-pub use acquisition::{FactorMetadata, VaultLocks};
 pub use audit::{SecretAction, SecretOutcome};
-pub use borrowed::{BorrowedEvent, BorrowedReply, BorrowedRequest, RequestFrame};
 pub use reasons::{
     AgentDisconnect, AuthorizationDenial, DaemonStop, DelegationRevocation, FederationTermination,
     KeyRevocation, ProfileFailure,
 };
 pub use rotation::{RotationFailure, Unrotated};
 
-/// Immutable evidence of the storage selected by the message's variant.
-/// Only the schema can construct either projection.
-#[derive(Serialize)]
-#[serde(transparent)]
-pub struct PublicMessage<'a, M>(&'a M);
-
-impl<M> super::exact::Payload for PublicMessage<'_, M> {
-    type Storage = Vec<u8>;
-}
-
-#[derive(Serialize)]
-#[serde(transparent)]
-pub struct PrivateMessage<'a, M>(&'a M);
-
-impl<M> super::exact::Payload for PrivateMessage<'_, M> {
-    type Storage = crate::v1::GuardedRecord;
-}
-
-/// A classification borrows the exact message it covers. It cannot be
-/// detached and applied to a different message.
-pub enum MessageStorage<'a, M> {
-    Public(PublicMessage<'a, M>),
-    Guarded(PrivateMessage<'a, M>),
-}
-
-macro_rules! message_storage {
-    ($($message:ty),+) => {$(
-        impl $message {
-            #[must_use]
-            pub fn storage(&self) -> MessageStorage<'_, Self> {
-                if self.is_sensitive() {
-                    MessageStorage::Guarded(PrivateMessage(self))
-                } else {
-                    MessageStorage::Public(PublicMessage(self))
-                }
-            }
-        }
-    )+};
-}
-
-message_storage!(Request, Reply, Event, RequestFrame<'_>);
+#[macro_use]
+mod named_and_redacted;
+#[macro_use]
+mod served_by;
 
 mod sealed {
     pub trait Family {}
@@ -113,358 +78,341 @@ mod sealed {
 /// can accept delivery.
 ///
 /// ```compile_fail,E0277
-/// use sesame_types::v1::{Daemon, RequestBody, SensitiveBytes, Serves};
+/// use sesame_types::v1::{Daemon, Request, Serves};
 /// struct Impostor;
 /// impl Serves for Impostor {
 ///     const SERVER: Daemon = Daemon::Secrets;
-///     type Body<B, T> = Self;
-///     fn of<B, T>(_: &RequestBody<B, T>) -> Option<&Self> { None }
-///     fn acquire<E: From<std::collections::TryReserveError>>(
-///         _: &Self, _: impl FnOnce(&[u8]) -> Result<SensitiveBytes, E>,
-///     ) -> Result<Self, E> { Ok(Self) }
+///     fn of(_: &Request) -> Option<&Self> { None }
 ///     fn name(&self) -> &'static str { "Impostor" }
 /// }
 /// ```
-pub trait Serves: sealed::Family + Sized {
+pub trait Serves: sealed::Family + Sized + 'static {
     /// The only daemon serving this family.
     const SERVER: Daemon;
 
-    /// This family's fields in the storage of the incoming request.
-    type Body<B, T>;
-
-    /// Project this family's fields without acquiring or consuming the envelope.
-    fn of<B, T>(request: &RequestBody<B, T>) -> Option<&Self::Body<B, T>>;
-
-    /// Construct independent handler storage from the selected family.
-    ///
-    /// # Errors
-    /// Propagates a local storage refusal.
-    fn acquire<E: From<std::collections::TryReserveError>>(
-        body: &Self::Body<&[u8], &str>,
-        copy: impl FnOnce(&[u8]) -> Result<SensitiveBytes, E>,
-    ) -> Result<Self, E>;
+    /// This family's request, lent from the envelope that holds it.
+    fn of(request: &Request) -> Option<&Self>;
 
     /// The operation name without its fields.
     fn name(&self) -> &'static str;
 }
 
-#[macro_use]
-mod served_by;
-
-macro_rules! request_families {
-    ($(#[$meta:meta])* $($variant:ident($family:ident $(<$storage:ident>)?) = $code:literal => $daemon:ident),+ $(,)?) => {
-        $(#[$meta])*
-        #[derive(Serialize, Deserialize)]
-        #[repr(u8)]
-        #[serde(deny_unknown_fields)]
-        pub enum RequestBody<B, T> {
-            $($variant($family $(<$storage>)?) = $code,)+
-            /// A request every daemon serves of itself, asked of `daemon`.
-            Daemon { daemon: Daemon, request: DaemonRequest } = DAEMON_REQUEST_CODE,
-        }
-
-        /// A request that can leave the transport frame.
-        pub type Request = RequestBody<SensitiveBytes, GuardedText>;
-
-        // An infallible copy would bypass field admission. A second applicable
-        // marker makes inference ambiguous if any family implements Clone.
-        const _: () = {
-            trait Unique<Marker> {
-                const CHECK: () = ();
-            }
-            impl<T> Unique<()> for T {}
-            impl<T: Clone> Unique<u8> for T {}
-            let () = <Request as Unique<_>>::CHECK;
-            let () = <DaemonRequest as Unique<_>>::CHECK;
-            $(let () = <$family as Unique<_>>::CHECK;)+
-        };
-
-        impl<B, T> RequestBody<B, T> {
-            /// Whether the serialized request needs wipe-guarded storage.
-            #[must_use]
-            pub const fn is_sensitive(&self) -> bool {
-                match self {
-                    $(Self::$variant(request) => request.is_sensitive(),)+
-                    Self::Daemon { request, .. } => request.is_sensitive(),
-                }
-            }
-
-            /// The daemon that serves this request.
-            #[must_use]
-            pub const fn server(&self) -> Daemon {
-                match self {
-                    $(Self::$variant(_) => <$family as Serves>::SERVER,)+
-                    Self::Daemon { daemon, .. } => *daemon,
-                }
-            }
-
-            /// The operation name without its fields.
-            #[must_use]
-            pub const fn name(&self) -> &'static str {
-                match self {
-                    $(Self::$variant(request) => request.name(),)+
-                    Self::Daemon { request, .. } => request.name(),
-                }
-            }
-        }
-
-        impl fmt::Debug for Request {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    $(Self::$variant(request) => request.fmt(f),)+
-                    Self::Daemon { daemon, request } => f.debug_struct("Daemon")
-                        .field("daemon", daemon).field("request", request).finish(),
-                }
-            }
-        }
-
-        $(
-            impl From<$family> for Request {
-                fn from(request: $family) -> Self { Self::$variant(request) }
-            }
-
-            impl sealed::Family for $family {}
-            impl Serves for $family {
-                const SERVER: Daemon = Daemon::$daemon;
-
-                type Body<B, T> = $family $(<$storage>)?;
-
-                fn of<B, T>(request: &RequestBody<B, T>) -> Option<&Self::Body<B, T>> {
-                    match request {
-                        RequestBody::$variant(own) => Some(own),
-                        _ => None,
-                    }
-                }
-
-                fn acquire<E: From<std::collections::TryReserveError>>(
-                    body: &Self::Body<&[u8], &str>,
-                    copy: impl FnOnce(&[u8]) -> Result<SensitiveBytes, E>,
-                ) -> Result<Self, E> {
-                    request_families!(@own body, copy $(, $storage)?)
-                }
-
-                fn name(&self) -> &'static str { Self::name(self) }
-            }
-        )+
-    };
-    (@own $request:ident, $copy:ident, B) => { $request.acquire_with($copy) };
-    (@own $request:ident, $copy:ident, T) => {{
-        let _ = $copy;
-        $request.acquire_with(|text| GuardedText::try_from(text).map_err(E::from))
-    }};
-    (@own $request:ident, $copy:ident) => {{
-        let _ = $copy;
-        Self::try_from($request).map_err(E::from)
-    }};
-}
-
 served_by! {
-    /// A request asked of one daemon and answered once. A secret in a
-    /// [`SecretsRequest`] has one holder, so requests move without cloning.
-    /// Wire variants (field 0 is the family body): 0 `Secrets`, 1 `Hub`,
-    /// 2 `WindowManager`, 3 `Launcher`, 4 `Clipboard`, 5 `Input`, 6 `Snippets`,
-    /// 7 `Daemon` (0 `daemon`, 1 `request`).
-    Secrets(SecretsBody<B>) = 0 => Secrets,
-    Hub(HubRequest) = 1 => Profile,
-    WindowManager(WindowManagerRequest) = 2 => Wm,
-    Launcher(LauncherRequest) = 3 => Launcher,
-    Clipboard(ClipboardRequest) = 4 => Clipboard,
-    Input(InputRequest) = 5 => Input,
-    Snippets(SnippetsBody<T>) = 6 => Snippets,
+    /// A request asked of one daemon and answered once. It has one holder: a
+    /// secret in a [`SecretsRequest`] is lent, never copied.
+    ///
+    /// ```compile_fail,E0599
+    /// use sesame_types::v1::{Request, SecretsRequest};
+    /// let request = Request::from(SecretsRequest::SecretsState);
+    /// let duplicate = request.clone();
+    /// ```
+    Secrets(SecretsRequest as SecretsOperation) = 0 => Secrets,
+    Hub(HubRequest as HubOperation) = 1 => Profile,
+    WindowManager(WindowManagerRequest as WindowManagerOperation) = 2 => Wm,
+    Launcher(LauncherRequest as LauncherOperation) = 3 => Launcher,
+    Clipboard(ClipboardRequest as ClipboardOperation) = 4 => Clipboard,
+    Input(InputRequest as InputOperation) = 5 => Input,
+    Snippets(SnippetsRequest as SnippetsOperation) = 6 => Snippets;
+    Daemon = 7;
 }
+
+impl Request {
+    /// The operation name without its fields.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.route().name()
+    }
+
+    /// The daemon that serves this request.
+    #[must_use]
+    pub const fn server(&self) -> Daemon {
+        self.route().server()
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.route(), f)
+    }
+}
+
+impl Classified for Request {
+    fn is_sensitive(&self) -> bool {
+        self.route().is_sensitive()
+    }
+}
+
+/// A request still in the frame it was inspected in is classified as the
+/// request it is.
+impl Classified for dcbor::bounded::governance::Inspected<'_, Request> {
+    fn is_sensitive(&self) -> bool {
+        self.view().route().is_sensitive()
+    }
+}
+
+impl Classified for Reply {
+    fn is_sensitive(&self) -> bool {
+        self.kind().is_sensitive()
+    }
+}
+
+impl Classified for Event {
+    fn is_sensitive(&self) -> bool {
+        self.kind().is_sensitive()
+    }
+}
+
+/// What a factor's backend states of a submission for the audit record, by
+/// the backend's own keys.
+pub type FactorMetadata = CanonicalMap<Identifier, Text>;
 
 /// The requests the secrets daemon serves. Every request that names a
 /// vault is scoped by trust profile name.
 ///
-/// Not `Clone`: two of its requests hold a secret ([`SensitiveBytes`]),
-/// which is moved to its one reader.
-/// Wire variants: 0 `SecretGet` (0 `profile`, 1 `key`), 1 `SecretSet` (0 `profile`,
-/// 1 `key`, 2 `value` bytes), 2 `SecretDelete` (0 `profile`, 1 `key`), 3 `SecretList`
-/// (0 `profile`), 4 `FactorSubmit` (0 `factor_id`, 1 `key_material` bytes, 2 `profile`,
-/// 3 `audit_metadata`), 5 `VaultAuthQuery` (0 `profile`), 6 `Lock` (0 `profile`),
-/// 7 `SecretsState`, 8 `TransitionExecute` (0 `intent`), 9 `TransitionExecutionLookup` (0 `intent`).
-#[derive(Serialize, Deserialize)]
+/// A proposed key is user input. The daemon checks its form after
+/// authorization, so an invalid key cannot change denial precedence.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
-pub enum SecretsBody<B = SensitiveBytes> {
+pub enum SecretsRequest {
+    #[cbor(n = 0)]
     SecretGet {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        // A proposed key is user input. The daemon checks its domain after
-        // authorization so an invalid key cannot change denial precedence.
-        #[serde(with = "super::exact::opaque")]
-        key: String,
-    } = 0,
+        #[cbor(n = 1)]
+        key: Text,
+    },
+    #[cbor(n = 1)]
     SecretSet {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        #[serde(with = "super::exact::opaque")]
-        key: String,
+        #[cbor(n = 1)]
+        key: Text,
         /// Secret value bytes, in the clear inside the session's own
         /// encryption.
-        value: B,
-    } = 1,
+        #[cbor(n = 2)]
+        value: SensitiveBytes,
+    },
+    #[cbor(n = 2)]
     SecretDelete {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        #[serde(with = "super::exact::opaque")]
-        key: String,
-    } = 2,
+        #[cbor(n = 1)]
+        key: Text,
+    },
+    #[cbor(n = 3)]
     SecretList {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-    } = 3,
+    },
 
     // -- Unlock and lock --
     /// Submit a single authentication factor for vault unlock: the one
     /// unlock request. Supports partial multi-factor unlock; answered by
     /// [`Reply::Factor`], or [`Reply::UnlockRejected`] when the vault is
     /// already unlocked.
+    #[cbor(n = 4)]
     FactorSubmit {
         /// Which factor is being submitted.
+        #[cbor(n = 0)]
         factor_id: AuthFactorId,
         /// The factor's contribution: pre-derived master key (for any/policy
         /// mode) or factor piece (for all mode).
-        key_material: B,
+        #[cbor(n = 1)]
+        key_material: SensitiveBytes,
         /// Target profile.
+        #[cbor(n = 2)]
         profile: TrustProfileName,
-        /// Distinct audit keys in a fallibly reserved, sorted table.
+        #[cbor(n = 3)]
         audit_metadata: FactorMetadata,
-    } = 4,
+    },
     /// Query what factors a vault requires for unlock.
+    #[cbor(n = 5)]
     VaultAuthQuery {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-    } = 5,
+    },
+    #[cbor(n = 6)]
     Lock {
         /// Target profile. None = lock all vaults.
+        #[cbor(n = 0)]
         profile: Option<TrustProfileName>,
-    } = 6,
+    },
 
     // -- State reconciliation --
     /// The hub asks for the secrets daemon's authoritative state.
-    SecretsState = 7,
+    #[cbor(n = 7)]
+    SecretsState,
     /// The hub has the secrets daemon execute a transition the hub
     /// admitted. Answered with [`Reply::ProfileTransition`]. Served for no
     /// asker but the hub.
+    #[cbor(n = 8)]
     TransitionExecute {
+        #[cbor(n = 0)]
         intent: TransitionIntent,
-    } = 8,
+    },
     /// The hub asks what the secrets daemon retains of a transition's
     /// execution. Executes nothing.
+    #[cbor(n = 9)]
     TransitionExecutionLookup {
+        #[cbor(n = 0)]
         intent: TransitionIntent,
-    } = 9,
+    },
 }
 
-/// The secrets daemon owns its protected fields after admission.
-///
-/// ```compile_fail,E0599
-/// use sesame_types::v1::SecretsRequest;
-/// let request = SecretsRequest::SecretsState;
-/// let duplicate = request.clone();
-/// ```
-pub type SecretsRequest = SecretsBody<SensitiveBytes>;
+named_and_redacted! {
+    SecretsRequest viewed SecretsRequestView<'_, '_> as SecretsOperation
+    sensitive { SecretSet, FactorSubmit }
+    transparent {
+        SecretGet, SecretDelete, SecretList, VaultAuthQuery, Lock, SecretsState,
+        TransitionExecute, TransitionExecutionLookup,
+    }
+}
 
 /// The requests the hub serves itself: the profile daemon.
-/// Wire variants: 0 `ProfileTransition` (0 `intent`), 1 `ProfileTransitionLookup`
-/// (0 `intent`), 2 `ProfileReceiptLookup` (0 `intent`), 3 `ProfileList`,
-/// 4 `SetDefaultProfile` (0 `profile_name`), 5 `Status`, 6 `KeyRotation`.
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum HubRequest {
     // -- Profile activation --
     /// Activate or deactivate a profile, as the intent's `desired` states.
+    #[cbor(n = 0)]
     ProfileTransition {
+        #[cbor(n = 0)]
         intent: TransitionIntent,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     ProfileTransitionLookup {
+        #[cbor(n = 0)]
         intent: TransitionIntent,
-    } = 1,
+    },
     /// Retrieve historical audit evidence for the exact immutable operation.
+    #[cbor(n = 2)]
     ProfileReceiptLookup {
+        #[cbor(n = 0)]
         intent: TransitionIntent,
-    } = 2,
-    ProfileList = 3,
+    },
+    #[cbor(n = 3)]
+    ProfileList,
+    #[cbor(n = 4)]
     SetDefaultProfile {
+        #[cbor(n = 0)]
         profile_name: TrustProfileName,
-    } = 4,
+    },
 
     // -- Status --
-    Status = 5,
+    #[cbor(n = 5)]
+    Status,
 
     // -- Keys --
     /// Rotate every registered principal's key now.
-    KeyRotation = 6,
+    #[cbor(n = 6)]
+    KeyRotation,
+}
+
+named_and_redacted! {
+    HubRequest viewed HubRequestView<'_, '_> as HubOperation
+    sensitive {}
+    transparent {
+        ProfileTransition, ProfileTransitionLookup, ProfileReceiptLookup, ProfileList,
+        SetDefaultProfile, Status, KeyRotation,
+    }
 }
 
 /// The requests the window manager daemon serves.
-/// Wire variants: 0 `WmListWindows`, 1 `WmActivateWindow` (0 `window_id`),
-/// 2 `WmHints`, 3 `WmActivateOverlay` (0 `activation`).
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum WindowManagerRequest {
-    WmListWindows = 0,
+    #[cbor(n = 0)]
+    WmListWindows,
+    #[cbor(n = 1)]
     WmActivateWindow {
-        #[serde(with = "super::exact::identifier")]
-        window_id: String,
-    } = 1,
+        #[cbor(n = 0)]
+        window_id: Identifier,
+    },
     /// The rows the picker's `?` shows: every open window, then every
     /// application a statically assigned key launches.
-    WmHints = 2,
+    #[cbor(n = 2)]
+    WmHints,
     /// Show the overlay as `activation` states: the window switcher or the
     /// launcher, forward or backward.
+    #[cbor(n = 3)]
     WmActivateOverlay {
+        #[cbor(n = 0)]
         activation: OverlayRequest,
-    } = 3,
+    },
 }
 
-/// The requests the launcher daemon serves.
-/// Wire variants: 0 `LaunchQuery` (0 `query`, 1 `max_results`, 2 `profile`, 3 `window_app_ids`),
-/// 1 `LaunchChoice` (0 `app_id`, 1 `query`, 2 `profile`), 2 `LaunchUsage` (0 `profile`, 1 `query`),
-/// 3 `LaunchForget` (0 `profile`, 1 `target`), 4 `LaunchExecute` (0 `request`),
-/// 5 `KeyringUnlock` (0 `profile`), 6 `LaunchDefaultApps` (0 `launch_names`).
-/// Queries are opaque UTF-8. Application and launch names are identifiers.
-#[derive(Serialize, Deserialize)]
+named_and_redacted! {
+    WindowManagerRequest viewed WindowManagerRequestView<'_, '_> as WindowManagerOperation
+    sensitive {}
+    transparent { WmListWindows, WmActivateWindow, WmHints, WmActivateOverlay }
+}
+
+/// A search of the launcher's catalog.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct LaunchQuery {
+    #[cbor(n = 0)]
+    pub query: Text,
+    #[cbor(n = 1)]
+    pub max_results: u32,
+    /// Trust profile context for scoped frecency and launch environment.
+    #[cbor(n = 2)]
+    pub profile: Option<TrustProfileName>,
+    /// The app ids of the requester's windows the query is matched
+    /// against: each answered with the usage standing of the one
+    /// application it resolves to.
+    #[cbor(n = 3)]
+    pub window_app_ids: Vec<Identifier>,
+}
+
+/// The application of window app id `app_id` was chosen from a search
+/// for `query`: recorded as a use and as a choice for the query under
+/// `profile` (the default profile when `None`), as a launch from the
+/// search is. Recorded for the window manager only.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct LaunchChoice {
+    #[cbor(n = 0)]
+    pub app_id: Identifier,
+    #[cbor(n = 1)]
+    pub query: Text,
+    #[cbor(n = 2)]
+    pub profile: Option<TrustProfileName>,
+}
+
+/// The recorded usage of `profile` (the default profile when `None`),
+/// each application's standing for `query` when one is given.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct LaunchUsage {
+    #[cbor(n = 0)]
+    pub profile: Option<TrustProfileName>,
+    #[cbor(n = 1)]
+    pub query: Option<Text>,
+}
+
+/// Forget `target` in the usage of `profile` (the default profile when
+/// `None`).
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct LaunchForget {
+    #[cbor(n = 0)]
+    pub profile: Option<TrustProfileName>,
+    #[cbor(n = 1)]
+    pub target: ForgetTarget,
+}
+
+/// The requests the launcher daemon serves. Each is answered by a task of its
+/// own, so each holds one value a task can be lent whole.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum LauncherRequest {
-    LaunchQuery {
-        #[serde(with = "super::exact::opaque")]
-        query: String,
-        max_results: u32,
-        /// Trust profile context for scoped frecency and launch environment.
-        profile: Option<TrustProfileName>,
-        /// The app ids of the requester's windows the query is matched
-        /// against: each answered with the usage standing of the one
-        /// application it resolves to.
-        #[serde(with = "super::exact::identifier::list")]
-        window_app_ids: Vec<String>,
-    } = 0,
-    /// The application of window app id `app_id` was chosen from a search
-    /// for `query`: recorded as a use and as a choice for the query under
-    /// `profile` (the default profile when `None`), as a launch from the
-    /// search is. Recorded for the window manager only.
-    LaunchChoice {
-        #[serde(with = "super::exact::identifier")]
-        app_id: String,
-        #[serde(with = "super::exact::opaque")]
-        query: String,
-        profile: Option<TrustProfileName>,
-    } = 1,
-    /// The recorded usage of `profile` (the default profile when `None`),
-    /// each application's standing for `query` when one is given.
-    LaunchUsage {
-        profile: Option<TrustProfileName>,
-        #[serde(with = "super::exact::opaque::optional")]
-        query: Option<String>,
-    } = 2,
-    /// Forget `target` in the usage of `profile` (the default profile when
-    /// `None`).
-    LaunchForget {
-        profile: Option<TrustProfileName>,
-        target: ForgetTarget,
-    } = 3,
-    LaunchExecute {
-        request: LaunchExecuteRequest,
-    } = 4,
+    #[cbor(n = 0)]
+    LaunchQuery(LaunchQuery),
+    #[cbor(n = 1)]
+    LaunchChoice(LaunchChoice),
+    #[cbor(n = 2)]
+    LaunchUsage(LaunchUsage),
+    #[cbor(n = 3)]
+    LaunchForget(LaunchForget),
+    #[cbor(n = 4)]
+    LaunchExecute(LaunchExecuteRequest),
     /// Submit `profile`'s platform keyring factor. Asked by the window
     /// manager, whose sandbox grants no D-Bus bus: the launcher reads the
     /// KEK from the platform credential store, unwraps the master key, and
@@ -472,104 +420,144 @@ pub enum LauncherRequest {
     /// manager. The answer is the secrets daemon's own ([`Reply::Factor`],
     /// [`Reply::UnlockRejected`]), relayed, or
     /// [`Reply::KeyringUnlockFailed`].
+    #[cbor(n = 5)]
     KeyringUnlock {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-    } = 5,
+    },
     /// Which application each `AppRole` resolves to on this desktop, from
     /// the desktop's own default-application records as they are now, and
     /// which application each of `launch_names` (the requester's launch
     /// names) resolves to in the launcher's catalog.
+    #[cbor(n = 6)]
     LaunchDefaultApps {
-        #[serde(with = "super::exact::identifier::list")]
-        launch_names: Vec<String>,
-    } = 6,
+        #[cbor(n = 0)]
+        launch_names: Vec<Identifier>,
+    },
+}
+
+named_and_redacted! {
+    LauncherRequest viewed LauncherRequestView<'_, '_> as LauncherOperation
+    sensitive {}
+    transparent {
+        LaunchQuery, LaunchChoice, LaunchUsage, LaunchForget, LaunchExecute, KeyringUnlock,
+        LaunchDefaultApps,
+    }
 }
 
 /// The requests the clipboard daemon serves.
-/// Wire variants: 0 `ClipboardHistory` (0 `profile`, 1 `limit`),
-/// 1 `ClipboardClear` (0 `profile`), 2 `ClipboardGet` (0 `entry_id`).
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum ClipboardRequest {
+    #[cbor(n = 0)]
     ClipboardHistory {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
+        #[cbor(n = 1)]
         limit: u32,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     ClipboardClear {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-    } = 1,
+    },
+    #[cbor(n = 2)]
     ClipboardGet {
+        #[cbor(n = 0)]
         entry_id: ClipboardEntryId,
-    } = 2,
+    },
+}
+
+named_and_redacted! {
+    ClipboardRequest viewed ClipboardRequestView<'_, '_> as ClipboardOperation
+    sensitive {}
+    transparent { ClipboardHistory, ClipboardClear, ClipboardGet }
 }
 
 /// The requests the input daemon serves.
-/// Wire variants: 0 `InputLayersList`, 1 `InputStatus`.
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum InputRequest {
-    InputLayersList = 0,
-    InputStatus = 1,
+    #[cbor(n = 0)]
+    InputLayersList,
+    #[cbor(n = 1)]
+    InputStatus,
+}
+
+named_and_redacted! {
+    InputRequest as InputOperation
+    sensitive {}
+    transparent { InputLayersList, InputStatus }
 }
 
 /// The requests the snippets daemon serves.
-/// Wire variants: 0 `SnippetList` (0 `profile`), 1 `SnippetExpand` (0 `profile`,
-/// 1 `trigger`), 2 `SnippetAdd` (0 `profile`, 1 `trigger`, 2 `template` as opaque bytes).
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
-pub enum SnippetsBody<T = GuardedText> {
+pub enum SnippetsRequest {
+    #[cbor(n = 0)]
     SnippetList {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     SnippetExpand {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        #[serde(with = "super::exact::identifier")]
-        trigger: String,
-    } = 1,
+        #[cbor(n = 1)]
+        trigger: Identifier,
+    },
+    #[cbor(n = 2)]
     SnippetAdd {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        #[serde(with = "super::exact::identifier")]
-        trigger: String,
-        template: T,
-    } = 2,
+        #[cbor(n = 1)]
+        trigger: Identifier,
+        #[cbor(n = 2)]
+        template: GuardedText,
+    },
 }
 
-/// The snippets daemon keeps the guarded template after the frame is released.
-pub type SnippetsRequest = SnippetsBody<GuardedText>;
+named_and_redacted! {
+    SnippetsRequest viewed SnippetsRequestView<'_, '_> as SnippetsOperation
+    sensitive { SnippetAdd }
+    transparent { SnippetList, SnippetExpand }
+}
 
 /// The requests every daemon serves of itself ([`Request::Daemon`]).
-/// Wire variant: 0 `ConfigStatus`.
-#[derive(Serialize, Deserialize)]
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum DaemonRequest {
     /// The daemon's configuration observation and application state.
     /// Answered with [`Reply::ConfigStatus`] naming the same daemon.
-    ConfigStatus = 0,
+    #[cbor(n = 0)]
+    ConfigStatus,
+}
+
+named_and_redacted! {
+    DaemonRequest as DaemonOperation
+    sensitive {}
+    transparent { ConfigStatus }
 }
 
 /// Historical proof or the reason it could not be supplied.
-/// Wire variants: 0 `Found` (0 `receipt`), 1 `Refused` (0 `failure`).
 #[expect(
     clippy::large_enum_variant,
     reason = "the inline signed proof needs no second allocation on receipt"
 )]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum ReceiptResult {
-    Found { receipt: super::AuditReceipt } = 0,
-    Refused { failure: TransitionFailure } = 1,
+    #[cbor(n = 0)]
+    Found(super::AuditReceipt),
+    #[cbor(n = 1)]
+    Refused(TransitionFailure),
 }
 
 impl From<Result<super::AuditReceipt, TransitionFailure>> for ReceiptResult {
     fn from(result: Result<super::AuditReceipt, TransitionFailure>) -> Self {
         match result {
-            Ok(receipt) => Self::Found { receipt },
-            Err(failure) => Self::Refused { failure },
+            Ok(receipt) => Self::Found(receipt),
+            Err(failure) => Self::Refused(failure),
         }
     }
 }
@@ -595,907 +583,811 @@ impl TransitionIntent {
             return Err(TransitionFailure::Conflict);
         }
         match result {
-            ReceiptResult::Found { receipt } => Ok(receipt),
-            ReceiptResult::Refused { failure } => Err(failure.clone()),
+            ReceiptResult::Found(receipt) => Ok(receipt),
+            ReceiptResult::Refused(failure) => Err(*failure),
         }
     }
 }
 
-/// Wire keys: 0 `daemon_id` (session identity), 1 `uptime_ms`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// How long a daemon has run, by its session's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct DaemonUptime {
+    #[cbor(n = 0)]
     pub daemon_id: DaemonId,
+    #[cbor(n = 1)]
     pub uptime_ms: u64,
 }
 
-/// Wire keys: 0 `daemon` (service identity), 1 `enforcement`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What a daemon announced it runs under, by its service identity.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct EnforcementReport {
+    #[cbor(n = 0)]
     pub daemon: Daemon,
+    #[cbor(n = 1)]
     pub enforcement: DaemonEnforcement,
+}
+
+/// What the hub knows of itself, of the daemons in session with it and of
+/// their vaults. One value, so its reader holds it whole.
+#[derive(Debug, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct HubStatus {
+    #[cbor(n = 0)]
+    pub default_profile: TrustProfileName,
+    #[cbor(n = 1)]
+    pub daemon_uptimes_ms: Vec<DaemonUptime>,
+    /// What the hub knows of the secrets daemon's vaults: its last account
+    /// with its age, or that none is known.
+    #[cbor(n = 2)]
+    pub vaults: VaultsObserved,
+    /// The enforcement of the profile daemon and of every daemon in session
+    /// with the hub now, as each announced it ([`Event::DaemonStarted`]), in
+    /// `Daemon::ALL` order. A daemon absent from it is not in session.
+    #[cbor(n = 3)]
+    pub enforcement: Vec<EnforcementReport>,
+    /// The connections the profile daemon measures: each daemon's session
+    /// with the hub, and the audit log's connections.
+    #[cbor(n = 4)]
+    pub connections: Connections,
+}
+
+/// The answer to a secret read: the secret under its own key, which the asker
+/// holds to the key it asked for, or the denial.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+#[repr(u8)]
+pub enum SecretRead {
+    #[cbor(n = 0)]
+    Found {
+        #[cbor(n = 0)]
+        key: SecretKey,
+        #[cbor(n = 1)]
+        value: SensitiveBytes,
+    },
+    #[cbor(n = 1)]
+    Denied(SecretDenialReason),
+}
+
+/// The answer to a secret write or deletion.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+#[repr(u8)]
+pub enum SecretChange {
+    #[cbor(n = 0)]
+    Done,
+    #[cbor(n = 1)]
+    Denied(SecretDenialReason),
+}
+
+impl From<Result<(), SecretDenialReason>> for SecretChange {
+    fn from(result: Result<(), SecretDenialReason>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(reason) => Self::Denied(reason),
+        }
+    }
+}
+
+/// The answer to a listing of a vault's keys.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+#[repr(u8)]
+pub enum SecretKeys {
+    #[cbor(n = 0)]
+    Listed(Vec<SecretKey>),
+    #[cbor(n = 1)]
+    Denied(SecretDenialReason),
+}
+
+/// What a submitted factor did.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+#[repr(u8)]
+pub enum FactorOutcome {
+    /// Accepted, and every factor the policy asks for is held: the vault is
+    /// unlocked.
+    #[cbor(n = 0)]
+    Unlocked,
+    /// Accepted, and more is needed: each factor named, and that many more of
+    /// any other enrolled one.
+    #[cbor(n = 1)]
+    MoreRequired {
+        #[cbor(n = 0)]
+        factors: Vec<AuthFactorId>,
+        #[cbor(n = 1)]
+        additional: u32,
+    },
+    #[cbor(n = 2)]
+    Rejected(FactorFailure),
+}
+
+/// A clipboard entry's content and the type it was offered as.
+#[derive(PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct ClipboardContent {
+    #[cbor(n = 0)]
+    pub content: GuardedText,
+    #[cbor(n = 1)]
+    pub content_type: Text,
 }
 
 /// The answer to a [`Request`]. A request refused outright (not this
 /// asker's to ask, not served, not answered in time) has no reply: the
 /// session tells its asker the refusal and its reason.
 ///
-/// Not `Clone`: [`Reply::SecretGet`] holds a secret.
-/// Wire variants (fields numbered from zero in each row):
-/// - 0 `SecretGet` (0 `key`, 1 `value` bytes, 2 `denial`), 1 `SecretSet` (0 `success`, 1 `denial`),
-///   2 `SecretDelete` (0 `success`, 1 `denial`), 3 `SecretList` (0 `keys`, 1 `denial`).
-/// - 4 `ProfileTransition` (0 `operation_id`, 1 `result`), 5 `ProfileReceipt` (0 `operation_id`,
-///   1 `result`), 6 `ProfileList` (0 `profiles`), 7 `SetDefaultProfile` (0 `success`).
-/// - 8 `Status` (0 `default_profile`, 1 `daemon_uptimes_ms`, 2 `vaults`, 3 `enforcement`,
-///   4 `connections`).
-/// - 9 `UnlockRejected` (0 `reason`, 1 `profile`), 10 `Lock` (0 `success`, 1 `profiles_locked`),
-///   11 `Factor` (0 `accepted`, 1 `unlock_complete`, 2 `remaining_factors`,
-///   3 `remaining_additional`, 4 `profile`, 5 `error`), 12 `VaultAuth` (0 `profile`,
-///   1 `enrolled_factors`, 2 `auth_policy`, 3 `partial_in_progress`, 4 `received_factors`),
-///   13 `VaultAuthFailed` (0 `profile`, 1 `error`).
-/// - 14 `SecretsState` (0 `active_profiles`, 1 `lock_state`), 15 `WmListWindows` (0 `windows`),
-///   16 `WmActivateWindow` (0 `success`), 17 `WmHints` (0 `hints`), 18 `WmActivateOverlay`.
-/// - 19 `LaunchQuery` (0 `results`, 1 `matched`, 2 `total`, 3 `standings`), 20 `LaunchChoice`
-///   (0 `recorded`), 21 `LaunchUsage` (0 `profile`, 1 `usage`), 22 `LaunchForget` (0 `profile`,
-///   1 `forgotten`), 23 `LaunchExecute` (0 `outcome`), 24 `KeyringUnlockFailed` (0 `profile`,
-///   1 `reason`), 25 `LaunchDefaultApps` (0 `resolved`).
-/// - 26 `ClipboardHistory` (0 `entries`), 27 `ClipboardClear` (0 `success`), 28 `ClipboardGet`
-///   (0 `content`, 1 `content_type`), 29 `InputLayersList` (0 `layers`), 30 `InputStatus`
-///   (0 `active_layer`, 1 `grabbed_devices`, 2 `remapping_active`).
-/// - 31 `SnippetList` (0 `snippets`), 32 `SnippetExpand` (0 `expanded`), 33 `SnippetAdd`
-///   (0 `success`), 34 `KeyRotation` (0 `error`, absent on success), 35 `ConfigStatus` (0 `daemon`, 1 `status`).
-#[derive(Serialize, Deserialize)]
+/// It has one holder: [`Reply::SecretGet`] holds a secret.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
-pub enum ReplyBody<B = SensitiveBytes, T = GuardedText> {
+pub enum Reply {
     // -- Secrets --
-    SecretGet {
-        /// Empty on denial; the caller checks correlation on success.
-        #[serde(with = "super::exact::identifier::answer_key")]
-        key: String,
-        value: B,
-        /// `None` = success, `Some` = denied.
-        denial: Option<SecretDenialReason>,
-    } = 0,
-    SecretSet {
-        success: bool,
-        denial: Option<SecretDenialReason>,
-    } = 1,
-    SecretDelete {
-        success: bool,
-        denial: Option<SecretDenialReason>,
-    } = 2,
-    SecretList {
-        #[serde(with = "super::exact::identifier::keys")]
-        keys: Vec<String>,
-        denial: Option<SecretDenialReason>,
-    } = 3,
+    #[cbor(n = 0)]
+    SecretGet(SecretRead),
+    #[cbor(n = 1)]
+    SecretSet(SecretChange),
+    #[cbor(n = 2)]
+    SecretDelete(SecretChange),
+    #[cbor(n = 3)]
+    SecretList(SecretKeys),
 
     // -- Profile activation --
+    #[cbor(n = 4)]
     ProfileTransition {
-        operation_id: Uuid,
+        #[cbor(n = 0)]
+        operation_id: TransitionId,
+        #[cbor(n = 1)]
         result: TransitionResult,
-    } = 4,
+    },
     /// Historical evidence; never conveys live authorization.
+    #[cbor(n = 5)]
     ProfileReceipt {
-        operation_id: Uuid,
+        #[cbor(n = 0)]
+        operation_id: TransitionId,
+        #[cbor(n = 1)]
         result: ReceiptResult,
-    } = 5,
+    },
+    #[cbor(n = 6)]
     ProfileList {
+        #[cbor(n = 0)]
         profiles: Vec<ProfileSummary>,
-    } = 6,
+    },
+    #[cbor(n = 7)]
     SetDefaultProfile {
+        #[cbor(n = 0)]
         success: bool,
-    } = 7,
+    },
 
     // -- Status --
-    Status {
-        default_profile: TrustProfileName,
-        daemon_uptimes_ms: Vec<DaemonUptime>,
-        /// What the hub knows of the secrets daemon's vaults: its last
-        /// account with its age, or that none is known.
-        vaults: VaultsObserved,
-        /// The enforcement of the profile daemon and of every daemon in
-        /// session with the hub now, as each announced it
-        /// ([`Event::DaemonStarted`]), in `Daemon::ALL` order. A daemon
-        /// absent from it is not in session.
-        enforcement: Vec<EnforcementReport>,
-        /// The connections the profile daemon measures: each daemon's
-        /// session with the hub, and the audit log's connections.
-        connections: Connections,
-    } = 8,
+    #[cbor(n = 8)]
+    Status(HubStatus),
 
     // -- Unlock and lock --
     /// The unlock's preconditions were not met: distinct from an unlock
     /// that was tried and failed, so a wrong factor is never confused with
     /// an already unlocked vault.
+    #[cbor(n = 9)]
     UnlockRejected {
+        #[cbor(n = 0)]
         reason: UnlockRejectedReason,
+        #[cbor(n = 1)]
         profile: Option<TrustProfileName>,
-    } = 9,
+    },
+    #[cbor(n = 10)]
     Lock {
+        /// False when native work joined on the way failed. Every profile
+        /// named is locked all the same.
+        #[cbor(n = 0)]
         success: bool,
         /// Which profiles were locked.
+        #[cbor(n = 1)]
         profiles_locked: Vec<TrustProfileName>,
-    } = 10,
+    },
+    #[cbor(n = 11)]
     Factor {
-        /// Whether this factor was accepted.
-        accepted: bool,
-        /// If accepted and all factors satisfied: the vault is unlocked.
-        unlock_complete: bool,
-        /// Which factors are still needed (empty if `unlock_complete`).
-        remaining_factors: Vec<AuthFactorId>,
-        /// How many additional factors are still needed.
-        remaining_additional: u32,
         /// Target profile.
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        /// Closed refusal when the submission was rejected.
-        error: Option<super::FactorFailure>,
-    } = 11,
+        #[cbor(n = 1)]
+        outcome: FactorOutcome,
+    },
+    #[cbor(n = 12)]
     VaultAuth {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
         /// Which factors are enrolled.
+        #[cbor(n = 1)]
         enrolled_factors: Vec<AuthFactorId>,
         /// The vault's auth policy.
+        #[cbor(n = 2)]
         auth_policy: AuthCombineMode,
-        /// Whether a partial unlock is in progress.
-        partial_in_progress: bool,
-        /// If partial in progress, which factors have been received.
-        received_factors: Vec<AuthFactorId>,
-    } = 12,
+        /// The factors a partial unlock in progress holds; absent when none
+        /// is in progress.
+        #[cbor(n = 3)]
+        partial: Option<Vec<AuthFactorId>>,
+    },
     /// The vault's authentication requirements could not be read. Carries
     /// no policy.
+    #[cbor(n = 13)]
     VaultAuthFailed {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        error: super::EnrollmentFailure,
-    } = 13,
+        #[cbor(n = 1)]
+        error: EnrollmentFailure,
+    },
 
     // -- State reconciliation --
+    #[cbor(n = 14)]
     SecretsState {
+        #[cbor(n = 0)]
         active_profiles: Vec<TrustProfileName>,
         /// Per-profile lock state; an error when the inventory could not
         /// be read.
-        lock_state: super::VaultInventory,
-    } = 14,
+        #[cbor(n = 1)]
+        lock_state: VaultInventory,
+    },
 
     // -- Window manager --
+    #[cbor(n = 15)]
     WmListWindows {
+        #[cbor(n = 0)]
         windows: Vec<Window>,
-    } = 15,
+    },
+    #[cbor(n = 16)]
     WmActivateWindow {
+        #[cbor(n = 0)]
         success: bool,
-    } = 16,
+    },
+    #[cbor(n = 17)]
     WmHints {
+        #[cbor(n = 0)]
         hints: Vec<HintEntry>,
-    } = 17,
+    },
     /// The window manager took the overlay activation.
-    WmActivateOverlay = 18,
+    #[cbor(n = 18)]
+    WmActivateOverlay,
 
     // -- Launcher --
+    #[cbor(n = 19)]
     LaunchQuery {
         /// The best matches, best first, up to the query's `max_results`.
+        #[cbor(n = 0)]
         results: Vec<LaunchResult>,
         /// Every listed entry the query matched, `max_results` aside.
+        #[cbor(n = 1)]
         matched: u32,
         /// Every listed entry searched.
+        #[cbor(n = 2)]
         total: u32,
         /// The standing of each asked window app id that resolves to one
         /// application; an id resolving to none, or to several, has none.
+        #[cbor(n = 3)]
         standings: Vec<AppStanding>,
-    } = 19,
+    },
     /// Whether the choice was recorded: `false` when its app id resolves
     /// to no application or to several, or the record failed.
+    #[cbor(n = 20)]
     LaunchChoice {
+        #[cbor(n = 0)]
         recorded: bool,
-    } = 20,
+    },
     /// The profile's usage, the applications chosen for the query first,
     /// then by frecency; or why it could not be read.
+    #[cbor(n = 21)]
     LaunchUsage {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
+        #[cbor(n = 1)]
         usage: UsageResult,
-    } = 21,
+    },
     /// The deletion count, a refusal before deletion, or an uncertain outcome.
+    #[cbor(n = 22)]
     LaunchForget {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        forgotten: super::ForgetResult,
-    } = 22,
+        #[cbor(n = 1)]
+        forgotten: ForgetResult,
+    },
+    #[cbor(n = 23)]
     LaunchExecute {
+        #[cbor(n = 0)]
         outcome: LaunchOutcome,
-    } = 23,
+    },
     /// A submission with an unconfirmed answer may already have taken effect.
+    #[cbor(n = 24)]
     KeyringUnlockFailed {
+        #[cbor(n = 0)]
         profile: TrustProfileName,
-        reason: super::KeyringFailure,
-    } = 24,
+        #[cbor(n = 1)]
+        reason: KeyringFailure,
+    },
+    #[cbor(n = 25)]
     LaunchDefaultApps {
+        #[cbor(n = 0)]
         resolved: ResolvedApps,
-    } = 25,
+    },
 
     // -- Clipboard --
+    #[cbor(n = 26)]
     ClipboardHistory {
-        entries: Vec<ClipboardEntry<T>>,
-    } = 26,
+        #[cbor(n = 0)]
+        entries: Vec<ClipboardEntry>,
+    },
+    #[cbor(n = 27)]
     ClipboardClear {
+        #[cbor(n = 0)]
         success: bool,
-    } = 27,
+    },
+    /// Absent for an entry that is unknown or expired.
+    #[cbor(n = 28)]
     ClipboardGet {
-        content: Option<T>,
-        #[serde(with = "super::exact::opaque::optional")]
-        content_type: Option<String>,
-    } = 28,
+        #[cbor(n = 0)]
+        entry: Option<ClipboardContent>,
+    },
 
     // -- Input --
+    #[cbor(n = 29)]
     InputLayersList {
+        #[cbor(n = 0)]
         layers: Vec<InputLayerInfo>,
-    } = 29,
+    },
+    #[cbor(n = 30)]
     InputStatus {
-        #[serde(with = "super::exact::identifier")]
-        active_layer: String,
-        #[serde(with = "super::exact::opaque::list")]
-        grabbed_devices: Vec<String>,
+        #[cbor(n = 0)]
+        active_layer: Identifier,
+        #[cbor(n = 1)]
+        grabbed_devices: Vec<Text>,
+        #[cbor(n = 2)]
         remapping_active: bool,
-    } = 30,
+    },
 
     // -- Snippets --
+    #[cbor(n = 31)]
     SnippetList {
-        snippets: Vec<SnippetInfo<T>>,
-    } = 31,
+        #[cbor(n = 0)]
+        snippets: Vec<SnippetInfo>,
+    },
+    #[cbor(n = 32)]
     SnippetExpand {
-        expanded: Option<T>,
-    } = 32,
+        #[cbor(n = 0)]
+        expanded: Option<GuardedText>,
+    },
+    #[cbor(n = 33)]
     SnippetAdd {
+        #[cbor(n = 0)]
         success: bool,
-    } = 33,
+    },
 
     // -- Keys --
+    /// The rotation began, unless a failure is stated.
+    #[cbor(n = 34)]
     KeyRotation {
+        #[cbor(n = 0)]
         error: Option<RotationFailure>,
-    } = 34,
+    },
 
     // -- Every daemon --
     /// `daemon` is the daemon that answers, which is the daemon asked.
+    #[cbor(n = 35)]
     ConfigStatus {
+        #[cbor(n = 0)]
         daemon: Daemon,
+        #[cbor(n = 1)]
         status: ConfigConsumerStatus,
-    } = 35,
-}
-
-/// A reply whose secret value can outlive its frame.
-pub type Reply = ReplyBody<SensitiveBytes, GuardedText>;
-
-/// An event with custody of its private text.
-pub type Event = EventBody<GuardedText>;
-
-/// An announcement, published on its topic ([`Event::name`]) to every
-/// subscriber. Not answered.
-/// Wire variants:
-/// - 0 `WindowFocused` (0 `window_id`, 1 `app_id`, 2 `workspace_id`), 1 `WindowMoved`
-///   (0 `window_id`, 1 `from_workspace`, 2 `to_workspace`), 2 `WorkspaceSwitched`
-///   (0 `from`, 1 `to`, 2 `monitor_id`), 3 `LayoutChanged` (0 `workspace_id`, 1 `layout_name`),
-///   4 `WmOverlayShown`, 5 `WmOverlayDismissed`.
-/// - 6 `ProfileActivationBegun` (0 `target`, 1 `trigger`), 7 `ProfileActivated` (0 `target`,
-///   1 `duration_ms`), 8 `ProfileDeactivationBegun` (0 `target`), 9 `ProfileDeactivated`
-///   (0 `target`, 1 `duration_ms`), 10 `ProfileActivationFailed` (0 `target`, 1 `reason`),
-///   11 `ProfileDeactivationFailed` (0 `target`, 1 `reason`), 12 `DefaultProfileChanged`
-///   (0 `previous`, 1 `current`), 13 `ContextChanged` (0 `changed_signals`).
-/// - 14 `ClipboardChanged` (0 `entry_id`, 1 `sensitivity`, 2 `content_type`, 3 `profile_id`),
-///   15 `ClipboardEntryExpired` (0 `entry_id`), 16 `ClipboardScopeSealed` (0 `profile_id`).
-/// - 17 `HotkeyFired` (0 `sequence`, 1 `layer`, 2 `action`), 18 `LayerChanged` (0 `from`, 1 `to`,
-///   2 `trigger_app`), 19 `MacroTriggered` (0 `macro_id`, 1 `expansion_preview`).
-/// - 20 `SecretResolved` (0 `secret_ref`, 1 `ttl_remaining_s`), 21 `SecretExpired` (0 `secret_ref`),
-///   22 `SsoSessionExpired` (0 `profile_id`, 1 `provider`), 23 `VaultUnlocked` (0 `profile`),
-///   24 `VaultsLocked` (0 `profiles`), 25 `SecretOperationAudit` (0 `action`, 1 `profile`, 2 `key`,
-///   3 `requester`, 4 `requester_name`, 5 `outcome`).
-/// - 26 `AppLaunched` (0 `app_id`, 1 `launch_action`, 2 `profile_id`), 27 `QuerySubmitted`
-///   (0 `query`, 1 `result_count`, 2 `latency_ms`), 28 `DaemonStarted` (0 `daemon_id`,
-///   1 `announcement`), 29 `DaemonStopped` (0 `daemon_id`, 1 `reason`), 30 `KeyRotationPending`
-///   (0 `daemon_name`, 1 `new_pubkey` bytes, 2 `grace_period_s`), 31 `KeyRotationComplete`
-///   (0 `daemon_name`), 32 `ConfigReloaded` (0 `daemon_id`, 1 `revision`), 33 `PolicyApplied`
-///   (0 `source`, 1 `locked_keys`).
-/// - 34 `AgentConnected` (0 `agent_id`, 1 `agent_type`, 2 `attestations`), 35 `AgentDisconnected`
-///   (0 `agent_id`, 1 `reason`), 36 `InstallationCreated` (0 `id`, 1 `org`, 2 `machine_binding_present`).
-/// - 37 `AuthorizationRequired` (0 `request_id`, 1 `operation`, 2 `missing_attestations`,
-///   3 `expires_at`), 38 `AuthorizationGrant` (0 `request_id`, 1 `delegator`, 2 `scope`,
-///   3 `ttl_seconds`, 4 `point_of_use_filter`), 39 `AuthorizationDenied` (0 `request_id`, 1 `reason`),
-///   40 `AuthorizationTimeout` (0 `request_id`), 41 `DelegationRevoked` (0 `delegation_id`,
-///   1 `revoker`, 2 `reason`), 42 `HeartbeatRenewed` (0 `delegation_id`, 1 `renewal_source`,
-///   2 `next_deadline`).
-/// - 43 `FederationSessionEstablished` (0 `session_id`, 1 `remote_installation`),
-///   44 `FederationSessionTerminated` (0 `session_id`, 1 `reason`), 45 `PostureEvaluated`
-///   (0 `secure_boot`, 1 `disk_encrypted`, 2 `screen_locked`, 3 `composite`).
-#[derive(Serialize, Deserialize)]
-#[repr(u8)]
-#[serde(deny_unknown_fields)]
-pub enum EventBody<T = GuardedText> {
-    // -- Window manager --
-    WindowFocused {
-        window_id: WindowId,
-        app_id: AppId,
-        workspace_id: CompositorWorkspaceId,
-    } = 0,
-    WindowMoved {
-        window_id: WindowId,
-        from_workspace: CompositorWorkspaceId,
-        to_workspace: CompositorWorkspaceId,
-    } = 1,
-    WorkspaceSwitched {
-        from: CompositorWorkspaceId,
-        to: CompositorWorkspaceId,
-        monitor_id: MonitorId,
-    } = 2,
-    LayoutChanged {
-        workspace_id: CompositorWorkspaceId,
-        #[serde(with = "super::exact::identifier")]
-        layout_name: String,
-    } = 3,
-    WmOverlayShown = 4,
-    WmOverlayDismissed = 5,
-
-    // -- Profile --
-    ProfileActivationBegun {
-        target: ProfileId,
-        #[serde(with = "super::exact::identifier")]
-        trigger: String,
-    } = 6,
-    ProfileActivated {
-        target: ProfileId,
-        duration_ms: u32,
-    } = 7,
-    ProfileDeactivationBegun {
-        target: ProfileId,
-    } = 8,
-    ProfileDeactivated {
-        target: ProfileId,
-        duration_ms: u32,
-    } = 9,
-    ProfileActivationFailed {
-        target: ProfileId,
-        reason: ProfileFailure,
-    } = 10,
-    /// A profile deactivation did not complete: the secrets daemon
-    /// rejected it, or did not confirm it and the hub reconciles with its
-    /// state.
-    ProfileDeactivationFailed {
-        target: ProfileId,
-        reason: ProfileFailure,
-    } = 11,
-    DefaultProfileChanged {
-        previous: ProfileId,
-        current: ProfileId,
-    } = 12,
-    ContextChanged {
-        #[serde(with = "super::exact::identifier::list")]
-        changed_signals: Vec<String>,
-    } = 13,
-
-    // -- Clipboard --
-    ClipboardChanged {
-        entry_id: ClipboardEntryId,
-        sensitivity: SensitivityClass,
-        #[serde(with = "super::exact::opaque")]
-        content_type: String,
-        profile_id: ProfileId,
-    } = 14,
-    ClipboardEntryExpired {
-        entry_id: ClipboardEntryId,
-    } = 15,
-    ClipboardScopeSealed {
-        profile_id: ProfileId,
-    } = 16,
-
-    // -- Input --
-    HotkeyFired {
-        #[serde(with = "super::exact::opaque")]
-        sequence: String,
-        #[serde(with = "super::exact::identifier")]
-        layer: String,
-        #[serde(with = "super::exact::identifier")]
-        action: String,
-    } = 17,
-    LayerChanged {
-        #[serde(with = "super::exact::identifier")]
-        from: String,
-        #[serde(with = "super::exact::identifier")]
-        to: String,
-        trigger_app: Option<AppId>,
-    } = 18,
-    MacroTriggered {
-        #[serde(with = "super::exact::identifier")]
-        macro_id: String,
-        expansion_preview: T,
-    } = 19,
-
-    // -- Secrets --
-    SecretResolved {
-        #[serde(with = "super::exact::identifier")]
-        secret_ref: String,
-        ttl_remaining_s: u32,
-    } = 20,
-    SecretExpired {
-        #[serde(with = "super::exact::identifier")]
-        secret_ref: String,
-    } = 21,
-    SsoSessionExpired {
-        profile_id: ProfileId,
-        #[serde(with = "super::exact::identifier")]
-        provider: String,
-    } = 22,
-    /// `profile`'s vault was unlocked.
-    VaultUnlocked {
-        profile: TrustProfileName,
-    } = 23,
-    /// The vaults of `profiles` were locked; empty means every vault.
-    VaultsLocked {
-        profiles: Vec<TrustProfileName>,
-    } = 24,
-    /// A secret operation was attempted or completed. Published by the
-    /// secrets daemon after each secret request, for the hub's audit log.
-    /// Never includes the secret value: metadata only.
-    SecretOperationAudit {
-        action: SecretAction,
-        /// Trust profile the operation targeted.
-        profile: TrustProfileName,
-        /// Secret key name (None for list operations).
-        #[serde(with = "super::exact::identifier::audit_key")]
-        key: Option<String>,
-        /// `DaemonId` of the requester.
-        requester: DaemonId,
-        /// The requester's name as the hub stated it (if known).
-        #[serde(with = "super::exact::identifier::optional")]
-        requester_name: Option<String>,
-        outcome: SecretOutcome,
-    } = 25,
-
-    // -- Launcher --
-    AppLaunched {
-        app_id: AppId,
-        #[serde(with = "super::exact::identifier")]
-        launch_action: String,
-        profile_id: ProfileId,
-    } = 26,
-    QuerySubmitted {
-        #[serde(with = "super::exact::opaque")]
-        query: String,
-        result_count: u32,
-        latency_ms: u32,
-    } = 27,
-
-    // -- System --
-    DaemonStarted {
-        daemon_id: DaemonId,
-        announcement: DaemonAnnouncement,
-    } = 28,
-    DaemonStopped {
-        daemon_id: DaemonId,
-        reason: DaemonStop,
-    } = 29,
-    /// The hub announces a new public key for a principal, which reads its
-    /// new keypair and dials again within the grace period.
-    KeyRotationPending {
-        /// The principal whose key is being rotated.
-        #[serde(with = "super::exact::identifier")]
-        daemon_name: String,
-        /// New X25519 public key (exactly 32 bytes).
-        #[serde(deserialize_with = "crate::v1::exact::fixed::tuple")]
-        new_pubkey: [u8; 32],
-        /// Grace period in seconds before the old key is revoked.
-        grace_period_s: u32,
-    } = 30,
-    /// The registry holds the principal's new key alone.
-    KeyRotationComplete {
-        #[serde(with = "super::exact::identifier")]
-        daemon_name: String,
-    } = 31,
-    ConfigReloaded {
-        daemon_id: DaemonId,
-        revision: ConfigRevision,
-    } = 32,
-    PolicyApplied {
-        #[serde(with = "super::exact::identifier")]
-        source: String,
-        #[serde(with = "super::exact::identifier::list")]
-        locked_keys: Vec<String>,
-    } = 33,
-
-    // -- Agent lifecycle --
-    AgentConnected {
-        agent_id: AgentId,
-        agent_type: AgentType,
-        attestations: Vec<AttestationType>,
-    } = 34,
-    AgentDisconnected {
-        agent_id: AgentId,
-        reason: AgentDisconnect,
-    } = 35,
-
-    // -- Namespace lifecycle --
-    InstallationCreated {
-        id: InstallationId,
-        org: Option<OrganizationNamespace>,
-        machine_binding_present: bool,
-    } = 36,
-
-    // -- Authorization broker (defined, not exercised) --
-    AuthorizationRequired {
-        request_id: Uuid,
-        #[serde(with = "super::exact::identifier")]
-        operation: String,
-        missing_attestations: Vec<AttestationType>,
-        expires_at: Timestamp,
-    } = 37,
-    AuthorizationGrant {
-        request_id: Uuid,
-        delegator: AgentId,
-        scope: CapabilitySet,
-        ttl_seconds: u32,
-        point_of_use_filter: Option<OciReference>,
-    } = 38,
-    AuthorizationDenied {
-        request_id: Uuid,
-        reason: AuthorizationDenial,
-    } = 39,
-    AuthorizationTimeout {
-        request_id: Uuid,
-    } = 40,
-    DelegationRevoked {
-        delegation_id: Uuid,
-        revoker: AgentId,
-        reason: DelegationRevocation,
-    } = 41,
-    HeartbeatRenewed {
-        delegation_id: Uuid,
-        renewal_source: AgentId,
-        next_deadline: Timestamp,
-    } = 42,
-
-    // -- Federation (defined, not exercised) --
-    FederationSessionEstablished {
-        session_id: Uuid,
-        remote_installation: InstallationId,
-    } = 43,
-    FederationSessionTerminated {
-        session_id: Uuid,
-        reason: FederationTermination,
-    } = 44,
-
-    // -- Device posture --
-    PostureEvaluated {
-        secure_boot: Option<bool>,
-        disk_encrypted: Option<bool>,
-        screen_locked: Option<bool>,
-        composite: super::PerMille,
-    } = 45,
-}
-
-#[macro_use]
-mod named_and_redacted;
-
-macro_rules! message_fields {
-    (
-        $message:ident $(<$($storage:ident),+>)? $(from $borrowed:ident)?
-        sensitive {
-            $( $sens_variant:ident { $($sens_field:ident $( => $redact:tt)?),* } ),* $(,)?
-        }
-        transparent {
-            $( $name:ident $({ $($field:ident),* })? ),* $(,)?
-        }
-    ) => {
-        message_fields!(@ownership $message $(<$($storage),+>)? $(from $borrowed)?
-            [$( $sens_variant { $($sens_field $( => $redact)?),* } ),*]
-            [$( $name $({ $($field),* })? ),*]
-        );
-
-        impl fmt::Debug for $message {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    $(
-                        Self::$sens_variant { $($sens_field),* } => {
-                            let mut s = f.debug_struct(stringify!($sens_variant));
-                            $(
-                                message_fields!(@field s, $sens_field $( => $redact)?);
-                            )*
-                            s.finish()
-                        }
-                    )*
-                    $(
-                        Self::$name $({ $($field),* })? => {
-                            let mut s = f.debug_struct(stringify!($name));
-                            $( $(s.field(stringify!($field), $field);)* )?
-                            s.finish()
-                        }
-                    )*
-                }
-            }
-        }
-    };
-    (@ownership $message:ident [] $transparent:tt) => {
-        impl TryFrom<&$message> for $message {
-            type Error = std::collections::TryReserveError;
-
-            fn try_from(body: &$message) -> Result<Self, Self::Error> {
-                message_fields!(@convert body, $message, unused, unused, [] $transparent)
-            }
-        }
-    };
-    (@ownership $message:ident<B> $sensitive:tt $transparent:tt) => {
-        message_fields!(@private $message, [u8], SensitiveBytes, $sensitive $transparent);
-    };
-    (@ownership $message:ident<T> from $borrowed:ident $sensitive:tt $transparent:tt) => {
-        impl<'frame> $borrowed<'frame> {
-            /// Acquire a preview only after publisher authorization.
-            ///
-            /// # Errors
-            /// Returns the first metadata or preview reservation refusal.
-            pub fn protect(
-                &self,
-                copy: impl FnOnce(&'frame str) -> Result<GuardedText, std::collections::TryReserveError>,
-            ) -> Result<$message<GuardedText>, std::collections::TryReserveError> {
-                message_fields!(@convert self, $message, copy, copy, $sensitive $transparent)
-            }
-        }
-
-        impl TryFrom<&$borrowed<'_>> for $message<GuardedText> {
-            type Error = std::collections::TryReserveError;
-
-            fn try_from(event: &$borrowed<'_>) -> Result<Self, Self::Error> {
-                event.protect(GuardedText::try_from)
-            }
-        }
-    };
-    (@ownership $message:ident<T> $sensitive:tt $transparent:tt) => {
-        message_fields!(@private $message, str, GuardedText, $sensitive $transparent);
-    };
-    (@private $message:ident, $source:ty, $owned:ty, $sensitive:tt $transparent:tt) => {
-        impl $message<&$source> {
-            fn acquire_with<E: From<std::collections::TryReserveError>>(
-                &self,
-                copy: impl FnOnce(&$source) -> Result<$owned, E>,
-            ) -> Result<$message<$owned>, E> {
-                message_fields!(@convert self, $message, copy, copy, $sensitive $transparent)
-            }
-        }
-    };
-    (@ownership $message:ident<$binary:ident, $utf8:ident> from $borrowed:ident $sensitive:tt $transparent:tt) => {
-        impl<'frame> $borrowed<'frame> {
-            /// Transfer only a fully admitted message into local storage.
-            ///
-            /// # Errors
-            /// A failed reservation or copy discards every earlier guarded field.
-            pub fn protect<E: From<std::collections::TryReserveError>>(
-                &self,
-                bytes: impl FnOnce(&'frame [u8]) -> Result<SensitiveBytes, E>,
-                mut text: impl FnMut(&'frame str) -> Result<GuardedText, E>,
-            ) -> Result<$message<SensitiveBytes, GuardedText>, E> {
-                message_fields!(@convert self, $message, bytes, text, $sensitive $transparent)
-            }
-        }
-    };
-    (@convert $value:ident, $message:ident, $bytes:ident, $text:ident,
-        [$( $variant:ident { $($field:ident $( => $redact:tt)?),* } ),*]
-        [$( $plain:ident $({ $($other:ident),* })? ),*]
-    ) => {
-                Ok(match $value {
-                    $(Self::$variant { $($field),* } => $message::$variant {
-                        $($field: message_fields!(@own $bytes, $text, $field $( => $redact)?)),*
-                    },)*
-                    $(Self::$plain $({ $($other),* })? => $message::$plain $({
-                        $($other: acquisition::Field::retain($other)?),*
-                    })?,)*
-                })
-    };
-    (@own $bytes:ident, $text:ident, $field:ident => REDACTED) => { $bytes(*$field)? };
-    (@own $bytes:ident, $text:ident, $field:ident => BORROWED) => { $text(*$field)? };
-    (@own $bytes:ident, $text:ident, $field:ident => OPTIONAL) => { $field.map($text).transpose()? };
-    (@own $bytes:ident, $text:ident, $field:ident => PREVIEWS) => {{
-        let mut owned = super::reserved($field.len())?;
-        for row in $field {
-            owned.push(row.try_map_preview(&mut $text)?);
-        }
-        owned
-    }};
-    (@own $bytes:ident, $text:ident, $field:ident) => { acquisition::Field::retain($field)? };
-    (@field $s:expr, $field:ident => REDACTED) => {
-        $s.field(stringify!($field), &format_args!("[REDACTED; {} bytes]", $field.len()));
-    };
-    (@field $s:expr, $field:ident => $private:ident) => {
-        let _ = $field;
-        $s.field(stringify!($field), &"[REDACTED]");
-    };
-    (@field $s:expr, $field:ident) => {
-        $s.field(stringify!($field), $field);
-    };
+    },
 }
 
 named_and_redacted! {
-    SecretsBody<B>
-    sensitive {
-        SecretSet { profile, key, value => REDACTED },
-        FactorSubmit { factor_id, key_material => REDACTED, profile, audit_metadata },
-    }
+    Reply as ReplyKind
+    sensitive { SecretGet, ClipboardHistory, ClipboardGet, SnippetList, SnippetExpand }
     transparent {
-        SecretGet { profile, key },
-        SecretDelete { profile, key },
-        SecretList { profile },
-        VaultAuthQuery { profile },
-        Lock { profile },
-        SecretsState,
-        TransitionExecute { intent },
-        TransitionExecutionLookup { intent },
-    }
-}
-
-named_and_redacted! {
-    HubRequest
-    sensitive {}
-    transparent {
-        ProfileTransition { intent },
-        ProfileTransitionLookup { intent },
-        ProfileReceiptLookup { intent },
-        ProfileList,
-        SetDefaultProfile { profile_name },
-        Status,
-        KeyRotation,
-    }
-}
-
-named_and_redacted! {
-    WindowManagerRequest
-    sensitive {}
-    transparent {
-        WmListWindows,
-        WmActivateWindow { window_id },
-        WmHints,
-        WmActivateOverlay { activation },
-    }
-}
-
-named_and_redacted! {
-    LauncherRequest
-    sensitive {}
-    transparent {
-        LaunchQuery { query, max_results, profile, window_app_ids },
-        LaunchChoice { app_id, query, profile },
-        LaunchUsage { profile, query },
-        LaunchForget { profile, target },
-        LaunchExecute { request },
-        KeyringUnlock { profile },
-        LaunchDefaultApps { launch_names },
-    }
-}
-
-named_and_redacted! {
-    ClipboardRequest
-    sensitive {}
-    transparent {
-        ClipboardHistory { profile, limit },
-        ClipboardClear { profile },
-        ClipboardGet { entry_id },
-    }
-}
-
-named_and_redacted! {
-    InputRequest
-    sensitive {}
-    transparent {
-        InputLayersList,
-        InputStatus,
-    }
-}
-
-named_and_redacted! {
-    SnippetsBody<T>
-    sensitive {
-        SnippetAdd { profile, trigger, template => BORROWED },
-    }
-    transparent {
-        SnippetList { profile },
-        SnippetExpand { profile, trigger },
-    }
-}
-
-named_and_redacted! {
-    DaemonRequest
-    sensitive {}
-    transparent {
+        SecretSet, SecretDelete, SecretList, ProfileTransition, ProfileReceipt, ProfileList,
+        SetDefaultProfile, Status, UnlockRejected, Lock, Factor, VaultAuth, VaultAuthFailed,
+        SecretsState, WmListWindows, WmActivateWindow, WmHints, WmActivateOverlay, LaunchQuery,
+        LaunchChoice, LaunchUsage, LaunchForget, LaunchExecute, KeyringUnlockFailed,
+        LaunchDefaultApps, ClipboardClear, InputLayersList, InputStatus, SnippetAdd, KeyRotation,
         ConfigStatus,
     }
 }
 
-named_and_redacted! {
-    ReplyBody<B, T> from BorrowedReply
-    sensitive {
-        SecretGet { key, value => REDACTED, denial },
-        ClipboardGet { content => OPTIONAL, content_type },
-        ClipboardHistory { entries => PREVIEWS },
-        SnippetList { snippets => PREVIEWS },
-        SnippetExpand { expanded => OPTIONAL },
-    }
-    transparent {
-        SecretSet { success, denial },
-        SecretDelete { success, denial },
-        SecretList { keys, denial },
-        ProfileTransition { operation_id, result },
-        ProfileReceipt { operation_id, result },
-        ProfileList { profiles },
-        SetDefaultProfile { success },
-        Status { default_profile, daemon_uptimes_ms, vaults, enforcement, connections },
-        UnlockRejected { reason, profile },
-        Lock { success, profiles_locked },
-        Factor { accepted, unlock_complete, remaining_factors, remaining_additional, profile, error },
-        VaultAuth { profile, enrolled_factors, auth_policy, partial_in_progress, received_factors },
-        VaultAuthFailed { profile, error },
-        SecretsState { active_profiles, lock_state },
-        WmListWindows { windows },
-        WmActivateWindow { success },
-        WmHints { hints },
-        WmActivateOverlay,
-        LaunchQuery { results, matched, total, standings },
-        LaunchChoice { recorded },
-        LaunchUsage { profile, usage },
-        LaunchForget { profile, forgotten },
-        LaunchExecute { outcome },
-        KeyringUnlockFailed { profile, reason },
-        LaunchDefaultApps { resolved },
-        ClipboardClear { success },
-        InputLayersList { layers },
-        InputStatus { active_layer, grabbed_devices, remapping_active },
-        SnippetAdd { success },
-        KeyRotation { error },
-        ConfigStatus { daemon, status },
-    }
+/// An announcement, published on its topic ([`Event::name`]) to every
+/// subscriber. Not answered.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
+#[repr(u8)]
+pub enum Event {
+    // -- Window manager --
+    #[cbor(n = 0)]
+    WindowFocused {
+        #[cbor(n = 0)]
+        window_id: WindowId,
+        #[cbor(n = 1)]
+        app_id: AppId,
+        #[cbor(n = 2)]
+        workspace_id: CompositorWorkspaceId,
+    },
+    #[cbor(n = 1)]
+    WindowMoved {
+        #[cbor(n = 0)]
+        window_id: WindowId,
+        #[cbor(n = 1)]
+        from_workspace: CompositorWorkspaceId,
+        #[cbor(n = 2)]
+        to_workspace: CompositorWorkspaceId,
+    },
+    #[cbor(n = 2)]
+    WorkspaceSwitched {
+        #[cbor(n = 0)]
+        from: CompositorWorkspaceId,
+        #[cbor(n = 1)]
+        to: CompositorWorkspaceId,
+        #[cbor(n = 2)]
+        monitor_id: MonitorId,
+    },
+    #[cbor(n = 3)]
+    LayoutChanged {
+        #[cbor(n = 0)]
+        workspace_id: CompositorWorkspaceId,
+        #[cbor(n = 1)]
+        layout_name: Identifier,
+    },
+    #[cbor(n = 4)]
+    WmOverlayShown,
+    #[cbor(n = 5)]
+    WmOverlayDismissed,
+
+    // -- Profile --
+    #[cbor(n = 6)]
+    ProfileActivationBegun {
+        #[cbor(n = 0)]
+        target: ProfileId,
+        #[cbor(n = 1)]
+        trigger: Identifier,
+    },
+    #[cbor(n = 7)]
+    ProfileActivated {
+        #[cbor(n = 0)]
+        target: ProfileId,
+        #[cbor(n = 1)]
+        duration_ms: u32,
+    },
+    #[cbor(n = 8)]
+    ProfileDeactivationBegun {
+        #[cbor(n = 0)]
+        target: ProfileId,
+    },
+    #[cbor(n = 9)]
+    ProfileDeactivated {
+        #[cbor(n = 0)]
+        target: ProfileId,
+        #[cbor(n = 1)]
+        duration_ms: u32,
+    },
+    #[cbor(n = 10)]
+    ProfileActivationFailed {
+        #[cbor(n = 0)]
+        target: ProfileId,
+        #[cbor(n = 1)]
+        reason: ProfileFailure,
+    },
+    /// A profile deactivation did not complete: the secrets daemon
+    /// rejected it, or did not confirm it and the hub reconciles with its
+    /// state.
+    #[cbor(n = 11)]
+    ProfileDeactivationFailed {
+        #[cbor(n = 0)]
+        target: ProfileId,
+        #[cbor(n = 1)]
+        reason: ProfileFailure,
+    },
+    #[cbor(n = 12)]
+    DefaultProfileChanged {
+        #[cbor(n = 0)]
+        previous: ProfileId,
+        #[cbor(n = 1)]
+        current: ProfileId,
+    },
+    #[cbor(n = 13)]
+    ContextChanged {
+        #[cbor(n = 0)]
+        changed_signals: Vec<Identifier>,
+    },
+
+    // -- Clipboard --
+    #[cbor(n = 14)]
+    ClipboardChanged {
+        #[cbor(n = 0)]
+        entry_id: ClipboardEntryId,
+        #[cbor(n = 1)]
+        sensitivity: SensitivityClass,
+        #[cbor(n = 2)]
+        content_type: Text,
+        #[cbor(n = 3)]
+        profile_id: ProfileId,
+    },
+    #[cbor(n = 15)]
+    ClipboardEntryExpired {
+        #[cbor(n = 0)]
+        entry_id: ClipboardEntryId,
+    },
+    #[cbor(n = 16)]
+    ClipboardScopeSealed {
+        #[cbor(n = 0)]
+        profile_id: ProfileId,
+    },
+
+    // -- Input --
+    #[cbor(n = 17)]
+    HotkeyFired {
+        #[cbor(n = 0)]
+        sequence: Text,
+        #[cbor(n = 1)]
+        layer: Identifier,
+        #[cbor(n = 2)]
+        action: Identifier,
+    },
+    #[cbor(n = 18)]
+    LayerChanged {
+        #[cbor(n = 0)]
+        from: Identifier,
+        #[cbor(n = 1)]
+        to: Identifier,
+        #[cbor(n = 2)]
+        trigger_app: Option<AppId>,
+    },
+    #[cbor(n = 19)]
+    MacroTriggered {
+        #[cbor(n = 0)]
+        macro_id: Identifier,
+        #[cbor(n = 1)]
+        expansion_preview: GuardedText,
+    },
+
+    // -- Secrets --
+    #[cbor(n = 20)]
+    SecretResolved {
+        #[cbor(n = 0)]
+        secret_ref: Identifier,
+        #[cbor(n = 1)]
+        ttl_remaining_s: u32,
+    },
+    #[cbor(n = 21)]
+    SecretExpired {
+        #[cbor(n = 0)]
+        secret_ref: Identifier,
+    },
+    #[cbor(n = 22)]
+    SsoSessionExpired {
+        #[cbor(n = 0)]
+        profile_id: ProfileId,
+        #[cbor(n = 1)]
+        provider: Identifier,
+    },
+    /// `profile`'s vault was unlocked.
+    #[cbor(n = 23)]
+    VaultUnlocked {
+        #[cbor(n = 0)]
+        profile: TrustProfileName,
+    },
+    /// The vaults of `profiles` were locked; empty means every vault.
+    #[cbor(n = 24)]
+    VaultsLocked {
+        #[cbor(n = 0)]
+        profiles: Vec<TrustProfileName>,
+    },
+    /// A secret operation was attempted or completed. Published by the
+    /// secrets daemon after each secret request, for the hub's audit log.
+    /// Never includes the secret value: metadata only.
+    #[cbor(n = 25)]
+    SecretOperationAudit {
+        #[cbor(n = 0)]
+        action: SecretAction,
+        /// Trust profile the operation targeted.
+        #[cbor(n = 1)]
+        profile: TrustProfileName,
+        /// Secret key name (None for list operations).
+        #[cbor(n = 2)]
+        key: Option<SecretKey>,
+        /// `DaemonId` of the requester.
+        #[cbor(n = 3)]
+        requester: DaemonId,
+        /// The requester as the hub admitted it.
+        #[cbor(n = 4)]
+        requester_principal: Principal,
+        #[cbor(n = 5)]
+        outcome: SecretOutcome,
+    },
+
+    // -- Launcher --
+    #[cbor(n = 26)]
+    AppLaunched {
+        #[cbor(n = 0)]
+        app_id: AppId,
+        #[cbor(n = 1)]
+        launch_action: Identifier,
+        #[cbor(n = 2)]
+        profile_id: ProfileId,
+    },
+    #[cbor(n = 27)]
+    QuerySubmitted {
+        #[cbor(n = 0)]
+        query: Text,
+        #[cbor(n = 1)]
+        result_count: u32,
+        #[cbor(n = 2)]
+        latency_ms: u32,
+    },
+
+    // -- System --
+    #[cbor(n = 28)]
+    DaemonStarted {
+        #[cbor(n = 0)]
+        daemon_id: DaemonId,
+        #[cbor(n = 1)]
+        announcement: DaemonAnnouncement,
+    },
+    #[cbor(n = 29)]
+    DaemonStopped {
+        #[cbor(n = 0)]
+        daemon_id: DaemonId,
+        #[cbor(n = 1)]
+        reason: DaemonStop,
+    },
+    /// The hub announces a new public key for a principal, which reads its
+    /// new keypair and dials again within the grace period.
+    #[cbor(n = 30)]
+    KeyRotationPending {
+        /// The principal whose key is being rotated.
+        #[cbor(n = 0)]
+        principal: Principal,
+        /// The new X25519 public key.
+        #[cbor(n = 1)]
+        new_pubkey: FixedBytes<32>,
+        /// Grace period in seconds before the old key is revoked.
+        #[cbor(n = 2)]
+        grace_period_s: u32,
+    },
+    /// The registry holds the principal's new key alone.
+    #[cbor(n = 31)]
+    KeyRotationComplete {
+        #[cbor(n = 0)]
+        principal: Principal,
+    },
+    #[cbor(n = 32)]
+    ConfigReloaded {
+        #[cbor(n = 0)]
+        daemon_id: DaemonId,
+        #[cbor(n = 1)]
+        revision: ConfigRevision,
+    },
+    #[cbor(n = 33)]
+    PolicyApplied {
+        #[cbor(n = 0)]
+        source: Identifier,
+        #[cbor(n = 1)]
+        locked_keys: Vec<Identifier>,
+    },
+
+    // -- Agent lifecycle --
+    #[cbor(n = 34)]
+    AgentConnected {
+        #[cbor(n = 0)]
+        agent_id: AgentId,
+        #[cbor(n = 1)]
+        agent_type: AgentType,
+        #[cbor(n = 2)]
+        attestations: Vec<AttestationType>,
+    },
+    #[cbor(n = 35)]
+    AgentDisconnected {
+        #[cbor(n = 0)]
+        agent_id: AgentId,
+        #[cbor(n = 1)]
+        reason: AgentDisconnect,
+    },
+
+    // -- Namespace lifecycle --
+    #[cbor(n = 36)]
+    InstallationCreated {
+        #[cbor(n = 0)]
+        id: InstallationId,
+        #[cbor(n = 1)]
+        org: Option<OrganizationNamespace>,
+        #[cbor(n = 2)]
+        machine_binding_present: bool,
+    },
+
+    // -- Authorization broker (defined, not exercised) --
+    #[cbor(n = 37)]
+    AuthorizationRequired {
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+        #[cbor(n = 1)]
+        operation: Operation,
+        #[cbor(n = 2)]
+        missing_attestations: Vec<AttestationType>,
+        #[cbor(n = 3)]
+        expires_at: Timestamp,
+    },
+    #[cbor(n = 38)]
+    AuthorizationGrant {
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+        #[cbor(n = 1)]
+        delegator: AgentId,
+        #[cbor(n = 2)]
+        scope: CapabilitySet,
+        #[cbor(n = 3)]
+        ttl_seconds: u32,
+        #[cbor(n = 4)]
+        point_of_use_filter: Option<OciReference>,
+    },
+    #[cbor(n = 39)]
+    AuthorizationDenied {
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+        #[cbor(n = 1)]
+        reason: AuthorizationDenial,
+    },
+    #[cbor(n = 40)]
+    AuthorizationTimeout {
+        #[cbor(n = 0)]
+        request_id: AuthorizationRequestId,
+    },
+    #[cbor(n = 41)]
+    DelegationRevoked {
+        #[cbor(n = 0)]
+        delegation_id: DelegationId,
+        #[cbor(n = 1)]
+        revoker: AgentId,
+        #[cbor(n = 2)]
+        reason: DelegationRevocation,
+    },
+    #[cbor(n = 42)]
+    HeartbeatRenewed {
+        #[cbor(n = 0)]
+        delegation_id: DelegationId,
+        #[cbor(n = 1)]
+        renewal_source: AgentId,
+        #[cbor(n = 2)]
+        next_deadline: Timestamp,
+    },
+
+    // -- Federation (defined, not exercised) --
+    #[cbor(n = 43)]
+    FederationSessionEstablished {
+        #[cbor(n = 0)]
+        session_id: FederationSessionId,
+        #[cbor(n = 1)]
+        remote_installation: InstallationId,
+    },
+    #[cbor(n = 44)]
+    FederationSessionTerminated {
+        #[cbor(n = 0)]
+        session_id: FederationSessionId,
+        #[cbor(n = 1)]
+        reason: FederationTermination,
+    },
+
+    // -- Device posture --
+    #[cbor(n = 45)]
+    PostureEvaluated {
+        #[cbor(n = 0)]
+        secure_boot: Option<bool>,
+        #[cbor(n = 1)]
+        disk_encrypted: Option<bool>,
+        #[cbor(n = 2)]
+        screen_locked: Option<bool>,
+        #[cbor(n = 3)]
+        composite: super::PerMille,
+    },
 }
 
 named_and_redacted! {
-    EventBody<T> from BorrowedEvent
-    sensitive {
-        MacroTriggered { macro_id, expansion_preview => BORROWED },
-    }
+    Event viewed EventView<'_, '_> as EventKind
+    sensitive { MacroTriggered }
     transparent {
-        WindowFocused { window_id, app_id, workspace_id },
-        WindowMoved { window_id, from_workspace, to_workspace },
-        WorkspaceSwitched { from, to, monitor_id },
-        LayoutChanged { workspace_id, layout_name },
-        WmOverlayShown,
-        WmOverlayDismissed,
-        ProfileActivationBegun { target, trigger },
-        ProfileActivated { target, duration_ms },
-        ProfileDeactivationBegun { target },
-        ProfileDeactivated { target, duration_ms },
-        ProfileActivationFailed { target, reason },
-        ProfileDeactivationFailed { target, reason },
-        DefaultProfileChanged { previous, current },
-        ContextChanged { changed_signals },
-        ClipboardChanged { entry_id, sensitivity, content_type, profile_id },
-        ClipboardEntryExpired { entry_id },
-        ClipboardScopeSealed { profile_id },
-        HotkeyFired { sequence, layer, action },
-        LayerChanged { from, to, trigger_app },
-        SecretResolved { secret_ref, ttl_remaining_s },
-        SecretExpired { secret_ref },
-        SsoSessionExpired { profile_id, provider },
-        VaultUnlocked { profile },
-        VaultsLocked { profiles },
-        SecretOperationAudit { action, profile, key, requester, requester_name, outcome },
-        AppLaunched { app_id, launch_action, profile_id },
-        QuerySubmitted { query, result_count, latency_ms },
-        DaemonStarted { daemon_id, announcement },
-        DaemonStopped { daemon_id, reason },
-        KeyRotationPending { daemon_name, new_pubkey, grace_period_s },
-        KeyRotationComplete { daemon_name },
-        ConfigReloaded { daemon_id, revision },
-        PolicyApplied { source, locked_keys },
-        AgentConnected { agent_id, agent_type, attestations },
-        AgentDisconnected { agent_id, reason },
-        InstallationCreated { id, org, machine_binding_present },
-        AuthorizationRequired { request_id, operation, missing_attestations, expires_at },
-        AuthorizationGrant { request_id, delegator, scope, ttl_seconds, point_of_use_filter },
-        AuthorizationDenied { request_id, reason },
-        AuthorizationTimeout { request_id },
-        DelegationRevoked { delegation_id, revoker, reason },
-        HeartbeatRenewed { delegation_id, renewal_source, next_deadline },
-        FederationSessionEstablished { session_id, remote_installation },
-        FederationSessionTerminated { session_id, reason },
-        PostureEvaluated { secure_boot, disk_encrypted, screen_locked, composite },
+        WindowFocused, WindowMoved, WorkspaceSwitched, LayoutChanged, WmOverlayShown,
+        WmOverlayDismissed, ProfileActivationBegun, ProfileActivated, ProfileDeactivationBegun,
+        ProfileDeactivated, ProfileActivationFailed, ProfileDeactivationFailed,
+        DefaultProfileChanged, ContextChanged, ClipboardChanged, ClipboardEntryExpired,
+        ClipboardScopeSealed, HotkeyFired, LayerChanged, SecretResolved, SecretExpired,
+        SsoSessionExpired, VaultUnlocked, VaultsLocked, SecretOperationAudit, AppLaunched,
+        QuerySubmitted, DaemonStarted, DaemonStopped, KeyRotationPending, KeyRotationComplete,
+        ConfigReloaded, PolicyApplied, AgentConnected, AgentDisconnected, InstallationCreated,
+        AuthorizationRequired, AuthorizationGrant, AuthorizationDenied, AuthorizationTimeout,
+        DelegationRevoked, HeartbeatRenewed, FederationSessionEstablished,
+        FederationSessionTerminated, PostureEvaluated,
     }
 }

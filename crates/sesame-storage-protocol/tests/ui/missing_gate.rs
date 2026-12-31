@@ -3,5 +3,5 @@
 mod helper_calls;
 
 fn main() {
-    let _: Option<sesame_storage_protocol::v1::HelperCapability> = helper_calls!(@gate Apply []);
+    let _: Option<sesame_types::v1::HelperCapability> = helper_calls!(@gate Apply []);
 }

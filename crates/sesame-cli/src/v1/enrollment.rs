@@ -25,12 +25,8 @@ pub(crate) async fn load(
     layout: &Layout,
     profile: &TrustProfileName,
 ) -> Result<VaultMetadata, sesame_auth::v1::AuthError> {
-    owner
-        .scope::<VaultMetadata>()
-        .run(tokio::time::sleep(METADATA_TIMEOUT), |scope| {
-            VaultMetadata::load(scope, layout, profile)
-        })
-        .await?
+    let deadline = tokio::time::sleep(METADATA_TIMEOUT);
+    VaultMetadata::load(&owner.scope(), layout, profile, deadline).await
 }
 
 pub(crate) async fn load_keying(
@@ -38,12 +34,8 @@ pub(crate) async fn load_keying(
     layout: &Layout,
     profile: &TrustProfileName,
 ) -> Result<(VaultMetadata, sesame_auth::v1::VaultKeying), sesame_auth::v1::AuthError> {
-    owner
-        .scope::<VaultMetadata>()
-        .run(tokio::time::sleep(METADATA_TIMEOUT), |scope| {
-            VaultMetadata::load_keying(scope, layout, profile)
-        })
-        .await?
+    let deadline = tokio::time::sleep(METADATA_TIMEOUT);
+    VaultMetadata::load_keying(&owner.scope(), layout, profile, deadline).await
 }
 
 /// Once submitted, replacement can finish even if the caller is cancelled.
@@ -63,13 +55,9 @@ pub(crate) async fn prepare(
     profile: &TrustProfileName,
     metadata: &VaultMetadata,
 ) -> anyhow::Result<MetadataPublication> {
-    let scope = owner.scope::<VaultMetadata>();
     let deadline = tokio::time::sleep(METADATA_TIMEOUT);
-    scope
-        .run(deadline, |turn| metadata.prepare(turn, layout, profile))
-        .await
-        .map_err(sesame_auth::v1::AuthError::from)?
-        .map_err(Into::into)
+    let scope = owner.scope();
+    Ok(metadata.prepare(&scope, layout, profile, deadline).await?)
 }
 
 /// Enroll `backend` for `profile`'s vault, with `credential` naming which

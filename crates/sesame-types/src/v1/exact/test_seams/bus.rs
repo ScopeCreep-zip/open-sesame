@@ -1,383 +1,458 @@
-//! Independent positional fixtures. Only empty synthetic secrets enter these tables.
+//! One literal per variant of every bus message, in the order of their
+//! numbers. A variant added without one is refused as a number past the last.
+//! Only empty synthetic secrets enter these tables.
 
-use super::{archive, check_cases, decode};
+use super::{Decode, Encode, codec, complete, inspect_cases, refuses, vector};
 use crate::v1::{
-    ClipboardRequest, ConfigApplication, DaemonRequest, EventBody, ForgetResult, ForgetTarget,
-    HelperReport, HubRequest, InputRequest, LaunchDenial, LaunchFailure, LaunchFault,
-    LaunchOutcome, LaunchTarget, LaunchUnconfirmed, LauncherRequest, ReceiptResult, ReplyBody,
-    RequestBody, RotationFailure, SecretDenialReason, SecretsBody, SnippetsBody, TransitionStatus,
-    UsageResult, VaultInventory, VaultsObserved, WindowManagerRequest,
+    ClipboardOperation as Clip, ClipboardRequest, Daemon, DaemonOperation, DaemonRequest,
+    DaemonUptime, Event, EventKind as E, HubOperation as Hub, HubRequest, InputOperation,
+    InputRequest, LauncherOperation as Launch, LauncherRequest, ReceiptResult, Reply,
+    ReplyKind as R, Request, RequestRoute, SecretsOperation as Sec, SecretsRequest,
+    SnippetsOperation as Snip, SnippetsRequest, TransitionFailure, WindowManagerOperation as Wm,
+    WindowManagerRequest,
 };
 
-const ID: &[u8] = b"\x100123456789abcdef";
-const REVISION: &[u8] = b"0123456789abcdef0123456789abcdef";
-const INSTALLATION: &[u8] = b"\x100123456789abcdef\x00\x10fedcba9876543210\x00";
-const INTENT: &[u8] = b"\x100123456789abcdef\x10fedcba9876543210\x01p\x10abcdefghijklmnop\x00\x00";
+/// A UUID, a profile name, an empty byte string and an empty array.
+const ID: &[u8] = b"\x500123456789abcdef";
+const P: &[u8] = b"\x61p";
+const NO_BYTES: &[u8] = b"\x40";
+const NONE: &[u8] = b"\x80";
+const TRUE: &[u8] = b"\xf5";
+/// 32 bytes under their two-byte head.
+const DIGEST: &[u8] = b"\x58\x200123456789abcdef0123456789abcdef";
 
-// Match exhaustively so adding a variant also requires a complete literal.
-macro_rules! variants {
-    ($test:ident, $ty:ty, $($pattern:pat => $bytes:expr),+ $(,)?) => {
-        #[test]
-        fn $test() {
-            fn label(value: $ty) -> &'static str {
-                match value {
-                    $($pattern => stringify!($pattern)),+
-                }
-            }
-            check_cases(
-                &[$(($bytes, stringify!($pattern))),+],
-                |bytes| decode::<$ty>(bytes).map(label),
-                |bytes| archive::decode::<$ty>(bytes).map(label),
-                |actual, &expected| assert_eq!(actual, expected),
-            );
-        }
-    };
-}
-
-variants!(request, RequestBody<&[u8], &str>,
-    RequestBody::Secrets(_) => &[0, 7],
-    RequestBody::Hub(_) => &[1, 5],
-    RequestBody::WindowManager(_) => &[2, 2],
-    RequestBody::Launcher(_) => &[3, 6, 0],
-    RequestBody::Clipboard(_) => &[4, 1, 1, b'p'],
-    RequestBody::Input(_) => &[5, 0],
-    RequestBody::Snippets(_) => &[6, 0, 1, b'p'],
-    RequestBody::Daemon { .. } => &[7, 1, 0],
-);
-
-variants!(secrets, SecretsBody<&[u8]>,
-    SecretsBody::SecretGet { .. } => &[0, 1, b'p', 1, b'k'],
-    SecretsBody::SecretSet { .. } => &[1, 1, b'p', 1, b'k', 0],
-    SecretsBody::SecretDelete { .. } => &[2, 1, b'p', 1, b'k'],
-    SecretsBody::SecretList { .. } => &[3, 1, b'p'],
-    SecretsBody::FactorSubmit { .. } => &[4, 1, 0, 1, b'p', 0],
-    SecretsBody::VaultAuthQuery { .. } => &[5, 1, b'p'],
-    SecretsBody::Lock { .. } => &[6, 0],
-    SecretsBody::SecretsState => &[7],
-    SecretsBody::TransitionExecute { .. } => &[&[8], INTENT].concat(),
-    SecretsBody::TransitionExecutionLookup { .. } => &[&[9], INTENT].concat(),
-);
-
-variants!(hub, HubRequest,
-    HubRequest::ProfileTransition { .. } => &[&[0], INTENT].concat(),
-    HubRequest::ProfileTransitionLookup { .. } => &[&[1], INTENT].concat(),
-    HubRequest::ProfileReceiptLookup { .. } => &[&[2], INTENT].concat(),
-    HubRequest::ProfileList => &[3],
-    HubRequest::SetDefaultProfile { .. } => &[4, 1, b'p'],
-    HubRequest::Status => &[5],
-    HubRequest::KeyRotation => &[6],
-);
-
-variants!(window_manager, WindowManagerRequest,
-    WindowManagerRequest::WmListWindows => &[0],
-    WindowManagerRequest::WmActivateWindow { .. } => &[1, 1, b'w'],
-    WindowManagerRequest::WmHints => &[2],
-    WindowManagerRequest::WmActivateOverlay { .. } => &[3, 2],
-);
-
-variants!(launcher, LauncherRequest,
-    LauncherRequest::LaunchQuery { .. } => &[0, 0, 7, 0, 0],
-    LauncherRequest::LaunchChoice { .. } => &[1, 1, b'a', 0, 0],
-    LauncherRequest::LaunchUsage { .. } => &[2, 0, 0],
-    LauncherRequest::LaunchForget { .. } => &[3, 0, 0],
-    LauncherRequest::LaunchExecute { .. } => &[4, 0, 1, b'a', 0, 0, 0, 0, 0, 0],
-    LauncherRequest::KeyringUnlock { .. } => &[5, 1, b'p'],
-    LauncherRequest::LaunchDefaultApps { .. } => &[6, 0],
-);
-
-variants!(clipboard, ClipboardRequest,
-    ClipboardRequest::ClipboardHistory { .. } => &[0, 1, b'p', 7],
-    ClipboardRequest::ClipboardClear { .. } => &[1, 1, b'p'],
-    ClipboardRequest::ClipboardGet { .. } => &[&[2], ID].concat(),
-);
-
-variants!(input, InputRequest,
-    InputRequest::InputLayersList => &[0],
-    InputRequest::InputStatus => &[1],
-);
-
-variants!(snippets, SnippetsBody<&str>,
-    SnippetsBody::SnippetList { .. } => &[0, 1, b'p'],
-    SnippetsBody::SnippetExpand { .. } => &[1, 1, b'p', 1, b't'],
-    SnippetsBody::SnippetAdd { .. } => &[2, 1, b'p', 1, b't', 0],
-);
-
-variants!(daemon, DaemonRequest, DaemonRequest::ConfigStatus => &[0]);
-
-// The receipt retains its LF, followed by two digests, the sequence and
-// the two independent signatures. Admission does not verify the signatures.
-variants!(receipt, ReceiptResult,
-    ReceiptResult::Found { .. } => &[b"\0\x03{}\n".as_slice(), &[0; 131], &[0; 64]].concat(),
-    ReceiptResult::Refused { .. } => &[1, 2],
-);
-
-#[test]
-fn nested_records_refuse_unknown_fields() {
-    use crate::v1::{Geometry, OciReference, Padding, Timestamp, Window};
-    fn closed<T: super::DecodeOwned>(fields: &str) {
-        let valid = format!("{{{fields}}}");
-        assert!(archive::decode::<T>(valid.as_bytes()).is_ok());
-        for document in [
-            format!(r#"{{"extra":0,{fields}}}"#),
-            format!(r#"{{{fields},"extra":0}}"#),
-        ] {
-            assert!(archive::decode::<T>(document.as_bytes()).is_err());
-        }
+/// A map of fewer than 24 fields, each a key and its encoded value.
+fn map(fields: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut wire = vec![0xa0 | u8::try_from(fields.len()).unwrap()];
+    for (key, value) in fields {
+        wire.push(*key);
+        wire.extend_from_slice(value);
     }
-    closed::<Geometry>(r#""x":0,"y":0,"width":1,"height":1"#);
-    closed::<Padding>(r#""top":0,"right":0,"bottom":0,"left":0"#);
-    closed::<Timestamp>(r#""monotonic_ns":7,"wall_ms":null"#);
-    closed::<OciReference>(
-        r#""registry":"r","principal":"p","scope":"s","revision":"v","provenance":null"#,
-    );
-    closed::<Window>(
-        r#""id":"00000000-0000-0000-0000-000000000001","app_id":"a","title":"title","is_focused":false"#,
-    );
+    wire
 }
 
-#[test]
-fn window_titles_preserve_the_original_utf8() {
-    use crate::v1::Window;
-    let frame = [ID, b"\x01a\x03e\xcc\x81", &[0, 0, 0, 1, 0, 0, 0]].concat();
-    let window = super::decode::<Window>(&frame).unwrap();
-    assert_eq!(window.title, "e\u{301}");
-    assert!(window.is_focused);
-    let invalid = [ID, b"\x01a\x01\xff", &[0, 0, 0, 1, 0, 0, 0]].concat();
-    assert!(super::decode::<Window>(&invalid).is_err());
-}
-
-#[test]
-fn reference_components_share_the_identifier_rule() {
-    use crate::v1::OciReference;
-    let valid = b"\x01r\x01p\x03e\xcc\x81\x01v\x01\x01x";
-    assert_eq!(
-        super::decode::<OciReference>(valid).unwrap(),
-        OciReference::parse("r/p/e\u{301}:v@x").unwrap()
-    );
-    for position in [1, 3, 5, 7, 10] {
-        let mut bytes = *b"\x01r\x01p\x01s\x01v\x01\x01x";
-        bytes[position] = b'\n';
-        assert!(super::decode::<OciReference>(&bytes).is_err());
+/// Variant `number` holding `payload`.
+fn of(number: u8, payload: &[u8]) -> Vec<u8> {
+    let mut wire = vec![0x82];
+    if number >= 24 {
+        wire.push(0x18);
     }
-    assert!(OciReference::parse("r/p/s:v@\n").is_err());
+    wire.push(number);
+    wire.extend_from_slice(payload);
+    wire
 }
 
-variants!(reply, ReplyBody<&[u8], &str>,
-    ReplyBody::SecretGet { .. } => &[0, 1, b'k', 0, 0],
-    ReplyBody::SecretSet { .. } => &[1, 1, 0],
-    ReplyBody::SecretDelete { .. } => &[2, 1, 0],
-    ReplyBody::SecretList { .. } => &[3, 0, 0],
-    ReplyBody::ProfileTransition { .. } => &[&[4], ID, &[0, 0]].concat(),
-    ReplyBody::ProfileReceipt { .. } => &[&[5], ID, &[1, 0]].concat(),
-    ReplyBody::ProfileList { .. } => &[6, 0],
-    ReplyBody::SetDefaultProfile { .. } => &[7, 1],
-    ReplyBody::Status { .. } => &[8, 1, b'p', 0, 1, 0, 0, 0, 1, 0],
-    ReplyBody::UnlockRejected { .. } => &[9, 0, 0],
-    ReplyBody::Lock { .. } => &[10, 1, 0],
-    ReplyBody::Factor { .. } => &[11, 1, 1, 0, 0, 1, b'p', 0],
-    ReplyBody::VaultAuth { .. } => &[12, 1, b'p', 0, 0, 0, 0],
-    ReplyBody::VaultAuthFailed { .. } => &[13, 1, b'p', 0],
-    ReplyBody::SecretsState { .. } => &[14, 0, 0, 0],
-    ReplyBody::WmListWindows { .. } => &[15, 0],
-    ReplyBody::WmActivateWindow { .. } => &[16, 1],
-    ReplyBody::WmHints { .. } => &[17, 0],
-    ReplyBody::WmActivateOverlay => &[18],
-    ReplyBody::LaunchQuery { .. } => &[19, 0, 0, 0, 0],
-    ReplyBody::LaunchChoice { .. } => &[20, 1],
-    ReplyBody::LaunchUsage { .. } => &[21, 1, b'p', 1],
-    ReplyBody::LaunchForget { .. } => &[22, 1, b'p', 0, 7],
-    ReplyBody::LaunchExecute { .. } => &[23, 3, 0, 5],
-    ReplyBody::KeyringUnlockFailed { .. } => &[24, 1, b'p', 0],
-    ReplyBody::LaunchDefaultApps { .. } => &[25, 0, 0],
-    ReplyBody::ClipboardHistory { .. } => &[26, 0],
-    ReplyBody::ClipboardClear { .. } => &[27, 1],
-    ReplyBody::ClipboardGet { .. } => &[28, 0, 0],
-    ReplyBody::InputLayersList { .. } => &[29, 0],
-    ReplyBody::InputStatus { .. } => &[30, 1, b'l', 0, 1],
-    ReplyBody::SnippetList { .. } => &[31, 0],
-    ReplyBody::SnippetExpand { .. } => &[32, 0],
-    ReplyBody::SnippetAdd { .. } => &[33, 1],
-    ReplyBody::KeyRotation { .. } => &[34, 0],
-    ReplyBody::ConfigStatus { .. } => &[35, 1, 0, 0, 0, 0, 0],
-);
+/// Variant `number` holding named `fields`.
+fn with(number: u8, fields: &[(u8, &[u8])]) -> Vec<u8> {
+    of(number, &map(fields))
+}
 
-variants!(event, EventBody<&str>,
-    EventBody::WindowFocused { .. } => &[&[0], ID, b"\x01a", ID].concat(),
-    EventBody::WindowMoved { .. } => &[&[1], ID, ID, ID].concat(),
-    EventBody::WorkspaceSwitched { .. } => &[&[2], ID, ID, ID].concat(),
-    EventBody::LayoutChanged { .. } => &[&[3], ID, b"\x01l"].concat(),
-    EventBody::WmOverlayShown => &[4],
-    EventBody::WmOverlayDismissed => &[5],
-    EventBody::ProfileActivationBegun { .. } => &[&[6], ID, b"\x01t"].concat(),
-    EventBody::ProfileActivated { .. } => &[&[7], ID, &[5]].concat(),
-    EventBody::ProfileDeactivationBegun { .. } => &[&[8], ID].concat(),
-    EventBody::ProfileDeactivated { .. } => &[&[9], ID, &[5]].concat(),
-    EventBody::ProfileActivationFailed { .. } => &[&[10], ID, &[0]].concat(),
-    EventBody::ProfileDeactivationFailed { .. } => &[&[11], ID, &[2]].concat(),
-    EventBody::DefaultProfileChanged { .. } => &[&[12], ID, ID].concat(),
-    EventBody::ContextChanged { .. } => &[13, 0],
-    EventBody::ClipboardChanged { .. } => &[&[14], ID, &[0, 0], ID].concat(),
-    EventBody::ClipboardEntryExpired { .. } => &[&[15], ID].concat(),
-    EventBody::ClipboardScopeSealed { .. } => &[&[16], ID].concat(),
-    EventBody::HotkeyFired { .. } => &[17, 0, 1, b'l', 1, b'a'],
-    EventBody::LayerChanged { .. } => &[18, 1, b'a', 1, b'b', 0],
-    EventBody::MacroTriggered { .. } => &[19, 1, b'm', 0],
-    EventBody::SecretResolved { .. } => &[20, 1, b'k', 7],
-    EventBody::SecretExpired { .. } => &[21, 1, b'k'],
-    EventBody::SsoSessionExpired { .. } => &[&[22], ID, b"\x01s"].concat(),
-    EventBody::VaultUnlocked { .. } => &[23, 1, b'p'],
-    EventBody::VaultsLocked { .. } => &[24, 0],
-    EventBody::SecretOperationAudit { .. } => &[&[25, 0, 1, b'p', 0], ID, &[0, 0]].concat(),
-    EventBody::AppLaunched { .. } => &[&[26, 1, b'a', 1, b'x'], ID].concat(),
-    EventBody::QuerySubmitted { .. } => &[27, 0, 0, 1],
-    EventBody::DaemonStarted { .. } => &[&[28], ID, ID, &[1, b'1', 0, 1, 0, 0, 0, 0, 0, 0]].concat(),
-    EventBody::DaemonStopped { .. } => &[&[29], ID, &[0]].concat(),
-    EventBody::KeyRotationPending { .. } => &[&[30, 1, b'd'], REVISION, &[7]].concat(),
-    EventBody::KeyRotationComplete { .. } => &[31, 1, b'd'],
-    EventBody::ConfigReloaded { .. } => &[&[32], ID, REVISION].concat(),
-    EventBody::PolicyApplied { .. } => &[33, 1, b's', 0],
-    EventBody::AgentConnected { .. } => &[&[34], ID, &[0, 0]].concat(),
-    EventBody::AgentDisconnected { .. } => &[&[35], ID, &[1]].concat(),
-    EventBody::InstallationCreated { .. } => &[&[36], INSTALLATION, &[0, 0]].concat(),
-    EventBody::AuthorizationRequired { .. } => &[&[37], ID, &[1, b'x', 0, 7, 0]].concat(),
-    EventBody::AuthorizationGrant { .. } => &[&[38], ID, ID, &[0, 7, 0]].concat(),
-    EventBody::AuthorizationDenied { .. } => &[&[39], ID, &[1]].concat(),
-    EventBody::AuthorizationTimeout { .. } => &[&[40], ID].concat(),
-    EventBody::DelegationRevoked { .. } => &[&[41], ID, ID, &[0]].concat(),
-    EventBody::HeartbeatRenewed { .. } => &[&[42], ID, ID, &[7, 0]].concat(),
-    EventBody::FederationSessionEstablished { .. } => &[&[43], ID, INSTALLATION].concat(),
-    EventBody::FederationSessionTerminated { .. } => &[&[44], ID, &[1]].concat(),
-    EventBody::PostureEvaluated { .. } => &[45, 0, 0, 0, 7],
-);
+fn intent() -> Vec<u8> {
+    map(&[(0, ID), (1, ID), (2, P), (3, ID), (4, &[0])])
+}
 
-variants!(application, ConfigApplication,
-    ConfigApplication::Pending => &[0],
-    ConfigApplication::Applying { .. } => &[&[1], REVISION, ID].concat(),
-    ConfigApplication::Applied { .. } => &[&[2], REVISION].concat(),
-    ConfigApplication::Rejected { .. } => &[&[3], REVISION, &[8]].concat(),
-    ConfigApplication::RestartRequired { .. } => &[&[4], REVISION, &[1, 3]].concat(),
-);
+#[track_caller]
+fn table<T: Encode + Decode, K: PartialEq + std::fmt::Debug>(
+    cases: &[(Vec<u8>, K)],
+    kind: impl Fn(&T) -> K,
+) {
+    let cases: Vec<(&[u8], &K)> = cases.iter().map(|(wire, kind)| (&wire[..], kind)).collect();
+    inspect_cases(&cases, |decoded: &T, expected| {
+        assert_eq!(kind(decoded), **expected);
+    });
+}
 
-variants!(status, TransitionStatus,
-    TransitionStatus::Unknown => &[0],
-    TransitionStatus::Interrupted { .. } => &[&[1], INTENT, ID].concat(),
-    TransitionStatus::Executed(_) => &[&[2], INTENT, ID, &[0, 0]].concat(),
-);
+#[test]
+fn every_secrets_request() {
+    let intent = intent();
+    table(
+        &[
+            (with(0, &[(0, P), (1, b"\x41k")]), Sec::SecretGet),
+            (
+                with(1, &[(0, P), (1, b"\x41k"), (2, NO_BYTES)]),
+                Sec::SecretSet,
+            ),
+            (with(2, &[(0, P), (1, b"\x41k")]), Sec::SecretDelete),
+            (with(3, &[(0, P)]), Sec::SecretList),
+            (
+                with(
+                    4,
+                    &[(0, &[0]), (1, NO_BYTES), (2, P), (3, b"\xa1\x41z\x41x")],
+                ),
+                Sec::FactorSubmit,
+            ),
+            (with(5, &[(0, P)]), Sec::VaultAuthQuery),
+            (with(6, &[]), Sec::Lock),
+            (vec![7], Sec::SecretsState),
+            (with(8, &[(0, &intent)]), Sec::TransitionExecute),
+            (with(9, &[(0, &intent)]), Sec::TransitionExecutionLookup),
+        ],
+        SecretsRequest::kind,
+    );
+}
 
-variants!(inventory, VaultInventory,
-    VaultInventory::Known(_) => &[0, 0],
-    VaultInventory::Unavailable(_) => &[1, 3],
-);
-variants!(observed, VaultsObserved,
-    VaultsObserved::Observed { .. } => &[0, 7, 0, 0, 0, 1, 2],
-    VaultsObserved::Unknown { .. } => &[1, 6],
-);
-variants!(rotation_failure, RotationFailure,
-    RotationFailure::InProgress => &[0],
-    RotationFailure::NotIssued { .. } => &[1, 64],
-    RotationFailure::Storage => &[2],
-);
-variants!(usage_result, UsageResult,
-    UsageResult::Entries(_) => &[0, 0],
-    UsageResult::InvalidProfile => &[1],
-    UsageResult::Unavailable => &[2],
-);
-variants!(forget_result, ForgetResult,
-    ForgetResult::Forgotten(_) => &[0, 7],
-    ForgetResult::InvalidProfile => &[1],
-    ForgetResult::Unresolved => &[2],
-    ForgetResult::Unavailable => &[3],
-    ForgetResult::Unconfirmed => &[4],
-);
-variants!(forget, ForgetTarget,
-    ForgetTarget::All => &[0],
-    ForgetTarget::App { .. } => b"\x01\x01a\x01\x03e\xcc\x81",
-);
-variants!(target, LaunchTarget,
-    LaunchTarget::Entry { .. } => b"\x00\x01a",
-    LaunchTarget::Action { .. } => b"\x01\x01a\x01x",
-);
-variants!(secret_denial, SecretDenialReason,
-    SecretDenialReason::Locked => &[0],
-    SecretDenialReason::ProfileNotActive => &[1],
-    SecretDenialReason::AccessDenied => &[2],
-    SecretDenialReason::RateLimited => &[3],
-    SecretDenialReason::NotFound => &[4],
-    SecretDenialReason::VaultError(_) => &[5, 17],
-    SecretDenialReason::PolicyUnavailable(_) => &[6, 5],
-);
-variants!(launch_denial, LaunchDenial,
-    LaunchDenial::VaultsLocked { .. } => &[0, 0],
-    LaunchDenial::SecretNotFound { .. } => &[1, 1],
-    LaunchDenial::RateLimited => &[2],
-    LaunchDenial::ProfileNotFound { .. } => b"\x03\x01p",
-    LaunchDenial::LaunchProfileNotFound { .. } => b"\x04\x01p\x01l",
-    LaunchDenial::EntryNotFound => &[5],
-    LaunchDenial::EntryAmbiguous { .. } => &[6, 0],
-    LaunchDenial::ProtectedVariable { .. } => b"\x07\x04PATH",
-    LaunchDenial::NotShownIn { .. } => &[8, 0],
-    LaunchDenial::TryExecMissing { .. } => b"\x09\x01x",
-    LaunchDenial::ActionNotFound { .. } => b"\x0a\x01a",
-    LaunchDenial::ExecInvalid { .. } => &[11, 1, 0],
-    LaunchDenial::UriInvalid { .. } => &[12, 1, b'u', 0],
-    LaunchDenial::ProgramNotFound { .. } => b"\x0d\x01x",
-    LaunchDenial::ProgramNotExecutable { .. } => b"\x0e\x02/x",
-    LaunchDenial::TerminalUnavailable => &[15],
-    LaunchDenial::ServiceManagerUnavailable { .. } => &[16, 1],
-);
-variants!(helper_report, HelperReport,
-    HelperReport::Storage => &[0],
-    HelperReport::SpecTooLarge => &[1],
-    HelperReport::SpecInvalid => &[2],
-    HelperReport::SpecVersion => &[3],
-    HelperReport::SpecRead => &[4],
-    HelperReport::MissingProgram => &[5],
-    HelperReport::Environment => &[6],
-    HelperReport::ExecutionTable => &[7],
-    HelperReport::Execution { .. } => b"\x08\x02/x",
-    HelperReport::ReportTooLarge => &[9],
-    HelperReport::ProgramNotFound { .. } => b"\x0a\x01x",
-    HelperReport::ProgramNotExecutable { .. } => b"\x0b\x02/x",
-);
-variants!(launch_fault, LaunchFault,
-    LaunchFault::AtCapacity => &[0],
-    LaunchFault::Configuration => &[1],
-    LaunchFault::Deadline => &[2],
-    LaunchFault::Storage => &[3],
-    LaunchFault::SpecTooLarge => &[4],
-    LaunchFault::SpecInvalid => &[5],
-    LaunchFault::SpecVersion => &[6],
-    LaunchFault::SpecRead => &[7],
-    LaunchFault::MissingProgram => &[8],
-    LaunchFault::Environment => &[9],
-    LaunchFault::ExecutionTable => &[10],
-    LaunchFault::Execution { .. } => b"\x0b\x02/x",
-    LaunchFault::ReportSocket => &[12],
-    LaunchFault::ReportTooLarge => &[13],
-    LaunchFault::NotSent => &[14],
-    LaunchFault::Refused => &[15],
-    LaunchFault::SecretRead => &[16],
-    LaunchFault::SecretEncoding => &[17],
-    LaunchFault::Activation => &[18],
-    LaunchFault::WorkingDirectory => &[19],
-    LaunchFault::WrapperStop { .. } => b"\x14\x09a.service\x01\x07",
-);
-variants!(launch_unconfirmed, LaunchUnconfirmed,
-    LaunchUnconfirmed::Unanswered => &[0],
-    LaunchUnconfirmed::UnexpectedReply => &[1],
-    LaunchUnconfirmed::Activation => &[2],
-    LaunchUnconfirmed::ActivationTimeout => &[3],
-    LaunchUnconfirmed::Stopped { .. } => b"\x04\x09a.service\x02",
-    LaunchUnconfirmed::StopUnknown { .. } => b"\x05\x09a.service\x07\x01",
-);
-variants!(launch_failure, LaunchFailure,
-    LaunchFailure::Denied(_) => &[0, 5],
-    LaunchFailure::Failed(_) => &[1, 14],
-    LaunchFailure::Unconfirmed(_) => &[2, 3],
-);
-variants!(launch_outcome, LaunchOutcome,
-    LaunchOutcome::Launched { .. } => &[0, 0],
-    LaunchOutcome::PartiallyLaunched { .. } => &[1, 0, 1, 0],
-    LaunchOutcome::Activated { .. } => b"\x02\x03a.b",
-    LaunchOutcome::NotLaunched(_) => &[3, 0, 5],
-);
+#[test]
+fn every_hub_request() {
+    let intent = intent();
+    table(
+        &[
+            (with(0, &[(0, &intent)]), Hub::ProfileTransition),
+            (with(1, &[(0, &intent)]), Hub::ProfileTransitionLookup),
+            (with(2, &[(0, &intent)]), Hub::ProfileReceiptLookup),
+            (vec![3], Hub::ProfileList),
+            (with(4, &[(0, P)]), Hub::SetDefaultProfile),
+            (vec![5], Hub::Status),
+            (vec![6], Hub::KeyRotation),
+        ],
+        HubRequest::kind,
+    );
+}
+
+#[test]
+fn every_window_manager_request() {
+    table(
+        &[
+            (vec![0], Wm::WmListWindows),
+            (with(1, &[(0, b"\x41w")]), Wm::WmActivateWindow),
+            (vec![2], Wm::WmHints),
+            (with(3, &[(0, &[2])]), Wm::WmActivateOverlay),
+        ],
+        WindowManagerRequest::kind,
+    );
+}
+
+#[test]
+fn every_launcher_request() {
+    let target = with(0, &[(0, b"\x41a")]);
+    table(
+        &[
+            (
+                with(0, &[(0, NO_BYTES), (1, &[7]), (3, NONE)]),
+                Launch::LaunchQuery,
+            ),
+            (
+                with(1, &[(0, b"\x41a"), (1, NO_BYTES)]),
+                Launch::LaunchChoice,
+            ),
+            (with(2, &[]), Launch::LaunchUsage),
+            (with(3, &[(1, &[0])]), Launch::LaunchForget),
+            (
+                with(4, &[(0, &target), (2, NONE), (3, NONE), (4, NONE)]),
+                Launch::LaunchExecute,
+            ),
+            (with(5, &[(0, P)]), Launch::KeyringUnlock),
+            (with(6, &[(0, NONE)]), Launch::LaunchDefaultApps),
+        ],
+        LauncherRequest::kind,
+    );
+}
+
+#[test]
+fn every_clipboard_input_snippet_and_daemon_request() {
+    table(
+        &[
+            (with(0, &[(0, P), (1, &[7])]), Clip::ClipboardHistory),
+            (with(1, &[(0, P)]), Clip::ClipboardClear),
+            (with(2, &[(0, ID)]), Clip::ClipboardGet),
+        ],
+        ClipboardRequest::kind,
+    );
+    table(
+        &[
+            (vec![0], InputOperation::InputLayersList),
+            (vec![1], InputOperation::InputStatus),
+        ],
+        InputRequest::kind,
+    );
+    table(
+        &[
+            (with(0, &[(0, P)]), Snip::SnippetList),
+            (with(1, &[(0, P), (1, b"\x41t")]), Snip::SnippetExpand),
+            (
+                with(2, &[(0, P), (1, b"\x41t"), (2, NO_BYTES)]),
+                Snip::SnippetAdd,
+            ),
+        ],
+        SnippetsRequest::kind,
+    );
+    table(
+        &[(vec![0], DaemonOperation::ConfigStatus)],
+        DaemonRequest::kind,
+    );
+}
+
+/// The family's number encloses the family's own literal, and the route read
+/// in the frame is the constructed request's.
+#[test]
+fn every_family_is_routed_to_its_daemon() {
+    let cases = [
+        (of(0, &[7]), RequestRoute::Secrets(Sec::SecretsState)),
+        (of(1, &[5]), RequestRoute::Hub(Hub::Status)),
+        (of(2, &[2]), RequestRoute::WindowManager(Wm::WmHints)),
+        (
+            of(3, &with(2, &[])),
+            RequestRoute::Launcher(Launch::LaunchUsage),
+        ),
+        (
+            of(4, &with(1, &[(0, P)])),
+            RequestRoute::Clipboard(Clip::ClipboardClear),
+        ),
+        (
+            of(5, &[0]),
+            RequestRoute::Input(InputOperation::InputLayersList),
+        ),
+        (
+            of(6, &with(0, &[(0, P)])),
+            RequestRoute::Snippets(Snip::SnippetList),
+        ),
+        (
+            with(7, &[(0, &[1]), (1, &[0])]),
+            RequestRoute::Daemon {
+                daemon: Daemon::Secrets,
+                request: DaemonOperation::ConfigStatus,
+            },
+        ),
+    ];
+    table(&cases, Request::route);
+    for ((wire, route), server) in cases.iter().zip([
+        Daemon::Secrets,
+        Daemon::Profile,
+        Daemon::Wm,
+        Daemon::Launcher,
+        Daemon::Clipboard,
+        Daemon::Input,
+        Daemon::Snippets,
+        Daemon::Secrets,
+    ]) {
+        let mut codec = codec();
+        let inspected = codec.inspect::<Request>(wire).unwrap();
+        assert_eq!(inspected.view().route(), *route);
+        assert_eq!(route.server(), server);
+    }
+}
+
+/// A receipt's own bytes are pinned beside its verifier (`sesame-profile`,
+/// `tests/v1/receipt.rs`). Here a refusal and a receipt without the record
+/// its acknowledgement covers are told apart from one.
+#[test]
+fn a_receipt_is_found_or_refused() {
+    complete(&of(1, &[2]), |result: &ReceiptResult| {
+        assert_eq!(
+            *result,
+            ReceiptResult::Refused(TransitionFailure::InvalidIntent)
+        );
+    });
+    refuses::<ReceiptResult>(&of(0, &map(&[(0, NO_BYTES)])));
+    refuses::<ReceiptResult>(&of(0, &[2]));
+    refuses::<ReceiptResult>(&of(1, &[4]));
+}
+
+#[test]
+fn an_uptime_is_a_sessions_and_an_integer() {
+    vector(
+        &DaemonUptime {
+            daemon_id: crate::v1::DaemonId::from_uuid(uuid::Uuid::nil()),
+            uptime_ms: 128,
+        },
+        &[&b"\xa2\x00\x50"[..], &[0; 16], &[0x01, 0x18, 0x80]].concat(),
+    );
+}
+
+#[test]
+fn every_reply() {
+    let connections = map(&[(0, NONE), (1, &[0])]);
+    let resolved = map(&[(0, NONE), (1, NONE)]);
+    let status = map(&[(2, b"\xa2\x00\x00\x01\x00"), (3, &[0])]);
+    let account = map(&[
+        (0, P),
+        (1, NONE),
+        (2, b"\x82\x01\xa1\x00\x00"),
+        (3, NONE),
+        (4, &connections),
+    ]);
+    table(
+        &[
+            // Denied: the vault is locked.
+            (of(0, &[0x82, 1, 0]), R::SecretGet),
+            (of(1, &[0]), R::SecretSet),
+            (of(2, &[0]), R::SecretDelete),
+            (of(3, b"\x82\x00\x80"), R::SecretList),
+            (
+                with(4, &[(0, ID), (1, &[0x82, 0, 0])]),
+                R::ProfileTransition,
+            ),
+            (with(5, &[(0, ID), (1, &[0x82, 1, 0])]), R::ProfileReceipt),
+            (with(6, &[(0, NONE)]), R::ProfileList),
+            (with(7, &[(0, TRUE)]), R::SetDefaultProfile),
+            (of(8, &account), R::Status),
+            (with(9, &[(0, &[0])]), R::UnlockRejected),
+            (with(10, &[(0, TRUE), (1, NONE)]), R::Lock),
+            (with(11, &[(0, P), (1, &[0])]), R::Factor),
+            (with(12, &[(0, P), (1, NONE), (2, &[0])]), R::VaultAuth),
+            (with(13, &[(0, P), (1, &[0])]), R::VaultAuthFailed),
+            (with(14, &[(0, NONE), (1, &[0x82, 1, 0])]), R::SecretsState),
+            (with(15, &[(0, NONE)]), R::WmListWindows),
+            (with(16, &[(0, TRUE)]), R::WmActivateWindow),
+            (with(17, &[(0, NONE)]), R::WmHints),
+            (vec![18], R::WmActivateOverlay),
+            (
+                with(19, &[(0, NONE), (1, &[0]), (2, &[0]), (3, NONE)]),
+                R::LaunchQuery,
+            ),
+            (with(20, &[(0, TRUE)]), R::LaunchChoice),
+            (with(21, &[(0, P), (1, &[1])]), R::LaunchUsage),
+            (with(22, &[(0, P), (1, &[0x82, 0, 7])]), R::LaunchForget),
+            (with(23, &[(0, &[0x82, 3, 0x82, 0, 5])]), R::LaunchExecute),
+            (with(24, &[(0, P), (1, &[0])]), R::KeyringUnlockFailed),
+            (with(25, &[(0, &resolved)]), R::LaunchDefaultApps),
+            (with(26, &[(0, NONE)]), R::ClipboardHistory),
+            (with(27, &[(0, TRUE)]), R::ClipboardClear),
+            (with(28, &[]), R::ClipboardGet),
+            (with(29, &[(0, NONE)]), R::InputLayersList),
+            (
+                with(30, &[(0, b"\x41l"), (1, NONE), (2, TRUE)]),
+                R::InputStatus,
+            ),
+            (with(31, &[(0, NONE)]), R::SnippetList),
+            (with(32, &[]), R::SnippetExpand),
+            (with(33, &[(0, TRUE)]), R::SnippetAdd),
+            (with(34, &[]), R::KeyRotation),
+            (with(35, &[(0, &[1]), (1, &status)]), R::ConfigStatus),
+        ],
+        Reply::kind,
+    );
+}
+
+/// The announcement, installation and instant several events carry.
+fn nested() -> [Vec<u8>; 3] {
+    let process = map(&[(0, &[0]), (1, &[0]), (3, &[0]), (4, &[0]), (5, &[0])]);
+    [
+        map(&[
+            (0, ID),
+            (1, &[0x61, b'1']),
+            (2, &[0]),
+            (3, &[1]),
+            (4, &process),
+        ]),
+        map(&[(0, ID), (2, ID)]),
+        map(&[(0, &[7])]),
+    ]
+}
+
+/// The events of the window manager, the profiles, the clipboard, the input
+/// and the secrets daemons: numbers 0 to 27.
+fn desktop() -> Vec<(Vec<u8>, E)> {
+    vec![
+        (
+            with(0, &[(0, ID), (1, b"\x41a"), (2, ID)]),
+            E::WindowFocused,
+        ),
+        (with(1, &[(0, ID), (1, ID), (2, ID)]), E::WindowMoved),
+        (with(2, &[(0, ID), (1, ID), (2, ID)]), E::WorkspaceSwitched),
+        (with(3, &[(0, ID), (1, b"\x41l")]), E::LayoutChanged),
+        (vec![4], E::WmOverlayShown),
+        (vec![5], E::WmOverlayDismissed),
+        (
+            with(6, &[(0, ID), (1, b"\x41t")]),
+            E::ProfileActivationBegun,
+        ),
+        (with(7, &[(0, ID), (1, &[5])]), E::ProfileActivated),
+        (with(8, &[(0, ID)]), E::ProfileDeactivationBegun),
+        (with(9, &[(0, ID), (1, &[5])]), E::ProfileDeactivated),
+        (with(10, &[(0, ID), (1, &[0])]), E::ProfileActivationFailed),
+        (
+            with(11, &[(0, ID), (1, &[2])]),
+            E::ProfileDeactivationFailed,
+        ),
+        (with(12, &[(0, ID), (1, ID)]), E::DefaultProfileChanged),
+        (with(13, &[(0, NONE)]), E::ContextChanged),
+        (
+            with(14, &[(0, ID), (1, &[0]), (2, NO_BYTES), (3, ID)]),
+            E::ClipboardChanged,
+        ),
+        (with(15, &[(0, ID)]), E::ClipboardEntryExpired),
+        (with(16, &[(0, ID)]), E::ClipboardScopeSealed),
+        (
+            with(17, &[(0, NO_BYTES), (1, b"\x41l"), (2, b"\x41a")]),
+            E::HotkeyFired,
+        ),
+        (with(18, &[(0, b"\x41a"), (1, b"\x41b")]), E::LayerChanged),
+        (with(19, &[(0, b"\x41m"), (1, NO_BYTES)]), E::MacroTriggered),
+        (with(20, &[(0, b"\x41k"), (1, &[7])]), E::SecretResolved),
+        (with(21, &[(0, b"\x41k")]), E::SecretExpired),
+        (with(22, &[(0, ID), (1, b"\x41s")]), E::SsoSessionExpired),
+        (with(23, &[(0, P)]), E::VaultUnlocked),
+        (with(24, &[(0, NONE)]), E::VaultsLocked),
+        // The user's listing, which names no key.
+        (
+            with(25, &[(0, &[3]), (1, P), (3, ID), (4, &[1]), (5, &[0])]),
+            E::SecretOperationAudit,
+        ),
+        (
+            with(26, &[(0, b"\x41a"), (1, b"\x41x"), (2, ID)]),
+            E::AppLaunched,
+        ),
+        (
+            with(27, &[(0, NO_BYTES), (1, &[0]), (2, &[1])]),
+            E::QuerySubmitted,
+        ),
+    ]
+}
+
+#[test]
+fn every_event() {
+    let [announcement, installation, instant] = nested();
+    let mut cases = desktop();
+    cases.extend([
+        (with(28, &[(0, ID), (1, &announcement)]), E::DaemonStarted),
+        (with(29, &[(0, ID), (1, &[0])]), E::DaemonStopped),
+        (
+            with(30, &[(0, &[0x82, 0, 2]), (1, DIGEST), (2, &[7])]),
+            E::KeyRotationPending,
+        ),
+        (with(31, &[(0, &[1])]), E::KeyRotationComplete),
+        (with(32, &[(0, ID), (1, DIGEST)]), E::ConfigReloaded),
+        (with(33, &[(0, b"\x41s"), (1, NONE)]), E::PolicyApplied),
+        (
+            with(34, &[(0, ID), (1, &[0]), (2, NONE)]),
+            E::AgentConnected,
+        ),
+        (with(35, &[(0, ID), (1, &[1])]), E::AgentDisconnected),
+        (
+            with(36, &[(0, &installation), (2, TRUE)]),
+            E::InstallationCreated,
+        ),
+        (
+            with(37, &[(0, ID), (1, b"\x61x"), (2, NONE), (3, &instant)]),
+            E::AuthorizationRequired,
+        ),
+        (
+            with(38, &[(0, ID), (1, ID), (2, b"\xa0"), (3, &[7])]),
+            E::AuthorizationGrant,
+        ),
+        (with(39, &[(0, ID), (1, &[1])]), E::AuthorizationDenied),
+        (with(40, &[(0, ID)]), E::AuthorizationTimeout),
+        (
+            with(41, &[(0, ID), (1, ID), (2, &[0])]),
+            E::DelegationRevoked,
+        ),
+        (
+            with(42, &[(0, ID), (1, ID), (2, &instant)]),
+            E::HeartbeatRenewed,
+        ),
+        (
+            with(43, &[(0, ID), (1, &installation)]),
+            E::FederationSessionEstablished,
+        ),
+        (
+            with(44, &[(0, ID), (1, &[1])]),
+            E::FederationSessionTerminated,
+        ),
+        (with(45, &[(3, &[7])]), E::PostureEvaluated),
+    ]);
+    table(&cases, Event::kind);
+    for (wire, kind) in &cases {
+        let mut codec = codec();
+        assert_eq!(codec.inspect::<Event>(wire).unwrap().view().kind(), *kind);
+    }
+}

@@ -12,8 +12,6 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use serde::Serialize;
-
 use crate::v1::error::ValidationError;
 
 /// Characters invalid in DNS hostnames. Rejected to prevent injection
@@ -28,7 +26,7 @@ const IPV6_DIRECTORY_PREFIX: &str = "_ipv6_";
 /// in `RemoteEndpoint`.
 ///
 /// Equality is case-insensitive for FQDNs and canonical for IP
-/// addresses. Deserialization requires the canonical spelling.
+/// addresses.
 ///
 /// ```compile_fail,E0603
 /// use sesame_workspace_types::v1::GitHost;
@@ -125,6 +123,27 @@ impl GitHost {
         Ok(Self::Fqdn(input.to_ascii_lowercase()))
     }
 
+    /// Parse a host stated in its canonical spelling, the one `as_str`
+    /// writes. A stored host is held to it, so one host has one spelling.
+    ///
+    /// # Errors
+    ///
+    /// - `ValidationError::InvalidHostname` if the text is no host.
+    /// - `ValidationError::NonCanonicalCase` if it is a host in another
+    ///   spelling (`GitHub.com`, `[::1]`), carrying the canonical one.
+    pub fn from_canonical(text: &str) -> Result<Self, ValidationError> {
+        let host = Self::new(text)?;
+        let canonical = host.as_str();
+        if canonical != text {
+            return Err(ValidationError::NonCanonicalCase {
+                kind: "git host",
+                value: text.into(),
+                canonical,
+            });
+        }
+        Ok(host)
+    }
+
     /// The hostname string for display and URL construction.
     ///
     /// FQDNs return the lowercase hostname. IPv4 returns dotted
@@ -208,29 +227,6 @@ impl GitHost {
 impl fmt::Display for GitHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_str())
-    }
-}
-
-impl Serialize for GitHost {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for GitHost {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        let host = Self::new(&s).map_err(serde::de::Error::custom)?;
-        if host.as_str() != s {
-            return Err(serde::de::Error::custom("noncanonical git host"));
-        }
-        Ok(host)
     }
 }
 
@@ -390,40 +386,34 @@ mod tests {
     }
 
     #[test]
-    fn serde_roundtrip_fqdn() {
-        let original = GitHost::new("github.com").unwrap();
-        let json = serde_json::to_string(&original).unwrap();
-        assert_eq!(json, "\"github.com\"");
-        let parsed: GitHost = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-        assert_eq!(original, parsed);
-    }
-
-    #[test]
-    fn serde_roundtrip_ipv6() {
-        let original = GitHost::new("[2001:db8::25]").unwrap();
-        let json = serde_json::to_string(&original).unwrap();
-        // Serializes as the canonical text without brackets.
-        assert_eq!(json, "\"2001:db8::25\"");
-        let parsed: GitHost = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-        assert_eq!(original, parsed);
-    }
-
-    #[test]
-    fn serialized_hosts_require_the_exact_identity_spelling() {
-        for input in ["GitHub.com", " host", "host ", "[::1]", "0:0:0:0:0:0:0:1"] {
-            assert!(GitHost::new(input).is_ok());
-            let json = format!("\"{input}\"");
-            assert!(sesame_types::v1::archive::decode::<GitHost>(json.as_bytes()).is_err());
+    fn a_stated_host_has_exactly_its_canonical_spelling() {
+        for text in ["github.com", "192.0.2.40", "2001:db8::25", "::1"] {
+            assert_eq!(GitHost::from_canonical(text).unwrap().as_str(), text);
         }
-        for input in [".", "..", "_ipv6_--1", "_IPV6_--1", "x\x7fy"] {
+        for (input, canonical) in [
+            ("GitHub.com", "github.com"),
+            (" host", "host"),
+            ("host ", "host"),
+            ("[::1]", "::1"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+        ] {
+            assert_eq!(GitHost::new(input).unwrap().as_str(), canonical);
+            assert_eq!(
+                GitHost::from_canonical(input),
+                Err(ValidationError::NonCanonicalCase {
+                    kind: "git host",
+                    value: input.into(),
+                    canonical: canonical.into(),
+                })
+            );
+        }
+        for input in ["", ".", "..", "_ipv6_--1", "_IPV6_--1", "x\x7fy", "u@h"] {
             assert!(GitHost::new(input).is_err());
+            assert!(matches!(
+                GitHost::from_canonical(input),
+                Err(ValidationError::InvalidHostname { .. })
+            ));
         }
-    }
-
-    #[test]
-    fn serde_rejects_invalid() {
-        let result: Result<GitHost, _> = sesame_types::v1::archive::decode(br#""user@host""#);
-        assert!(result.is_err());
     }
 
     #[test]

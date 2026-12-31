@@ -21,12 +21,16 @@ use sesame_profile::v1::audit::writer::{
 use sesame_profile::v1::{AuditAction, AuditEntry, IsolatedResource, Refused};
 use sesame_types::v1::Principal;
 use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::identifier::{Identifier, Operation, ProductDomain, SecretKey};
+use sesame_types::v1::exact::{Held, encode_frame};
+use sesame_types::v1::log_frame::{Frame, Replay, Step};
 use sesame_types::v1::{
     AgentDisconnect, AuthorizationDenial, Capability, CapabilitySet, Daemon, DelegationRevocation,
     FederationTermination, KeyRevocation, SecretAction, SecretOutcome, TransitionFailure,
 };
 use sesame_types::v1::{
-    AgentId, AgentType, AuditHash, DaemonId, InstallationId, ProfileId, TrustProfileName, archive,
+    AgentId, AgentType, AuditHash, AuditLogId, AuthorizationRequestId, DaemonId, DelegationId,
+    FederationSessionId, InstallationId, InstallationUuid, Namespace, ProfileId, TrustProfileName,
 };
 use sesame_types::v1::{AuditCheckpoint, AuditFrame, AuditGenesis, AuditSigner};
 use std::sync::Arc;
@@ -37,12 +41,33 @@ const ALGORITHMS: [AuditHash; 2] = [AuditHash::Blake3, AuditHash::Sha256];
 
 type Writer = AuthenticatedAuditWriter<File, FileCheckpointCustody>;
 
-fn entry_from_line(line: &str) -> AuditEntry {
-    AuditEntry::decode(
-        &Governance::start().scope(),
-        &AuditFrame::try_from(format!("{line}\n")).unwrap(),
-    )
-    .unwrap()
+/// The stored records of `contents`, each whole.
+fn frames(contents: &[u8]) -> Vec<Frame> {
+    let mut log = Replay::new(contents, u64::MAX);
+    let mut frames = Vec::new();
+    while let Step::Complete(frame) = log.read(AuditFrame::LIMIT).unwrap() {
+        frames.push(frame);
+    }
+    assert_eq!(usize::try_from(log.position()).unwrap(), contents.len());
+    frames
+}
+
+/// `frames` as one log's bytes.
+fn log_of(frames: &[&Frame]) -> Vec<u8> {
+    frames
+        .iter()
+        .flat_map(|frame| frame.stored())
+        .copied()
+        .collect()
+}
+
+fn entry_of(owner: &Governance, frame: &Frame) -> Held<AuditEntry> {
+    AuditEntry::held(&owner.scope(), frame.payload()).unwrap()
+}
+
+/// `entry` as its history stores it.
+fn stored(owner: &Governance, entry: &AuditEntry) -> Frame {
+    encode_frame(&owner.scope::<AuditFrame>(), entry).unwrap()
 }
 
 fn authority() -> AuditAuthority {
@@ -54,7 +79,13 @@ fn custodian() -> CustodyAuthority {
 }
 
 fn genesis(hash: AuditHash) -> AuditGenesis {
-    AuditGenesis::create(hash, Uuid::from_u128(1), Uuid::from_u128(2), &authority()).unwrap()
+    AuditGenesis::create(
+        hash,
+        AuditLogId::new(Uuid::from_u128(1)).unwrap(),
+        InstallationUuid::from_uuid(Uuid::from_u128(2)),
+        &authority(),
+    )
+    .unwrap()
 }
 
 /// A new file readable and writable by its owner alone.
@@ -97,7 +128,7 @@ impl History {
             &owner,
             &io,
             create(&directory.path().join("checkpoints")),
-            initial.clone(),
+            initial,
             log_key,
             custodian(),
         )
@@ -113,7 +144,7 @@ impl History {
                 authority: &log_key,
             },
             &initial,
-            "",
+            &[],
         )
         .await
         .unwrap();
@@ -123,7 +154,7 @@ impl History {
             create(&directory.path().join("records")),
             custody,
             SigningHistory {
-                genesis: genesis.clone(),
+                genesis,
                 authority: authority(),
                 agent,
             },
@@ -143,13 +174,13 @@ impl History {
         }
     }
 
-    fn records(&self) -> String {
-        std::fs::read_to_string(self.directory.path().join("records")).unwrap()
+    fn records(&self) -> Vec<u8> {
+        std::fs::read(self.directory.path().join("records")).unwrap()
     }
 
     /// `contents` replayed against this history's origin and the checkpoint
     /// its writer last committed.
-    async fn verify(&self, contents: &str) -> sesame_types::v1::Result<AuthenticatedAuditHead> {
+    async fn verify(&self, contents: &[u8]) -> sesame_types::v1::Result<AuthenticatedAuditHead> {
         AuthenticatedAuditHead::verify(
             &self.owner,
             &budget(),
@@ -170,7 +201,7 @@ impl History {
 async fn a_history_under_either_algorithm_commits_and_verifies() {
     for hash in ALGORITHMS {
         let mut history = History::new(hash, None).await;
-        assert_eq!(history.verify("").await.unwrap().sequence(), 0);
+        assert_eq!(history.verify(&[]).await.unwrap().sequence(), 0);
         for n in 1..=5 {
             history.writer.append(&budget(), action(n)).await.unwrap();
         }
@@ -192,15 +223,21 @@ fn the_two_algorithms_give_one_origin_two_unequal_digests() {
 
 #[test]
 fn a_genesis_restated_under_the_other_algorithm_does_not_verify() {
+    let owner = Governance::start();
+    let scope = owner.scope::<AuditGenesis>();
+    // {0: 3, 1: hash, …}: BLAKE3 is 0 and SHA-256 is 1.
     for (hash, stated, restated) in [
-        (AuditHash::Blake3, "Blake3", "Sha256"),
-        (AuditHash::Sha256, "Sha256", "Blake3"),
+        (AuditHash::Blake3, 0x00, 0x01),
+        (AuditHash::Sha256, 0x01, 0x00),
     ] {
         let genesis = genesis(hash);
-        let mut projection = serde_json::to_value(&genesis).unwrap();
-        assert_eq!(projection["hash"], serde_json::json!(stated));
-        projection["hash"] = serde_json::json!(restated);
-        let forged: AuditGenesis = archive::decode(projection.to_string().as_bytes()).unwrap();
+        let mut bytes = sesame_types::v1::exact::encode_bounded(&scope, &genesis).unwrap();
+        assert_eq!(bytes[..5], [0xa6, 0x00, 0x03, 0x01, stated]);
+        bytes[4] = restated;
+        let forged = scope
+            .decode(&bytes, |forged: &AuditGenesis| *forged)
+            .unwrap();
+        assert_ne!(forged.hash, hash);
         assert!(
             forged
                 .verify(
@@ -251,51 +288,58 @@ async fn modified_deleted_reordered_appended_and_malformed_records_are_rejected(
         let original = history.records();
         history.verify(&original).await.unwrap();
 
-        let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
-        let mut first = entry_from_line(&lines[0]);
-        first.action = action(999);
-        lines[0] = serde_json::to_string(&first).unwrap();
+        let records = frames(&original);
+        let kept: Vec<&Frame> = records.iter().collect();
+        assert_eq!(kept.len(), 5);
+
+        // The first record with another action, everything else as written.
+        let first = entry_of(&history.owner, kept[0]);
+        let changed = stored(
+            &history.owner,
+            &AuditEntry::new(
+                first.sequence,
+                first.timestamp_ms,
+                action(999),
+                *first.prev_hash.as_array(),
+                first.agent_id,
+            ),
+        );
+        let mut modified = kept.clone();
+        modified[0] = &changed;
         assert!(
-            history.verify(&(lines.join("\n") + "\n")).await.is_err(),
+            history.verify(&log_of(&modified)).await.is_err(),
             "modified"
         );
 
-        let mut lines: Vec<&str> = original.lines().collect();
-        lines.remove(2);
-        assert!(
-            history.verify(&(lines.join("\n") + "\n")).await.is_err(),
-            "deleted"
-        );
+        let mut deleted = kept.clone();
+        deleted.remove(2);
+        assert!(history.verify(&log_of(&deleted)).await.is_err(), "deleted");
 
-        let mut lines: Vec<&str> = original.lines().collect();
-        lines.swap(1, 2);
+        let mut reordered = kept.clone();
+        reordered.swap(1, 2);
         assert!(
-            history.verify(&(lines.join("\n") + "\n")).await.is_err(),
+            history.verify(&log_of(&reordered)).await.is_err(),
             "reordered"
         );
 
-        let mut lines: Vec<&str> = original.lines().collect();
-        lines.pop();
         assert!(
-            history.verify(&(lines.join("\n") + "\n")).await.is_err(),
+            history.verify(&log_of(&kept[..4])).await.is_err(),
             "truncated"
         );
 
-        let last = original.lines().last().unwrap();
+        let mut appended = kept.clone();
+        appended.push(kept[4]);
         assert!(
-            history
-                .verify(&format!("{original}{last}\n"))
-                .await
-                .is_err(),
+            history.verify(&log_of(&appended)).await.is_err(),
             "appended"
         );
-        assert!(
-            history
-                .verify(&format!("{original}{{broken json\n"))
-                .await
-                .is_err(),
-            "malformed"
-        );
+
+        // A whole record that holds no entry, and bytes that are no record.
+        let junk = Frame::holding(b"junk", AuditFrame::LIMIT).unwrap();
+        for tail in [junk.stored(), &b"\xff\xff\xff"[..]] {
+            let malformed = [&original[..], tail].concat();
+            assert!(history.verify(&malformed).await.is_err(), "malformed");
+        }
     }
 }
 
@@ -303,23 +347,24 @@ async fn modified_deleted_reordered_appended_and_malformed_records_are_rejected(
 async fn a_record_restated_at_another_sequence_is_rejected() {
     let mut history = History::new(AuditHash::Blake3, None).await;
     history.writer.append(&budget(), action(1)).await.unwrap();
-    let mut entry = AuditEntry::decode(
-        &history.owner.scope(),
-        &AuditFrame::try_from(history.records()).unwrap(),
-    )
-    .unwrap();
-    entry.sequence = 7;
-    assert!(
-        history
-            .verify(&(serde_json::to_string(&entry).unwrap() + "\n"))
-            .await
-            .is_err()
+    let records = frames(&history.records());
+    let entry = entry_of(&history.owner, &records[0]);
+    let restated = stored(
+        &history.owner,
+        &AuditEntry::new(
+            7,
+            entry.timestamp_ms,
+            action(1),
+            *entry.prev_hash.as_array(),
+            entry.agent_id,
+        ),
     );
+    assert!(history.verify(restated.stored()).await.is_err());
 }
 
 /// A history that does not replay says where it breaks: the position of
-/// the record, and either the sequence it states or the predecessor it
-/// names beside the history's own.
+/// the record, and whether it is the sequence it states or the predecessor
+/// it names that differs. Neither digest is printed.
 #[tokio::test]
 async fn a_broken_link_names_its_position_and_what_differs() {
     let mut history = History::new(AuditHash::Blake3, None).await;
@@ -327,45 +372,47 @@ async fn a_broken_link_names_its_position_and_what_differs() {
         history.writer.append(&budget(), action(n)).await.unwrap();
     }
     let original = history.records();
-    let said = async |contents: &str| match history.verify(contents).await {
+    let said = async |contents: &[u8]| match history.verify(contents).await {
         Ok(verified) => panic!("verified {} records", verified.sequence()),
         Err(error) => error.to_string(),
     };
+    let records = frames(&original);
 
-    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
-    let mut second = entry_from_line(&lines[1]);
-    let historys = second.prev_hash.to_string();
-    let named = "00".repeat(32);
-    second.prev_hash = named.as_str().try_into().unwrap();
-    lines[1] = serde_json::to_string(&second).unwrap();
-    let relinked = said(&(lines.join("\n") + "\n")).await;
-    for part in ["position 2", named.as_str(), historys.as_str()] {
+    let second = entry_of(&history.owner, &records[1]);
+    let historys = hex::encode(second.prev_hash.as_array());
+    let renamed = stored(
+        &history.owner,
+        &AuditEntry::new(2, second.timestamp_ms, action(2), [0; 32], second.agent_id),
+    );
+    let relinked = said(&log_of(&[&records[0], &renamed, &records[2]])).await;
+    for part in ["position 2", "predecessor"] {
         assert!(relinked.contains(part), "{relinked} lacks {part}");
     }
+    for digest in [historys, "00".repeat(32)] {
+        assert!(!relinked.contains(&digest), "{relinked} prints a digest");
+    }
 
-    let mut first = entry_from_line(original.lines().next().unwrap());
-    first.sequence = 7;
-    let restated = said(&(serde_json::to_string(&first).unwrap() + "\n")).await;
+    let first = entry_of(&history.owner, &records[0]);
+    let restated = stored(
+        &history.owner,
+        &AuditEntry::new(
+            7,
+            first.timestamp_ms,
+            action(1),
+            *first.prev_hash.as_array(),
+            first.agent_id,
+        ),
+    );
+    let restated = said(restated.stored()).await;
     for part in ["position 1", "sequence 7"] {
         assert!(restated.contains(part), "{restated} lacks {part}");
     }
 }
 
 #[tokio::test]
-async fn unreadable_scores_never_reach_the_sink_or_custody() {
-    let mut history = History::new(AuditHash::Sha256, None).await;
-    for value in ["1001", "65535", "-1", "0.5", "null"] {
-        let bytes = format!(r#"{{"PostureEvaluated":{{"composite":{value}}}}}"#);
-        assert!(sesame_types::v1::archive::decode::<AuditAction>(bytes.as_bytes()).is_err());
-        assert_eq!(history.writer.sequence(), 0);
-        assert_eq!(history.records(), "");
-    }
-    history.writer.append(&budget(), action(1)).await.unwrap();
-    history.verify(&history.records()).await.unwrap();
-}
-
-#[tokio::test]
 async fn a_history_is_recovered_only_under_the_configured_algorithm() {
+    // A header cut short: a torn write, and nothing committed.
+    const TORN: &[u8] = b"\x03\0\0";
     let owner = Arc::new(Governance::start());
     for (hash, configured) in [
         (AuditHash::Blake3, AuditHash::Sha256),
@@ -388,7 +435,7 @@ async fn a_history_is_recovered_only_under_the_configured_algorithm() {
         .await
         .unwrap();
         let mut records = create(&records_path);
-        records.write_all(b"{partial").unwrap();
+        records.write_all(TORN).unwrap();
         records.sync_all().unwrap();
         let archive_directory = File::open(directory.path()).unwrap();
         let refused = Writer::recover(
@@ -402,7 +449,7 @@ async fn a_history_is_recovered_only_under_the_configured_algorithm() {
             },
             custody,
             SigningHistory {
-                genesis: genesis.clone(),
+                genesis,
                 authority: authority(),
                 agent: None,
             },
@@ -415,7 +462,7 @@ async fn a_history_is_recovered_only_under_the_configured_algorithm() {
         )
         .await;
         assert!(refused.is_err());
-        assert_eq!(std::fs::read(&records_path).unwrap(), b"{partial");
+        assert_eq!(std::fs::read(&records_path).unwrap(), TORN);
         assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), 0);
     }
 }
@@ -482,7 +529,7 @@ fn profile_and_key_actions() -> Vec<AuditAction> {
         },
         AuditAction::SecretAccessed {
             profile_id: pid(1),
-            secret_ref: "key".into(),
+            secret_ref: Identifier::new("key").unwrap(),
         },
         AuditAction::KeyRotationStarted {
             principal: Principal::Daemon(Daemon::Secrets),
@@ -500,16 +547,16 @@ fn profile_and_key_actions() -> Vec<AuditAction> {
         AuditAction::SecretOperationAudited {
             action: SecretAction::Get,
             profile: work(),
-            key: Some("api-key".into()),
-            requester: DaemonId::new(),
-            requester_principal: Some(Principal::User),
+            key: Some(SecretKey::new("api-key").unwrap()),
+            requester: DaemonId::from_uuid(Uuid::from_u128(40)),
+            requester_principal: Principal::User,
             outcome: SecretOutcome::Success,
         },
         AuditAction::BusSendRefused {
-            sender: DaemonId::new(),
+            sender: DaemonId::from_uuid(Uuid::from_u128(41)),
             sender_principal: Some(Principal::Daemon(Daemon::Clipboard)),
             refused: Refused::Operation {
-                name: "SecretGet".try_into().unwrap(),
+                name: Operation::new("SecretGet").unwrap(),
             },
             asked_of: Some(Daemon::Secrets),
         },
@@ -519,15 +566,15 @@ fn profile_and_key_actions() -> Vec<AuditAction> {
 /// Every agent, installation, authorization and federation action of
 /// `agent`, one of each.
 fn agent_and_federation_actions(agent: AgentId) -> Vec<AuditAction> {
-    let installation = InstallationId {
-        id: Uuid::from_u128(200),
+    let installation = || InstallationId {
+        id: InstallationUuid::from_uuid(Uuid::from_u128(200)),
         org_ns: None,
-        namespace: Uuid::from_u128(300),
+        namespace: Namespace::from_uuid(Uuid::from_u128(300)),
         machine_binding: None,
     };
-    let request_id = Uuid::from_u128(500);
-    let delegation_id = Uuid::from_u128(600);
-    let session_id = Uuid::from_u128(700);
+    let request_id = AuthorizationRequestId::from_uuid(Uuid::from_u128(500));
+    let delegation_id = DelegationId::from_uuid(Uuid::from_u128(600));
+    let session_id = FederationSessionId::from_uuid(Uuid::from_u128(700));
     vec![
         AuditAction::AgentConnected {
             agent_id: agent,
@@ -538,13 +585,13 @@ fn agent_and_federation_actions(agent: AgentId) -> Vec<AuditAction> {
             reason: AgentDisconnect::Shutdown,
         },
         AuditAction::InstallationCreated {
-            id: installation.clone(),
-            org: Some(String::from("example.invalid").try_into().unwrap()),
+            id: installation(),
+            org: Some(ProductDomain::new("example.invalid").unwrap()),
             machine_binding_present: true,
         },
         AuditAction::AuthorizationRequired {
             request_id,
-            operation: "secret.read".try_into().unwrap(),
+            operation: Operation::new("SecretGet").unwrap(),
         },
         AuditAction::AuthorizationGranted {
             request_id,
@@ -567,7 +614,7 @@ fn agent_and_federation_actions(agent: AgentId) -> Vec<AuditAction> {
         },
         AuditAction::FederationSessionEstablished {
             session_id,
-            remote_installation: installation,
+            remote_installation: installation(),
         },
         AuditAction::FederationSessionTerminated {
             session_id,
@@ -582,16 +629,16 @@ fn agent_and_federation_actions(agent: AgentId) -> Vec<AuditAction> {
 #[tokio::test]
 async fn every_action_is_committed_with_its_agent_and_read_back_as_written() {
     let agent = AgentId::from_uuid(Uuid::from_u128(100));
-    let actions: Vec<AuditAction> = profile_and_key_actions()
-        .into_iter()
-        .chain(agent_and_federation_actions(agent))
-        .collect();
-    let written: Vec<String> = actions
-        .iter()
-        .map(|action| serde_json::to_string(action).unwrap())
-        .collect();
+    // An action is moved into its record, so the same list is built twice.
+    let actions = || -> Vec<AuditAction> {
+        profile_and_key_actions()
+            .into_iter()
+            .chain(agent_and_federation_actions(agent))
+            .collect()
+    };
+    let written = actions();
     let mut history = History::new(AuditHash::Blake3, Some(agent)).await;
-    for action in actions {
+    for action in actions() {
         history.writer.append(&budget(), action).await.unwrap();
     }
     let contents = history.records();
@@ -600,10 +647,12 @@ async fn every_action_is_committed_with_its_agent_and_read_back_as_written() {
         history.verify(&contents).await.unwrap().sequence(),
         expected
     );
-    let read: Vec<AuditEntry> = contents.lines().map(entry_from_line).collect();
+    let read = frames(&contents);
     assert_eq!(read.len(), written.len());
-    for (entry, action) in read.iter().zip(&written) {
+    for ((frame, action), sequence) in read.iter().zip(&written).zip(1..) {
+        let entry = entry_of(&history.owner, frame);
+        assert_eq!(entry.sequence, sequence);
         assert_eq!(entry.agent_id, Some(agent));
-        assert_eq!(&serde_json::to_string(&entry.action).unwrap(), action);
+        assert_eq!(&entry.action, action);
     }
 }

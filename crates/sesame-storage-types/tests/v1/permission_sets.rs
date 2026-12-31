@@ -1,77 +1,65 @@
+use StoragePermission::{ConfigureMachineStorage, DestroyStorage, ProvisionOther, ProvisionSelf};
+use dcbor::bounded::{Ceilings, governance::Governor};
 use sesame_storage_types::v1::{PermissionSet, StoragePermission};
 
 #[test]
-fn each_wire_number_selects_only_its_declared_permission() {
-    use sesame_types::v1::exact;
-
-    for (number, permission) in [
-        (0, StoragePermission::ProvisionSelf),
-        (1, StoragePermission::ProvisionOther),
-        (2, StoragePermission::ConfigureMachineStorage),
-        (3, StoragePermission::DestroyStorage),
+fn each_wire_bit_selects_only_its_declared_permission() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    for (bits, members) in [
+        (0, &[][..]),
+        (1, &[ProvisionSelf]),
+        (2, &[ProvisionOther]),
+        (4, &[ConfigureMachineStorage]),
+        (8, &[DestroyStorage]),
+        (
+            15,
+            &[
+                ProvisionSelf,
+                ProvisionOther,
+                ConfigureMachineStorage,
+                DestroyStorage,
+            ],
+        ),
     ] {
-        let set = exact::decode::<PermissionSet>(&[1, number]).unwrap();
-        assert_eq!(set.iter().collect::<Vec<_>>(), [permission]);
-        assert!(exact::decode::<PermissionSet>(&[2, number, number]).is_err());
+        let decoded = scope.decode::<PermissionSet>(&[bits]).unwrap();
+        assert_eq!(decoded.value().iter().collect::<Vec<_>>(), members);
+        assert_eq!(decoded.value().is_empty(), bits == 0);
+        // The order and repetition of the members given leave one encoding.
+        let built = PermissionSet::new(members.iter().rev().chain(members).copied());
+        assert_eq!(scope.encode(&built).unwrap().as_ref(), [bits]);
+    }
+    assert_eq!(std::mem::size_of::<PermissionSet>(), 1);
+}
+
+#[test]
+fn a_set_naming_no_permission_is_refused() {
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    // One bit past the last permission, every bit of a byte, a negative
+    // integer, a list of members and a text.
+    for invalid in [
+        &b"\x10"[..],
+        b"\x18\xff",
+        b"\x20",
+        b"\x81\x03",
+        b"\x65Other",
+    ] {
+        assert!(scope.decode::<PermissionSet>(invalid).is_err());
     }
 }
 
 #[test]
-fn wire_duplicates_are_refused_while_local_union_is_idempotent() {
-    use sesame_types::v1::{archive, exact};
-
-    let single = PermissionSet::new([StoragePermission::DestroyStorage]);
-    assert_eq!(single.union(&single), single);
-    assert_eq!(exact::decode::<PermissionSet>(&[1, 3]).unwrap(), single);
-    assert!(exact::decode::<PermissionSet>(&[3, 3, 0, 3]).is_err());
-    assert!(
-        archive::decode::<PermissionSet>(br#"["DestroyStorage","ProvisionSelf","DestroyStorage"]"#)
-            .is_err()
-    );
-}
-
-#[test]
-fn inline_membership_preserves_wire_order_and_refuses_unknown_members() {
-    use StoragePermission::{
-        ConfigureMachineStorage, DestroyStorage, ProvisionOther, ProvisionSelf,
-    };
-    use sesame_types::v1::{archive, exact};
-
-    assert_eq!(std::mem::size_of::<PermissionSet>(), 1);
-    let full = exact::decode::<PermissionSet>(&[4, 3, 1, 2, 0]).unwrap();
-    assert_eq!(
-        full.iter().collect::<Vec<_>>(),
-        [
-            ProvisionSelf,
-            ProvisionOther,
-            ConfigureMachineStorage,
-            DestroyStorage
-        ]
-    );
-    assert_eq!(
-        serde_json::to_vec(&full).unwrap(),
-        br#"["ProvisionSelf","ProvisionOther","ConfigureMachineStorage","DestroyStorage"]"#
-    );
-    assert!(exact::decode::<PermissionSet>(&[1, 4]).is_err());
-    assert!(exact::decode::<PermissionSet>(&[5, 0, 1, 2, 3, 0]).is_err());
-    assert!(archive::decode::<PermissionSet>(br#"["Other"]"#).is_err());
-    assert!(archive::decode::<PermissionSet>(b"15").is_err());
-    let empty = exact::decode::<PermissionSet>(&[0]).unwrap();
-    assert!(empty.is_empty());
-    assert_eq!(empty.union(&full), full);
-    assert!(full.contains_all(&empty));
-}
-
-#[test]
 fn destroy_grant_does_not_authorize_configuration_or_other_account_provisioning() {
-    let required = PermissionSet::new([
-        StoragePermission::ProvisionOther,
-        StoragePermission::ConfigureMachineStorage,
-        StoragePermission::DestroyStorage,
-    ]);
-    let decoded: PermissionSet =
-        sesame_types::v1::archive::decode(&serde_json::to_vec(&required).unwrap()).unwrap();
-    assert_eq!(decoded, required);
-    assert!(!PermissionSet::new([StoragePermission::DestroyStorage]).contains_all(&decoded));
-    assert!(!decoded.contains(StoragePermission::ProvisionSelf));
+    let governor = Governor::new(Ceilings::UNLIMITED);
+    let mut scope = governor.serialization(Ceilings::UNLIMITED);
+    let required = PermissionSet::new([ProvisionOther, ConfigureMachineStorage, DestroyStorage]);
+    let decoded = scope.decode::<PermissionSet>(b"\x0e").unwrap();
+    assert_eq!(decoded.value(), &required);
+    let granted = PermissionSet::new([DestroyStorage]);
+    assert!(!granted.contains_all(&required));
+    assert!(!required.contains(ProvisionSelf));
+    assert_eq!(granted.union(&granted), granted);
+    assert_eq!(granted.union(&required), required);
+    assert!(required.contains_all(&PermissionSet::default()));
 }

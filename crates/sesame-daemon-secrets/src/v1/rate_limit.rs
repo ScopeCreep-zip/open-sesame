@@ -1,17 +1,19 @@
 //! Per-requester rate limiting for secret operations.
 //!
-//! Token bucket: 10 requests/second, burst of 20. Keyed on the name the
-//! hub admitted the requester under, which every asker has: the hub
-//! admits no end under none. Every session of one principal shares its
-//! bucket, so a requester gains nothing by dialling again.
+//! Token bucket: 10 requests/second, burst of 20. Keyed on the principal the
+//! hub admitted the requester as: the hub admits no other end. Every session
+//! of one principal shares its bucket, so a requester gains nothing by
+//! dialling again, and there are never more buckets than principals.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
+use sesame_types::v1::Principal;
+
 /// Per-requester rate limiter for secret operations (governor's in-memory
 /// GCRA).
 pub(crate) struct SecretRateLimiter {
-    limiters: HashMap<String, governor::DefaultDirectRateLimiter>,
+    limiters: HashMap<Principal, governor::DefaultDirectRateLimiter>,
     quota: governor::Quota,
 }
 
@@ -29,10 +31,10 @@ impl SecretRateLimiter {
     }
 
     /// Whether `requester` is within its rate.
-    pub(crate) fn check(&mut self, requester: &str) -> bool {
+    pub(crate) fn check(&mut self, requester: Principal) -> bool {
         let limiter = self
             .limiters
-            .entry(requester.to_owned())
+            .entry(requester)
             .or_insert_with(|| governor::RateLimiter::direct(self.quota));
         limiter.check().is_ok()
     }
@@ -41,8 +43,9 @@ impl SecretRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::Daemon;
 
-    const LAUNCHER: &str = "sesame-daemon-launcher";
+    const LAUNCHER: Principal = Principal::Daemon(Daemon::Launcher);
 
     // SECURITY INVARIANT: The limiter allows up to the burst capacity (20
     // requests) before denying, so a legitimate burst is not throttled.
@@ -74,6 +77,6 @@ mod tests {
             limiter.check(LAUNCHER);
         }
         assert!(!limiter.check(LAUNCHER));
-        assert!(limiter.check("user"));
+        assert!(limiter.check(Principal::User));
     }
 }

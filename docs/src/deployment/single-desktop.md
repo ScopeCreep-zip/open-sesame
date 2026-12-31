@@ -94,15 +94,15 @@ All seven daemons run as systemd user services:
 | `daemon-launcher` | Application launching, frecency scoring | Headless | Internal |
 | `daemon-snippets` | Snippet management | Headless | Internal |
 | `daemon-wm` | Window management, Alt+Tab overlay | Desktop | Internal |
-| `daemon-clipboard` | Clipboard isolation per profile | Desktop | ProfileScoped |
+| `daemon-clipboard` | Clipboard isolation per profile | Desktop | Internal |
 | `daemon-input` | Keyboard/mouse capture, hotkey routing | Desktop | Internal |
 
 Inter-daemon communication uses the Noise IK protocol (X25519 + ChaChaPoly + BLAKE2s) over a
-Unix domain socket IPC bus hosted by `daemon-profile`. Each daemon registers its X25519 static
-public key in the clearance registry (`core-ipc/src/registry.rs`). Messages are routed based on
-`SecurityLevel` ordering: `Open < Internal < ProfileScoped < SecretsOnly`. A daemon can only
-emit messages at or below its own clearance level, and only receives messages at or below its
-clearance level.
+Unix domain socket IPC bus hosted by `daemon-profile`. The hub issues each daemon and the user an
+X25519 key and admits a session by that key alone. A request goes to the one daemon that serves it,
+if the asker is among those who may ask it. Levels are ordered
+`Open < Internal < ProfileScoped < SecretsOnly`, and a session carries nothing above the level its
+key is registered at ([IPC Bus Protocol](../architecture/ipc-protocol.md)).
 
 ## systemd Targets
 

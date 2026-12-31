@@ -18,6 +18,7 @@
 
 use crate::v1::commands::Runtime;
 use crate::v1::controller::{Event, UnlockStatus};
+use dcbor::TryClone;
 use sesame_auth::v1::{AuthInteraction, FactorProgress, VaultAuthBackend as _};
 use sesame_bus::v1::dialler::Dialler;
 use sesame_bus::v1::transition;
@@ -47,11 +48,8 @@ fn after_password(progress: &FactorProgress) -> Option<UnlockStatus> {
     match progress {
         FactorProgress::Unlocked | FactorProgress::AlreadyUnlocked => Some(UnlockStatus::Unlocked),
         FactorProgress::MoreRequired => None,
-        FactorProgress::Rejected { reason } => Some(UnlockStatus::NeedsPassword {
-            error: Some(match reason {
-                Some(reason) => format!("Rejected: {reason}"),
-                None => "Rejected by the secrets daemon".into(),
-            }),
+        FactorProgress::Rejected(reason) => Some(UnlockStatus::NeedsPassword {
+            error: Some(format!("Rejected: {reason}")),
         }),
     }
 }
@@ -160,13 +158,9 @@ async fn keying(
     layout: &Layout,
     profile: &TrustProfileName,
 ) -> Result<sesame_auth::v1::VaultKeying, UnlockStatus> {
-    owner.scope::<sesame_auth::v1::VaultMetadata>()
-        .run(tokio::time::sleep(FACTOR_REPLY_TIMEOUT), |scope| {
-            sesame_auth::v1::VaultMetadata::load_keying(scope, layout, profile)
-        })
+    let deadline = tokio::time::sleep(FACTOR_REPLY_TIMEOUT);
+    sesame_auth::v1::VaultMetadata::load_keying(&owner.scope(), layout, profile, deadline)
         .await
-        .map_err(sesame_auth::v1::AuthError::from)
-        .and_then(std::convert::identity)
         .map(|(_, keying)| keying)
         .map_err(|e| {
             tracing::error!(%profile, audit = "unlock-flow", error = %e, "vault keying unavailable");
@@ -186,7 +180,9 @@ async fn remaining_factors(
         UnlockStatus::Failed { message }
     };
     let request = SecretsRequest::VaultAuthQuery {
-        profile: profile.clone(),
+        profile: profile
+            .try_clone()
+            .map_err(|_| failed("vault query storage unavailable".into()))?,
     }
     .into();
     let reply = client
@@ -197,7 +193,7 @@ async fn remaining_factors(
                 "Vault \u{201C}{profile}\u{201D}: query failed: {e}"
             ))
         })?;
-    sesame_auth::v1::remaining_factors(reply)
+    sesame_auth::v1::remaining_factors(&reply)
         .map_err(|e| failed(format!("Vault \u{201C}{profile}\u{201D}: {e}")))
 }
 
@@ -310,7 +306,8 @@ async fn keyring_factor(
     profile: &TrustProfileName,
 ) -> Result<Option<FactorProgress>, KeyringFailure> {
     let request = LauncherRequest::KeyringUnlock {
-        profile: TrustProfileName::try_from(profile)
+        profile: profile
+            .try_clone()
             .map_err(|_| KeyringFailure::StorageUnavailable)?,
     }
     .into();
@@ -332,14 +329,14 @@ async fn keyring_factor(
             return Err(KeyringFailure::Unconfirmed);
         }
     };
-    keyring_answer(profile, reply)
+    keyring_answer(profile, &reply)
 }
 
 fn keyring_answer(
     profile: &TrustProfileName,
-    reply: Reply,
+    reply: &Reply,
 ) -> Result<Option<FactorProgress>, KeyringFailure> {
-    match &reply {
+    match reply {
         Reply::KeyringUnlockFailed {
             profile: target,
             reason,
@@ -403,7 +400,7 @@ async fn submit_factor(
                 "Vault \u{201C}{profile}\u{201D}: submission failed: {e}"
             ))
         })?;
-    let progress = FactorProgress::from_response(reply)
+    let progress = FactorProgress::from_response(&reply)
         .map_err(|e| failed(format!("Vault \u{201C}{profile}\u{201D}: {e}")))?;
     tracing::info!(%profile, %factor, audit = "unlock-flow", ?progress, "factor submitted");
     Ok(progress)
@@ -457,7 +454,7 @@ mod tests {
     fn unresolved_keyring_submission_stops_automatic_factor_selection() {
         let failed = |profile, reason| Reply::KeyringUnlockFailed { profile, reason };
         assert_eq!(
-            keyring_answer(&work(), failed(work(), KeyringFailure::FactorRefused)),
+            keyring_answer(&work(), &failed(work(), KeyringFailure::FactorRefused)),
             Ok(None)
         );
         for reply in [
@@ -469,14 +466,14 @@ mod tests {
             Reply::SetDefaultProfile { success: true },
         ] {
             assert_eq!(
-                keyring_answer(&work(), reply),
+                keyring_answer(&work(), &reply),
                 Err(KeyringFailure::Unconfirmed)
             );
         }
         assert_eq!(
             keyring_answer(
                 &work(),
-                Reply::UnlockRejected {
+                &Reply::UnlockRejected {
                     profile: Some(work()),
                     reason: sesame_types::v1::UnlockRejectedReason::AlreadyUnlocked,
                 }
@@ -501,9 +498,9 @@ mod tests {
     #[test]
     fn a_rejected_password_factor_shows_the_reason() {
         assert_eq!(
-            after_password(&FactorProgress::Rejected {
-                reason: Some(sesame_types::v1::FactorFailure::Expired)
-            }),
+            after_password(&FactorProgress::Rejected(
+                sesame_types::v1::FactorFailure::Expired
+            )),
             Some(UnlockStatus::NeedsPassword {
                 error: Some("Rejected: partial unlock expired; submit the factors again".into())
             })

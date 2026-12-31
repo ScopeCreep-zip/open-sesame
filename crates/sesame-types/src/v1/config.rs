@@ -1,28 +1,42 @@
 //! Configuration observation and consumer application contracts carried over IPC.
 
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 
-/// Content identity of the ordered source documents, including installation identity.
-/// Wire carrier: exactly 32 digest bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigRevision(
-    #[serde(deserialize_with = "crate::v1::exact::fixed::tuple")] pub [u8; 32],
-);
+use super::ConfigAttempt;
+
+/// Content identity of the ordered source documents, including installation identity:
+/// exactly 32 digest bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct ConfigRevision(FixedBytes<32>);
+
+impl ConfigRevision {
+    #[must_use]
+    pub const fn new(digest: [u8; 32]) -> Self {
+        Self(FixedBytes::new(digest))
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_array()
+    }
+}
 
 /// Latest observation, independent of resource application.
-/// Wire variants: 0 `Pending`, 1 `Accepted`, 2 `Rejected`, 3 `Unreadable`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum ReconcileStatus {
     /// No observation has completed.
-    Pending = 0,
+    #[cbor(n = 0)]
+    Pending,
     /// The latest observed layers passed validation.
-    Accepted = 1,
+    #[cbor(n = 1)]
+    Accepted,
     /// The latest observed layers failed validation.
-    Rejected = 2,
+    #[cbor(n = 2)]
+    Rejected,
     /// The layers could not be captured consistently.
-    Unreadable = 3,
+    #[cbor(n = 3)]
+    Unreadable,
 }
 
 impl ReconcileStatus {
@@ -42,16 +56,20 @@ impl ReconcileStatus {
 }
 
 /// Native event coverage; timer reconciliation remains active in either state.
-/// Wire variants: 0 `Native`, 1 `Pending`, 2 `Unavailable`, 3 `Layout`, 4 `Registration`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum WatchStatus {
     /// Every requested directory registration succeeded.
-    Native = 0,
-    Pending = 1,
-    Unavailable = 2,
-    Layout = 3,
-    Registration = 4,
+    #[cbor(n = 0)]
+    Native,
+    #[cbor(n = 1)]
+    Pending,
+    #[cbor(n = 2)]
+    Unavailable,
+    #[cbor(n = 3)]
+    Layout,
+    #[cbor(n = 4)]
+    Registration,
 }
 
 impl WatchStatus {
@@ -69,50 +87,62 @@ impl WatchStatus {
 }
 
 /// Observation health acquired atomically with the accepted configuration.
-/// Wire keys: 0 `reconciliation`, 1 `watch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ConfigStatus {
     /// Latest acquisition and validation result.
+    #[cbor(n = 0)]
     pub reconciliation: ReconcileStatus,
     /// Latest native registration result.
+    #[cbor(n = 1)]
     pub watch: WatchStatus,
 }
 
-/// Wire variants: 0 `ResourceLost`, 1 `Preparation`, 2 `Observation`,
-/// 3 `Superseded`, 4 `Abandoned`, 5 `RendererPending`, 6 `RendererUnavailable`,
-/// 7 `RendererUnconfirmed`, 8 `ShortcutsEnded`. Native causes remain with the consumer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+/// Why an application failed. Native causes remain with the consumer.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum ApplicationFailure {
     #[error("an applied resource was lost")]
-    ResourceLost = 0,
+    #[cbor(n = 0)]
+    ResourceLost,
     #[error("resource preparation failed")]
-    Preparation = 1,
+    #[cbor(n = 1)]
+    Preparation,
     #[error("the current observation was unavailable")]
-    Observation = 2,
+    #[cbor(n = 2)]
+    Observation,
     #[error("the candidate was superseded before acknowledgement")]
-    Superseded = 3,
+    #[cbor(n = 3)]
+    Superseded,
     #[error("the candidate was abandoned without acknowledgement")]
-    Abandoned = 4,
+    #[cbor(n = 4)]
+    Abandoned,
     #[error("renderer recovery is pending")]
-    RendererPending = 5,
+    #[cbor(n = 5)]
+    RendererPending,
     #[error("the renderer is unavailable")]
-    RendererUnavailable = 6,
+    #[cbor(n = 6)]
+    RendererUnavailable,
     #[error("the renderer did not acknowledge the configuration in time")]
-    RendererUnconfirmed = 7,
+    #[cbor(n = 7)]
+    RendererUnconfirmed,
     #[error("the shortcut activation stream ended")]
-    ShortcutsEnded = 8,
+    #[cbor(n = 8)]
+    ShortcutsEnded,
 }
 
-/// Wire variants: 0 `Sandbox`, 1 `Ipc`, 2 `Crypto`, 3 `Installation`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum RestartField {
-    Sandbox = 0,
-    Ipc = 1,
-    Crypto = 2,
-    Installation = 3,
+    #[cbor(n = 0)]
+    Sandbox,
+    #[cbor(n = 1)]
+    Ipc,
+    #[cbor(n = 2)]
+    Crypto,
+    #[cbor(n = 3)]
+    Installation,
 }
 
 configuration_names!(RestartField {
@@ -123,46 +153,58 @@ configuration_names!(RestartField {
 });
 
 /// A consumer's result for its latest application attempt.
-/// Wire variants: 0 `Pending`, 1 `Applying` (0 `revision`, 1 `attempt`),
-/// 2 `Applied` (0 `revision`), 3 `Rejected` (0 `revision`, 1 `reason`),
-/// 4 `RestartRequired` (0 `revision`, 1 `fields`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum ConfigApplication {
     /// No candidate has reached the consumer.
-    Pending = 0,
+    #[cbor(n = 0)]
+    Pending,
     /// Resource preparation or acknowledgement is outstanding.
+    #[cbor(n = 1)]
     Applying {
+        #[cbor(n = 0)]
         revision: ConfigRevision,
-        attempt: Uuid,
-    } = 1,
+        #[cbor(n = 1)]
+        attempt: ConfigAttempt,
+    },
     /// Every relevant field is applied.
-    Applied { revision: ConfigRevision } = 2,
+    #[cbor(n = 2)]
+    Applied {
+        #[cbor(n = 0)]
+        revision: ConfigRevision,
+    },
     /// Preparation or application failed.
+    #[cbor(n = 3)]
     Rejected {
+        #[cbor(n = 0)]
         revision: ConfigRevision,
+        #[cbor(n = 1)]
         reason: ApplicationFailure,
-    } = 3,
+    },
     /// These fields cannot be changed in the running process.
+    #[cbor(n = 4)]
     RestartRequired {
+        #[cbor(n = 0)]
         revision: ConfigRevision,
+        #[cbor(n = 1)]
         fields: Vec<RestartField>,
-    } = 4,
+    },
 }
 
 /// The independently observable acquisition and application sides of convergence.
-/// Wire keys: 0 `accepted`, 1 `applied`, 2 `observation`, 3 `application`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ConfigConsumerStatus {
     /// Most recently accepted source revision; absent before first acceptance.
+    #[cbor(n = 0)]
     pub accepted: Option<ConfigRevision>,
     /// Last fully applied revision, retained when a subsequent attempt fails.
+    #[cbor(n = 1)]
     pub applied: Option<ConfigRevision>,
     /// Current observation and event coverage.
+    #[cbor(n = 2)]
     pub observation: ConfigStatus,
     /// Current consumer-owned application result.
+    #[cbor(n = 3)]
     pub application: ConfigApplication,
 }
 
@@ -196,13 +238,14 @@ impl ConfigConsumerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::exact::test_seams::{refuses, vector, wire_cases};
 
     fn status(
         application: ConfigApplication,
         applied: Option<ConfigRevision>,
     ) -> ConfigConsumerStatus {
         ConfigConsumerStatus {
-            accepted: Some(ConfigRevision([1; 32])),
+            accepted: Some(ConfigRevision::new([1; 32])),
             applied,
             observation: ConfigStatus {
                 reconciliation: ReconcileStatus::Accepted,
@@ -214,7 +257,7 @@ mod tests {
 
     #[test]
     fn only_the_applied_accepted_revision_is_converged() {
-        let (current, older) = (ConfigRevision([1; 32]), ConfigRevision([2; 32]));
+        let (current, older) = (ConfigRevision::new([1; 32]), ConfigRevision::new([2; 32]));
         assert_eq!(
             status(
                 ConfigApplication::Applied { revision: current },
@@ -249,28 +292,38 @@ mod tests {
 
     #[test]
     fn observation_refuses_diagnostics_and_unknown_members() {
-        use crate::v1::{archive, exact};
-        assert_eq!(
-            exact::decode::<ConfigStatus>(&[2, 4]),
-            Ok(ConfigStatus {
-                reconciliation: ReconcileStatus::Rejected,
-                watch: WatchStatus::Registration,
-            })
+        use ReconcileStatus as R;
+        use WatchStatus as W;
+        wire_cases(&[
+            (&[0][..], R::Pending),
+            (&[1], R::Accepted),
+            (&[2], R::Rejected),
+            (&[3], R::Unreadable),
+        ]);
+        wire_cases(&[
+            (&[0][..], W::Native),
+            (&[1], W::Pending),
+            (&[2], W::Unavailable),
+            (&[3], W::Layout),
+            (&[4], W::Registration),
+        ]);
+        vector(
+            &ConfigStatus {
+                reconciliation: R::Rejected,
+                watch: W::Registration,
+            },
+            &[0xa2, 0, 2, 1, 4],
         );
         for invalid in [
-            b"\x04\x00".as_slice(),
-            b"\x01\x05",
-            b"\x02\x07private\x00",
-            b"\x00",
+            // An unknown status, an unknown coverage, a text for a status,
+            // a missing coverage and an unknown key.
+            &[0xa2, 0, 4, 1, 0][..],
+            &[0xa2, 0, 1, 1, 5],
+            b"\xa2\x00\x67private\x01\x00",
+            &[0xa1, 0, 0],
+            &[0xa3, 0, 0, 1, 0, 2, 0],
         ] {
-            assert!(exact::decode::<ConfigStatus>(invalid).is_err());
-        }
-        for invalid in [
-            br#"{"reconciliation":"Accepted","watch":"Native","extra":1}"#.as_slice(),
-            br#"{"reconciliation":{"Rejected":"private"},"watch":"Native"}"#,
-            br#"{"reconciliation":"Pending","watch":{"Degraded":["private"]}}"#,
-        ] {
-            assert!(archive::decode::<ConfigStatus>(invalid).is_err());
+            refuses::<ConfigStatus>(invalid);
         }
     }
 
@@ -295,33 +348,78 @@ mod tests {
 
     #[test]
     fn application_rejections_carry_only_the_declared_reason() {
-        use crate::v1::exact;
+        use ApplicationFailure as F;
+        use RestartField as S;
+        wire_cases(&[
+            (&[0][..], F::ResourceLost),
+            (&[1], F::Preparation),
+            (&[2], F::Observation),
+            (&[3], F::Superseded),
+            (&[4], F::Abandoned),
+            (&[5], F::RendererPending),
+            (&[6], F::RendererUnavailable),
+            (&[7], F::RendererUnconfirmed),
+            (&[8], F::ShortcutsEnded),
+        ]);
+        wire_cases(&[
+            (&[0][..], S::Sandbox),
+            (&[1], S::Ipc),
+            (&[2], S::Crypto),
+            (&[3], S::Installation),
+        ]);
 
-        let mut rejected = [0_u8; 34];
-        rejected[0] = 3;
-        for (code, reason) in [
-            (0, ApplicationFailure::ResourceLost),
-            (1, ApplicationFailure::Preparation),
-            (2, ApplicationFailure::Observation),
-            (3, ApplicationFailure::Superseded),
-            (4, ApplicationFailure::Abandoned),
-            (5, ApplicationFailure::RendererPending),
-            (6, ApplicationFailure::RendererUnavailable),
-            (7, ApplicationFailure::RendererUnconfirmed),
-            (8, ApplicationFailure::ShortcutsEnded),
-        ] {
-            rejected[33] = code;
-            assert_eq!(reason as u8, code);
-            assert_eq!(
-                exact::decode::<ConfigApplication>(&rejected),
-                Ok(ConfigApplication::Rejected {
-                    revision: ConfigRevision([0; 32]),
-                    reason,
-                })
-            );
-        }
-        rejected[33] = 9;
-        assert!(exact::decode::<ConfigApplication>(&rejected).is_err());
-        assert!(exact::decode::<RestartField>(&[4]).is_err());
+        // A revision is a byte string of 32 bytes: 0x58 0x20, then the digest.
+        let revision = ConfigRevision::new([9; 32]);
+        let digest = [&[0x58, 0x20][..], &[9; 32]].concat();
+        vector(&revision, &digest);
+        refuses::<ConfigRevision>(&[&[0x58, 0x1f][..], &[9; 31]].concat());
+        refuses::<ConfigRevision>(&[&[0x98, 0x20][..], &[9; 32]].concat());
+
+        let attempt = ConfigAttempt::from_uuid(uuid::Uuid::from_u128(7));
+        let mut attempted = [0; 17];
+        attempted[0] = 0x50;
+        attempted[16] = 7;
+        let record = |number: u8, rest: &[u8]| {
+            let count = if rest.is_empty() { 0xa1 } else { 0xa2 };
+            [&[0x82, number, count, 0][..], &digest, rest].concat()
+        };
+        let applying = record(1, &[&[1][..], &attempted].concat());
+        let applied = record(2, &[]);
+        let rejected = record(3, &[1, 4]);
+        let restart = record(4, &[1, 0x82, 0, 2]);
+        wire_cases(&[
+            (&[0][..], ConfigApplication::Pending),
+            (
+                &applying[..],
+                ConfigApplication::Applying { revision, attempt },
+            ),
+            (&applied[..], ConfigApplication::Applied { revision }),
+            (
+                &rejected[..],
+                ConfigApplication::Rejected {
+                    revision,
+                    reason: F::Abandoned,
+                },
+            ),
+            (
+                &restart[..],
+                ConfigApplication::RestartRequired {
+                    revision,
+                    fields: vec![S::Sandbox, S::Crypto],
+                },
+            ),
+        ]);
+        // No reason has number 9, and no reason is a text.
+        refuses::<ConfigApplication>(&record(3, &[1, 9]));
+        refuses::<ConfigApplication>(&record(3, b"\x01\x67private"));
+    }
+
+    #[test]
+    fn a_consumer_that_accepted_nothing_states_no_revision() {
+        let mut state = status(ConfigApplication::Pending, None);
+        state.accepted = None;
+        vector(&state, &[0xa2, 2, 0xa2, 0, 1, 1, 0, 3, 0]);
+        // Null is no absent revision.
+        refuses::<ConfigConsumerStatus>(&[0xa3, 0, 0xf6, 2, 0xa2, 0, 1, 1, 0, 3, 0]);
     }
 }

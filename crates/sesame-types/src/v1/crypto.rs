@@ -1,77 +1,114 @@
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
 /// Key derivation function algorithm for master password -> master key.
-/// Wire variants: 0 `Argon2id`, 1 `Pbkdf2Sha256`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum KdfAlgorithm {
     /// Argon2id with memory-hard parameters. Leading-edge default.
     #[default]
-    Argon2id = 0,
+    #[cbor(n = 0)]
+    Argon2id,
     /// PBKDF2-SHA256 with 600K iterations. NIST/FedRAMP-compatible.
-    Pbkdf2Sha256 = 1,
+    #[cbor(n = 1)]
+    Pbkdf2Sha256,
 }
 
 /// HKDF algorithm for master key -> vault key derivation.
-/// Wire variants: 0 `Blake3`, 1 `HkdfSha256`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum HkdfAlgorithm {
     /// BLAKE3 keyed derivation. Leading-edge default.
     #[default]
-    Blake3 = 0,
+    #[cbor(n = 0)]
+    Blake3,
     /// HKDF-SHA256. NIST/FedRAMP-compatible.
-    HkdfSha256 = 1,
+    #[cbor(n = 1)]
+    HkdfSha256,
 }
 
 /// Noise protocol cipher suite selection.
-/// Wire variants: 0 `ChaChaPoly`, 1 `AesGcm`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum NoiseCipher {
     /// ChaCha20-Poly1305. Leading-edge default.
     #[default]
-    ChaChaPoly = 0,
+    #[cbor(n = 0)]
+    ChaChaPoly,
     /// AES-256-GCM. NIST/FedRAMP-compatible.
-    AesGcm = 1,
+    #[cbor(n = 1)]
+    AesGcm,
 }
 
 /// Noise protocol hash function selection.
-/// Wire variants: 0 `Blake2s`, 1 `Sha256`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum NoiseHash {
     /// BLAKE2s. Leading-edge default.
     #[default]
-    Blake2s = 0,
+    #[cbor(n = 0)]
+    Blake2s,
     /// SHA-256. NIST/FedRAMP-compatible.
-    Sha256 = 1,
+    #[cbor(n = 1)]
+    Sha256,
 }
 
 /// Hash algorithm for audit log chain integrity.
-/// Wire variants: 0 `Blake3`, 1 `Sha256`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum AuditHash {
     /// BLAKE3. Leading-edge default.
     #[default]
-    Blake3 = 0,
+    #[cbor(n = 0)]
+    Blake3,
     /// SHA-256. NIST/FedRAMP-compatible.
-    Sha256 = 1,
+    #[cbor(n = 1)]
+    Sha256,
 }
 
 /// Pre-defined cryptographic algorithm profiles.
-/// Wire variants: 0 `LeadingEdge`, 1 `GovernanceCompatible`, 2 `Custom`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum CryptoProfile {
     /// Modern algorithms: Argon2id, BLAKE3, ChaCha20-Poly1305, BLAKE2s.
     #[default]
-    LeadingEdge = 0,
+    #[cbor(n = 0)]
+    LeadingEdge,
     /// NIST/FedRAMP-compatible: PBKDF2-SHA256, HKDF-SHA256, AES-GCM, SHA-256.
-    GovernanceCompatible = 1,
+    #[cbor(n = 1)]
+    GovernanceCompatible,
     /// Individual algorithm selection via `CryptoConfig` fields.
-    Custom = 2,
+    #[cbor(n = 2)]
+    Custom,
 }
 
 configuration_names!(KdfAlgorithm { Argon2id => "argon2id", Pbkdf2Sha256 => "pbkdf2-sha256" });
@@ -89,16 +126,62 @@ configuration_names!(CryptoProfile {
 ///
 /// Determines which algorithms are used for key derivation, HKDF, Noise
 /// transport, and audit hashing. `CryptoProfile::LeadingEdge` is the default.
-/// Wire keys: 0 `kdf`, 1 `hkdf`, 2 `noise_cipher`, 3 `noise_hash`,
-/// 4 `audit_hash`, 5 `minimum_peer_profile`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct CryptoConfig {
+    #[cbor(n = 0)]
     pub kdf: KdfAlgorithm,
+    #[cbor(n = 1)]
     pub hkdf: HkdfAlgorithm,
+    #[cbor(n = 2)]
     pub noise_cipher: NoiseCipher,
+    #[cbor(n = 3)]
     pub noise_hash: NoiseHash,
+    #[cbor(n = 4)]
     pub audit_hash: AuditHash,
     /// Minimum crypto profile accepted from federation peers.
+    #[cbor(n = 5)]
     pub minimum_peer_profile: CryptoProfile,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::exact::test_seams::{refuses, vector};
+
+    #[test]
+    fn a_configuration_states_every_algorithm_by_number() {
+        // The default, then every second choice.
+        vector(
+            &CryptoConfig::default(),
+            &[
+                0xa6, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00,
+            ],
+        );
+        vector(
+            &CryptoConfig {
+                kdf: KdfAlgorithm::Pbkdf2Sha256,
+                hkdf: HkdfAlgorithm::HkdfSha256,
+                noise_cipher: NoiseCipher::AesGcm,
+                noise_hash: NoiseHash::Sha256,
+                audit_hash: AuditHash::Sha256,
+                minimum_peer_profile: CryptoProfile::Custom,
+            },
+            &[
+                0xa6, 0x00, 0x01, 0x01, 0x01, 0x02, 0x01, 0x03, 0x01, 0x04, 0x01, 0x05, 0x02,
+            ],
+        );
+        // An algorithm missing, one no choice names, a configuration name in a
+        // number's place, and a seventh field.
+        refuses::<CryptoConfig>(&[
+            0xa5, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00,
+        ]);
+        refuses::<CryptoConfig>(&[
+            0xa6, 0x00, 0x02, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00,
+        ]);
+        refuses::<CryptoConfig>(b"\xa6\x00\x68argon2id\x01\x00\x02\x00\x03\x00\x04\x00\x05\x00");
+        refuses::<CryptoConfig>(&[
+            0xa7, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00, 0x06,
+            0x00,
+        ]);
+    }
 }

@@ -7,7 +7,7 @@
 //! Discovery provides filesystem facts. Inspection provides Git
 //! metadata. This module combines both into field values for display.
 
-use sesame_workspace_types::v1::{NamespaceDir, RepoDir, WorkspaceKind, WorktreeDir};
+use sesame_workspace_types::v1::WorkspaceKind;
 
 use crate::v1::discover::{DiscoveredWorkspace, DiscoveryIssue};
 use crate::v1::inspection::{
@@ -367,11 +367,11 @@ pub fn parse_columns(spec: &str) -> Result<Vec<ColumnId>, String> {
 pub struct WorkspaceRecord {
     pub path: String,
     pub server: String,
-    pub namespace: NamespaceDir,
+    pub namespace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo: Option<RepoDir>,
+    pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<WorktreeDir>,
+    pub worktree: Option<String>,
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -421,9 +421,13 @@ impl WorkspaceRecord {
         Self {
             path: ws.path.display().to_string(),
             server: ws.coordinate.host().to_string(),
-            namespace: ws.coordinate.namespace().clone(),
-            repo: ws.coordinate.kind().repository_dir().cloned(),
-            worktree: ws.coordinate.kind().worktree_dir().cloned(),
+            namespace: ws.coordinate.namespace().to_string(),
+            repo: ws
+                .coordinate
+                .kind()
+                .repository_dir()
+                .map(ToString::to_string),
+            worktree: ws.coordinate.kind().worktree_dir().map(ToString::to_string),
             kind,
             profile: ws.linked_profile.clone(),
             remote: inspection.and_then(|i| i.remote_url.value().cloned()),
@@ -754,6 +758,7 @@ mod tests {
 
     #[test]
     fn a_worktree_is_named_by_its_repository() {
+        use sesame_workspace_types::v1::WorktreeDir;
         let ws = DiscoveredWorkspace {
             path: "/workspace/user/github.com/org/repo.worktrees/fix".into(),
             coordinate: test_workspace()

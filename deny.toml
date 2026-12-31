@@ -20,6 +20,7 @@ allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-2-Clause",
+  "BSD-2-Clause-Patent",
   "BSD-3-Clause",
   "BSL-1.0",
   "CC0-1.0",
@@ -111,6 +112,11 @@ skip = [
   { crate = "foldhash@0.1.5", reason = "hashbrown 0.15" },
   { crate = "syn@2.0.119", reason = "derive crates not yet on syn 3: zeroize_derive, zerocopy-derive, enumflags2_derive, curve25519-dalek-derive, palette_derive" },
   { crate = "rand_core@0.9.5", reason = "rand 0.9, through num-bigint-dig and oo7" },
+  # gdcbor's model checker, a dependency under cfg(shuttle) alone. No build
+  # of this workspace sets that cfg, so none compiles it.
+  { crate = "rand@0.8.8", reason = "shuttle 0.9.10, which gdcbor pins, requires rand 0.8" },
+  { crate = "rand_core@0.6.4", reason = "rand 0.8, rand_chacha 0.3 and rand_pcg 0.3, through shuttle" },
+  { crate = "getrandom@0.2.17", reason = "rand_core 0.6, through shuttle" },
   { crate = "quick-xml@0.41.0", reason = "wayland-scanner 0.31" },
   { crate = "untrusted@0.7.1", reason = "aws-lc-rs; rustls-webpki is on 0.9" },
   { crate = "windows-link@0.2.1", reason = "windows-sys 0.61, jiff, libloading and parking_lot_core" },
@@ -215,6 +221,8 @@ allow-git = [
   # The bus transport (rekindle-transport-ipc, rekindle-aead,
   # rekindle-transport-buff), pinned by revision in Cargo.toml.
   "https://github.com/ScopeCreep-zip/Rekindle.git",
+  # The governed codec (dcbor, dcbor-derive), pinned by revision in Cargo.toml.
+  "https://github.com/sesameos/gdcbor",
   # The transport's io_uring binding, pinned by revision in its manifest.
   "https://github.com/usrbinkat/io-uring",
   "https://github.com/jackpot51/rust-atomicwrites",

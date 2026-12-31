@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use super::schema::written;
 use sesame_workspace_types::v1::{GitHost, GitTransport, RepositoryName};
 
 /// Workspace directory management configuration, stored at
@@ -50,14 +51,17 @@ pub struct WorkspaceSettings {
     pub root: std::path::PathBuf,
     /// Preferred transport protocol for shorthand clone URLs.
     /// Explicit URLs with a scheme are never rewritten.
+    #[serde(with = "written::text")]
     pub transport: GitTransport,
     /// Conventional repo name for org-level workspace.git. Validated
     /// as a filesystem-safe repository name.
+    #[serde(with = "written::text")]
     pub workspace_repo: RepositoryName,
     /// Workspace auto-discovery behavior on clone.
     pub workspace_auto: WorkspaceAutoMode,
     /// Default git server hostname for short-form clone URLs.
     /// Validated as a git server authority.
+    #[serde(with = "written::text")]
     pub default_server: GitHost,
 }
 
@@ -83,13 +87,25 @@ impl Default for WorkspaceSettings {
 pub struct WorkspaceSettingsOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<std::path::PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "written::optional_text"
+    )]
     pub transport: Option<GitTransport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "written::optional_text"
+    )]
     pub workspace_repo: Option<RepositoryName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_auto: Option<WorkspaceAutoMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "written::optional_text"
+    )]
     pub default_server: Option<GitHost>,
 }
 
@@ -203,15 +219,38 @@ mod tests {
         assert_eq!(parsed.workspace_auto, WorkspaceAutoMode::Never);
     }
 
+    /// The settings stated by name are written as they are read, in the base
+    /// and in a fragment, and a refused one says what is accepted.
     #[test]
-    fn transport_serde() {
-        #[derive(Deserialize)]
-        struct T {
-            transport: GitTransport,
+    fn named_settings_are_read_and_written_under_their_own_rules() {
+        let stated = "[settings]\ntransport = \"ssh\"\nworkspace_repo = \"NixPkgs\"\n\
+                      default_server = \"2001:db8::25\"\n";
+        let base: WorkspaceConfig = toml::from_str(stated).unwrap();
+        assert_eq!(base.settings.transport, GitTransport::Ssh);
+        assert_eq!(base.settings.workspace_repo.as_str(), "NixPkgs");
+        assert_eq!(base.settings.default_server.as_str(), "2001:db8::25");
+        let written = toml::to_string(&base).unwrap();
+        for line in stated.lines() {
+            assert!(written.contains(line), "{line}: {written}");
         }
-        let toml_str = "transport = \"https\"\n";
-        let parsed: T = toml::from_str(toml_str).unwrap();
-        assert_eq!(parsed.transport, GitTransport::Https);
+        let fragment: WorkspaceConfigFragment = toml::from_str(stated).unwrap();
+        assert_eq!(
+            toml::to_string(&fragment.settings).unwrap(),
+            stated.trim_start_matches("[settings]\n")
+        );
+        for (refused, expected) in [
+            ("transport = 'SSH'", "expected https, ssh"),
+            ("transport = 1", "expected a string"),
+            ("default_server = '[::1]'", "canonical form: ::1"),
+            ("workspace_repo = '.Git'", "reserved"),
+        ] {
+            let text = format!("[settings]\n{refused}\n");
+            let base = toml::from_str::<WorkspaceConfig>(&text).unwrap_err();
+            let fragment = toml::from_str::<WorkspaceConfigFragment>(&text).unwrap_err();
+            for error in [base, fragment] {
+                assert!(error.message().contains(expected), "{}", error.message());
+            }
+        }
     }
 
     #[test]

@@ -9,27 +9,30 @@
 //! requirement together. It does not grant privileged execution authority:
 //! the helper must validate its retained plan and authorize every apply.
 
-use std::time::SystemTime;
-
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
 use super::diagnostic::StorageDiagnostic;
 pub use super::digest::Digest;
 use super::permission::PermissionSet;
-use sesame_types::v1::exact::fixed::{self, Encoding};
+use sesame_types::v1::FixedSecret;
+use sesame_types::v1::exact::duration::WallTime;
 
 /// Token-free explanation of a derived plan. Previewing does not create an
 /// executable plan record, and this type has no approval/apply conversion.
-/// Wire keys: 0 `request_digest`, 1 `evidence_digest`, 2 `effects`, 3 `permissions`,
-/// 4 `interruption`, 5 `diagnostics`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct WorkspaceStoragePreview {
+    #[cbor(n = 0)]
     pub request_digest: super::digest::ContentDigest,
+    #[cbor(n = 1)]
     pub evidence_digest: super::digest::ContentDigest,
+    #[cbor(n = 2)]
     pub effects: Vec<super::effect::ScopedEffect>,
+    #[cbor(n = 3)]
     pub permissions: super::permission::PermissionSet,
+    #[cbor(n = 4)]
     pub interruption: InterruptionRequirement,
+    #[cbor(n = 5)]
     pub diagnostics: Vec<StorageDiagnostic>,
 }
 
@@ -44,22 +47,30 @@ pub const PLAN_TOKEN_LIFETIME_SECS: u64 = 300;
 /// A reconciliation plan for workspace storage.
 ///
 /// Carries semantic effects for review; never native operations.
-/// Wire keys: 0 `plan_id`, 1 `token`, 2 `spec_digest`, 3 `evidence_digest`,
-/// 4 `effects`, 5 `risks`, 6 `authorization`, 7 `permissions`, 8 `interruption`,
-/// 9 `expires_at`, 10 `warnings`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct WorkspaceStoragePlan {
+    #[cbor(n = 0)]
     plan_id: PlanId,
+    #[cbor(n = 1)]
     token: PlanToken,
+    #[cbor(n = 2)]
     spec_digest: Digest,
+    #[cbor(n = 3)]
     evidence_digest: Digest,
+    #[cbor(n = 4)]
     effects: Vec<StorageEffect>,
+    #[cbor(n = 5)]
     risks: Vec<PlanRisk>,
+    #[cbor(n = 6)]
     authorization: AuthorizationRequirement,
+    #[cbor(n = 7)]
     permissions: PermissionSet,
+    #[cbor(n = 8)]
     interruption: InterruptionRequirement,
-    expires_at: SystemTime,
+    #[cbor(n = 9)]
+    expires_at: WallTime,
+    #[cbor(n = 10)]
     warnings: Vec<StorageDiagnostic>,
 }
 
@@ -80,7 +91,7 @@ pub struct PlanFields {
     pub authorization: AuthorizationRequirement,
     pub permissions: PermissionSet,
     pub interruption: InterruptionRequirement,
-    pub expires_at: SystemTime,
+    pub expires_at: WallTime,
     pub warnings: Vec<StorageDiagnostic>,
 }
 
@@ -123,14 +134,16 @@ impl WorkspaceStoragePlan {
         }
     }
 
-    /// Approve this plan for application, consuming it.
+    /// Approve this plan for application. The plan is read, whoever holds
+    /// it: a reply that lends it stays whole, and the approval holds a copy
+    /// of the token in guarded storage of its own.
     #[must_use]
-    pub fn approve(self) -> AuthorizedPlan {
+    pub fn approve(&self) -> AuthorizedPlan {
         AuthorizedPlan {
             plan_id: self.plan_id,
-            token: self.token,
+            token: self.token.copied(),
             authorization: self.authorization,
-            permissions: self.permissions,
+            permissions: self.permissions.clone(),
         }
     }
 
@@ -175,8 +188,9 @@ impl WorkspaceStoragePlan {
         self.interruption
     }
 
+    /// When the plan's token stops authorizing it, by the helper's clock.
     #[must_use]
-    pub const fn expires_at(&self) -> SystemTime {
+    pub const fn expires_at(&self) -> WallTime {
         self.expires_at
     }
 
@@ -194,44 +208,63 @@ sesame_types::v1_uuid_identifier!(
 /// Semantic effect of a storage operation.
 ///
 /// These are audit/UI descriptions, not executable instructions.
-/// Wire variants: 0 `CreateStorage`, 1 `ConfigureMountPoint`, 2 `ConfigureBootAvailability`,
-/// 3 `InstallMountHelper`, 4 `Mount`, 5 `UnmountIncorrect`, 6 `RepairOwnership`,
-/// 7 `RepairPermissions`, 8 `EnableEncryption`, 9 `VerifyEncryption`,
-/// 10 `ConfigurePersistentMount`, 11 `RemoveObsoleteConfiguration`, 12 `PreserveStorage`,
-/// 13 `DestroyStorage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum StorageEffect {
     /// Create new workspace storage (volume, partition, container).
-    CreateStorage = 0,
+    #[cbor(n = 0)]
+    CreateStorage,
     /// Configure the mount point (macOS `synthetic.conf`, Linux mount
     /// unit, Windows mount manager).
-    ConfigureMountPoint = 1,
+    #[cbor(n = 1)]
+    ConfigureMountPoint,
     /// Configure boot-time availability (`LaunchDaemon`, systemd
     /// unit, Windows Service).
-    ConfigureBootAvailability = 2,
+    #[cbor(n = 2)]
+    ConfigureBootAvailability,
     /// Install or update the mount helper/boot service.
-    InstallMountHelper = 3,
+    #[cbor(n = 3)]
+    InstallMountHelper,
     /// Mount the workspace storage at the expected path.
-    Mount = 4,
+    #[cbor(n = 4)]
+    Mount,
     /// Unmount from an incorrect location before remounting.
-    UnmountIncorrect = 5,
+    #[cbor(n = 5)]
+    UnmountIncorrect,
     /// Repair ownership on the workspace root.
-    RepairOwnership = 6,
+    #[cbor(n = 6)]
+    RepairOwnership,
     /// Repair permissions on the workspace root.
-    RepairPermissions = 7,
+    #[cbor(n = 7)]
+    RepairPermissions,
     /// Enable encryption on the workspace storage.
-    EnableEncryption = 8,
+    #[cbor(n = 8)]
+    EnableEncryption,
     /// Verify encryption state without changing it.
-    VerifyEncryption = 9,
+    #[cbor(n = 9)]
+    VerifyEncryption,
     /// Configure fstab or equivalent persistent mount entry.
-    ConfigurePersistentMount = 10,
+    #[cbor(n = 10)]
+    ConfigurePersistentMount,
     /// Remove obsolete configuration from a prior installation.
-    RemoveObsoleteConfiguration = 11,
+    #[cbor(n = 11)]
+    RemoveObsoleteConfiguration,
     /// Preserve existing storage (no destructive changes).
-    PreserveStorage = 12,
+    #[cbor(n = 12)]
+    PreserveStorage,
     /// Destroy storage and all contained data.
-    DestroyStorage = 13,
+    #[cbor(n = 13)]
+    DestroyStorage,
 }
 
 impl std::fmt::Display for StorageEffect {
@@ -255,17 +288,18 @@ impl std::fmt::Display for StorageEffect {
     }
 }
 
-/// Wire variants: 0 `CreateStartupVolume`, 1 `DeleteVolume` (0 non-nil `volume`).
-/// The client supplies its requested display label; only the observed UUID
-/// identifies the enrolled volume being removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The client supplies its requested display label; only the observed UUID,
+/// never nil, identifies the enrolled volume being removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum PlanRisk {
-    CreateStartupVolume = 0,
+    #[cbor(n = 0)]
+    CreateStartupVolume,
+    #[cbor(n = 1)]
     DeleteVolume {
+        #[cbor(n = 0)]
         volume: super::identity::ResourceUuid,
-    } = 1,
+    },
 }
 
 impl PlanRisk {
@@ -289,16 +323,18 @@ pub enum PlanRiskSeverity {
 
 /// Authorization class a plan requires, derived by the helper from
 /// its effects.
-/// Wire variants: 0 `None`, 1 `Administrative`, 2 `Destructive`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum AuthorizationRequirement {
     /// No authorization (inspection-only effects).
-    None = 0,
+    #[cbor(n = 0)]
+    None,
     /// Administrative authorization (create, configure, repair).
-    Administrative = 1,
+    #[cbor(n = 1)]
+    Administrative,
     /// Distinct destructive authorization (destroy).
-    Destructive = 2,
+    #[cbor(n = 2)]
+    Destructive,
 }
 
 impl std::fmt::Display for AuthorizationRequirement {
@@ -327,16 +363,22 @@ impl AuthorizationRequirement {
 
 /// System interruption needed for changes to take effect.
 ///
-/// Discriminants increase with strength so `max` selects the strongest requirement.
-/// Wire variants: 0 `None`, 1 `Approval`, 2 `Logout`, 3 `Reboot`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Declared in order of strength, which the numbers follow, so `max` selects
+/// the strongest requirement.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, CBORBoundedEncodable, CBORBoundedDecodable,
+)]
 #[repr(u8)]
 pub enum InterruptionRequirement {
-    None = 0,
+    #[cbor(n = 0)]
+    None,
     /// The user must approve a background item before it activates.
-    Approval = 1,
-    Logout = 2,
-    Reboot = 3,
+    #[cbor(n = 1)]
+    Approval,
+    #[cbor(n = 2)]
+    Logout,
+    #[cbor(n = 3)]
+    Reboot,
 }
 
 impl std::fmt::Display for InterruptionRequirement {
@@ -393,18 +435,17 @@ impl AuthorizedPlan {
 
 /// Opaque single-use plan token: 256 bits generated by the helper.
 ///
-/// Fixed length; `Debug` is redacted.
+/// A byte string of exactly 32 bytes, held inline, erased when released;
+/// `Debug` is redacted. Only guarded output carries it:
 ///
 /// ```compile_fail,E0271
 /// use sesame_storage_types::v1::plan::PlanToken;
-/// use sesame_types::v1::exact::{Payload, driver::{Contract, Governance}};
-/// #[derive(serde::Serialize)]
-/// struct Record<'a>(&'a PlanToken);
-/// impl Payload for Record<'_> { type Storage = <PlanToken as Payload>::Storage; }
-/// impl Contract for Record<'_> { const BYTES: usize = 1024; }
-/// fn leak(token: &PlanToken) {
-///     let owner = Governance::start();
-///     let _ = sesame_types::v1::archive::encode_public(&owner.scope(), &Record(token));
+/// use sesame_types::v1::exact::{self, driver::{Carries, Contract, Scope}};
+/// struct Limit;
+/// impl Contract for Limit { const BYTES: usize = 1024; }
+/// impl Carries<PlanToken> for Limit {}
+/// fn leak(scope: &Scope<'_, Limit>, token: &PlanToken) {
+///     let _ = exact::encode_bounded(scope, token);
 /// }
 /// ```
 ///
@@ -413,33 +454,29 @@ impl AuthorizedPlan {
 /// let token = PlanToken::from_entropy([7; 32]);
 /// let duplicate = token.clone();
 /// ```
-#[derive(PartialEq, Eq, Serialize, zeroize::ZeroizeOnDrop)]
-#[serde(transparent)]
-pub struct PlanToken([u8; PLAN_TOKEN_LENGTH]);
+#[derive(PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct PlanToken(FixedSecret<PLAN_TOKEN_LENGTH>);
 
 impl sesame_types::v1::exact::Payload for PlanToken {
     type Storage = ::sesame_types::v1::GuardedRecord;
 }
 
-impl<'de> Deserialize<'de> for PlanToken {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::try_generate(|bytes| fixed::decode_into(deserializer, Encoding::Tuple, bytes))
-    }
-}
-
-impl TryFrom<&[u8]> for PlanToken {
-    type Error = std::array::TryFromSliceError;
-
-    fn try_from(source: &[u8]) -> Result<Self, Self::Error> {
-        let source: &[u8; PLAN_TOKEN_LENGTH] = source.try_into()?;
-        Self::try_generate(|destination| {
-            destination.copy_from_slice(source);
-            Ok(())
-        })
-    }
-}
-
 impl PlanToken {
+    /// The same token in guarded storage of its own, filled in place: what
+    /// a request carries of an approved plan's. Never `Clone`: a copy is
+    /// asked for by name.
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        let filled = Self::try_generate(|destination| {
+            destination.copy_from_slice(self.as_bytes());
+            Ok::<_, std::convert::Infallible>(())
+        });
+        match filled {
+            Ok(token) => token,
+            Err(never) => match never {},
+        }
+    }
+
     /// Fill the guarded token directly. Partial output is wiped on failure.
     ///
     /// # Errors
@@ -447,20 +484,18 @@ impl PlanToken {
     pub fn try_generate<E>(
         fill: impl FnOnce(&mut [u8; PLAN_TOKEN_LENGTH]) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let mut token = Self([0; PLAN_TOKEN_LENGTH]);
-        fill(&mut token.0)?;
-        Ok(token)
+        FixedSecret::try_filled(fill).map(Self)
     }
 
     /// Wrap helper-generated entropy.
     #[must_use]
-    pub const fn from_entropy(bytes: [u8; PLAN_TOKEN_LENGTH]) -> Self {
-        Self(bytes)
+    pub fn from_entropy(bytes: [u8; PLAN_TOKEN_LENGTH]) -> Self {
+        Self(FixedSecret::new(bytes))
     }
 
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; PLAN_TOKEN_LENGTH] {
-        &self.0
+    pub fn as_bytes(&self) -> &[u8; PLAN_TOKEN_LENGTH] {
+        self.0.as_bytes()
     }
 }
 
@@ -479,9 +514,11 @@ sesame_types::v1_uuid_identifier!(
 mod tests {
     use super::*;
 
-    const _: fn([u8; 32]) -> PlanToken = PlanToken;
-    const _: fn(uuid::Uuid) -> PlanId = PlanId;
-    const _: fn(uuid::Uuid) -> OperationId = OperationId;
+    use sesame_types::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
+
+    const _: fn(FixedSecret<32>) -> PlanToken = PlanToken;
+    const _: fn(dcbor::FixedBytes<16>) -> PlanId = PlanId;
+    const _: fn(dcbor::FixedBytes<16>) -> OperationId = OperationId;
 
     #[test]
     fn requirements_map_to_distinct_rights() {
@@ -528,31 +565,77 @@ mod tests {
                 crate::v1::permission::StoragePermission::ConfigureMachineStorage,
             ]),
             interruption: InterruptionRequirement::None,
-            expires_at: SystemTime::UNIX_EPOCH,
+            expires_at: WallTime::EPOCH,
             warnings: Vec::new(),
         }
     }
 
+    /// `[1, {0: h'00…01'}]`: the deletion of volume `…0001`.
+    const DELETE: &[u8] = b"\x82\x01\xa1\x00\x50\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01";
+
     #[test]
     fn risks_bind_severity_to_the_effect_and_refuse_display_text() {
-        use sesame_types::v1::{archive, exact};
-
-        let create = exact::decode::<PlanRisk>(&[0]).unwrap();
-        assert_eq!(create, PlanRisk::CreateStartupVolume);
-        assert_eq!(create.severity(), PlanRiskSeverity::Low);
-        let delete = br#"{"DeleteVolume":{"volume":"00000000-0000-0000-0000-000000000001"}}"#;
-        let risk = archive::decode::<PlanRisk>(delete).unwrap();
-        assert_eq!(risk.severity(), PlanRiskSeverity::High);
-        assert_eq!(serde_json::to_vec(&risk).unwrap(), delete);
-        for invalid in [
-            br#"{"DeleteVolume":{"volume":"00000000-0000-0000-0000-000000000000"}}"#.as_slice(),
-            br#"{"DeleteVolume":{"volume":"00000000-0000-0000-0000-000000000001","severity":"Low"}}"#,
-            br#"{"description":"safe","severity":"Low","mitigation":null}"#,
-            br#"{"DeleteVolume":{}}"#,
+        let volume = super::super::identity::ResourceUuid::new(uuid::Uuid::from_u128(1)).unwrap();
+        let delete = PlanRisk::DeleteVolume { volume };
+        wire_cases(&[
+            (&[0x00][..], PlanRisk::CreateStartupVolume),
+            (DELETE, delete),
+        ]);
+        assert_eq!(
+            PlanRisk::CreateStartupVolume.severity(),
+            PlanRiskSeverity::Low
+        );
+        assert_eq!(delete.severity(), PlanRiskSeverity::High);
+        for refused in [
+            // The nil volume, a severity beside the volume, no volume, and a
+            // description in the risk's place.
+            &b"\x82\x01\xa1\x00\x50\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"[..],
+            b"\x82\x01\xa2\x00\x50\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x01\x00",
+            b"\x82\x01\xa0",
+            b"\x64safe",
         ] {
-            assert!(archive::decode::<PlanRisk>(invalid).is_err());
+            refuses::<PlanRisk>(refused);
         }
-        assert!(exact::decode::<PlanRisk>(&[2]).is_err());
+    }
+
+    #[test]
+    fn effects_and_requirements_are_their_numbers() {
+        use StorageEffect::{
+            ConfigureBootAvailability, ConfigureMountPoint, ConfigurePersistentMount,
+            CreateStorage, DestroyStorage, EnableEncryption, InstallMountHelper, Mount,
+            PreserveStorage, RemoveObsoleteConfiguration, RepairOwnership, RepairPermissions,
+            UnmountIncorrect, VerifyEncryption,
+        };
+        wire_cases(&[
+            (&[0x00][..], CreateStorage),
+            (&[0x01], ConfigureMountPoint),
+            (&[0x02], ConfigureBootAvailability),
+            (&[0x03], InstallMountHelper),
+            (&[0x04], Mount),
+            (&[0x05], UnmountIncorrect),
+            (&[0x06], RepairOwnership),
+            (&[0x07], RepairPermissions),
+            (&[0x08], EnableEncryption),
+            (&[0x09], VerifyEncryption),
+            (&[0x0a], ConfigurePersistentMount),
+            (&[0x0b], RemoveObsoleteConfiguration),
+            (&[0x0c], PreserveStorage),
+            (&[0x0d], DestroyStorage),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], AuthorizationRequirement::None),
+            (&[0x01], AuthorizationRequirement::Administrative),
+            (&[0x02], AuthorizationRequirement::Destructive),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], InterruptionRequirement::None),
+            (&[0x01], InterruptionRequirement::Approval),
+            (&[0x02], InterruptionRequirement::Logout),
+            (&[0x03], InterruptionRequirement::Reboot),
+        ]);
+        refuses::<StorageEffect>(b"\x65Mount");
+        assert!(InterruptionRequirement::Approval < InterruptionRequirement::Logout);
+        assert!(InterruptionRequirement::Logout < InterruptionRequirement::Reboot);
     }
 
     #[test]
@@ -576,6 +659,10 @@ mod tests {
         assert_eq!(id, plan_id);
         assert_eq!(token, PlanToken::from_entropy([7; PLAN_TOKEN_LENGTH]));
         assert_eq!(requirement, AuthorizationRequirement::Destructive);
+        // The plan is read, not spent, and the approval's token is a copy
+        // in storage of its own.
+        assert_eq!(issued.token, token);
+        assert_ne!(issued.token.as_bytes().as_ptr(), token.as_bytes().as_ptr());
     }
 
     #[test]
@@ -588,44 +675,75 @@ mod tests {
 
     #[test]
     fn token_rejects_wrong_length() {
-        for length in [31, 32, 33] {
-            let input = &[7; 33][..length];
-            let token = PlanToken::try_from(input);
-            assert_eq!(token.is_ok(), length == 32);
-            if let Ok(token) = token {
-                assert_eq!(token, PlanToken::from_entropy([7; 32]));
-                assert_ne!(token.as_bytes().as_ptr(), input.as_ptr());
-            }
-        }
-        assert!(sesame_types::v1::archive::decode::<PlanToken>(b"[]").is_err());
-        let short = format!("[{}]", vec!["1"; PLAN_TOKEN_LENGTH - 1].join(","));
-        assert!(sesame_types::v1::archive::decode::<PlanToken>(short.as_bytes()).is_err());
-        let exact = format!("[{}]", vec!["1"; PLAN_TOKEN_LENGTH].join(","));
-        assert!(sesame_types::v1::archive::decode::<PlanToken>(exact.as_bytes()).is_ok());
+        // On the wire a token is a byte string of 32 bytes: not 31, not 33,
+        // and not the array of 32 integers.
+        let string = |length: u8| [&[0x58, length][..], &[7; 33][..usize::from(length)]].concat();
+        vector(&PlanToken::from_entropy([7; 32]), &string(32));
+        refuses::<PlanToken>(&string(31));
+        refuses::<PlanToken>(&string(33));
+        refuses::<PlanToken>(&[&[0x98, 0x20][..], &[7; 32]].concat());
+        refuses::<PlanToken>(&[0x80]);
+    }
+
+    /// The plan [`fields`] issues, under plan `…0001`: `fields` further
+    /// entries of the map, then `rest`.
+    fn plan_wire(count: u8, rest: &[u8]) -> Vec<u8> {
+        [
+            &[0xa0 | count, 0x00, 0x50][..],
+            &[0; 15],
+            &[0x01, 0x01, 0x58, 0x20],
+            &[7; 32],
+            &[0x02, 0x58, 0x20],
+            &[1; 32],
+            &[0x03, 0x58, 0x20],
+            &[2; 32],
+            // One effect, no risk, the requirement, the permission's bit, no
+            // interruption, the epoch and no warning.
+            &[
+                0x04, 0x81, 0x00, 0x05, 0x80, 0x06, 0x01, 0x07, 0x04, 0x08, 0x00,
+            ],
+            &[0x09, 0xa2, 0x00, 0x00, 0x01, 0x00, 0x0a, 0x80],
+            rest,
+        ]
+        .concat()
     }
 
     #[test]
-    fn plan_rejects_unknown_fields() {
-        let plan = WorkspaceStoragePlan::issue(fields(AuthorizationRequirement::None));
-        let mut value = serde_json::to_value(plan).unwrap();
-        value
-            .as_object_mut()
-            .unwrap()
-            .insert("native_plan".into(), serde_json::json!([]));
-        assert!(
-            sesame_types::v1::archive::decode::<WorkspaceStoragePlan>(value.to_string().as_bytes())
-                .is_err()
-        );
+    fn a_plan_is_its_closed_record() {
+        complete(&plan_wire(11, &[]), |plan: &WorkspaceStoragePlan| {
+            assert_eq!(plan.plan_id(), &PlanId::from_uuid(uuid::Uuid::from_u128(1)));
+            assert_eq!(plan.token, PlanToken::from_entropy([7; 32]));
+            assert_eq!(plan.spec_digest(), &Digest::from_bytes([1; 32]));
+            assert_eq!(plan.evidence_digest(), &Digest::from_bytes([2; 32]));
+            assert_eq!(plan.effects(), [StorageEffect::CreateStorage]);
+            assert_eq!(plan.risks(), []);
+            assert_eq!(
+                plan.authorization(),
+                AuthorizationRequirement::Administrative
+            );
+            assert_eq!(
+                plan.permissions(),
+                &fields(plan.authorization()).permissions
+            );
+            assert_eq!(plan.interruption(), InterruptionRequirement::None);
+            assert_eq!(plan.expires_at(), WallTime::EPOCH);
+            assert_eq!(plan.warnings(), []);
+        });
+        // A native plan beside the fields, and a plan without its warnings.
+        refuses::<WorkspaceStoragePlan>(&plan_wire(12, &[0x0b, 0x80]));
+        let whole = plan_wire(11, &[]);
+        let mut cut = whole[..whole.len() - 2].to_vec();
+        cut[0] = 0xaa;
+        refuses::<WorkspaceStoragePlan>(&cut);
     }
 
     #[test]
     fn identifiers_are_uuids() {
-        assert!(sesame_types::v1::archive::decode::<PlanId>(br#""plan-001""#).is_err());
-        assert!(sesame_types::v1::archive::decode::<OperationId>(br#""op""#).is_err());
-        let id = OperationId::generate();
-        let round: OperationId =
-            sesame_types::v1::archive::decode(&serde_json::to_vec(&id).unwrap()).unwrap();
-        assert_eq!(round, id);
+        let id = b"\x50\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01";
+        vector(&PlanId::from_uuid(uuid::Uuid::from_u128(1)), id);
+        vector(&OperationId::from_uuid(uuid::Uuid::from_u128(1)), id);
+        refuses::<PlanId>(b"\x68plan-001");
+        refuses::<OperationId>(b"\x62op");
     }
 
     #[test]

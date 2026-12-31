@@ -1,17 +1,19 @@
-//! Strict, redacted external-form representation shared by native and wire adapters.
+//! The redacted external form of an authorization, shared by native and wire
+//! adapters.
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-use sesame_types::v1::exact::fixed::{self, Encoding};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
+use sesame_types::v1::FixedSecret;
 
 pub const AUTHORIZATION_EXTERNAL_FORM_LENGTH: usize = 32;
 
-#[derive(PartialEq, Eq, zeroize::ZeroizeOnDrop)]
-pub struct AuthorizationExternalFormBytes([u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH]);
+/// An externalized authorization: a byte string of exactly 32 bytes, held
+/// inline, erased when released and never printed.
+#[derive(PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct AuthorizationExternalFormBytes(FixedSecret<AUTHORIZATION_EXTERNAL_FORM_LENGTH>);
 
 #[cfg(test)]
-const _: fn([u8; 32]) -> AuthorizationExternalFormBytes = AuthorizationExternalFormBytes;
+const _: fn(FixedSecret<32>) -> AuthorizationExternalFormBytes = AuthorizationExternalFormBytes;
 
 impl sesame_types::v1::exact::Payload for AuthorizationExternalFormBytes {
     type Storage = ::sesame_types::v1::GuardedRecord;
@@ -19,13 +21,13 @@ impl sesame_types::v1::exact::Payload for AuthorizationExternalFormBytes {
 
 impl AuthorizationExternalFormBytes {
     #[must_use]
-    pub const fn new(bytes: [u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH]) -> Self {
-        Self(bytes)
+    pub fn new(bytes: [u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH]) -> Self {
+        Self(FixedSecret::new(bytes))
     }
 
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH] {
-        &self.0
+    pub fn as_bytes(&self) -> &[u8; AUTHORIZATION_EXTERNAL_FORM_LENGTH] {
+        self.0.as_bytes()
     }
 }
 
@@ -35,16 +37,27 @@ impl fmt::Debug for AuthorizationExternalFormBytes {
     }
 }
 
-impl Serialize for AuthorizationExternalFormBytes {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sesame_types::v1::exact::test_seams::{refuses, vector};
 
-impl<'de> Deserialize<'de> for AuthorizationExternalFormBytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut proof = Self([0; AUTHORIZATION_EXTERNAL_FORM_LENGTH]);
-        fixed::decode_into(deserializer, Encoding::ByteString, &mut proof.0)?;
-        Ok(proof)
+    #[test]
+    fn a_proof_is_thirty_two_bytes_and_nothing_else() {
+        let mut wire = vec![0x58, 0x20];
+        wire.extend_from_slice(&[0xab; 32]);
+        vector(&AuthorizationExternalFormBytes::new([0xab; 32]), &wire);
+        let mut short = vec![0x58, 0x1f];
+        short.extend_from_slice(&[0xab; 31]);
+        let mut long = vec![0x58, 0x21];
+        long.extend_from_slice(&[0xab; 33]);
+        // A text of the length is no proof either.
+        let mut text = vec![0x78, 0x20];
+        text.extend_from_slice(&[b'a'; 32]);
+        for refused in [short, long, text, vec![0x40]] {
+            refuses::<AuthorizationExternalFormBytes>(&refused);
+        }
+        let shown = format!("{:?}", AuthorizationExternalFormBytes::new([0xab; 32]));
+        assert_eq!(shown, "AuthorizationExternalFormBytes([REDACTED])");
     }
 }

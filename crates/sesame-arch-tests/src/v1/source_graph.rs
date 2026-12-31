@@ -230,7 +230,6 @@ fn reachable_types(
 enum StorageProof {
     Public,
     Inherited,
-    PrivateBorrow,
 }
 
 pub(super) fn module_path(package: &str, source: Option<&Path>) -> Name {
@@ -298,16 +297,13 @@ pub(super) struct PayloadCustody {
     markers: Vec<Marker>,
     public_supertraits: Edges,
     declarations: BTreeSet<Name>,
-    private_projections: BTreeSet<Name>,
-    ordinary: Vec<(Name, FieldTypes, StorageProof, Diagnostic)>,
-    // Even a rejected guarded spelling requires redaction. Only a verified
-    // implementation for the unchanged generic subject can grant custody.
-    guarded: BTreeMap<Name, bool>,
+    ordinary: Vec<(Name, FieldTypes, Diagnostic)>,
+    // Even a rejected guarded spelling requires redaction.
+    guarded: BTreeSet<Name>,
     projections: FieldTypes,
-    macros: BTreeMap<Name, Option<syn::Path>>,
-    storage_choices: BTreeMap<Name, [Name; 2]>,
-    forwarding_aliases: BTreeSet<Name>,
-    invocations: Vec<MacroUse>,
+    /// Each trait implemented and the types its subject names. Which traits
+    /// are `exact::Classified` is known once every import is collected.
+    classified: Vec<(Name, FieldTypes)>,
     aliases: Edges,
     inherited: BTreeSet<Name>,
     defaults: BTreeMap<Name, BTreeMap<usize, FieldTypes>>,
@@ -322,18 +318,6 @@ pub(super) struct PayloadCustody {
     unforwarded_traits: Vec<(Name, Diagnostic)>,
 }
 
-struct MacroUse {
-    module: Name,
-    binding: MacroBinding,
-    invocation: syn::Macro,
-    file: PathBuf,
-}
-
-enum MacroBinding {
-    Textual(syn::Path),
-    Imported(Name),
-}
-
 struct Marker {
     contract: Name,
     module: Name,
@@ -346,53 +330,6 @@ struct Derivation {
     name: Name,
     traits: BTreeSet<Name>,
     diagnostic: Diagnostic,
-}
-
-// Identify the declaration by the repeated inherent storage method it
-// generates. A same-named macro in another scope can have unrelated syntax.
-fn message_storage_rule(input: syn::parse::ParseStream<'_>) -> syn::Result<Option<syn::Path>> {
-    use syn::Token;
-
-    let matcher;
-    syn::parenthesized!(matcher in input);
-    matcher.parse::<Token![$]>()?;
-    let parameter;
-    syn::parenthesized!(parameter in matcher);
-    parameter.parse::<Token![$]>()?;
-    let binding = parameter.parse::<syn::Ident>()?;
-    parameter.parse::<Token![:]>()?;
-    let fragment = parameter.parse::<syn::Ident>()?;
-    matcher.parse::<Token![,]>()?;
-    matcher.parse::<Token![+]>()?;
-    input.parse::<Token![=>]>()?;
-    let expansion;
-    syn::braced!(expansion in input);
-    expansion.parse::<Token![$]>()?;
-    let repeated;
-    syn::parenthesized!(repeated in expansion);
-    repeated.parse::<Token![impl]>()?;
-    repeated.parse::<Token![$]>()?;
-    let subject = repeated.parse::<syn::Ident>()?;
-    let body;
-    syn::braced!(body in repeated);
-    let method = body.parse::<syn::ImplItemFn>()?;
-    expansion.parse::<Token![+]>()?;
-    input.parse::<Option<Token![;]>>()?;
-    if fragment == "ty"
-        && binding == subject
-        && method.sig.ident == "storage"
-        && method.sig.inputs.len() == 1
-        && method.sig.receiver().is_some_and(|receiver| {
-            receiver.mutability.is_none()
-                && matches!(receiver.kind, syn::ReceiverKind::Reference(_, _, None))
-        })
-        && let syn::ReturnType::Type(_, ty) = &method.sig.output
-        && let Some(path) = nominal(ty)
-        && carries_parameter(path, "Self")
-    {
-        return Ok(Some(path.clone()));
-    }
-    Ok(None)
 }
 
 #[derive(Default)]
@@ -490,167 +427,19 @@ fn generated_names(tokens: proc_macro2::TokenStream) -> NameTable {
     table
 }
 
-fn carries_parameter(path: &syn::Path, parameter: &str) -> bool {
-    let Some(segment) = path.segments.last() else {
-        return false;
-    };
-    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return false;
-    };
-    supplied_types(segment) == 1
-        && arguments.args.iter().any(|argument| {
-            matches!(argument, syn::GenericArgument::Type(ty)
-                if nominal(ty).is_some_and(|path| path.is_ident(parameter)))
-        })
-}
-
-fn forwards_message(generics: &syn::Generics, path: &syn::Path) -> bool {
-    let mut parameters = generics.type_params();
-    let (Some(parameter), None) = (parameters.next(), parameters.next()) else {
-        return false;
-    };
-    parameter.bounds.is_empty()
-        && generics.where_clause.is_none()
-        && generics.const_params().next().is_none()
-        && carries_parameter(path, &spelling(&parameter.ident))
-}
-
 impl PayloadCustody {
-    fn storage_choice(&mut self, module: &[String], item: &syn::ItemEnum) {
-        if item.variants.len() != 2 {
-            return;
-        }
-        let carrier = |variant: &syn::Variant| {
-            let syn::Fields::Unnamed(fields) = &variant.fields else {
-                return None;
-            };
-            let path = nominal(&fields.unnamed.first()?.ty)?;
-            (fields.unnamed.len() == 1 && forwards_message(&item.generics, path))
-                .then(|| self.trait_path(module, path))
-        };
-        if let (Some(first), Some(second)) =
-            (carrier(&item.variants[0]), carrier(&item.variants[1]))
-        {
-            self.storage_choices
-                .insert(member(module, spelling(&item.ident)), [first, second]);
-        }
-    }
-
-    fn project_messages(
-        &mut self,
-        module: &[String],
-        invocation: &syn::Macro,
-        file: &Path,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        type Messages = syn::punctuated::Punctuated<syn::Type, syn::Token![,]>;
-        if let Ok(messages) = invocation.parse_body_with(Messages::parse_separated_nonempty) {
-            let mut types = FieldTypes::default();
-            for message in messages {
-                types.visit_type(&message);
+    // A message whose variants differ in custody declares no one storage.
+    // Its classification makes it a wire type like any declared payload.
+    fn project_classified(&mut self) {
+        for (contract, message) in std::mem::take(&mut self.classified) {
+            if !self
+                .resolve_where(&contract, |name| {
+                    name.as_slice() == ["sesame_types", "v1", "exact", "Classified"]
+                })
+                .is_empty()
+            {
+                self.projections.0.extend(message.0);
             }
-            let types = self.qualified(module, types);
-            self.projections.0.extend(types.0);
-        } else {
-            diagnostics.push(Diagnostic::new(
-                file,
-                invocation.bang_token.span.start().line,
-                "external-payload",
-                "expected a nonempty list of message storage projections",
-            ));
-        }
-    }
-
-    // Each alias must pass the same message through unchanged. A type alias
-    // specializing the payload cannot confer custody on the caller's Self.
-    fn message_type(&self, path: &[String], aliases: &Edges) -> Option<Name> {
-        fn unique(names: &BTreeSet<Name>) -> Option<Name> {
-            let mut names = names.iter();
-            let name = names.next()?;
-            names.next().is_none().then(|| name.clone())
-        }
-        let mut name = unique(&self.resolve(path))?;
-        let mut seen = BTreeSet::new();
-        while let Some(targets) = aliases.get(&name) {
-            if !self.forwarding_aliases.contains(&name) || !seen.insert(name) {
-                return None;
-            }
-            name = unique(targets)?;
-        }
-        Some(name)
-    }
-
-    fn message_storage_type(
-        &self,
-        aliases: &Edges,
-        payloads: &BTreeSet<Name>,
-        guarded: &BTreeSet<Name>,
-    ) -> Option<Name> {
-        const MESSAGE_STORAGE_TYPE: [&str; 3] = ["sesame_types", "v1", "MessageStorage"];
-        let contract = MESSAGE_STORAGE_TYPE.map(String::from);
-        let choice = self.message_type(&contract, aliases)?;
-        let arms = self.storage_choices.get(&choice)?;
-        let first = self.message_type(&arms[0], aliases)?;
-        let second = self.message_type(&arms[1], aliases)?;
-        let (secret, public) = match (guarded.contains(&first), guarded.contains(&second)) {
-            (true, false) => (first, second),
-            (false, true) => (second, first),
-            _ => return None,
-        };
-        let borrowed = [&secret, &public]
-            .into_iter()
-            .all(|arm| payloads.contains(arm) && self.private_projections.contains(arm));
-        let protected = self.guarded.iter().any(|(name, generic)| {
-            *generic && self.message_type(name, aliases).as_ref() == Some(&secret)
-        });
-        let ordinary = self.ordinary.iter().any(|(name, _, proof, _)| {
-            *proof == StorageProof::PrivateBorrow
-                && self.message_type(name, aliases).as_ref() == Some(&public)
-        });
-        (borrowed && protected && ordinary).then_some(choice)
-    }
-
-    fn resolve_message_storage(
-        &mut self,
-        aliases: &Edges,
-        payloads: &BTreeSet<Name>,
-        guarded: &BTreeSet<Name>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        let Some(choice) = self.message_storage_type(aliases, payloads, guarded) else {
-            return;
-        };
-        for usage in std::mem::take(&mut self.invocations) {
-            // macro_rules! resolves nonlocal type names at the invocation.
-            let selects_storage = |path: &syn::Path| {
-                self.message_type(&self.trait_path(&usage.module, path), aliases)
-                    .as_ref()
-                    == Some(&choice)
-            };
-            match &usage.binding {
-                MacroBinding::Textual(path) if !selects_storage(path) => continue,
-                MacroBinding::Textual(_) => {}
-                MacroBinding::Imported(path) => {
-                    let targets = self.resolve_where(path, |name| self.macros.contains_key(name));
-                    if !targets
-                        .iter()
-                        .filter_map(|name| self.macros[name].as_ref())
-                        .any(selects_storage)
-                    {
-                        continue;
-                    }
-                    if targets.len() != 1 {
-                        diagnostics.push(Diagnostic::new(
-                            usage.file,
-                            usage.invocation.bang_token.span.start().line,
-                            "external-payload",
-                            format!("ambiguous message storage declarations: {targets:?}"),
-                        ));
-                        continue;
-                    }
-                }
-            }
-            self.project_messages(&usage.module, &usage.invocation, &usage.file, diagnostics);
         }
     }
 
@@ -826,19 +615,20 @@ impl PayloadCustody {
         children: &Edges,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        // The current internal codecs also use Serde. Descendants of a
-        // payload participate in its representation, including the omitted
-        // generic defaults selected by the payload implementation itself.
+        // Descendants of a payload participate in its representation,
+        // including the omitted generic defaults selected by the payload
+        // implementation itself. That representation is the one binary
+        // codec's, so none of them has another.
         let mut pending: Vec<_> = payloads.iter().cloned().collect();
         pending.extend(self.instances(&self.projections));
-        for (_, instance, _, _) in &self.ordinary {
+        for (_, instance, _) in &self.ordinary {
             pending.extend(self.instances(instance));
         }
         let mut represented = children.clone();
         for (owner, fields) in &self.represented {
             represented.insert(owner.clone(), self.instances(fields));
         }
-        let internal = reachable_types(&represented, pending, |_| false);
+        let internal = reachable_types(children, pending, |_| false);
         let mut roots = BTreeMap::new();
         let mut manual = BTreeSet::new();
         for derive in &self.derives {
@@ -865,13 +655,25 @@ impl PayloadCustody {
                 }
             }
         }
+        let mut findings = BTreeSet::new();
+        let mut wire_members = BTreeSet::new();
+        for (root, site) in &roots {
+            if !internal.contains(*root) {
+                continue;
+            }
+            wire_members.insert((*root).clone());
+            findings.insert(Diagnostic::new(
+                &site.path,
+                site.line,
+                "internal-serde",
+                format!(
+                    "{} belongs to an internal record, whose one encoding is sesame_types::v1::exact's",
+                    root.join("::")
+                ),
+            ));
+        }
         // Explicit use at a format boundary overrides the inference from
         // containment. A type used on both sides still needs a projection.
-        let wire_members: BTreeSet<_> = internal
-            .iter()
-            .filter(|name| roots.contains_key(name))
-            .cloned()
-            .collect();
         let inferred = roots
             .into_iter()
             .filter(|(root, _)| !internal.contains(*root))
@@ -880,7 +682,6 @@ impl PayloadCustody {
         let explicit = uses
             .iter()
             .map(|(root, site, direction)| (root, site, site.detail.clone(), Some(*direction)));
-        let mut findings = BTreeSet::new();
         for (root, site, source, direction) in inferred.chain(explicit) {
             let exposed =
                 reachable_types(&represented, vec![root.clone()], |ty| payloads.contains(ty));
@@ -966,6 +767,7 @@ impl PayloadCustody {
                 self.classify(marker, diagnostics);
             }
         }
+        self.project_classified();
         let children: Edges = self
             .fields
             .iter()
@@ -984,12 +786,11 @@ impl PayloadCustody {
         let payloads = reachable_types(&aliases, subjects, |_| false);
         let guarded = self
             .guarded
-            .keys()
+            .iter()
             .flat_map(|ty| self.resolve(ty))
             .collect();
         // Only aliases of guarded roots are guarded before upward propagation.
         let guarded = reachable_types(&aliases, guarded, |_| false);
-        self.resolve_message_storage(&aliases, &payloads, &guarded, diagnostics);
         self.check_external(&payloads, &children, diagnostics);
         std::mem::take(&mut self.calls).check(&self, &payloads, diagnostics);
         // An alias denotes its target. A field, by contrast, only transmits
@@ -1006,11 +807,9 @@ impl PayloadCustody {
         // A guarded argument in an alias (Container<Secret>) does not
         // classify Container<Public>. Only follow alias targets for roots.
         let contains_secret = reachable_types(&owners, guarded.into_iter().collect(), |_| false);
-        for (subject, instance, proof, diagnostic) in &self.ordinary {
+        for (subject, instance, diagnostic) in &self.ordinary {
             let resolved = self.resolve(subject);
             if resolved.len() != 1
-                || (*proof == StorageProof::PrivateBorrow
-                    && !resolved.is_subset(&self.private_projections))
                 || !self.instances(instance).is_disjoint(&contains_secret)
                 || resolved
                     .iter()
@@ -1158,10 +957,18 @@ pub(super) fn test_only(attrs: &[syn::Attribute]) -> bool {
     }
 
     attrs.iter().any(|attribute| {
-        attribute.path().is_ident("cfg")
-            && attribute
-                .parse_args::<syn::Meta>()
-                .is_ok_and(|meta| production(&meta) == Some(false))
+        let path = attribute.path();
+        // Another crate's `test` may keep the function in production builds.
+        path.is_ident("test")
+            || path
+                .segments
+                .iter()
+                .map(|s| spelling(&s.ident))
+                .eq(["tokio", "test"])
+            || path.is_ident("cfg")
+                && attribute
+                    .parse_args::<syn::Meta>()
+                    .is_ok_and(|meta| production(&meta) == Some(false))
     })
 }
 
@@ -1368,9 +1175,6 @@ impl BoundaryVisitor<'_> {
         if let Some(path) = nominal(&item.ty) {
             let target = self.custody.trait_path(&self.module, path);
             let name = member(&self.module, spelling(&item.ident));
-            if forwards_message(&item.generics, path) {
-                self.custody.forwarding_aliases.insert(name.clone());
-            }
             self.custody.aliases.entry(name).or_default().insert(target);
         }
         let mut types = FieldTypes::default();
@@ -1640,11 +1444,7 @@ impl PayloadCustody {
                 && (destination.leading_colon.is_some()
                     || destination.segments[0].ident == "crate")
                 && self.trait_path(&module, destination) == ["sesame_types", "v1", "GuardedRecord"];
-            let generic = verified && forwards_message(&item.generics, path);
-            self.guarded
-                .entry(subject)
-                .and_modify(|all| *all &= generic)
-                .or_insert(generic);
+            self.guarded.insert(subject);
             if verified {
                 let mut instance = FieldTypes::default();
                 instance.visit_type(&item.self_ty);
@@ -1672,7 +1472,7 @@ impl PayloadCustody {
             let mut instance = FieldTypes::default();
             instance.visit_type(&item.self_ty);
             let instance = self.qualified(&module, instance);
-            self.ordinary.push((subject, instance, proof, diagnostic));
+            self.ordinary.push((subject, instance, diagnostic));
         } else {
             diagnostics.push(diagnostic);
         }
@@ -1748,13 +1548,6 @@ impl PayloadCustody {
                     syn::TypeParamBound::Trait(bound) if self.is_payload(&self.trait_path(module, &bound.path))
                 )).then_some(StorageProof::Inherited);
             }
-            if storage == &public
-                && parameter.bounds.is_empty()
-                && item.generics.where_clause.is_none()
-                && types.next().is_none()
-            {
-                return Some(StorageProof::PrivateBorrow);
-            }
         }
         (storage == &public
             && !parameters.is_empty()
@@ -1806,41 +1599,6 @@ impl BoundaryVisitor<'_> {
         }
     }
 
-    fn record_macro(&mut self, item: &syn::ItemMacro) {
-        if let Some(ident) = &item.ident {
-            let storage = if item.mac.path.is_ident("macro_rules") {
-                item.mac
-                    .parse_body_with(message_storage_rule)
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            self.custody
-                .macros
-                .insert(member(&self.module, spelling(ident)), storage);
-            return;
-        }
-        let path = self.custody.trait_path(&self.module, &item.mac.path);
-        // Textual bindings take effect at declaration. A later local
-        // redefinition cannot change an earlier expansion.
-        let binding = if item.mac.path.get_ident().is_some()
-            && let Some(storage) = self.custody.macros.get(&path)
-        {
-            let Some(output) = storage else { return };
-            MacroBinding::Textual(output.clone())
-        } else {
-            MacroBinding::Imported(path)
-        };
-        // Imports and re-exports can follow the invocation in the inventory.
-        self.custody.invocations.push(MacroUse {
-            module: self.module.clone(),
-            binding,
-            invocation: item.mac.clone(),
-            file: self.path.into(),
-        });
-    }
-
     fn report(&mut self, span: proc_macro2::Span, rule: &str, detail: impl Into<String>) {
         self.diagnostics
             .push(Diagnostic::new(self.path, span.start().line, rule, detail));
@@ -1855,6 +1613,36 @@ impl BoundaryVisitor<'_> {
             .unwrap_or(alias)
     }
 
+    // A governor made anywhere else accounts to no binary and is held to no
+    // contract. Its module is refused whole, since a glob or a module import
+    // brings the governor with it.
+    fn codec_authority(&mut self, path: &[String], span: proc_macro2::Span) {
+        let Some(source) = self.source.filter(|_| !self.in_test) else {
+            return;
+        };
+        if self.package == "sesame-types"
+            && (source == Path::new("v1/exact.rs") || source.starts_with("v1/exact"))
+        {
+            return;
+        }
+        let Some((first, rest)) = path.split_first() else {
+            return;
+        };
+        let module = self.dependency_name(first) == "dcbor"
+            && matches!(rest, [bounded, governance]
+                if bounded == "bounded" && governance == "governance");
+        let governor = path
+            .windows(2)
+            .any(|pair| pair[0] == "governance" && pair[1] == "Governor");
+        if module || governor {
+            self.report(
+                span,
+                "codec-authority",
+                "codec work is accounted by sesame_types::v1::exact::driver::Governance",
+            );
+        }
+    }
+
     fn reference(&mut self, first: &str, span: proc_macro2::Span) {
         let package = self.dependency_name(first);
         let first = package.as_str();
@@ -1867,13 +1655,11 @@ impl BoundaryVisitor<'_> {
                 "runtime and bus paths belong in the adapter or binary",
             );
         }
-        if matches!(first, "postcard" | "r#postcard")
-            && !(self.package == "sesame-types" && self.source == Some(Path::new("v1/exact.rs")))
-        {
+        if roles::other_binary_codec(first) {
             self.report(
                 span,
-                "postcard-boundary",
-                "use sesame_types::v1::exact for binary values",
+                "binary-codec",
+                "every internal record is encoded by sesame_types::v1::exact",
             );
         }
         if first.starts_with("sesame_")
@@ -1911,6 +1697,13 @@ fn variant(input: syn::parse::ParseStream<'_>, fields: &mut FieldTypes) -> syn::
 impl syn::parse::Parse for CallFields {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let mut fields = Self::default();
+        // The number of a refusal heads the table.
+        let head = input.parse::<syn::Ident>()?;
+        if head != "refusal" {
+            return Err(syn::Error::new(head.span(), "expected `refusal <number>;`"));
+        }
+        input.parse::<syn::LitInt>()?;
+        input.parse::<syn::Token![;]>()?;
         if input.is_empty() {
             return Err(input.error("empty helper call declaration"));
         }
@@ -1939,19 +1732,35 @@ impl syn::parse::Parse for Families {
         input.call(syn::Attribute::parse_outer)?;
         let mut types = FieldTypes::default();
         loop {
-            variant(input, &mut types)?;
+            input.parse::<syn::Ident>()?;
+            let family;
+            syn::parenthesized!(family in input);
+            types.visit_type(&family.parse()?);
+            family.parse::<syn::Token![as]>()?;
+            family.parse::<syn::Ident>()?;
             input.parse::<syn::Token![=]>()?;
             input.parse::<syn::LitInt>()?;
             input.parse::<syn::Token![=>]>()?;
             input.parse::<syn::Ident>()?;
-            if input.is_empty() {
-                break;
-            }
-            input.parse::<syn::Token![,]>()?;
-            if input.is_empty() {
+            // A comma leads to another family, a semicolon ends them.
+            if input.parse::<Option<syn::Token![,]>>()?.is_none() {
                 break;
             }
         }
+        input.parse::<syn::Token![;]>()?;
+        // The request every daemon serves of itself follows the families. Its
+        // fields are the macro's own, not the invocation's.
+        let explicit = input.parse::<syn::Ident>()?;
+        if explicit != "Daemon" {
+            return Err(syn::Error::new(
+                explicit.span(),
+                "expected `Daemon = <number>;`",
+            ));
+        }
+        input.parse::<syn::Token![=]>()?;
+        input.parse::<syn::LitInt>()?;
+        input.parse::<syn::Token![;]>()?;
+        types.visit_type(&syn::parse_quote!(DaemonRequest));
         Ok(Self(types))
     }
 }
@@ -2002,7 +1811,6 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
         self.custody_derives(&item.ident, &item.attrs);
         if self.source.is_some() && !self.in_test && !test_only(&item.attrs) {
-            self.custody.storage_choice(&self.module, item);
             self.record_members(
                 &item.ident,
                 &item.generics,
@@ -2087,22 +1895,6 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         self.custody_derives(&item.ident, &item.attrs);
         if self.source.is_some() && !self.in_test && !test_only(&item.attrs) {
-            if let syn::Fields::Unnamed(fields) = &item.fields
-                && fields.unnamed.len() == 1
-                && let Some(field) = fields.unnamed.first()
-                && matches!(field.vis, syn::Visibility::Inherited)
-                && let syn::Type::Reference(reference) = &field.ty
-                && reference.mutability.is_none()
-                && let syn::Type::Path(body) = reference.elem.as_ref()
-                && body.qself.is_none()
-                && let Some(parameter) = item.generics.type_params().next()
-                && item.generics.type_params().count() == 1
-                && body.path.is_ident(&parameter.ident)
-            {
-                self.custody
-                    .private_projections
-                    .insert(member(&self.module, spelling(&item.ident)));
-            }
             self.record_members(&item.ident, &item.generics, &item.attrs, item.fields.iter());
         }
         self.error_display(&item.attrs, &item.fields);
@@ -2148,6 +1940,10 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
                 && !self.in_test
                 && let Some(subject) = nominal(&item.self_ty)
             {
+                let mut message = FieldTypes::default();
+                message.visit_type(&item.self_ty);
+                let message = self.custody.qualified(&self.module, message);
+                self.custody.classified.push((path.clone(), message));
                 self.custody.serializers.push((
                     self.custody.trait_path(&self.module, subject),
                     path,
@@ -2222,13 +2018,12 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
                         }
                     }
                     proc_macro2::TokenTree::Ident(name)
-                        if name == "postcard"
-                            || name == "r#postcard"
+                        if roles::other_binary_codec(&spelling(&name))
                             || ((declaration == Some("as")
                                 || matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':'))
                                 && {
                                     let root = visitor.dependency_name(&spelling(&name));
-                                    root == "postcard"
+                                    roles::other_binary_codec(&root)
                                         || (roles::runtime_free(visitor.package)
                                             && roles::runtime_dependency(&root.replace('_', "-")))
                                 }) =>
@@ -2358,6 +2153,7 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
             if let Some(first) = path.first() {
                 self.reference(first, item.use_token.span);
             }
+            self.codec_authority(&path, item.use_token.span);
             if path.first().is_some_and(|s| s == "crate")
                 && let (Some(current), Some(target)) = (self.generation, path.get(1))
                 && generation::number(target).is_some()
@@ -2374,14 +2170,11 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
     }
 
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-        if self.source.is_some() && !self.in_test {
-            self.record_macro(item);
-        }
         if self.source.is_some() && !self.in_test && item.mac.path.is_ident("served_by") {
             match item.mac.parse_body::<Families>() {
                 Ok(Families(fields)) => self.custody.fields(
                     &self.module,
-                    &syn::Ident::new("RequestBody", item.mac.bang_token.span),
+                    &syn::Ident::new("Request", item.mac.bang_token.span),
                     fields,
                 ),
                 Err(error) => self.report(error.span(), "secret-custody", error.to_string()),
@@ -2443,6 +2236,7 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
         let segments: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         if let Some(first) = segments.first() {
             self.reference(first, path.segments[0].ident.span());
+            self.codec_authority(&segments, path.segments[0].ident.span());
             if first == "crate"
                 && segments
                     .get(1)
@@ -2633,8 +2427,8 @@ mod tests {
             use exports::{Shared, Outcome, Opaque};
             struct Writer;
             struct Other;
-            impl Writer { fn send(&self) { wire::reply(bytes); } }
-            impl Other { fn send(&self) { wire::event(bytes); } }
+            impl Writer { fn send(&self) { archive::decode(bytes); } }
+            impl Other { fn send(&self) { archive::decode(bytes); } }
             async fn task(ok: Outcome<Shared<Writer>>, unknown: Opaque<Other>) {
                 ok.unwrap().as_ref().send();
                 unknown.unwrap().send();
@@ -2692,10 +2486,10 @@ mod tests {
             pub struct Writer;
             pub struct Local;
             pub trait SendRecord { fn send(&self); }
-            impl SendRecord for Writer { fn send(&self) { wire::reply(bytes); } }
-            impl Writer { pub fn write(&self) { wire::event(bytes); } }
-            impl Local { pub fn write(&self) { wire::carried(bytes); } }
-            pub fn publish() { wire::publication(bytes); }
+            impl SendRecord for Writer { fn send(&self) { archive::decode(bytes); } }
+            impl Writer { pub fn write(&self) { archive::decode(bytes); } }
+            impl Local { pub fn write(&self) { archive::decode(bytes); } }
+            pub fn publish() { archive::decode(bytes); }
         ",
         )
         .unwrap();
@@ -2758,7 +2552,7 @@ fn read<'de, T>() where T: serde::Deserialize<'de> {}
 fn nested() { use serde::de::DeserializeOwned as Owned; fn load<T: Owned>() {} }
 #[serde(bound(serialize = "T: serde::Serialize"))] struct Data<T>(T);
 macro_rules! generated { () => { fn bad<T: serde::de::DeserializeOwned>() {} } }
-fn encode<T: exact::Encode + exact::DecodeOwned>() {}
+fn encode<T: exact::Encode + exact::Decode>() {}
 #[derive(serde::Serialize, serde::Deserialize)] struct Field;
 "#,
         )
@@ -2943,32 +2737,31 @@ impl<'de> serde::Deserialize<'de> for Inner {}
     }
 
     #[test]
-    fn generic_public_projection_requires_a_private_immutable_borrow() {
+    fn a_generic_record_is_public_only_where_its_parameter_is() {
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src/v1");
         std::fs::create_dir_all(&src).unwrap();
-        for (field, accepted) in [
-            ("&'a M", true),
-            ("pub &'a M", false),
-            ("pub(crate) &'a M", false),
-            ("&'a mut M", false),
-            ("&'a M, u8", false),
+        for (parameter, accepted) in [
+            ("M: exact::Payload<Storage = Vec<u8>>", true),
+            ("M: exact::Payload", false),
+            ("M: Clone", false),
+            ("M", false),
         ] {
             std::fs::write(
-                src.join("view.rs"),
+                src.join("record.rs"),
                 format!(
-                    "use sesame_types::v1::exact; pub struct View<'a, M>({field});\n\
-                 impl<M> exact::Payload for View<'_, M> {{ type Storage = Vec<u8>; }}"
+                    "use sesame_types::v1::exact; pub struct Record<M>(M);\n\
+                 impl<{parameter}> exact::Payload for Record<M> {{ type Storage = Vec<u8>; }}"
                 ),
             )
             .unwrap();
             let report = inspect(root.path(), "consumer").unwrap();
-            assert_eq!(report.diagnostics.is_empty(), accepted, "{field}");
+            assert_eq!(report.diagnostics.is_empty(), accepted, "{parameter}");
         }
     }
 
     #[test]
-    fn generated_request_alias_cannot_be_wrapped_for_plain_output() {
+    fn a_generated_request_cannot_be_wrapped_for_plain_output() {
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src/v1");
         std::fs::create_dir_all(&src).unwrap();
@@ -2977,19 +2770,17 @@ impl<'de> serde::Deserialize<'de> for Inner {}
             r"
 use sesame_types::v1::exact::Payload; struct Secret;
 impl Payload for Secret { type Storage = ::sesame_types::v1::GuardedRecord; }
-macro_rules! served_by { () => {
-    enum RequestBody<B> { Fixed(B) }
-    type Request = RequestBody<Secret>;
-} }
 served_by! {
-    /// Wire variants: 0 Read, 1 Write.
-    Read(ReadBody<B>) = 0 => Reader, Write(WriteBody) = 1 => Writer,
+    /// A request asked of one daemon.
+    Read(ReadRequest as ReadOperation) = 0 => Reader,
+    Write(WriteRequest as WriteOperation) = 1 => Writer;
+    Daemon = 2;
 }
-struct ReadBody<T>(T);
-struct WriteBody(Secret);
+struct ReadRequest(u8);
+struct WriteRequest(Secret);
 struct Wrapped(Request);
 impl Payload for Wrapped { type Storage = Vec<u8>; }
-struct Other(RequestBody<()>);
+struct Other(ReadRequest);
 impl Payload for Other { type Storage = Vec<u8>; }
 ",
         )
@@ -3001,7 +2792,7 @@ impl Payload for Other { type Storage = Vec<u8>; }
             .filter(|d| d.rule == "plain-encoding-boundary")
             .map(|d| d.line)
             .collect();
-        assert_eq!(lines, [15, 17]);
+        assert_eq!(lines, [13]);
     }
 
     #[test]
@@ -3020,7 +2811,7 @@ mod body { #[derive(Debug)] pub struct Entry; }
 macro_rules! calls { () => { enum HelperOperation { A } } }
 macro_rules! results { ($($name:ident),+) => { enum HelperResult { $($name,)+ Fixed(Extra) } impl HelperResult {} } }
 #[derive(Debug)] struct Extra;
-helper_calls! { 0: Read(Box<body::Entry>) [Gate] => Found(Option<Answer>), 0; }
+helper_calls! { refusal 1; 0: Read(Box<body::Entry>) [Gate] => Found(Option<Answer>), 0; }
 helper_calls! { Unknown }
 impl Payload for Extra { type Storage = ::sesame_types::v1::GuardedRecord; }
 #[derive(Debug)] struct Owner(HelperResult);
@@ -3527,7 +3318,7 @@ impl unrelated::Condition for Independent { fn provision(self) {} }
     }
 
     #[test]
-    fn only_the_shared_codec_can_reference_postcard() {
+    fn no_source_names_a_second_binary_codec() {
         let root = tempfile::tempdir().unwrap();
         let cases = [
             ("benches/v1/run.rs", "use ::postcard::to_allocvec;", 1),
@@ -3537,14 +3328,14 @@ impl unrelated::Condition for Independent { fn provision(self) {} }
                 "fn main() { r#postcard::encode(); }",
                 1,
             ),
-            ("src/v1/alias.rs", "extern crate postcard as p;", 1),
+            ("src/v1/alias.rs", "extern crate bincode as p;", 1),
             ("src/v1/exact.rs", "use postcard::Error;", 1),
             (
                 "src/v1/generated.rs",
                 "macro_rules! read { ($b:expr) => {{\n postcard::from_bytes($b)\n}} }",
                 2,
             ),
-            ("src/v1/other.rs", "use postcard as p;", 1),
+            ("src/v1/other.rs", "use rmp_serde as p;", 1),
             (
                 "tests/v1/exact.rs",
                 "fn test() { assert!(postcard::from_bytes(b\"\").is_err()); }",
@@ -3561,15 +3352,51 @@ impl unrelated::Condition for Independent { fn provision(self) {} }
             let actual: Vec<_> = report
                 .diagnostics
                 .iter()
-                .filter(|d| d.rule == "postcard-boundary")
+                .filter(|d| d.rule == "binary-codec")
                 .map(|d| (d.path.strip_prefix(root.path()).unwrap(), d.line))
                 .collect();
-            let expected: Vec<_> = cases
-                .into_iter()
-                .filter(|(file, _, _)| package != "sesame-types" || *file != "src/v1/exact.rs")
-                .map(|(file, _, line)| (Path::new(file), line))
-                .collect();
+            // The shared codec's own module is no exception.
+            let expected = cases.map(|(file, _, line)| (Path::new(file), line));
             assert_eq!(actual, expected, "{package}");
+        }
+    }
+
+    #[test]
+    fn only_the_shared_codec_makes_a_governor() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src/v1");
+        std::fs::create_dir_all(src.join("exact")).unwrap();
+        let source = r"use dcbor::bounded::governance::Governor as Owner;
+use dcbor::bounded::governance::*;
+use dcbor::bounded::governance as group;
+use dcbor::bounded::{self, governance::Inspected};
+fn make() { bounded::governance::Governor::new(limits); }
+fn read(frame: &dcbor::bounded::governance::Inspected<'_, Request>) {}
+#[cfg(test)] mod tests { use dcbor::bounded::governance::Governor; }
+#[test] fn beside_the_type() { use dcbor::bounded::governance::Governor; }
+#[tokio::test] async fn on_a_runtime() { use dcbor::bounded::governance::Governor; }
+";
+        for file in ["mod.rs", "exact.rs", "exact/driver.rs"] {
+            std::fs::write(src.join(file), source).unwrap();
+        }
+        for package in ["sesame-types", "sesame-bus"] {
+            let report = inspect(root.path(), package).unwrap();
+            let lines = |file: &str| {
+                report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.rule == "codec-authority" && d.path == src.join(file))
+                    .map(|d| d.line)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lines("mod.rs"), [1, 2, 3, 5], "{package}");
+            let owned: &[usize] = if package == "sesame-types" {
+                &[]
+            } else {
+                &[1, 2, 3, 5]
+            };
+            assert_eq!(lines("exact.rs"), owned, "{package}");
+            assert_eq!(lines("exact/driver.rs"), owned, "{package}");
         }
     }
 

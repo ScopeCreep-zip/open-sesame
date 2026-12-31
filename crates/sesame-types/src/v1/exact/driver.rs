@@ -1,19 +1,22 @@
 //! The binary supplies the timer. Only a capacity owner can supply a release
 //! notification; waiting for it never schedules another foreground turn.
 
+use dcbor::bounded::governance::{Governor, Progress, Serialization};
+use dcbor::bounded::{Ceilings, Recovery};
 use std::future::{Future, poll_fn};
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 
 /// Byte admission belongs to the contract. A narrower transport envelope
 /// can subtract its own overhead, but cannot enlarge this allowance.
 ///
-/// A standalone payload declares its own ceiling. When a record has separate
-/// read and write projections, their `archive::Record::Limits` names the
-/// public domain owner. A family of private records with no single domain
-/// value uses a dedicated marker for that family. Equal sizes alone never
-/// justify sharing a contract.
+/// A standalone payload declares its own ceiling and carries itself. A family
+/// of private records with no single domain value declares a marker for the
+/// family, which [`Carries`] each of them. Equal sizes alone never justify
+/// sharing a contract.
 pub trait Contract {
     const BYTES: usize;
 }
@@ -42,26 +45,58 @@ pub trait TransportCeiling {
     const LIMIT: usize = usize::from_le_bytes(widen(Self::MESSAGE_BYTES.to_le_bytes()));
 }
 
-/// A JSON string may expand each byte to a six-byte Unicode escape.
-/// The enclosing contract owns its remaining fields and framing overhead.
+/// Another program's JSON document that carries a record as text: two
+/// hexadecimal digits a byte, which JSON never escapes. The enclosing
+/// contract owns its remaining fields and framing overhead.
 pub trait JsonEnvelope {
     type Embedded: Contract;
     const OVERHEAD: usize;
-    const LIMIT: usize = 6 * Self::Embedded::BYTES + Self::OVERHEAD;
+    const DIGITS: usize = 2 * Self::Embedded::BYTES;
+    const LIMIT: usize = Self::DIGITS + Self::OVERHEAD;
 }
 
-/// Process lifetime authority. The current codecs account for bytes only.
-/// A scope cannot survive the binary's owner.
-#[derive(Debug)]
+/// The codec turns one poll of a stepped call takes: at most 8 KiB, so a
+/// message of a few fields completes in one poll and the longest never holds
+/// a worker.
+const SLICE: NonZeroU32 = NonZeroU32::new(128).unwrap();
+
+/// The longest contract whose work may hold a worker without yielding: the
+/// journal's line around one checkpoint, two slices long.
+pub const UNSUSPENDED: usize = 16 * 1024;
+
+/// Process lifetime authority: the one codec group every scope of the binary
+/// is accounted to. A scope cannot survive the binary's owner.
 pub struct Governance {
     active: AtomicUsize,
+    governor: Governor,
+    releases: Arc<Releases>,
+}
+
+impl std::fmt::Debug for Governance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Governance")
+            .field("active", &self.active())
+            .field("live", &self.governor.live_bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Governance {
+    /// The group's lifetime allowances are unlimited: a finite one is never
+    /// replenished, so a daemon would in the end refuse sound traffic. Each
+    /// operation is bounded by its own contract.
     #[must_use]
-    pub const fn start() -> Self {
+    pub fn start() -> Self {
+        Self::under(Ceilings::UNLIMITED)
+    }
+
+    fn under(ceilings: Ceilings) -> Self {
+        let releases = Arc::<Releases>::default();
+        let notified = Arc::clone(&releases);
         Self {
             active: AtomicUsize::new(0),
+            governor: Governor::notifying(ceilings, move || notified.notify()),
+            releases,
         }
     }
 
@@ -125,6 +160,23 @@ impl<T: Contract> Scope<'_, T> {
         }
     }
 
+    /// One codec call's authority, accounted to the binary's group. The codec
+    /// owner derives `ceilings` from this contract.
+    pub(super) fn serialization(&self, ceilings: Ceilings) -> Serialization {
+        let mut serialization = self.owner.governor.serialization(ceilings);
+        serialization.slice(SLICE);
+        serialization
+    }
+
+    /// Step a codec handle of this scope to its result ([`Governance::resumed`]).
+    pub(super) fn resumed<R, E>(
+        &self,
+        resume: impl FnMut() -> Result<Progress<R>, E>,
+        deadline: impl Future<Output = ()>,
+    ) -> impl Future<Output = Result<Result<R, E>, Stopped>> {
+        self.owner.resumed(resume, deadline)
+    }
+
     /// Lend the original complete record only when it fits this contract.
     /// The protocol decides how to report an oversized incoming frame.
     #[must_use]
@@ -132,17 +184,29 @@ impl<T: Contract> Scope<'_, T> {
         (input.len() <= self.bytes()).then_some(input)
     }
 
-    /// Run the current synchronous codec under the same deadline as a
-    /// resumable operation. Admission and cancellation ownership start when
-    /// the handle is created. The callback runs only on its first turn.
+    /// Take one step that cannot be suspended: a native transaction that
+    /// reads records while it is open, or another program's text. The step
+    /// holds its worker to the end, so its contract is at most
+    /// [`UNSUSPENDED`] bytes; every other call of a task is a stepped one.
+    /// Admission and cancellation ownership start when the handle is
+    /// created. The callback runs only on its first turn.
     ///
     /// # Errors
     /// An expired deadline prevents admission or publication.
+    ///
+    /// ```compile_fail,E0080
+    /// use sesame_types::v1::exact::driver::{Contract, Governance};
+    /// struct Long;
+    /// impl Contract for Long { const BYTES: usize = 16 * 1024 + 1; }
+    /// let owner = Governance::start();
+    /// let _ = owner.scope::<Long>().run(std::future::pending(), |_| ());
+    /// ```
     pub fn run<R>(
         &self,
         deadline: impl Future<Output = ()>,
         call: impl FnOnce(&Self) -> R,
     ) -> impl Future<Output = Result<R, Stopped>> {
+        const { assert!(T::BYTES <= UNSUSPENDED, "a long contract must be stepped") }
         self.owner.drive(Once(Some(move || call(self))), deadline)
     }
 }
@@ -195,6 +259,122 @@ impl<T, F: FnOnce() -> T> Operation for Once<F> {
     }
 }
 
+/// The releases of the group's storage, and the tasks asleep until the next.
+#[derive(Default)]
+struct Releases(Mutex<Released>);
+
+#[derive(Default)]
+struct Released {
+    count: u64,
+    tickets: u64,
+    waiting: Vec<(u64, Waker)>,
+}
+
+impl Releases {
+    // No code runs under the lock that could leave the state half written.
+    fn state(&self) -> MutexGuard<'_, Released> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called inside the codec's destructors on the thread that released, so
+    /// it allocates nothing and wakes outside the lock: a waker may drop a
+    /// task, and the task's own storage reports its release here.
+    fn notify(&self) {
+        let waiting = {
+            let mut state = self.state();
+            state.count = state.count.wrapping_add(1);
+            std::mem::take(&mut state.waiting)
+        };
+        for (_, waker) in waiting {
+            waker.wake();
+        }
+    }
+}
+
+/// One operation's place among the tasks asleep. The count is read before the
+/// operation resumes, so a release between its refusal and its wait is seen.
+struct Waiter<'a> {
+    releases: &'a Releases,
+    ticket: u64,
+    seen: u64,
+}
+
+impl<'a> Waiter<'a> {
+    fn new(releases: &'a Releases) -> Self {
+        let mut state = releases.state();
+        state.tickets = state.tickets.wrapping_add(1);
+        Self {
+            releases,
+            ticket: state.tickets,
+            seen: state.count,
+        }
+    }
+
+    fn observe(&mut self) {
+        self.seen = self.releases.state().count;
+    }
+
+    fn poll(&self, cx: &Context<'_>) -> Poll<()> {
+        let mut state = self.releases.state();
+        // Every release takes the whole list: none of it is this one's.
+        if state.count != self.seen {
+            return Poll::Ready(());
+        }
+        match state.waiting.iter_mut().find(|(at, _)| *at == self.ticket) {
+            Some((_, waker)) => waker.clone_from(cx.waker()),
+            None => state.waiting.push((self.ticket, cx.waker().clone())),
+        }
+        Poll::Pending
+    }
+
+    fn disarm(&self) {
+        let mut state = self.releases.state();
+        let at = state.waiting.iter().position(|(at, _)| *at == self.ticket);
+        let waker = at.map(|at| state.waiting.swap_remove(at));
+        // As in `notify`: the waker is dropped outside the lock.
+        drop(state);
+        drop(waker);
+    }
+}
+
+/// A resumed codec call as an [`Operation`]. The callback holds the codec's
+/// own handle, whose drop drains whatever the call had admitted.
+struct Resumed<'a, F> {
+    resume: Option<F>,
+    waiter: Waiter<'a>,
+}
+
+impl<T, E, F: FnMut() -> Result<Progress<T>, E>> Operation for Resumed<'_, F> {
+    type Output = Result<T, E>;
+
+    fn resume(&mut self) -> Step<Self::Output> {
+        let Some(resume) = &mut self.resume else {
+            return Step::Stop;
+        };
+        self.waiter.observe();
+        match resume() {
+            Ok(Progress::Advanced) => Step::Advanced,
+            Ok(Progress::Suspended(refusal)) => match refusal.recovery() {
+                Recovery::NextTurn => Step::NextTurn,
+                Recovery::CapacityRelease => Step::CapacityRelease,
+                Recovery::Stop => Step::Stop,
+            },
+            Ok(Progress::Complete(value)) => Step::Complete(Ok(value)),
+            Ok(Progress::Cancelled | Progress::Failed | Progress::Finished) => Step::Stop,
+            Err(error) => Step::Complete(Err(error)),
+        }
+    }
+
+    fn poll_release(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.waiter.poll(cx)
+    }
+
+    fn cancel_and_drain(&mut self) {
+        self.waiter.disarm();
+        self.resume = None;
+    }
+}
+
 struct Active<'a, O: Operation> {
     owner: &'a Governance,
     operation: O,
@@ -211,6 +391,27 @@ impl<O: Operation> Drop for Active<'_, O> {
 }
 
 impl Governance {
+    /// Step a codec handle to its result: `resume` holds the handle and calls
+    /// its `resume`. A refusal for storage sleeps until some of the group's is
+    /// released.
+    ///
+    /// # Errors
+    /// As for [`Self::drive`]; the codec's own error is the output.
+    pub(super) fn resumed<T, E>(
+        &self,
+        resume: impl FnMut() -> Result<Progress<T>, E>,
+        deadline: impl Future<Output = ()>,
+    ) -> impl Future<Output = Result<Result<T, E>, Stopped>> {
+        let waiter = Waiter::new(&self.releases);
+        self.drive(
+            Resumed {
+                resume: Some(resume),
+                waiter,
+            },
+            deadline,
+        )
+    }
+
     /// Arm cancellation before the first poll. Neither a yield nor a capacity
     /// wake creates another operation or resets the deadline.
     ///
@@ -394,6 +595,70 @@ mod tests {
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
         assert_eq!(waiting.drains.get(), 1);
         assert_eq!(owner.active(), 0);
+    }
+
+    /// The codec's own encoding, refused for storage another result holds:
+    /// asleep it is polled for nothing, the release wakes it once, and it
+    /// completes. Dropped asleep, it leaves no waker and no storage behind.
+    #[test]
+    fn a_codec_release_wakes_the_call_refused_for_storage() {
+        use std::task::Wake;
+
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let source = "hello".to_owned();
+        let measuring = Governor::new(Ceilings::UNLIMITED);
+        let result = measuring.encode(&source, Ceilings::UNLIMITED).unwrap();
+        let kept = measuring.live_bytes();
+        drop(result);
+        let mut alone = measuring.serialization(Ceilings::UNLIMITED);
+        let mut encoding = alone.start_encode(&source);
+        while !matches!(encoding.resume().unwrap(), Progress::Complete(_)) {}
+        drop(encoding);
+        // One byte short of the held result and the call's own peak.
+        let owner = Governance::under(Ceilings {
+            live: alone.usage().peak + kept - 1,
+            ..Ceilings::UNLIMITED
+        });
+
+        for dropped in [false, true] {
+            let held = owner.governor.encode(&source, Ceilings::UNLIMITED).unwrap();
+            let counter = Arc::new(Wakes::default());
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut cx = Context::from_waker(&waker);
+            let mut scope = owner.governor.serialization(Ceilings::UNLIMITED);
+            let mut encoding = scope.start_encode(&source);
+            {
+                let mut task = pin!(owner.resumed(move || encoding.resume(), pending()));
+                let asleep = |owner: &Governance| !owner.releases.state().waiting.is_empty();
+                while !asleep(&owner) {
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                }
+                let before = counter.0.load(Ordering::Relaxed);
+                assert!(task.as_mut().poll(&mut cx).is_pending());
+                assert!(asleep(&owner), "a call resumed with nothing released");
+                assert_eq!(counter.0.load(Ordering::Relaxed), before);
+                if !dropped {
+                    drop(held);
+                    assert_eq!(counter.0.load(Ordering::Relaxed), before + 1);
+                    let encoded = loop {
+                        if let Poll::Ready(done) = task.as_mut().poll(&mut cx) {
+                            break done.unwrap().unwrap();
+                        }
+                    };
+                    assert_eq!(encoded.as_ref(), b"\x65hello");
+                }
+            }
+            assert!(owner.releases.state().waiting.is_empty());
+            assert_eq!(owner.active(), 0);
+        }
+        assert_eq!(owner.governor.live_bytes(), 0);
     }
 
     #[test]

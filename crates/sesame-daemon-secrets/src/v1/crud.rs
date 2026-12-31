@@ -7,10 +7,13 @@ use crate::v1::vault::VaultState;
 
 use sesame_crypto::v1::SecureBytes;
 use sesame_secrets::v1::SecretsStore;
+use sesame_types::v1::exact::identifier::SecretKey;
 use sesame_types::v1::{
-    Error, Reply, Result, SecretAction, SecretDenialReason, SecretOutcome, SensitiveBytes,
-    TrustProfileName, VaultInventory,
+    Error, Reply, Result, SecretAction, SecretChange, SecretDenialReason, SecretKeys,
+    SecretOutcome, SecretRead, SensitiveBytes, TrustProfileName, VaultInventory, own_text,
+    validate_secret_key,
 };
+use std::collections::TryReserveError;
 
 /// The security gates, in order:
 ///
@@ -20,24 +23,21 @@ use sesame_types::v1::{
 /// 3. the requester's identity;
 /// 4. its rate;
 /// 5. the profile's access policy;
-/// 6. the key's form (key requests).
+/// 6. the key's form (key requests), as `form` states it: the checked key,
+///    or its refusal.
 ///
 /// The denial of the first gate that fails, audited; `None` when every
-/// gate passes.
+/// gate passes. Only a checked key is audit metadata, and its refusal is
+/// decided last, so an earlier denial keeps its precedence.
 async fn gate(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     action: SecretAction,
     profile: &TrustProfileName,
     request: Request<'_>,
+    form: std::result::Result<Option<&SecretKey>, &Error>,
 ) -> Option<SecretDenialReason> {
-    // Only admitted names are audit metadata. Delay the validation decision
-    // until after authorization so an earlier refusal keeps its precedence.
-    let validated = match request {
-        Request::Key(key) => sesame_types::v1::validate_secret_key(key).map(|()| Some(key)),
-        Request::List => Ok(None),
-    };
-    let key = validated.as_ref().ok().copied().flatten();
+    let key = form.ok().flatten();
     // The policy every later gate reads is one acquisition: what was
     // accepted and applied, or nothing.
     let policy = match ctx.config.policy() {
@@ -64,19 +64,20 @@ async fn gate(
             SecretDenialReason::ProfileNotActive,
         )
     } else {
-        check_secret_requester(requester.id, requester.name);
-        if !ctx.rate_limiter.check(requester.name) {
-            tracing::warn!(audit = "rate-limit", requester = %requester.name, %profile, ?request, "secret request rate limit exceeded");
+        let principal = requester.principal;
+        check_secret_requester(requester.id, principal);
+        if !ctx.rate_limiter.check(principal) {
+            tracing::warn!(audit = "rate-limit", requester = principal.name(), %profile, ?request, "secret request rate limit exceeded");
             (SecretOutcome::RateLimited, SecretDenialReason::RateLimited)
-        } else if !check_access(&policy, profile, requester.name, request) {
+        } else if !check_access(&policy, profile, principal, request) {
             (
                 SecretOutcome::AccessDenied,
                 SecretDenialReason::AccessDenied,
             )
-        } else if let Err(error) = validated {
+        } else if let Err(error) = form {
             (
                 SecretOutcome::InvalidKey,
-                SecretDenialReason::VaultError(report(action, &error)),
+                SecretDenialReason::VaultError(report(action, error)),
             )
         } else {
             return None;
@@ -84,6 +85,31 @@ async fn gate(
     };
     audit(ctx, requester, action, profile, key, outcome).await;
     Some(reason)
+}
+
+/// The proposed `key` once every gate has passed it, in storage of its own:
+/// what the operation, its audit event and its reply name. The copy is made
+/// before any vault is opened, so its refusal has no effect to undo.
+async fn admit(
+    requester: &Requester,
+    ctx: &mut Context<'_>,
+    action: SecretAction,
+    profile: &TrustProfileName,
+    key: &str,
+) -> std::result::Result<std::result::Result<SecretKey, SecretDenialReason>, TryReserveError> {
+    let checked = match validate_secret_key(key) {
+        Ok(()) => {
+            let copy = own_text(key)?;
+            SecretKey::new(copy).map_err(|_| Error::Validation("secret key refused".into()))
+        }
+        Err(refused) => Err(refused),
+    };
+    let form = checked.as_ref().map(Some);
+    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key), form).await {
+        return Ok(Err(reason));
+    }
+    // The last gate has already refused a key without its form.
+    Ok(checked.map_err(|error| SecretDenialReason::VaultError(error.category())))
 }
 
 /// The audit event carries request metadata separately. Neither channel
@@ -113,10 +139,10 @@ fn failure(action: SecretAction, error: &Error) -> (SecretOutcome, SecretDenialR
 /// or its [`failure`] denial.
 async fn settle<T>(
     ctx: &Context<'_>,
-    requester: &Requester<'_>,
+    requester: &Requester,
     action: SecretAction,
     profile: &TrustProfileName,
-    key: Option<&str>,
+    key: Option<&SecretKey>,
     result: Result<T>,
 ) -> std::result::Result<T, SecretDenialReason> {
     let (outcome, settled) = match result {
@@ -176,139 +202,125 @@ pub(crate) fn stored_value(
 
 /// Handle `SecretGet`.
 pub(crate) async fn handle_secret_get(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
     key: &str,
-) -> std::result::Result<Reply, std::collections::TryReserveError> {
-    let denied = |reason| Reply::SecretGet {
-        key: String::new(),
-        value: SensitiveBytes::empty(),
-        denial: Some(reason),
-    };
+) -> std::result::Result<Reply, TryReserveError> {
     let action = SecretAction::Get;
-    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key)).await {
-        return Ok(denied(reason));
-    }
-    // Only an authorized, validated key can enter the successful reply.
-    // Acquire it before opening the vault or resolving a secret.
-    let reply_key = sesame_types::v1::own_text(key)?;
+    let key = match admit(requester, ctx, action, profile, key).await? {
+        Ok(key) => key,
+        Err(reason) => return Ok(Reply::SecretGet(SecretRead::Denied(reason))),
+    };
     let result = async {
         let secret = ctx
             .vault_state
             .vault_for(profile)
             .await?
-            .resolve(key)
+            .resolve(key.as_str())
             .await?;
         bus_value(ctx.vault_state, profile, &secret)
     }
     .await;
-    Ok(
-        match settle(ctx, requester, action, profile, Some(key), result).await {
-            Ok(value) => Reply::SecretGet {
-                key: reply_key,
-                value,
-                denial: None,
-            },
-            Err(reason) => denied(reason),
-        },
-    )
+    let settled = settle(ctx, requester, action, profile, Some(&key), result).await;
+    Ok(Reply::SecretGet(match settled {
+        Ok(value) => SecretRead::Found { key, value },
+        Err(reason) => SecretRead::Denied(reason),
+    }))
 }
 
 /// Handle `SecretSet`.
 pub(crate) async fn handle_secret_set(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
     key: &str,
     value: &SensitiveBytes,
-) -> Reply {
+) -> std::result::Result<Reply, TryReserveError> {
     let action = SecretAction::Set;
-    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key)).await {
-        return Reply::SecretSet {
-            success: false,
-            denial: Some(reason),
-        };
-    }
+    let key = match admit(requester, ctx, action, profile, key).await? {
+        Ok(key) => key,
+        Err(reason) => return Ok(Reply::SecretSet(SecretChange::Denied(reason))),
+    };
     let result = async {
         let stored = stored_value(ctx.vault_state, profile, value)?;
         ctx.vault_state
             .vault_for(profile)
             .await?
-            .set(key, stored.as_bytes())
+            .set(key.as_str(), stored.as_bytes())
             .await
     }
     .await;
-    let denial = settle(ctx, requester, action, profile, Some(key), result)
-        .await
-        .err();
-    Reply::SecretSet {
-        success: denial.is_none(),
-        denial,
-    }
+    let settled = settle(ctx, requester, action, profile, Some(&key), result).await;
+    Ok(Reply::SecretSet(settled.into()))
 }
 
 /// Handle `SecretDelete`.
 pub(crate) async fn handle_secret_delete(
-    requester: &Requester<'_>,
+    requester: &Requester,
     ctx: &mut Context<'_>,
     profile: &TrustProfileName,
     key: &str,
-) -> Reply {
+) -> std::result::Result<Reply, TryReserveError> {
     let action = SecretAction::Delete;
-    if let Some(reason) = gate(requester, ctx, action, profile, Request::Key(key)).await {
-        return Reply::SecretDelete {
-            success: false,
-            denial: Some(reason),
-        };
-    }
-    let result = async { ctx.vault_state.vault_for(profile).await?.delete(key).await }.await;
-    let denial = settle(ctx, requester, action, profile, Some(key), result)
-        .await
-        .err();
-    Reply::SecretDelete {
-        success: denial.is_none(),
-        denial,
-    }
-}
-
-/// Handle `SecretList`.
-pub(crate) async fn handle_secret_list(
-    requester: &Requester<'_>,
-    ctx: &mut Context<'_>,
-    profile: &TrustProfileName,
-) -> Reply {
-    let action = SecretAction::List;
-    if let Some(reason) = gate(requester, ctx, action, profile, Request::List).await {
-        return Reply::SecretList {
-            keys: vec![],
-            denial: Some(reason),
-        };
-    }
+    let key = match admit(requester, ctx, action, profile, key).await? {
+        Ok(key) => key,
+        Err(reason) => return Ok(Reply::SecretDelete(SecretChange::Denied(reason))),
+    };
     let result = async {
         ctx.vault_state
             .vault_for(profile)
             .await?
-            .store()
-            .list_keys()
+            .delete(key.as_str())
             .await
     }
     .await;
-    match settle(ctx, requester, action, profile, None, result).await {
-        Ok(keys) => Reply::SecretList { keys, denial: None },
-        Err(reason) => Reply::SecretList {
-            keys: vec![],
-            denial: Some(reason),
-        },
+    let settled = settle(ctx, requester, action, profile, Some(&key), result).await;
+    Ok(Reply::SecretDelete(settled.into()))
+}
+
+/// The stored key names as a reply states them. A name the key rule does not
+/// admit was not stored through this daemon, and is an error of the vault's.
+fn listed(stored: Vec<String>) -> Result<Vec<SecretKey>> {
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(stored.len())
+        .map_err(Error::GuardedAllocation)?;
+    for key in stored {
+        keys.push(
+            SecretKey::new(key)
+                .map_err(|_| Error::Secrets("the vault holds a name that is no key".into()))?,
+        );
     }
+    Ok(keys)
+}
+
+/// Handle `SecretList`.
+pub(crate) async fn handle_secret_list(
+    requester: &Requester,
+    ctx: &mut Context<'_>,
+    profile: &TrustProfileName,
+) -> Reply {
+    let action = SecretAction::List;
+    if let Some(reason) = gate(requester, ctx, action, profile, Request::List, Ok(None)).await {
+        return Reply::SecretList(SecretKeys::Denied(reason));
+    }
+    let result = async {
+        let vault = ctx.vault_state.vault_for(profile).await?;
+        listed(vault.store().list_keys().await?)
+    }
+    .await;
+    Reply::SecretList(
+        match settle(ctx, requester, action, profile, None, result).await {
+            Ok(keys) => SecretKeys::Listed(keys),
+            Err(reason) => SecretKeys::Denied(reason),
+        },
+    )
 }
 
 /// The answer to `SecretsState`: the active profiles and each vault's
 /// lock state from the vault directory
 /// and this daemon's state, or why that inventory is not read.
-pub(crate) fn secrets_state(
-    state: &VaultState,
-) -> std::result::Result<Reply, std::collections::TryReserveError> {
+pub(crate) fn secrets_state(state: &VaultState) -> std::result::Result<Reply, TryReserveError> {
     Ok(Reply::SecretsState {
         active_profiles: state.active_profiles()?,
         lock_state: match state.inventory() {
@@ -321,6 +333,20 @@ pub(crate) fn secrets_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names are moved into the reply, and one the rule refuses makes the
+    /// listing an error that does not repeat it.
+    #[test]
+    fn a_listing_states_checked_names_alone() {
+        let name = String::from("api-key");
+        let address = name.as_ptr();
+        let keys = listed(vec![name, "b".into()]).unwrap();
+        assert_eq!(keys[0].as_str().as_ptr(), address);
+        assert_eq!(keys[1].as_str(), "b");
+        let refused = listed(vec!["../private-marker".into()]).unwrap_err();
+        assert_eq!(refused.class(), "secrets");
+        assert!(!format!("{refused} {refused:?}").contains("private-marker"));
+    }
 
     #[test]
     fn inventory_failure_keeps_the_rejected_name_local() {

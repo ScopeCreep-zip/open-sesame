@@ -19,9 +19,9 @@ Seven variants exist:
 | `Fingerprint` | `fingerprint` | Defined, no backend |
 | `Yubikey` | `yubikey` | Defined, no backend |
 
-The enum derives `Serialize`, `Deserialize`, `Copy`, `Hash`, `Ord`, and uses
-`#[serde(rename_all = "kebab-case")]`. A vault's auth policy may name a factor without a
-backend; unlocking such a vault fails, naming the factor.
+Messages and the vault metadata carry a factor as its number; the configuration names it by the
+string above. A vault's auth policy may name a factor without a backend; unlocking such a vault
+fails, naming the factor.
 
 `AuthFactorId::from_config_str()` parses the config-file string form.
 `AuthFactorId::as_config_str()` returns the static string. The `Display` implementation
@@ -147,43 +147,46 @@ in `daemon-wm/src/commands_unlock.rs`) unlock a vault the same way:
 
 ## VaultMetadata
 
-Defined in `core-auth/src/vault_meta.rs`, `VaultMetadata` is the JSON-serialized record of a
+Defined in `crates/sesame-auth/src/v1/vault_meta.rs`, `VaultMetadata` is the record of a
 vault's authentication state, stored at `<config dir>/vaults/<profile>.vault-meta`
-(`Layout::vault_file(profile, VaultFile::Metadata)`) with mode `0600`.
+(`Layout::vault_file(profile, VaultFile::Metadata)`) with mode `0600`. The file is the
+record's one deterministic CBOR encoding: a map with integer keys, of at most 1 MiB.
 
 ### Fields
 
-| Field | Type | Purpose |
-| --- | --- | --- |
-| `version` | `u32` | Format version (`VAULT_META_VERSION`, currently `2`) |
-| `enrolled_factors` | `Vec<EnrolledFactor>` | Which auth methods are enrolled |
-| `auth_policy` | `AuthCombineMode` | Unlock policy for this vault |
-| `kdf`, `hkdf` | `VaultAlgorithms` (flattened) | The algorithms the vault's keys derive under, fixed at creation |
-| `created_at` | `u64` | Unix epoch seconds of vault creation |
-| `policy_changed_at` | `u64` | Unix epoch seconds of last policy change |
+| Key | Field | Type | Purpose |
+| --- | --- | --- | --- |
+| 0 | `version` | `u32` | Format version (`VAULT_META_VERSION`, currently `4`) |
+| 1 | `enrolled_factors` | `Vec<EnrolledFactor>` | Which auth methods are enrolled |
+| 2 | `auth_policy` | `AuthCombineMode` | Unlock policy for this vault |
+| 3 | `algorithms` | `VaultAlgorithms` (0 `kdf`, 1 `hkdf`) | The algorithms the vault's keys derive under, fixed at creation |
+| 4 | `created_at` | `u64` | Unix epoch seconds of vault creation |
+| 5 | `policy_changed_at` | `u64` | Unix epoch seconds of last policy change |
 
 ### EnrolledFactor
 
 Each enrolled factor records:
 
-- `factor_id: AuthFactorId` -- The factor type.
-- `label: String` -- Human-readable label (e.g., SSH key fingerprint, "master password").
-- `enrolled_at: u64` -- Unix epoch seconds.
+- 0 `factor_id: AuthFactorId` -- The factor type.
+- 1 `label: Text` -- Human-readable label (e.g., SSH key fingerprint, "master password"), a
+  byte string that keeps its spelling.
+- 2 `enrolled_at: u64` -- Unix epoch seconds.
 
 ### Version
 
-`VaultMetadata::load()` reads the version first and refuses any version other than
-`VAULT_META_VERSION`, naming the version and the reset command
-(`sesame init --wipe-reset-destroy-all-data`). Metadata of the current version without the
-algorithm fields is corrupt. Both are `AuthError::InvalidVaultFile`, naming the file.
+`VaultMetadata::load()` reads the version first, whatever else the record holds, and refuses
+any version other than `VAULT_META_VERSION`, naming the version and the reset command
+(`sesame init --wipe-reset-destroy-all-data`): `AuthError::InvalidVaultFile`. A file that is no
+such record, or a record of this version with a field missing, unknown or out of its range, is
+`AuthError::Metadata`. Versions 1 to 3 were text files, which state no version this release
+can read, so they are refused the same way; the release that wrote one still opens its vault.
 
 ### Persistence
 
-JSON is used rather than TOML to distinguish machine-managed metadata from user-editable
-configuration. `save()` writes through `core_layout::file::write` with `Mode::OwnerOnly`, the
-one writer of files PDS owns: it creates `<path>.tmp` with mode `0600`, writes and syncs it,
-renames it over the final name, and syncs the directory, so a reader never sees a partial
-file and the rename survives a crash.
+`VaultMetadata::prepare()` encodes the whole record before anything is changed and returns a
+`MetadataPublication`. Its `publish()` replaces the file through custody of the vault directory:
+it writes and syncs a temporary file with mode `0600`, renames it over the final name, and
+syncs the directory, so a reader never sees a partial file and the rename survives a crash.
 
 ### Construction and Keying
 
@@ -214,7 +217,7 @@ Enrollment is a transaction:
 2. The factor's backend enrolls (`enroll`).
 3. The new enrollment is proven: the backend unlocks with it, and the key it yields must be
    the vault's master key.
-4. Only then is the factor recorded in the vault metadata (`add_factor`, `save`).
+4. Only then is the factor recorded in the vault metadata (`add_factor`, `publish`).
 
 A failure after step 2 revokes what the backend wrote, so no half-made enrollment remains;
 the error says whether the rollback succeeded.

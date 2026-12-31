@@ -5,9 +5,9 @@ use std::path::Path;
 
 use serde::Serialize;
 use sesame_types::v1::{
-    Condition, Confinement, Daemon, EnforcementReport, KernelEnforcement, ProcessEnforcement,
-    SandboxEnforcement, TransportIo, TrustProfileName, UserNamespace, VaultInventory,
-    VaultsObserved,
+    Condition, Confinement, Daemon, EnforcementReport, KernelEnforcement, MemberSet,
+    ProcessEnforcement, SandboxEnforcement, TransportIo, TrustProfileName, UserNamespace,
+    VaultInventory, VaultsObserved,
 };
 
 #[derive(Serialize)]
@@ -106,8 +106,9 @@ struct Service<'a> {
     process: Option<ProcessReport<'a>>,
 }
 
-fn conditions<C: Condition>(members: &[C]) -> Vec<&'static str> {
-    members.iter().copied().map(Condition::name).collect()
+/// The names of a set's members, in the kind's order.
+fn conditions<S: MemberSet<Member: Condition>>(members: S) -> Vec<&'static str> {
+    members.members().map(Condition::name).collect()
 }
 
 #[derive(Serialize)]
@@ -143,9 +144,9 @@ impl From<&SandboxEnforcement> for Sandbox {
             capabilities: capabilities.names().collect(),
             kernel: Kernel {
                 landlock: landlock.name(),
-                unenforced: conditions(unenforced),
+                unenforced: conditions(*unenforced),
             },
-            required: conditions(required),
+            required: conditions(*required),
             allowed_calls: *allowed_calls,
         }
     }
@@ -217,9 +218,9 @@ impl<'a> From<&'a ProcessEnforcement> for ProcessReport<'a> {
                 UserNamespace::Unsupported => Namespace::Unsupported,
             },
             custody_home: custody_home.as_deref().map(Home::from),
-            unit_unenforced: conditions(unit_unenforced),
-            process_unenforced: conditions(process_unenforced),
-            helper_unenforced: conditions(helper_unenforced),
+            unit_unenforced: conditions(*unit_unenforced),
+            process_unenforced: conditions(*process_unenforced),
+            helper_unenforced: conditions(*helper_unenforced),
         }
     }
 }
@@ -255,9 +256,9 @@ mod tests {
             },
             user_namespace: UserNamespace::Private { mapped: u64::MAX },
             custody_home: None,
-            unit_unenforced: vec![UnitProtection::SessionBus],
-            process_unenforced: vec![ProcessProtection::Untraceable],
-            helper_unenforced: vec![HelperProtection::DescriptorRefusal],
+            unit_unenforced: UnitProtection::SessionBus.into(),
+            process_unenforced: ProcessProtection::Untraceable.into(),
+            helper_unenforced: HelperProtection::DescriptorRefusal.into(),
         };
         assert_eq!(
             to_value(ProcessReport::from(&process)).unwrap(),
@@ -282,7 +283,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt as _;
-            process.custody_home = Some(std::ffi::OsStr::from_bytes(b"/\xff").into());
+            process.custody_home = Some(
+                sesame_types::v1::exact::NativePath::new(std::ffi::OsStr::from_bytes(b"/\xff"))
+                    .unwrap(),
+            );
             let value = to_value(ProcessReport::from(&process)).unwrap();
             assert_eq!(value["custody_home"], json!({"bytes": [47, 255]}));
         }

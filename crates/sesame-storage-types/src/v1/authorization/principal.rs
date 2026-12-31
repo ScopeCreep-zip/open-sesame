@@ -5,81 +5,88 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-use sesame_product_identity::v1::{IdentityError, validate_reverse_dns, validate_team_id};
+use dcbor::{
+    CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, RuledText, State, Step,
+    ValueRule,
+};
+use sesame_product_identity::v1::{
+    IdentityError, TEAM_ID_LENGTH, validate_reverse_dns, validate_team_id,
+};
+use sesame_types::v1::exact::identifier::ReverseDns;
 
-/// Validated signing identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct SigningIdentifier(String);
+/// Validated signing identifier: a reverse DNS name, as a text under the
+/// rule of one, so decoding refuses what construction refuses.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
+pub struct SigningIdentifier(RuledText<ReverseDns>);
 
 impl SigningIdentifier {
     /// # Errors
     /// Rejects identifiers that are not valid reverse-DNS names.
+    ///
+    /// # Panics
+    /// Never: the rule admits what the product identity admits.
     pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
         validate_reverse_dns("signing identifier", &value, 2)?;
-        Ok(Self(value))
+        Ok(Self(
+            RuledText::new(value).expect("the rule is the product identity's"),
+        ))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_ref()
     }
 }
 
-impl TryFrom<String> for SigningIdentifier {
-    type Error = IdentityError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
+/// Ten uppercase ASCII letters or digits: a [`TeamIdentifier`]'s rule.
+pub enum TeamRule {}
+
+impl ValueRule for TeamRule {
+    const RULE: Rule = Rule::new(&[State::ending(&[
+        Step::chars('0', '9', 0),
+        Step::chars('A', 'Z', 0),
+    ])])
+    .length(TEAM_ID_LENGTH, TEAM_ID_LENGTH);
 }
 
-impl From<SigningIdentifier> for String {
-    fn from(value: SigningIdentifier) -> Self {
-        value.0
-    }
-}
-
-/// Validated Apple Developer Team ID.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct TeamIdentifier(String);
+/// Validated Apple Developer Team ID, as a text under its rule.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
+pub struct TeamIdentifier(RuledText<TeamRule>);
 
 impl TeamIdentifier {
     /// # Errors
     /// Rejects values other than ten uppercase letters or digits.
+    ///
+    /// # Panics
+    /// Never: the rule admits what the product identity admits.
     pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
         validate_team_id(&value)?;
-        Ok(Self(value))
+        Ok(Self(
+            RuledText::new(value).expect("the rule is the product identity's"),
+        ))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for TeamIdentifier {
-    type Error = IdentityError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<TeamIdentifier> for String {
-    fn from(value: TeamIdentifier) -> Self {
-        value.0
+        self.0.as_ref()
     }
 }
 
 /// Validated signed-product identity, without a claim of live authentication.
-/// Wire keys: 0 `team_identifier`, 1 `signing_identifier`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A closed record.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 pub struct AppleCodeIdentity {
+    #[cbor(n = 0)]
     team_identifier: TeamIdentifier,
+    #[cbor(n = 1)]
     signing_identifier: SigningIdentifier,
 }
 
@@ -105,7 +112,19 @@ impl AppleCodeIdentity {
 }
 
 /// Effective user ID recorded by admission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 pub struct UserId(u32);
 
 impl UserId {
@@ -120,7 +139,18 @@ impl UserId {
 }
 
 /// Group ID recorded by admission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+)]
 pub struct GroupId(u32);
 
 impl GroupId {
@@ -159,41 +189,21 @@ impl fmt::Display for PrincipalMismatch {
 }
 
 /// Durable minimum identity; excludes process and audit-session bindings.
-/// Wire variants: 0 `MacOs` (0 `code`, 1 `effective_uid`), 1 `Linux` (0 `effective_uid`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum RecoveryPrincipal {
+    #[cbor(n = 0)]
     MacOs {
+        #[cbor(n = 0)]
         code: AppleCodeIdentity,
+        #[cbor(n = 1)]
         effective_uid: UserId,
-    } = 0,
+    },
+    #[cbor(n = 1)]
     Linux {
+        #[cbor(n = 0)]
         effective_uid: UserId,
-    } = 1,
-}
-
-impl TryFrom<&Self> for RecoveryPrincipal {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(owner: &Self) -> Result<Self, Self::Error> {
-        use sesame_types::v1::own_text;
-        Ok(match owner {
-            Self::Linux { effective_uid } => Self::Linux {
-                effective_uid: *effective_uid,
-            },
-            Self::MacOs {
-                code,
-                effective_uid,
-            } => Self::MacOs {
-                code: AppleCodeIdentity::new(
-                    TeamIdentifier(own_text(code.team_identifier().as_str())?),
-                    SigningIdentifier(own_text(code.signing_identifier().as_str())?),
-                ),
-                effective_uid: *effective_uid,
-            },
-        })
-    }
+    },
 }
 
 /// Why a live principal does not own retained intent.
@@ -276,13 +286,81 @@ impl RecoveryPrincipal {
 
 #[cfg(test)]
 mod tests {
-    use super::RecoveryPrincipal;
+    use super::*;
+    use sesame_types::v1::exact::test_seams::{refuses, vector, wire_cases};
+
+    /// `[0, {0: {0: "A123456789", 1: "org.example.helper"}, 1: 7}]`.
+    const SIGNED: &[u8] =
+        b"\x82\x00\xa2\x00\xa2\x00\x6aA123456789\x01\x72org.example.helper\x01\x07";
+
+    fn signed() -> RecoveryPrincipal {
+        RecoveryPrincipal::MacOs {
+            code: AppleCodeIdentity::new(
+                TeamIdentifier::new("A123456789").unwrap(),
+                SigningIdentifier::new("org.example.helper").unwrap(),
+            ),
+            effective_uid: UserId::new(7),
+        }
+    }
+
+    #[test]
+    fn a_principal_is_its_platform_by_number_and_its_names_under_their_rules() {
+        // `[1, {0: 1000}]`.
+        wire_cases(&[
+            (SIGNED, signed()),
+            (
+                &[0x82, 0x01, 0xa1, 0x00, 0x19, 0x03, 0xe8][..],
+                RecoveryPrincipal::Linux {
+                    effective_uid: UserId::new(1000),
+                },
+            ),
+        ]);
+        for refused in [
+            // A team of nine characters, one in lowercase, a signing
+            // identifier of one label, and a uid past 32 bits.
+            &b"\x82\x00\xa2\x00\xa2\x00\x69A12345678\x01\x63a.b\x01\x07"[..],
+            b"\x82\x00\xa2\x00\xa2\x00\x6aa123456789\x01\x63a.b\x01\x07",
+            b"\x82\x00\xa2\x00\xa2\x00\x6aA123456789\x01\x63org\x01\x07",
+            b"\x82\x01\xa1\x00\x1b\x00\x00\x00\x01\x00\x00\x00\x00",
+            // A group beside the uid, and the platform's name for its number.
+            b"\x82\x01\xa2\x00\x07\x01\x07",
+            b"\x82\x65Linux\xa1\x00\x07",
+        ] {
+            refuses::<RecoveryPrincipal>(refused);
+        }
+        vector(&UserId::new(7), &[0x07]);
+        vector(&GroupId::new(7), &[0x07]);
+    }
+
+    /// The rule admits a team identifier exactly where the product identity
+    /// does.
+    #[test]
+    fn a_team_identifier_is_what_the_product_identity_admits() {
+        for team in [
+            "A123456789",
+            "0000000000",
+            "A12345678",
+            "A1234567890",
+            "a123456789",
+            "A12345678-",
+            "",
+        ] {
+            let admitted = validate_team_id(team).is_ok();
+            assert_eq!(
+                RuledText::<TeamRule>::new(team).is_ok(),
+                admitted,
+                "{team:?}"
+            );
+            assert_eq!(TeamIdentifier::new(team).is_ok(), admitted, "{team:?}");
+        }
+    }
 
     #[test]
     fn retained_signing_identity_has_independent_validated_names() {
-        let bytes = br#"{"MacOs":{"code":{"team_identifier":"A123456789","signing_identifier":"org.example.helper"},"effective_uid":7}}"#;
-        let owner: RecoveryPrincipal = sesame_types::v1::archive::decode(bytes).unwrap();
-        let copy = RecoveryPrincipal::try_from(&owner).unwrap();
+        use dcbor::TryClone;
+
+        let owner = signed();
+        let copy = owner.try_clone().unwrap();
         let (RecoveryPrincipal::MacOs { code: source, .. }, RecoveryPrincipal::MacOs { code, .. }) =
             (&owner, &copy)
         else {
@@ -297,6 +375,6 @@ mod tests {
             code.signing_identifier().as_str().as_ptr()
         );
         drop(owner);
-        assert_eq!(serde_json::to_vec(&copy).unwrap(), bytes);
+        vector(&copy, SIGNED);
     }
 }

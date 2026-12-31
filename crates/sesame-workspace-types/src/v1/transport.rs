@@ -5,8 +5,6 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
 /// The preferred transport protocol for git clone operations.
 ///
 /// Controls how shorthand inputs like `org/repo` are expanded into
@@ -34,32 +32,6 @@ impl fmt::Display for GitTransport {
     }
 }
 
-impl Serialize for GitTransport {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.name())
-    }
-}
-
-impl<'de> Deserialize<'de> for GitTransport {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        struct TransportName;
-
-        impl serde::de::Visitor<'_> for TransportName {
-            type Value = GitTransport;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a Git transport name")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
-                GitTransport::named(name).ok_or_else(|| E::custom("unknown Git transport"))
-            }
-        }
-
-        input.deserialize_str(TransportName)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,19 +42,7 @@ mod tests {
     }
 
     #[test]
-    fn display_https() {
-        assert_eq!(GitTransport::Https.to_string(), "https");
-    }
-
-    #[test]
-    fn display_ssh() {
-        assert_eq!(GitTransport::Ssh.to_string(), "ssh");
-    }
-
-    #[test]
-    fn transport_names_are_exact_and_shared_by_display_and_serde() {
-        use sesame_types::v1::archive::decode;
-
+    fn transport_names_are_exact_and_shared_by_display() {
         assert_eq!(GitTransport::ALL, [GitTransport::Https, GitTransport::Ssh]);
         assert_eq!(
             GitTransport::NAMES,
@@ -96,25 +56,9 @@ mod tests {
             assert_eq!(value.name(), name);
             assert_eq!(GitTransport::named(name), Some(value));
             assert_eq!(value.to_string(), name);
-            let json = format!("\"{name}\"");
-            assert_eq!(serde_json::to_string(&value).unwrap(), json);
-            assert_eq!(decode::<GitTransport>(json.as_bytes()).unwrap(), value);
         }
         for name in ["", "SSH", "Https", "ssh ", "git"] {
             assert_eq!(GitTransport::named(name), None);
-            assert!(decode::<GitTransport>(format!("\"{name}\"").as_bytes()).is_err());
         }
-        assert_eq!(
-            decode::<GitTransport>(br#""s\u0073h""#).unwrap(),
-            GitTransport::Ssh
-        );
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let json = serde_json::to_string(&GitTransport::Ssh).unwrap();
-        assert_eq!(json, "\"ssh\"");
-        let parsed: GitTransport = sesame_types::v1::archive::decode(json.as_bytes()).unwrap();
-        assert_eq!(parsed, GitTransport::Ssh);
     }
 }

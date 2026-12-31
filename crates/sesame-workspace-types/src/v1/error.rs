@@ -31,8 +31,8 @@ pub enum ValidationError {
     #[error("{kind} contains non-ASCII characters: {value}")]
     NonAscii { kind: &'static str, value: String },
 
-    /// A workspace directory name is not in canonical (lowercase) form.
-    #[error("{kind} is not lowercase: {value} (canonical form: {canonical})")]
+    /// The value is not in its canonical (for a name, lowercase) form.
+    #[error("{kind} is not in canonical form: {value} (canonical form: {canonical})")]
     NonCanonicalCase {
         kind: &'static str,
         value: String,

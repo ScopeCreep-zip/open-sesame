@@ -26,7 +26,10 @@ pub(crate) mod test_support {
     use crate::v1::test_support::profile;
     use sesame_auth::v1::VaultMetadata;
     use sesame_layout::v1::Layout;
+    use sesame_types::v1::exact::driver::Governance;
+    use sesame_types::v1::exact::test_seams::finished;
     use sesame_types::v1::{AuthCombineMode, AuthFactorId, CryptoConfig, TrustProfileName};
+    use std::future::pending;
     use std::sync::Arc;
 
     /// Metadata of a vault enrolled with a password and an SSH agent key
@@ -44,9 +47,8 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn publish(layout: &Layout, profile: &TrustProfileName, metadata: &VaultMetadata) {
-        let owner = sesame_types::v1::exact::driver::Governance::start();
-        metadata
-            .prepare(&owner.scope(), layout, profile)
+        let owner = Governance::start();
+        finished(metadata.prepare(&owner.scope(), layout, profile, pending()))
             .unwrap()
             .publish()
             .unwrap();
@@ -60,8 +62,9 @@ pub(crate) mod test_support {
     ) -> (TrustProfileName, Arc<Admission>) {
         let profile = profile(name);
         publish(layout, &profile, metadata);
-        let owner = sesame_types::v1::exact::driver::Governance::start();
-        let admission = Arc::new(Admission::open(&owner.scope(), layout, &profile).unwrap());
-        (profile, admission)
+        let owner = Governance::start();
+        let scope = owner.scope();
+        let admission = finished(Admission::open(&scope, layout, &profile, pending())).unwrap();
+        (profile, Arc::new(admission))
     }
 }

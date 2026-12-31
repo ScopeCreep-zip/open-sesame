@@ -1,7 +1,7 @@
 //! Semantic validation for PDS configuration.
 
 use crate::v1::schema::Config;
-use sesame_types::v1::TrustProfileName;
+use sesame_types::v1::{LaunchTag, TrustProfileName};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -157,15 +157,17 @@ fn check_wm_config(config: &Config, diagnostics: &mut Vec<ConfigDiagnostic>) {
     }
 }
 
+/// The trust profile and the launch profile in it that `tag`, written in
+/// `profile`, names.
+fn tagged<'a>(profile: &'a str, tag: &'a LaunchTag) -> (&'a str, &'a str) {
+    (tag.profile.as_deref().unwrap_or(profile), tag.name.as_str())
+}
+
 fn check_launch_profiles(config: &Config, diagnostics: &mut Vec<ConfigDiagnostic>) {
     for (profile_name, profile) in &config.profiles {
         for (key, binding) in &profile.wm.key_bindings {
             for tag in &binding.tags {
-                // Parse qualified tags: "work:corp" → check "work" profile for "corp"
-                let (tp_name, lp_name) = match tag.split_once(':') {
-                    Some((p, n)) => (p, n),
-                    None => (profile_name.as_str(), tag.as_str()),
-                };
+                let (tp_name, lp_name) = tagged(profile_name, tag);
 
                 if let Some(target_profile) = config.profiles.get(tp_name) {
                     if !target_profile.launch_profiles.contains_key(lp_name) {
@@ -206,10 +208,7 @@ fn check_launch_profiles(config: &Config, diagnostics: &mut Vec<ConfigDiagnostic
                 .tags
                 .iter()
                 .filter(|t| {
-                    let (tp_name, lp_name) = match t.split_once(':') {
-                        Some((p, n)) => (p, n),
-                        None => (profile_name.as_str(), t.as_str()),
-                    };
+                    let (tp_name, lp_name) = tagged(profile_name, t);
                     config
                         .profiles
                         .get(tp_name)
@@ -417,8 +416,8 @@ mod tests {
             "g".into(),
             crate::v1::schema::WmKeyBinding {
                 apps: vec!["ghostty".into()],
-                launch: Some("ghostty".into()),
-                tags: vec!["nonexistent".into()],
+                launch: Some("ghostty".parse().unwrap()),
+                tags: vec!["nonexistent".parse().unwrap()],
                 ..Default::default()
             },
         );
@@ -444,8 +443,8 @@ mod tests {
             "g".into(),
             crate::v1::schema::WmKeyBinding {
                 apps: vec!["ghostty".into()],
-                launch: Some("ghostty".into()),
-                tags: vec!["work:corp".into()],
+                launch: Some("ghostty".parse().unwrap()),
+                tags: vec!["work:corp".parse().unwrap()],
                 ..Default::default()
             },
         );
@@ -484,8 +483,8 @@ mod tests {
             "g".into(),
             crate::v1::schema::WmKeyBinding {
                 apps: vec!["ghostty".into()],
-                launch: Some("ghostty".into()),
-                tags: vec!["a".into(), "b".into()],
+                launch: Some("ghostty".parse().unwrap()),
+                tags: vec!["a".parse().unwrap(), "b".parse().unwrap()],
                 ..Default::default()
             },
         );
@@ -517,8 +516,8 @@ mod tests {
             "g".into(),
             crate::v1::schema::WmKeyBinding {
                 apps: vec!["ghostty".into()],
-                launch: Some("ghostty".into()),
-                tags: vec!["dev-rust".into()],
+                launch: Some("ghostty".parse().unwrap()),
+                tags: vec!["dev-rust".parse().unwrap()],
                 ..Default::default()
             },
         );

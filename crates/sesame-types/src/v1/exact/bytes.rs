@@ -1,285 +1,226 @@
-//! Nonempty opaque identifiers. Native acceptance is a separate decision.
+//! Nonempty opaque identifiers and native paths, carried as byte strings.
+//! Native acceptance is a separate decision.
 
-use serde::de::{self, SeqAccess, Visitor};
+use dcbor::{
+    ByteString, CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, State, Step,
+    ValueRule, Verbatim,
+};
 use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// 1 to `MAX` bytes of any value: a [`Verbatim`] byte string's rule.
+pub enum Opaque<const MAX: usize> {}
+
+impl<const MAX: usize> ValueRule for Opaque<MAX> {
+    const RULE: Rule = Rule::new(&[State::ending(&[Step::bytes(0, u8::MAX, 0)])]).length(1, MAX);
+}
 
 /// A public byte string with a contract-specific inclusive maximum.
 /// Secret fields require their own guarded destination.
-#[derive(Clone, PartialEq, Eq)]
-pub struct IdentifierBytes<const MAX: usize>(Vec<u8>);
+#[derive(Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct IdentifierBytes<const MAX: usize>(Verbatim<ByteString, Opaque<MAX>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("invalid identifier byte count")]
 pub struct InvalidLength;
 
-impl<const MAX: usize> IdentifierBytes<MAX> {
-    fn check(length: usize) -> Result<(), InvalidLength> {
-        (1..=MAX)
-            .contains(&length)
-            .then_some(())
-            .ok_or(InvalidLength)
-    }
-}
-
 impl<const MAX: usize> TryFrom<Vec<u8>> for IdentifierBytes<MAX> {
     type Error = InvalidLength;
 
     fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
-        Self::check(bytes.len())?;
-        Ok(Self(bytes))
-    }
-}
-
-impl<const MAX: usize> TryFrom<&Self> for IdentifierBytes<MAX> {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(source: &Self) -> Result<Self, Self::Error> {
-        let mut bytes = crate::v1::reserved(source.0.len())?;
-        bytes.extend_from_slice(&source.0);
-        Ok(Self(bytes))
+        Verbatim::new(bytes).map(Self).map_err(|_| InvalidLength)
     }
 }
 
 impl<const MAX: usize> AsRef<[u8]> for IdentifierBytes<MAX> {
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        self.0.as_bytes()
     }
 }
 
 impl<const MAX: usize> fmt::Debug for IdentifierBytes<MAX> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IdentifierBytes")
-            .field("length", &self.0.len())
+            .field("length", &self.as_ref().len())
             .finish()
     }
 }
 
-impl<const MAX: usize> serde::Serialize for IdentifierBytes<MAX> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
-    }
-}
+/// What a native path is held in. Unix preserves every byte. Other targets
+/// refuse spellings outside UTF-8. The wire form is one byte string on both.
+#[cfg(unix)]
+type Spelling = ByteString;
+#[cfg(not(unix))]
+type Spelling = String;
 
-struct Identifier<const MAX: usize>;
-
-impl<'de, const MAX: usize> Visitor<'de> for Identifier<MAX> {
-    type Value = IdentifierBytes<MAX>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "an identifier of 1 to {MAX} bytes")
-    }
-
-    fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
-        Self::Value::check(bytes.len()).map_err(E::custom)?;
-        let mut owned = Vec::new();
-        super::acquire::<_, _, E>(|| owned.try_reserve_exact(bytes.len()))?;
-        owned.extend_from_slice(bytes);
-        Ok(IdentifierBytes(owned))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
-        // The sequence hint is untrusted. Reserve only for received elements.
-        let mut bytes = Vec::new();
-        while let Some(byte) = input.next_element::<u8>()? {
-            if bytes.len() == MAX {
-                return Err(de::Error::custom(InvalidLength));
-            }
-            if bytes.len() == bytes.capacity() {
-                let additional = bytes.len().max(16).min(MAX - bytes.len());
-                super::acquire::<_, _, A::Error>(|| bytes.try_reserve_exact(additional))?;
-            }
-            bytes.push(byte);
-        }
-        bytes.try_into().map_err(de::Error::custom)
-    }
-}
-
-impl<'de, const MAX: usize> serde::Deserialize<'de> for IdentifierBytes<MAX> {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        if decoder.is_human_readable() {
-            decoder.deserialize_seq(Identifier::<MAX>)
-        } else {
-            decoder.deserialize_bytes(Identifier::<MAX>)
-        }
-    }
-}
-
-/// Native paths use byte strings bounded by the enclosing record. Unix
-/// preserves every byte. Other targets refuse spellings outside UTF-8.
-pub mod native_path {
-    use serde::Deserialize;
+/// The symbols `first` to `last` of a [`NativePath`], both ASCII, leading to
+/// the state `next`: bytes on Unix, code points elsewhere.
+///
+/// # Panics
+/// When `last` is not ASCII: a rule is a constant, so it does not compile.
+#[must_use]
+pub const fn path_symbols(first: u8, last: u8, next: u16) -> Step {
+    assert!(last.is_ascii(), "a bounded range of a path is ASCII");
     #[cfg(unix)]
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Path, PathBuf};
+    return Step::bytes(first, last, next);
+    #[cfg(not(unix))]
+    return Step::chars(first as char, last as char, next);
+}
 
-    // The record bounds acquisition; both directions require a nonempty spelling.
-    type Spelling = super::IdentifierBytes<{ usize::MAX }>;
+/// Every symbol of a [`NativePath`] from the ASCII `first` on.
+///
+/// # Panics
+/// When `first` is not ASCII: a rule is a constant, so it does not compile.
+#[must_use]
+pub const fn path_symbols_from(first: u8, next: u16) -> Step {
+    assert!(first.is_ascii(), "a range of a path begins in ASCII");
+    #[cfg(unix)]
+    return Step::bytes(first, u8::MAX, next);
+    #[cfg(not(unix))]
+    return Step::chars(first as char, char::MAX, next);
+}
 
+/// Any path a system call accepts: not empty, and no NUL. The enclosing
+/// record bounds its length.
+pub enum AnyPath {}
+
+impl ValueRule for AnyPath {
+    const RULE: Rule =
+        Rule::new(&[State::ending(&[path_symbols_from(1, 0)])]).length(1, usize::MAX);
+}
+
+/// A native path in its exact spelling, under the rule `R` over its bytes.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct NativePath<R: ValueRule = AnyPath>(Verbatim<Spelling, R>);
+
+impl<R: ValueRule> NativePath<R> {
+    /// The path `path` spells, moved and never copied.
+    ///
     /// # Errors
-    /// Refuses empty or unrepresentable paths and propagates write failures.
-    pub fn serialize<S: serde::Serializer>(path: &Path, writer: S) -> Result<S::Ok, S::Error> {
+    /// Refuses what `R` does not admit, and off Unix a path that is not UTF-8.
+    pub fn new(path: impl Into<PathBuf>) -> dcbor::Result<Self> {
+        let path = path.into().into_os_string();
         #[cfg(unix)]
-        let bytes = path.as_os_str().as_bytes();
+        let spelling = std::os::unix::ffi::OsStringExt::into_vec(path);
         #[cfg(not(unix))]
-        let bytes = path
-            .to_str()
-            .ok_or_else(|| serde::ser::Error::custom("unrepresentable native path"))?
-            .as_bytes();
-        Spelling::check(bytes.len()).map_err(serde::ser::Error::custom)?;
-        writer.serialize_bytes(bytes)
+        let spelling = path.into_string().map_err(|_| dcbor::Error::WrongType)?;
+        Verbatim::new(spelling).map(Self)
     }
 
-    /// # Errors
-    /// Refuses empty paths, non-byte input and failed storage acquisition.
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<PathBuf, D::Error> {
-        let bytes = Spelling::deserialize(reader)?;
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
         #[cfg(unix)]
-        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes.0));
+        let spelling: &std::ffi::OsStr =
+            std::os::unix::ffi::OsStrExt::from_bytes(self.0.as_bytes());
         #[cfg(not(unix))]
-        let path = PathBuf::from(
-            String::from_utf8(bytes.0)
-                .map_err(|_| serde::de::Error::custom("unrepresentable native path"))?,
-        );
-        Ok(path)
+        let spelling = self.0.as_str();
+        Path::new(spelling)
     }
+}
 
-    /// Optional paths use the same byte carrier as required paths.
-    pub mod optional {
-        use super::{Deserialize, Path, PathBuf};
-        use serde::Serialize;
+impl<R: ValueRule> std::ops::Deref for NativePath<R> {
+    type Target = Path;
 
-        #[derive(Serialize)]
-        struct Borrowed<'a>(#[serde(serialize_with = "super::serialize")] &'a Path);
+    fn deref(&self) -> &Path {
+        self.as_path()
+    }
+}
 
-        #[derive(Deserialize)]
-        struct Owned(#[serde(deserialize_with = "super::deserialize")] PathBuf);
+impl<R: ValueRule> Clone for NativePath<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
-        /// # Errors
-        /// Refuses empty paths and failed writes.
-        pub fn serialize<S: serde::Serializer>(
-            value: &Option<PathBuf>,
-            writer: S,
-        ) -> Result<S::Ok, S::Error> {
-            value.as_deref().map(Borrowed).serialize(writer)
-        }
+impl<R: ValueRule> PartialEq for NativePath<R> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
 
-        /// # Errors
-        /// Refuses malformed options and invalid path spellings.
-        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-            reader: D,
-        ) -> Result<Option<PathBuf>, D::Error> {
-            Ok(Option::<Owned>::deserialize(reader)?.map(|path| path.0))
-        }
+impl<R: ValueRule> Eq for NativePath<R> {}
+
+impl<R: ValueRule> fmt::Debug for NativePath<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_path().fmt(f)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{archive, exact};
+    use dcbor::TryClone;
+    use dcbor::bounded::{
+        Ceilings,
+        governance::{Decoded, Governor},
+    };
 
     #[test]
-    fn optional_native_paths_cannot_select_an_alternate_carrier() {
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct Home(#[serde(with = "super::native_path::optional")] Option<std::path::PathBuf>);
-        impl exact::Payload for Home {
-            type Storage = Vec<u8>;
-        }
-        for (binary, json) in [
-            (b"\x00".as_slice(), b"null".as_slice()),
-            (b"\x01\x04/e\xcc\x81", b"[47,101,204,129]"),
+    fn a_native_path_has_one_byte_representation() {
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        for wire in [
+            b"\x42/a".as_slice(),
+            b"\x44/e\xcc\x81",
             #[cfg(unix)]
-            (b"\x01\x02/\xff", b"[47,255]"),
+            b"\x42/\xff",
         ] {
-            let home = exact::decode::<Home>(binary).unwrap();
-            assert_eq!(exact::encode(&home).unwrap(), binary);
-            assert_eq!(serde_json::to_vec(&home).unwrap(), json);
-            let read = archive::decode::<Home>(json).unwrap();
-            assert_eq!(home.0, read.0);
-            assert_eq!(exact::encode(&read).unwrap(), binary);
+            let decoded = scope.decode::<NativePath>(wire).unwrap();
+            let path = decoded.value();
+            assert_eq!(path.as_os_str().as_encoded_bytes(), &wire[1..]);
+            assert_eq!(&NativePath::new(path.as_path()).unwrap(), path);
+            assert_eq!(scope.encode(path).unwrap().as_ref(), wire);
+            let retained = path.try_clone().unwrap();
+            assert_eq!(&retained, path);
+            assert_ne!(
+                retained.as_os_str().as_encoded_bytes().as_ptr(),
+                path.as_os_str().as_encoded_bytes().as_ptr()
+            );
         }
-        #[cfg(not(unix))]
-        assert!(exact::decode::<Home>(b"\x01\x02/\xff").is_err());
-        for bytes in [b"\x01\x00".as_slice(), b"\x02", b"\x01\x02/"] {
-            assert!(exact::decode::<Home>(bytes).is_err());
-        }
-        for json in [b"[]".as_slice(), br#""/a""#, br#"{"Unix":[47,97]}"#] {
-            assert!(archive::decode::<Home>(json).is_err());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn native_spelling_has_one_byte_representation_for_all_unix_paths() {
-        use std::os::unix::ffi::OsStrExt;
-
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct Native(#[serde(with = "super::native_path")] std::path::PathBuf);
-
-        impl exact::Payload for Native {
-            type Storage = Vec<u8>;
-        }
-
-        for (bytes, json, binary) in [
-            (
-                b"/a".as_slice(),
-                b"[47,97]".as_slice(),
-                b"\x02/a".as_slice(),
-            ),
-            (b"/\xff", b"[47,255]", b"\x02/\xff"),
-            (b"/e\xcc\x81", b"[47,101,204,129]", b"\x04/e\xcc\x81"),
+        // Empty, an embedded NUL, a text, an array and null.
+        for invalid in [
+            b"\x40".as_slice(),
+            b"\x43/\0a",
+            b"\x62/a",
+            b"\x82\x18\x2f\x18\x61",
+            b"\xf6",
+            #[cfg(not(unix))]
+            b"\x42/\xff",
         ] {
-            let value = Native(std::ffi::OsStr::from_bytes(bytes).into());
-            assert_eq!(serde_json::to_vec(&value).unwrap(), json);
-            assert_eq!(exact::encode(&value).unwrap(), binary);
-            for decoded in [
-                archive::decode::<Native>(json).unwrap(),
-                exact::decode::<Native>(binary).unwrap(),
-            ] {
-                assert_eq!(decoded.0.as_os_str().as_bytes(), bytes);
-            }
+            assert!(scope.decode::<NativePath>(invalid).is_err());
         }
-        let empty = Native(std::path::PathBuf::new());
-        assert!(serde_json::to_vec(&empty).is_err());
-        assert!(exact::encode(&empty).is_err());
-        assert!(exact::decode::<Native>(b"\0").is_err());
-        for input in [br#""/a""#.as_slice(), b"[]", br#"{"Unix":[47,97]}"#] {
-            assert!(archive::decode::<Native>(input).is_err());
-        }
+        assert!(NativePath::<AnyPath>::new("").is_err());
+        assert!(NativePath::<AnyPath>::new("/\0a").is_err());
     }
 
     #[test]
-    fn identifier_bounds_apply_to_construction_and_both_encodings() {
+    fn identifier_bounds_apply_to_construction_and_decoding() {
         type Id = IdentifierBytes<17>;
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
         for count in [0_u8, 1, 16, 17, 18] {
             let bytes = vec![255; usize::from(count)];
-            let json = serde_json::to_vec(&bytes).unwrap();
-            let mut wire = vec![count];
+            let mut wire = vec![0x40 | count];
             wire.extend_from_slice(&bytes);
-            let expected = Id::try_from(bytes);
-            assert_eq!(expected.is_ok(), matches!(count, 1..=17));
+            let built = Id::try_from(bytes);
+            assert_eq!(built.is_ok(), matches!(count, 1..=17));
+            let decoded = scope.decode::<Id>(&wire);
             assert_eq!(
-                archive::decode::<Id>(&json).ok().as_ref(),
-                expected.as_ref().ok()
+                decoded.as_ref().ok().map(Decoded::value),
+                built.as_ref().ok()
             );
-            assert_eq!(
-                exact::decode::<Id>(&wire).ok().as_ref(),
-                expected.as_ref().ok()
-            );
-            if let Ok(value) = expected {
-                crate::v1::REFUSE_VECTOR.set(true);
-                assert!(Id::try_from(&value).is_err());
-                let retained = Id::try_from(&value).unwrap();
+            if let Ok(value) = built {
+                let retained = value.try_clone().unwrap();
                 assert_ne!(retained.as_ref().as_ptr(), value.as_ref().as_ptr());
-                assert_eq!(exact::encode(&value).unwrap(), wire);
-                assert_eq!(serde_json::to_vec(&value).unwrap(), json);
+                assert_eq!(scope.encode(&value).unwrap().as_ref(), wire);
                 assert!(!format!("{value:?}").contains("255"));
                 drop(value);
                 assert_eq!(retained.as_ref(), &wire[1..]);
             }
         }
-        assert!(archive::decode::<Id>(br#""text""#).is_err());
-        assert!(archive::decode::<Id>(b"[256]").is_err());
-        assert!(exact::decode::<Id>(&[2, 1]).is_err());
+        // A text, an array of integers, a truncated string and a suffix.
+        for invalid in [b"\x61a".as_slice(), b"\x81\x01", b"\x42\x01", b"\x41\x01\0"] {
+            assert!(scope.decode::<Id>(invalid).is_err());
+        }
     }
 }

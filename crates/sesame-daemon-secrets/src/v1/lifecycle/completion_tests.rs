@@ -220,7 +220,7 @@ async fn an_unfinished_admission_is_closed_and_the_profiles_revocation_is_admitt
         let mut operations =
             LifecycleStore::new(&owner, Connection::open(&database).unwrap()).unwrap();
         let mut revocation = unfinished.clone();
-        revocation.operation_id = uuid::Uuid::new_v4();
+        revocation.operation_id = sesame_types::v1::TransitionId::generate();
         revocation.desired = ProfileAvailability::Inactive;
         let executor = DaemonId::new();
         assert!(matches!(

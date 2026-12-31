@@ -17,6 +17,7 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use dcbor::bounded::decode::construction::in_place::ProtectedStorage;
 use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
@@ -439,20 +440,12 @@ impl std::error::Error for ProtectedAllocError {}
 pub struct ProtectedAlloc {
     /// Start of the reservation: the leading guard page.
     mmap_base: NonNull<u8>,
-    /// Size of the reservation in bytes: the data pages and both guard
-    /// pages.
-    mmap_total: usize,
     /// Start of user data within the data region (right-aligned).
     user_data: NonNull<u8>,
     /// Length of user data in bytes.
     user_data_len: usize,
-    /// Start of the data region (page-aligned, after the leading guard
-    /// page).
-    data_region: NonNull<u8>,
     /// Size of the data region in bytes (`data_pages * page_size`).
     data_region_len: usize,
-    /// Pointer to the canary (immediately before `user_data`).
-    canary_ptr: NonNull<u8>,
     /// Whether this allocation is backed by `memfd_secret` (true) or the
     /// `mmap(MAP_ANONYMOUS)` fallback (false). Affects Drop behavior.
     is_secret_mem: bool,
@@ -846,14 +839,34 @@ impl ProtectedAlloc {
         ProtectedAlloc {
             locked,
             mmap_base: NonNull::new(base).expect("mmap returned null"),
-            mmap_total,
             user_data: NonNull::new(user_data_ptr).expect("user_data_ptr null"),
             user_data_len: user_len,
-            data_region: NonNull::new(data_start).expect("data_start null"),
             data_region_len,
-            canary_ptr: NonNull::new(canary_ptr).expect("canary_ptr null"),
             is_secret_mem,
         }
+    }
+
+    /// Start of the data region: `user_data` ends where the region does.
+    fn data_region(&self) -> *mut u8 {
+        // SAFETY: the region holds `data_region_len` bytes, the last
+        // `user_data_len` of them the user data (`init_region`).
+        unsafe {
+            self.user_data
+                .as_ptr()
+                .sub(self.data_region_len - self.user_data_len)
+        }
+    }
+
+    /// The canary, immediately before the user data.
+    fn canary(&self) -> &[u8] {
+        // SAFETY: `init_region` wrote `CANARY_SIZE` bytes there, within the
+        // data region, and nothing else is given a pointer to them.
+        unsafe { std::slice::from_raw_parts(self.user_data.as_ptr().sub(CANARY_SIZE), CANARY_SIZE) }
+    }
+
+    /// Size of the reservation in bytes: the data pages and both guard pages.
+    fn mmap_total(&self) -> usize {
+        self.data_region_len + GUARD_PAGES * page_size()
     }
 
     /// Create a `ProtectedAlloc` and copy `data` into it.
@@ -876,24 +889,6 @@ impl ProtectedAlloc {
             );
         }
         Ok(alloc)
-    }
-
-    /// Create from a byte slice that may be empty (1-byte sentinel for empty).
-    ///
-    /// # Errors
-    ///
-    /// The [`new`](Self::new) errors.
-    pub fn from_slice_or_sentinel(data: &[u8]) -> Result<Self, ProtectedAllocError> {
-        if data.is_empty() {
-            tracing::trace!(
-                audit = "memory-protection",
-                event_type = "sentinel-alloc",
-                "empty data — allocating 1-byte sentinel (denial/error path)"
-            );
-            Self::from_slice(&[0u8])
-        } else {
-            Self::from_slice(data)
-        }
     }
 
     /// Returns a shared reference to the user data.
@@ -967,12 +962,7 @@ impl ProtectedAlloc {
 impl Drop for ProtectedAlloc {
     fn drop(&mut self) {
         // 1. Verify canary.
-        // SAFETY: canary_ptr points to CANARY_SIZE bytes within the data region.
-        let canary_actual =
-            unsafe { std::slice::from_raw_parts(self.canary_ptr.as_ptr(), CANARY_SIZE) };
-        let canary_expected = global_canary();
-
-        if !Self::fixed_len_constant_time_eq(canary_actual, canary_expected) {
+        if !Self::fixed_len_constant_time_eq(self.canary(), global_canary()) {
             tracing::error!(
                 audit = "memory-protection",
                 event_type = "canary-corruption",
@@ -986,13 +976,14 @@ impl Drop for ProtectedAlloc {
         }
 
         // 2. Volatile-zero entire data region.
-        Self::volatile_zero(self.data_region.as_ptr(), self.data_region_len);
+        let data_region = self.data_region();
+        Self::volatile_zero(data_region, self.data_region_len);
 
         // 3. Cleanup for fallback (non-memfd_secret) allocations.
         if !self.is_secret_mem {
             // SAFETY: the pointer and size `lock_fallback` locked.
             unsafe {
-                libc::munlock(self.data_region.as_ptr().cast(), self.data_region_len);
+                libc::munlock(data_region.cast(), self.data_region_len);
             }
 
             // Re-enable core dump inclusion (Linux, mmap fallback only).
@@ -1001,24 +992,21 @@ impl Drop for ProtectedAlloc {
             #[cfg(target_os = "linux")]
             // SAFETY: data_region pointer/size are valid.
             unsafe {
-                libc::madvise(
-                    self.data_region.as_ptr().cast(),
-                    self.data_region_len,
-                    libc::MADV_DODUMP,
-                );
+                libc::madvise(data_region.cast(), self.data_region_len, libc::MADV_DODUMP);
             }
         }
 
         // 4. Release the reservation and the data pages mapped over it.
+        let mmap_total = self.mmap_total();
         // SAFETY: mmap_base and mmap_total are the reservation's.
         unsafe {
-            let ret = libc::munmap(self.mmap_base.as_ptr().cast(), self.mmap_total);
+            let ret = libc::munmap(self.mmap_base.as_ptr().cast(), mmap_total);
             if ret != 0 {
                 tracing::error!(
                     audit = "memory-protection",
                     event_type = "munmap-failed",
                     errno = errno(),
-                    mmap_total = self.mmap_total,
+                    mmap_total,
                     "munmap failed in Drop — possible double-free or corrupted VMA state"
                 );
             }
@@ -1036,6 +1024,45 @@ impl Drop for ProtectedAlloc {
     }
 }
 
+impl AsRef<[u8]> for ProtectedAlloc {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsMut<[u8]> for ProtectedAlloc {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_bytes_mut()
+    }
+}
+
+/// The codec decodes a secret from the frame straight into these pages. Its
+/// policy is charged the secret's bytes; the pages, guards and locked-memory
+/// limit are accounted here ([`usage`]). `None` is a refusal of this process's
+/// own, never of the peer that sent the secret.
+impl ProtectedStorage for ProtectedAlloc {
+    fn reserve(bytes: usize) -> Option<Self> {
+        match Self::new(bytes) {
+            Ok(alloc) => Some(alloc),
+            // Logged where it was refused, with what the process holds.
+            Err(ProtectedAllocError::LockLimit { .. }) => None,
+            Err(error) => {
+                tracing::error!(
+                    audit = "memory-protection",
+                    event_type = "decode-reservation-failed",
+                    needed_bytes = bytes,
+                    %error,
+                    "no protected storage for a decoded secret"
+                );
+                None
+            }
+        }
+    }
+}
+
+// The codec writes the storage handle in one admitted unit of 64 bytes.
+const _: () = assert!(size_of::<Option<ProtectedAlloc>>() <= 64);
+
 impl Zeroize for ProtectedAlloc {
     fn zeroize(&mut self) {
         Self::volatile_zero(self.user_data.as_ptr(), self.user_data_len);
@@ -1047,7 +1074,7 @@ impl fmt::Debug for ProtectedAlloc {
         f.debug_struct("ProtectedAlloc")
             .field("len", &self.user_data_len)
             .field("data_region_len", &self.data_region_len)
-            .field("mmap_total", &self.mmap_total)
+            .field("mmap_total", &self.mmap_total())
             .field("is_secret_mem", &self.is_secret_mem)
             .finish_non_exhaustive()
     }
@@ -1136,6 +1163,42 @@ mod tests {
         assert!(!debug_str.contains("top"));
         assert!(debug_str.contains("ProtectedAlloc"));
         assert!(debug_str.contains("len: 10"));
+    }
+
+    /// The regions derived from the stored pointers are the ones the
+    /// allocation was laid out with.
+    #[test]
+    fn derived_regions_match_the_layout() {
+        let page = page_size();
+        for len in [1, 32, page - CANARY_SIZE, page, page + 1] {
+            let layout = RegionLayout::new(len, page);
+            let alloc = ProtectedAlloc::new(len).expect("allocation failed");
+            let region = alloc.data_region();
+            assert_eq!(region.addr(), alloc.mmap_base.as_ptr().addr() + page);
+            assert_eq!(alloc.mmap_total(), layout.mmap_total);
+            assert_eq!(alloc.canary(), global_canary());
+            assert_eq!(
+                alloc.user_data.as_ptr().addr() + len,
+                region.addr() + layout.data_region_len
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_is_decoded_from_the_frame_into_its_own_pages() {
+        use dcbor::bounded::Ceilings;
+        use dcbor::bounded::decode::construction::in_place::Protected;
+        use dcbor::bounded::governance::Governor;
+
+        let governor = Governor::new(Ceilings::UNLIMITED);
+        let mut scope = governor.serialization(Ceilings::UNLIMITED);
+        let decoded = scope
+            .decode_borrowed::<Protected<ProtectedAlloc>>(b"\x46secret")
+            .expect("decode failed");
+        assert_eq!(decoded.value().content(), b"secret");
+        assert!(!format!("{:?}", decoded.value()).contains("secret"));
+        drop(decoded);
+        assert_eq!(governor.live_bytes(), 0);
     }
 
     #[test]
@@ -1241,18 +1304,6 @@ mod tests {
         let r1 = probe_memfd_secret();
         let r2 = probe_memfd_secret();
         assert_eq!(r1, r2);
-    }
-
-    #[test]
-    fn from_slice_or_sentinel_empty() {
-        let alloc = ProtectedAlloc::from_slice_or_sentinel(&[]).expect("sentinel failed");
-        assert_eq!(alloc.len(), 1);
-    }
-
-    #[test]
-    fn from_slice_or_sentinel_nonempty() {
-        let alloc = ProtectedAlloc::from_slice_or_sentinel(b"data").expect("alloc failed");
-        assert_eq!(alloc.as_bytes(), b"data");
     }
 
     #[test]

@@ -13,17 +13,21 @@ use super::history::{HistoricalReader, invalid_history, read_frame};
 use super::provisioned::RuntimeIo;
 use super::provisioned::{AuditIo, Steps};
 use super::writer::{CheckpointCustody, HistoricalCheckpointCustody};
-use sesame_types::v1::exact::driver::{Governance, Scope};
-#[cfg(test)]
-use sesame_types::v1::log_frame::Writer;
+use sesame_types::v1::exact::{
+    self,
+    driver::{Governance, Scope},
+};
 use sesame_types::v1::log_frame::{Replay, Step};
 use sesame_types::v1::{
-    AuditCheckpoint, AuditDigest, AuditSigner, CustodyAcknowledgement, Error, Result,
+    AuditCheckpoint, AuditDigest, AuditSigner, CustodyAcknowledgement, Error, PrivateCause, Result,
 };
+#[cfg(unix)]
+use sesame_types::v1::{AuditHash, Digester};
 use std::sync::Arc;
 
-// The system journal carries the bare value. File custody adds exactly one LF.
-const CHECKPOINT_FRAME_BYTES: u64 = Scope::<AuditCheckpoint>::FILE_BYTES + 1;
+// The most bytes of one stored checkpoint's payload: the checkpoint's own
+// grant. The system journal carries the same value bare.
+const CHECKPOINT_FRAME_BYTES: u64 = Scope::<AuditCheckpoint>::FILE_BYTES;
 
 /// A journal supplies its next position independently. A witness may arrive
 /// out of order; its signed position is compared with custody during `hold`.
@@ -54,9 +58,9 @@ impl TryFrom<&CheckpointWire<'_>> for AuditCheckpoint {
                     sesame_types::v1::Diagnostic(&error)
                 ))
             })?;
-        // The custody schema assertion pins both digests, the sequence and
-        // the complete signature to inline fields.
-        Ok(checkpoint.clone())
+        // A checkpoint is inline fields alone: both digests, the sequence
+        // and the complete signature.
+        Ok(*checkpoint)
     }
 }
 
@@ -414,7 +418,7 @@ impl<I: AuditIo> CheckpointCustody<I> for FileCheckpointCustody {
                 "checkpoint custody durability is unresolved".into(),
             ))
         } else {
-            Ok(self.current.clone())
+            Ok(self.current)
         })
     }
 
@@ -431,10 +435,7 @@ impl<I: AuditIo> CheckpointCustody<I> for FileCheckpointCustody {
         // the exact signed checkpoint acknowledges that commit without appending
         // twice; a competing head at the same position still fails the CAS.
         if next == &self.current && self.previous.as_ref() == Some(expected) {
-            return Ok(CustodyAcknowledgement::retained(
-                self.current.clone(),
-                &self.signer,
-            ));
+            return Ok(CustodyAcknowledgement::retained(self.current, &self.signer));
         }
         if expected != &self.current || expected.sequence.checked_add(1) != Some(next.sequence) {
             return Err(Error::Other(
@@ -446,12 +447,9 @@ impl<I: AuditIo> CheckpointCustody<I> for FileCheckpointCustody {
         self.failed = true;
         let file = Arc::clone(&self.file);
         io.blocking(move || append(&file, &frame)).await?;
-        self.previous = Some(std::mem::replace(&mut self.current, next.clone()));
+        self.previous = Some(std::mem::replace(&mut self.current, *next));
         self.failed = false;
-        Ok(CustodyAcknowledgement::retained(
-            self.current.clone(),
-            &self.signer,
-        ))
+        Ok(CustodyAcknowledgement::retained(self.current, &self.signer))
     }
 }
 
@@ -479,6 +477,52 @@ pub(super) fn read_seed(
     }
 }
 
+/// The digest under `hash` of the exact bytes of an earlier schema's
+/// checkpoint journal, `name` in `directory`, or `None` where there is none.
+/// The journal is read as bytes and never decoded: its last checkpoint,
+/// under the earlier schema's signature, commits to that whole history, and
+/// anyone can compute the same digest from the file.
+///
+/// # Errors
+///
+/// The file fails the directory's custody or its I/O, or the earlier
+/// release still holds it: a journal being written has no last checkpoint.
+#[cfg(unix)]
+pub async fn sealed_journal(
+    io: &impl AuditIo,
+    directory: &Arc<sesame_platform_unix::v1::custody::TrustedDirectory>,
+    name: &'static str,
+    hash: AuditHash,
+) -> std::result::Result<Option<[u8; 32]>, DirectoryCustodyError> {
+    let directory = Arc::clone(directory);
+    io.blocking(move || Ok(digest_sealed(&directory, name, hash)))
+        .await?
+}
+
+#[cfg(unix)]
+fn digest_sealed(
+    directory: &sesame_platform_unix::v1::custody::TrustedDirectory,
+    name: &str,
+    hash: AuditHash,
+) -> std::result::Result<Option<[u8; 32]>, DirectoryCustodyError> {
+    let Some(mut journal) = directory.open_readonly(name, u64::MAX)? else {
+        return Ok(None);
+    };
+    journal.try_lock_shared().map_err(Error::audit_custody(
+        "the earlier audit history is still being recorded; stop the earlier release's services",
+    ))?;
+    let mut digester = Digester::new(hash);
+    let mut window = [0; 8192];
+    loop {
+        match journal.read(&mut window) {
+            Ok(0) => return Ok(Some(*digester.finish().as_bytes())),
+            Ok(read) => digester.update(&window[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(Error::Io(error).into()),
+        }
+    }
+}
+
 fn validate_separation(log_authority: &[u8; 32], signer: &CustodyAuthority) -> Result<()> {
     if log_authority == &signer.public_key() {
         return Err(Error::Other(
@@ -503,14 +547,10 @@ async fn encode(
     io: &impl AuditIo,
     checkpoint: &AuditCheckpoint,
 ) -> Result<sesame_types::v1::log_frame::Frame> {
-    owner
-        .scope::<AuditCheckpoint>()
-        .run(io.deadline(), |turn| {
-            sesame_types::v1::archive::frame(turn, checkpoint)
-                .map_err(Error::audit_custody("checkpoint encoding refused"))
-        })
+    exact::encode_frame_async(&owner.scope::<AuditCheckpoint>(), checkpoint, io.deadline())
         .await
         .map_err(Error::audit_custody("checkpoint encoding stopped"))?
+        .map_err(Error::audit_custody("checkpoint encoding refused"))
 }
 
 fn append(mut file: &File, frame: &sesame_types::v1::log_frame::Frame) -> Result<()> {
@@ -518,7 +558,7 @@ fn append(mut file: &File, frame: &sesame_types::v1::log_frame::Frame) -> Result
     file.sync_all().map_err(Error::Io)
 }
 
-/// What a journal's last record without its newline is.
+/// What a journal's last record is when its stored bytes stop short.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unterminated {
     /// An error: the custodian reads its own journal, which it alone
@@ -583,7 +623,7 @@ impl CheckpointHistory {
                 checkpoints.try_reserve(1).map_err(Error::audit_storage(
                     "checkpoint history storage unavailable",
                 ))?;
-                checkpoints.push(checkpoint.clone());
+                checkpoints.push(*checkpoint);
                 Ok(())
             },
         )
@@ -652,7 +692,7 @@ async fn replay(
         Unterminated::Refused,
         |next| {
             if requested == Some(next.sequence) {
-                found = Some(next.clone());
+                found = Some(*next);
             }
             Ok(())
         },
@@ -701,26 +741,23 @@ async fn scan(
                 .checked_add(1)
                 .ok_or_else(|| Error::InvalidHistory("checkpoint sequence exhausted".into()))?,
         };
-        let next = owner
+        let stored = owner
             .scope::<AuditCheckpoint>()
-            .run(budget.deadline(), |turn| {
-                let checkpoint = sesame_types::v1::archive::decode_local::<AuditCheckpoint>(
-                    turn,
-                    frame.payload(),
-                )
-                .map_err(|error| Error::InvalidRecord {
-                    detail: "invalid checkpoint record",
-                    cause: error.into(),
-                })?;
-                AuditCheckpoint::try_from(&CheckpointWire {
-                    checkpoint: &checkpoint,
-                    origin,
-                    authority,
-                    sequence: expected,
-                })
-            })
+            .hold_async::<AuditCheckpoint>(frame.payload(), budget.deadline())
             .await
-            .map_err(Error::audit_custody("checkpoint decoding stopped"))??;
+            .map_err(Error::audit_custody("checkpoint decoding stopped"))?
+            .map_err(|class| Error::InvalidRecord {
+                detail: "invalid checkpoint record",
+                cause: PrivateCause::new(class),
+            })?;
+        // The stored checkpoint is lent to its own verification; what is
+        // kept is the verified copy.
+        let next = AuditCheckpoint::try_from(&CheckpointWire {
+            checkpoint: &stored,
+            origin,
+            authority,
+            sequence: expected,
+        })?;
         each(&next)?;
         previous = current.replace(next);
     }
@@ -733,15 +770,56 @@ async fn scan(
 mod tests {
     use super::*;
     use crate::v1::audit::attestation::AuditAuthority;
-    use sesame_types::v1::{AuditGenesis, AuditHash};
+    use sesame_types::v1::exact::encode_frame;
+    use sesame_types::v1::log_frame::Frame;
+    use sesame_types::v1::{AuditGenesis, AuditLogId, InstallationUuid};
     use uuid::Uuid;
+
+    /// The digest is the file's own, by either algorithm, longer than one
+    /// read; a journal its writer still holds is refused, and an absent one
+    /// is none.
+    #[tokio::test]
+    async fn a_sealed_journal_is_digested_as_its_bytes_and_never_while_written() {
+        const NAME: &str = "checkpoints.jsonl";
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let directory = Arc::new(root.held());
+        let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
+        let sealed = async |hash| sealed_journal(&io, &directory, NAME, hash).await;
+        assert_eq!(sealed(AuditHash::Blake3).await.unwrap(), None);
+        let bytes = vec![b'\n'; 8192 * 2 + 1];
+        directory.create_file(NAME, &bytes).unwrap();
+        for hash in [AuditHash::Blake3, AuditHash::Sha256] {
+            let mut expected = Digester::new(hash);
+            expected.update(&bytes);
+            assert_eq!(
+                sealed(hash).await.unwrap(),
+                Some(*expected.finish().as_bytes())
+            );
+        }
+        let writer = directory.open_append(NAME).unwrap().into_file();
+        writer.try_lock().unwrap();
+        assert!(matches!(
+            sealed(AuditHash::Blake3).await,
+            Err(DirectoryCustodyError::Custody(_))
+        ));
+        drop(writer);
+        assert!(sealed(AuditHash::Blake3).await.unwrap().is_some());
+        assert_eq!(directory.read_file(NAME, u64::MAX).unwrap().unwrap(), bytes);
+    }
+
+    fn log() -> AuditLogId {
+        AuditLogId::new(Uuid::new_v4()).unwrap()
+    }
+
+    fn installation() -> InstallationUuid {
+        InstallationUuid::from_uuid(Uuid::new_v4())
+    }
 
     #[test]
     fn checkpoint_evidence_names_the_position_and_public_verification_failure() {
         let signer = AuditAuthority::from_seed(zeroize::Zeroizing::new([7; 32]));
         let genesis =
-            AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer)
-                .unwrap();
+            AuditGenesis::create(AuditHash::Blake3, log(), installation(), &signer).unwrap();
         let origin = genesis.digest();
         let mut checkpoint = AuditCheckpoint::create(&genesis, 17, origin, &signer).unwrap();
         let authority = signer.public_key();
@@ -778,33 +856,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custody_reserves_the_delimiter_outside_the_checkpoint_grant() {
-        let owner = sesame_types::v1::exact::driver::Governance::start();
+    async fn a_stored_checkpoint_is_one_record_within_the_checkpoints_own_grant() {
+        let owner = Governance::start();
         let scope = owner.scope::<AuditCheckpoint>();
         let signer = AuditAuthority::from_seed(zeroize::Zeroizing::new([7; 32]));
         let genesis =
-            AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer)
-                .unwrap();
+            AuditGenesis::create(AuditHash::Blake3, log(), installation(), &signer).unwrap();
         let origin = genesis.digest();
         let initial = AuditCheckpoint::create(&genesis, 0, origin, &signer).unwrap();
-        let mut bytes = sesame_types::v1::archive::encode_public(&scope, &initial).unwrap();
+        let bytes = sesame_types::v1::exact::encode_bounded(&scope, &initial).unwrap();
         let exact = scope.within_transport(bytes.len());
-        let encoded = sesame_types::v1::archive::frame(&exact, &initial).unwrap();
-        assert_eq!(encoded.payload(), bytes);
-        assert_eq!(encoded.stored().len(), bytes.len() + 1);
-        assert!(
-            sesame_types::v1::archive::frame(&exact.within_transport(bytes.len() - 1), &initial)
-                .is_err()
-        );
-        bytes.resize(scope.bytes(), b' ');
-        assert_eq!(
-            sesame_types::v1::archive::decode_local::<AuditCheckpoint>(&scope, &bytes).unwrap(),
-            initial
-        );
-        let mut writer = Writer::new(CHECKPOINT_FRAME_BYTES);
-        writer.write_all(&bytes).unwrap();
-        let frame = writer.finish().unwrap();
+        let frame = encode_frame(&exact, &initial).unwrap();
         assert_eq!(frame.payload(), bytes);
+        assert_eq!(frame.stored().len() % 8, 0);
+        assert!(encode_frame(&exact.within_transport(bytes.len() - 1), &initial).is_err());
         let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
         let read = async |input: &[u8]| {
             scan(
@@ -818,13 +883,16 @@ mod tests {
             )
             .await
         };
-        assert_eq!(read(frame.stored()).await.unwrap(), (initial, None));
-        bytes.push(b' ');
-        assert!(scope.admit(&bytes).is_none());
-        let mut writer = Writer::new(CHECKPOINT_FRAME_BYTES);
-        assert!(writer.write_all(&bytes).is_err());
-        bytes.push(b'\n');
-        assert!(read(&bytes).await.is_err());
+        let stored = frame.stored();
+        assert_eq!(read(stored).await.unwrap(), (initial, None));
+        // The custodian's own journal never ends inside a record.
+        assert!(read(&stored[..stored.len() - 1]).await.is_err());
+        // A record one byte over the grant is none of this journal's,
+        // whatever it holds, and is refused at its header.
+        let over = Frame::holding(&vec![0; scope.bytes() + 1], u64::MAX).unwrap();
+        assert!(scope.admit(over.payload()).is_none());
+        let refused = read(over.stored()).await.unwrap_err();
+        assert!(invalid_history(&refused));
     }
 
     #[tokio::test]
@@ -833,15 +901,14 @@ mod tests {
         let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
         let signer = AuditAuthority::from_seed(zeroize::Zeroizing::new([7; 32]));
         let genesis =
-            AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer)
-                .unwrap();
+            AuditGenesis::create(AuditHash::Blake3, log(), installation(), &signer).unwrap();
         let origin = genesis.digest();
         let authority = signer.public_key();
         let mut bytes = Vec::new();
         for sequence in 0..3 {
             let checkpoint = AuditCheckpoint::create(&genesis, sequence, origin, &signer).unwrap();
-            bytes.extend(serde_json::to_vec(&checkpoint).unwrap());
-            bytes.push(b'\n');
+            let frame = encode_frame(&owner.scope::<AuditCheckpoint>(), &checkpoint).unwrap();
+            bytes.extend_from_slice(frame.stored());
         }
         let mut seen = Vec::new();
         let refused = scan(

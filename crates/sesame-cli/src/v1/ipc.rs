@@ -1,19 +1,23 @@
 //! The CLI's session with the hub, its request/reply exchange, and
 //! multi-profile secret retrieval.
 
+use sesame_types::v1::exact::Held;
 use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::identifier::Text;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::v1::style::Paint as _;
 use anyhow::Context;
+use dcbor::TryClone;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{AskError, Attempts, Dialler};
 use sesame_layout::v1::Layout;
 use sesame_types::v1::Principal;
 use sesame_types::v1::secret_env::{env_var_name, is_protected_env_var};
 use sesame_types::v1::{
-    GuardedRecord, REPLY_TIMEOUT, Reply, Request, SecretsRequest, SecurityLevel, TrustProfileName,
+    GuardedRecord, REPLY_TIMEOUT, Reply, Request, SecretKeys, SecretRead, SecretsRequest,
+    SecurityLevel, TrustProfileName, own_text,
 };
 
 use super::cli::ProfileSpecs;
@@ -86,7 +90,8 @@ impl Bus {
 }
 
 /// Ask `request` at `security_level` and wait [`REPLY_TIMEOUT`] for its
-/// reply.
+/// reply, which is held: a secret in it stays in protected pages until the
+/// reply is dropped.
 ///
 /// # Errors
 ///
@@ -95,7 +100,7 @@ pub(crate) async fn rpc(
     client: &Dialler,
     request: impl Into<Request>,
     security_level: SecurityLevel,
-) -> anyhow::Result<Reply> {
+) -> anyhow::Result<Held<Reply>> {
     rpc_within(client, request, security_level, REPLY_TIMEOUT).await
 }
 
@@ -113,7 +118,7 @@ pub(crate) async fn rpc_within(
     request: impl Into<Request>,
     security_level: SecurityLevel,
     timeout: Duration,
-) -> anyhow::Result<Reply> {
+) -> anyhow::Result<Held<Reply>> {
     let request = request.into();
     client
         .ask(&request, security_level, timeout)
@@ -231,20 +236,15 @@ async fn fetch_profile_secrets(
     prefix: Option<&str>,
     merged: &mut SecretEnv,
 ) -> anyhow::Result<()> {
-    let keys = match rpc(
-        client,
-        SecretsRequest::SecretList {
-            profile: TrustProfileName::try_from(profile)?,
-        },
-        SecurityLevel::SecretsOnly,
-    )
-    .await?
-    {
-        Reply::SecretList {
-            denial: Some(reason),
-            ..
-        } => anyhow::bail!("{}", format_denial_reason(&reason, "", profile)),
-        Reply::SecretList { keys, denial: None } => keys,
+    let request = SecretsRequest::SecretList {
+        profile: profile.try_clone()?,
+    };
+    let listed = rpc(client, request, SecurityLevel::SecretsOnly).await?;
+    let keys = match &*listed {
+        Reply::SecretList(SecretKeys::Listed(keys)) => keys,
+        Reply::SecretList(SecretKeys::Denied(reason)) => {
+            anyhow::bail!("{}", format_denial_reason(reason, "", profile))
+        }
         other => anyhow::bail!("unexpected reply to SecretList: {}", other.name()),
     };
     if keys.is_empty() {
@@ -255,7 +255,7 @@ async fn fetch_profile_secrets(
     }
 
     for key in keys {
-        let name = env_var_name(&key, prefix)?;
+        let name = env_var_name(key.as_str(), prefix)?;
         if is_protected_env_var(&name) {
             eprintln!(
                 "{}: secret '{key}' maps to protected variable '{name}', skipped",
@@ -264,23 +264,19 @@ async fn fetch_profile_secrets(
             continue;
         }
         let request = SecretsRequest::SecretGet {
-            profile: TrustProfileName::try_from(profile)?,
-            key,
+            profile: profile.try_clone()?,
+            key: Text::from(own_text(key.as_str())?),
         };
-        match rpc(client, request, SecurityLevel::SecretsOnly).await? {
-            Reply::SecretGet {
-                value,
-                denial: None,
-                ..
-            } => merged.retain_first(name, value.as_bytes())?,
-            Reply::SecretGet {
-                key,
-                denial: Some(reason),
-                ..
-            } => eprintln!(
+        let reply = rpc(client, request, SecurityLevel::SecretsOnly).await?;
+        match &*reply {
+            Reply::SecretGet(SecretRead::Found { key: found, value }) => {
+                anyhow::ensure!(found == key, "the reply to SecretGet names another key");
+                merged.retain_first(name, value.as_bytes())?;
+            }
+            Reply::SecretGet(SecretRead::Denied(reason)) => eprintln!(
                 "{}: {}, skipped",
                 "warning".yellow().bold(),
-                format_denial_reason(&reason, &key, profile)
+                format_denial_reason(reason, key.as_str(), profile)
             ),
             other => anyhow::bail!("unexpected reply to SecretGet: {}", other.name()),
         }

@@ -58,7 +58,7 @@ fn intent_for(
         effects: actions.iter().map(|action| action.effect).collect(),
         storage_identity: None,
         protocol_version: PROTOCOL_VERSION,
-        backend_version: "fake-1".into(),
+        backend_version: sesame_types::v1::exact::identifier::Build::new("fake-1").unwrap(),
         actions,
     }
 }

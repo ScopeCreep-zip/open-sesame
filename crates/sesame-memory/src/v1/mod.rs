@@ -180,11 +180,6 @@ mod stub {
             Err(ProtectedAllocError::Unsupported)
         }
 
-        /// Always returns `Err(Unsupported)` on non-Unix platforms.
-        pub fn from_slice_or_sentinel(_data: &[u8]) -> Result<Self, ProtectedAllocError> {
-            Err(ProtectedAllocError::Unsupported)
-        }
-
         /// Stub — unreachable on non-Unix.
         pub fn as_bytes(&self) -> &[u8] {
             unreachable!()
@@ -208,6 +203,25 @@ mod stub {
         /// Stub — unreachable on non-Unix.
         pub fn is_secret_mem(&self) -> bool {
             unreachable!()
+        }
+    }
+
+    impl AsRef<[u8]> for ProtectedAlloc {
+        fn as_ref(&self) -> &[u8] {
+            self.as_bytes()
+        }
+    }
+
+    impl AsMut<[u8]> for ProtectedAlloc {
+        fn as_mut(&mut self) -> &mut [u8] {
+            self.as_bytes_mut()
+        }
+    }
+
+    /// No secret can be decoded where none can be held.
+    impl dcbor::bounded::decode::construction::in_place::ProtectedStorage for ProtectedAlloc {
+        fn reserve(_bytes: usize) -> Option<Self> {
+            None
         }
     }
 

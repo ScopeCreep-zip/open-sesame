@@ -71,7 +71,11 @@ pub enum AuthError {
     #[error("vault metadata buffer unavailable")]
     MetadataBuffer(#[from] sesame_types::v1::OutputError),
     #[error("vault metadata reader resources unavailable")]
-    MetadataResource(#[source] sesame_types::v1::archive::Error),
+    MetadataResource(#[source] sesame_types::v1::exact::DecodeError),
+    /// The enrollment is longer than its file may be, or its bytes had no
+    /// storage. No file was changed.
+    #[error("vault metadata not encoded")]
+    MetadataEncoding(#[from] sesame_types::v1::exact::EncodeError),
     #[error("vault metadata processing stopped")]
     MetadataStopped(#[from] sesame_types::v1::exact::driver::Stopped),
     /// The platform keyring holds something other than a 32-byte KEK under
@@ -118,14 +122,17 @@ impl AuthError {
     #[must_use]
     pub fn keyring_failure(&self) -> sesame_types::v1::KeyringFailure {
         use sesame_types::v1::KeyringFailure;
+        use sesame_types::v1::exact::driver::Stopped;
         match self {
             Self::Keyring(error) => error.keyring_failure(),
+            Self::MetadataStopped(Stopped::Deadline) => KeyringFailure::TimedOut,
             Self::Io(_)
             | Self::Write(_)
             | Self::Layout(_)
             | Self::MetadataBuffer(_)
             | Self::MetadataResource(_)
-            | Self::MetadataStopped(_)
+            | Self::MetadataEncoding(_)
+            | Self::MetadataStopped(Stopped::Refused)
             | Self::Crypto(_)
             | Self::Clock(_) => KeyringFailure::StorageUnavailable,
             Self::UnwrapFailed => KeyringFailure::FactorRefused,
@@ -163,6 +170,7 @@ impl AuthError {
             | Self::InvalidBlob(_)
             | Self::MetadataBuffer(_)
             | Self::MetadataResource(_)
+            | Self::MetadataEncoding(_)
             | Self::MetadataStopped(_)
             | Self::MalformedKek(_)
             | Self::KeyNotInAgent(_)
@@ -222,13 +230,16 @@ mod publication_tests {
         use sesame_types::v1::{EnrollmentFailure, KeyringFailure};
         use std::error::Error as _;
 
-        for reason in [Stopped::Deadline, Stopped::Refused] {
+        for (reason, failure) in [
+            (Stopped::Deadline, KeyringFailure::TimedOut),
+            (Stopped::Refused, KeyringFailure::StorageUnavailable),
+        ] {
             let error = AuthError::from(reason);
             assert_eq!(
                 error.source().unwrap().downcast_ref::<Stopped>(),
                 Some(&reason)
             );
-            assert_eq!(error.keyring_failure(), KeyringFailure::StorageUnavailable);
+            assert_eq!(error.keyring_failure(), failure);
             assert_eq!(error.enrollment_failure(), EnrollmentFailure::Unreadable);
         }
     }

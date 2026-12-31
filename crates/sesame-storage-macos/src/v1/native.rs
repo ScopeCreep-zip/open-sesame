@@ -14,13 +14,14 @@
 
 use std::path::Path;
 
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 use sesame_storage_backend::v1::BackendError;
+use sesame_storage_backend::v1::specification::Node;
+use sesame_storage_types::v1::specification::PermissionMode;
 use uuid::Uuid;
 
 use super::boot::{self, LaunchctlError, ServiceRegistration};
 use super::diskutil::{DiskUtilApfsList, DiskUtilError, DiskUtilInfo};
-use super::evidence::RootNode;
 use super::mount::{self, MountedAt};
 use super::{apfs, synthetic};
 
@@ -119,7 +120,7 @@ pub trait Native: Send + Sync + 'static {
     /// # Errors
     ///
     /// The node is not examined. Never absence.
-    fn root_node(&self, mount_point: &Path) -> Result<RootNode, BackendError>;
+    fn root_node(&self, mount_point: &Path) -> Result<Node, BackendError>;
 
     /// Give the directory at `mount_point` the owner `uid:gid` and the
     /// mode `mode`, through one handle that follows no link.
@@ -132,7 +133,7 @@ pub trait Native: Send + Sync + 'static {
         mount_point: &Path,
         uid: u32,
         gid: u32,
-        mode: u32,
+        mode: PermissionMode,
     ) -> Result<(), BackendError>;
 
     /// Whether the system service `label` is registered with launchd.
@@ -160,10 +161,6 @@ pub trait Native: Send + Sync + 'static {
 /// The host itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct System;
-
-fn widen(mode: impl Into<u64>) -> u64 {
-    mode.into()
-}
 
 fn io(operation: &'static str, errno: rustix::io::Errno) -> BackendError {
     BackendError::Io {
@@ -226,35 +223,10 @@ impl Native for System {
         synthetic::mount_point_exists(name)
     }
 
-    fn root_node(&self, mount_point: &Path) -> Result<RootNode, BackendError> {
+    fn root_node(&self, mount_point: &Path) -> Result<Node, BackendError> {
         match rustix::fs::statat(CWD, mount_point, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => {
-                let file_type = FileType::from_raw_mode(stat.st_mode);
-                if file_type == FileType::Directory {
-                    // `st_mode` is 16 bits on macOS and 32 on Linux: widened
-                    // once, masked, and held to the 32 bits the evidence
-                    // carries.
-                    let mode = u32::try_from(widen(stat.st_mode) & 0o7777).map_err(|_| {
-                        BackendError::MalformedEvidence {
-                            tool: "fstatat",
-                            detail: format!(
-                                "permission bits of {} do not fit 32 bits",
-                                mount_point.display()
-                            ),
-                        }
-                    })?;
-                    Ok(RootNode::Directory {
-                        uid: stat.st_uid,
-                        gid: stat.st_gid,
-                        mode,
-                    })
-                } else {
-                    Ok(RootNode::Other {
-                        file_type: format!("{file_type:?}"),
-                    })
-                }
-            }
-            Err(rustix::io::Errno::NOENT) => Ok(RootNode::Absent),
+            Ok(stat) => Node::observed(&stat),
+            Err(rustix::io::Errno::NOENT) => Ok(Node::Absent),
             Err(errno) => Err(io("fstatat mount point", errno)),
         }
     }
@@ -264,14 +236,15 @@ impl Native for System {
         mount_point: &Path,
         uid: u32,
         gid: u32,
-        mode: u32,
+        mode: PermissionMode,
     ) -> Result<(), BackendError> {
-        let mode = sesame_platform_unix::v1::publication::permissions(mode).map_err(|source| {
-            BackendError::Io {
-                operation: "mode mount root",
-                source,
-            }
-        })?;
+        let mode =
+            sesame_platform_unix::v1::publication::permissions(mode.bits()).map_err(|source| {
+                BackendError::Io {
+                    operation: "mode mount root",
+                    source,
+                }
+            })?;
         let root = rustix::fs::openat(
             CWD,
             mount_point,

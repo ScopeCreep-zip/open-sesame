@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# ProtectedAlloc is storage the codec decodes secrets into.
+dcbor = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }
 

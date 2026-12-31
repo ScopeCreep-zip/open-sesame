@@ -44,16 +44,20 @@ use crate::v1::catalog::ReplyError;
 use crate::v1::{catalog, default_apps, launch, spawn, watch};
 use anyhow::Context;
 use clap::Parser;
+use dcbor::TryClone;
 use sesame_bus::v1::dialler::{Asked, Dialler, LauncherQuestion};
 use sesame_daemon::v1::{DaemonIdentity, EventLoop, Shutdown, Wake};
 use sesame_fuzzy::v1::{FrecencyDb, SearchEngine};
 use sesame_layout::v1::Layout;
 use sesame_platform_linux_bus::v1::dbus::Session;
 use sesame_platform_linux_bus::v1::global_shortcuts::Activations;
+use sesame_types::v1::exact::Held;
+use sesame_types::v1::exact::identifier::{Identifier, Text};
 use sesame_types::v1::{
-    FACTOR_REPLY_TIMEOUT, ForgetResult, KeyCombo, KeyringFailure, LaunchExecuteRequest,
-    LaunchOutcome, LauncherRequest, OverlayRequest, PrivateCause, REPLY_TIMEOUT, Reply,
-    SecurityLevel, TrustProfileName, UsageResult, WindowManagerRequest, own_text,
+    FACTOR_REPLY_TIMEOUT, ForgetResult, KeyCombo, KeyringFailure, LaunchChoice,
+    LaunchExecuteRequest, LaunchForget, LaunchOutcome, LaunchQuery, LaunchUsage, LauncherRequest,
+    OverlayRequest, PrivateCause, REPLY_TIMEOUT, Reply, SecurityLevel, TrustProfileName,
+    UsageResult, WindowManagerRequest, own_text,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -108,12 +112,12 @@ fn standing_values(
 }
 
 fn app_standing(
-    app_id: &str,
+    app_id: &Identifier,
     standing: sesame_fuzzy::v1::Standing,
 ) -> Result<sesame_types::v1::AppStanding, ReplyError> {
     let (chosen, frecency) = standing_values(standing)?;
     Ok(sesame_types::v1::AppStanding {
-        app_id: own_text(app_id)?,
+        app_id: app_id.try_clone()?,
         chosen,
         frecency,
     })
@@ -124,7 +128,7 @@ fn usage_entry(
 ) -> Result<sesame_types::v1::UsageEntry, ReplyError> {
     let (chosen, frecency) = standing_values(usage.standing)?;
     Ok(sesame_types::v1::UsageEntry {
-        entry_id: usage.entry_id,
+        entry_id: Identifier::new(usage.entry_id).map_err(|_| ReplyError::Identifier)?,
         chosen,
         frecency,
     })
@@ -313,10 +317,33 @@ async fn next_activation(portal: &mut Option<PortalBinding>) -> Option<OverlayRe
     }
 }
 
+/// The answer to a `KeyringUnlock`.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "held boxed beside the request it answers, in `Finished::Unlock`"
+)]
+enum KeyringAnswer {
+    /// The secrets daemon's own, relayed as it was received.
+    Relayed(Held<Reply>),
+    /// Why it was given none.
+    Failed(Reply),
+}
+
+impl std::ops::Deref for KeyringAnswer {
+    type Target = Reply;
+
+    fn deref(&self) -> &Reply {
+        match self {
+            Self::Relayed(reply) => reply,
+            Self::Failed(reply) => reply,
+        }
+    }
+}
+
 /// A finished task.
 enum Finished {
     Launch(Box<(Asked<LaunchExecuteRequest>, launch::Completed)>),
-    Unlock(Box<(Asked<TrustProfileName>, Reply)>),
+    Unlock(Box<(Asked<TrustProfileName>, KeyringAnswer)>),
     /// An overlay activation, asked of the window manager and settled:
     /// nobody is owed an answer.
     Activation,
@@ -373,11 +400,15 @@ async fn next_finished(tasks: &mut JoinSet<Finished>) -> Box<Finished> {
     }
 }
 
+/// Why the enrollment was not read. A read that stopped, at its deadline or
+/// for want of storage, says nothing about the enrollment.
 fn keyring_enrollment(error: &sesame_auth::v1::AuthError) -> (KeyringFailure, Option<i32>) {
-    (
-        KeyringFailure::Enrollment(error.enrollment_failure()),
-        PrivateCause::errno(error),
-    )
+    let reason = if matches!(error, sesame_auth::v1::AuthError::MetadataStopped(_)) {
+        error.keyring_failure()
+    } else {
+        KeyringFailure::Enrollment(error.enrollment_failure())
+    };
+    (reason, PrivateCause::errno(error))
 }
 
 fn keyring_failure(profile: TrustProfileName, reason: KeyringFailure, errno: Option<i32>) -> Reply {
@@ -406,27 +437,18 @@ async fn keyring_unlock(
     profile: &TrustProfileName,
     failure_profile: TrustProfileName,
     deadline: tokio::time::Instant,
-) -> Reply {
-    let failed = |reason, errno| keyring_failure(failure_profile, reason, errno);
+) -> KeyringAnswer {
+    let failed =
+        |reason, errno| KeyringAnswer::Failed(keyring_failure(failure_profile, reason, errno));
     let factor = async {
         let store = sesame_daemon::v1::credential_store()
             .await
             .ok_or((KeyringFailure::StoreUnreachable, None))?;
-        let (_, keying) = owner
-            .scope::<sesame_auth::v1::VaultMetadata>()
-            .run(tokio::time::sleep_until(deadline), |scope| {
-                sesame_auth::v1::VaultMetadata::load_keying(scope, layout, profile)
-            })
-            .await
-            .map_err(|stop| match stop {
-                sesame_types::v1::exact::driver::Stopped::Deadline => {
-                    (KeyringFailure::TimedOut, None)
-                }
-                sesame_types::v1::exact::driver::Stopped::Refused => {
-                    (KeyringFailure::StorageUnavailable, None)
-                }
-            })?
-            .map_err(|error| keyring_enrollment(&error))?;
+        let expiry = tokio::time::sleep_until(deadline);
+        let (_, keying) =
+            sesame_auth::v1::VaultMetadata::load_keying(&owner.scope(), layout, profile, expiry)
+                .await
+                .map_err(|error| keyring_enrollment(&error))?;
         sesame_auth::v1::VaultAuthBackend::unlock(
             &sesame_auth::v1::PlatformKeyringBackend::new(store),
             profile,
@@ -468,7 +490,7 @@ async fn keyring_unlock(
                 answer = reply.name(),
                 "keyring factor submitted"
             );
-            reply
+            KeyringAnswer::Relayed(reply)
         }
         Ok(_) => failed(KeyringFailure::Unconfirmed, None),
         Err(error) => failed(KeyringFailure::Unconfirmed, PrivateCause::errno(&error)),
@@ -487,7 +509,7 @@ async fn activate_overlay(client: &Dialler, activation: OverlayRequest) {
         .ask(&request, SecurityLevel::Internal, REPLY_TIMEOUT)
         .await
     {
-        Ok(Reply::WmActivateOverlay) => {}
+        Ok(reply) if matches!(*reply, Reply::WmActivateOverlay) => {}
         Ok(reply) => tracing::warn!(
             activation = activation.id(),
             reply = reply.name(),
@@ -507,7 +529,7 @@ fn select_query_profile(
     open: impl FnOnce(&TrustProfileName) -> anyhow::Result<FrecencyDb>,
 ) -> Result<(), ReplyError> {
     if let Some(profile) = requested.filter(|p| *p != engine.profile()) {
-        let retained = TrustProfileName::try_from(profile)?;
+        let retained = profile.try_clone()?;
         let db = open(profile).map_err(usage_storage)?;
         engine
             .switch_profile(retained, db)
@@ -528,7 +550,7 @@ impl Daemon {
         query: &str,
         max_results: u32,
         profile: Option<&TrustProfileName>,
-        window_app_ids: &[String],
+        window_app_ids: &[Identifier],
     ) -> Result<Reply, ReplyError> {
         select_query_profile(&mut self.engine, profile, |p| {
             open_frecency(&self.launcher.layout, p)
@@ -545,7 +567,7 @@ impl Daemon {
         }
         let mut standings = Vec::new();
         for app_id in window_app_ids {
-            let Some(entry) = self.catalog.unique(app_id) else {
+            let Some(entry) = self.catalog.unique(app_id.as_str()) else {
                 continue;
             };
             let standing = self.engine.standing(query, entry.id());
@@ -609,7 +631,7 @@ impl Daemon {
     ) -> Result<Reply, ReplyError> {
         let Some(profile) = usage_profile(profile_or_default(profile))? else {
             return Ok(Reply::LaunchUsage {
-                profile: TrustProfileName::try_from(self.engine.profile())?,
+                profile: self.engine.profile().try_clone()?,
                 usage: UsageResult::InvalidProfile,
             });
         };
@@ -655,7 +677,7 @@ impl Daemon {
     ) -> Result<Reply, ReplyError> {
         let Some(profile) = usage_profile(profile_or_default(profile))? else {
             return Ok(Reply::LaunchForget {
-                profile: TrustProfileName::try_from(self.engine.profile())?,
+                profile: self.engine.profile().try_clone()?,
                 forgotten: ForgetResult::InvalidProfile,
             });
         };
@@ -677,12 +699,15 @@ impl Daemon {
         let forget = match target {
             ForgetTarget::All => Forget::All,
             ForgetTarget::App { name, query } => {
-                let Some(entry) = self.catalog.unique(name) else {
+                let Some(entry) = self.catalog.unique(name.as_str()) else {
                     return ForgetResult::Unresolved;
                 };
                 let entry_id = entry.id();
                 match query {
-                    Some(query) => Forget::Choice { entry_id, query },
+                    Some(query) => Forget::Choice {
+                        entry_id,
+                        query: query.as_str(),
+                    },
                     None => Forget::Entry(entry_id),
                 }
             }
@@ -729,7 +754,7 @@ impl Daemon {
     /// answered now, as failed.
     async fn begin_keyring_unlock(&mut self, owed: Asked<TrustProfileName>) {
         // Reserve the correlated failure before contacting the credential store.
-        let failure_profile = match TrustProfileName::try_from(owed.request()) {
+        let failure_profile = match owed.request().try_clone() {
             Ok(profile) => profile,
             Err(error) => {
                 tracing::error!(
@@ -827,7 +852,7 @@ impl Daemon {
                     self.record_use(
                         &used.entry_id,
                         &used.profile,
-                        owed.request().query.as_deref(),
+                        owed.request().query.as_ref().map(Text::as_str),
                     );
                 }
                 let reply = Reply::LaunchExecute {
@@ -846,7 +871,7 @@ impl Daemon {
     /// to on this desktop, from its `mimeapps.list` files as they are now
     /// (`Layout::mimeapps_lists`) and the catalog, and the application each
     /// of `launch_names` resolves to in the catalog.
-    fn default_apps(&self, launch_names: &[String]) -> Result<Reply, ReplyError> {
+    fn default_apps(&self, launch_names: &[Identifier]) -> Result<Reply, ReplyError> {
         let resolved = sesame_types::v1::ResolvedApps {
             roles: default_apps::role_apps(&self.launcher.layout, &self.catalog)?,
             launches: default_apps::resolve_launches(launch_names, &self.catalog)?,
@@ -861,26 +886,43 @@ impl Daemon {
     /// Serve `request`, which `asker` asked and `owed` answers; a launch
     /// and a keyring unlock are begun and answered when they finish.
     async fn handle(&mut self, owed: Asked<LauncherRequest>) {
-        let request = owed.request();
-        tracing::debug!(request = request.name(), asker = %owed.asker().name, "asked");
+        tracing::debug!(
+            request = owed.request().name(),
+            asker = owed.asker().principal().name(),
+            "asked"
+        );
         match owed.launcher() {
             LauncherQuestion::Query(asked) => {
-                let (query, limit, profile, windows) = asked.request();
-                let reply = self.query(query, *limit, profile.as_ref(), windows);
+                let LaunchQuery {
+                    query,
+                    max_results,
+                    profile,
+                    window_app_ids,
+                } = asked.request();
+                let reply = self.query(
+                    query.as_str(),
+                    *max_results,
+                    profile.as_ref(),
+                    window_app_ids,
+                );
                 answer_prepared(asked, reply).await;
             }
             LauncherQuestion::Choice(asked) => {
-                let (app, query, profile) = asked.request();
-                let reply = self.choice(app, query, profile.as_ref());
+                let LaunchChoice {
+                    app_id,
+                    query,
+                    profile,
+                } = asked.request();
+                let reply = self.choice(app_id.as_str(), query.as_str(), profile.as_ref());
                 answer_prepared(asked, reply).await;
             }
             LauncherQuestion::Usage(asked) => {
-                let (profile, query) = asked.request();
-                let reply = self.usage(profile.as_ref(), query.as_deref());
+                let LaunchUsage { profile, query } = asked.request();
+                let reply = self.usage(profile.as_ref(), query.as_ref().map(Text::as_str));
                 answer_prepared(asked, reply).await;
             }
             LauncherQuestion::Forget(asked) => {
-                let (profile, target) = asked.request();
+                let LaunchForget { profile, target } = asked.request();
                 let reply = self.forget(profile.as_ref(), target);
                 answer_prepared(asked, reply).await;
             }
@@ -1250,7 +1292,7 @@ mod tests {
                 standing,
             };
             for error in [
-                app_standing("files", standing).unwrap_err(),
+                app_standing(&Identifier::new("files").unwrap(), standing).unwrap_err(),
                 usage_entry(usage).unwrap_err(),
             ] {
                 assert!(matches!(error, ReplyError::Frecency(_)));
@@ -1334,6 +1376,11 @@ mod tests {
             assert_eq!(log.contains("errno=13"), errno.is_some());
             assert!(!log.contains("private-marker"));
         }
+        // The read's own timer can end it before the unlock's does.
+        assert_eq!(
+            keyring_enrollment(&sesame_types::v1::exact::driver::Stopped::Deadline.into()),
+            (KeyringFailure::TimedOut, None)
+        );
     }
 
     #[test]
@@ -1341,12 +1388,8 @@ mod tests {
         let profile = TrustProfileName::try_from("work").unwrap();
         let other = TrustProfileName::try_from("other").unwrap();
         let factor = Reply::Factor {
-            accepted: true,
-            unlock_complete: true,
-            remaining_factors: vec![],
-            remaining_additional: 0,
             profile: profile.clone(),
-            error: None,
+            outcome: sesame_types::v1::FactorOutcome::Unlocked,
         };
         assert!(is_factor_answer(&factor, &profile));
         assert!(!is_factor_answer(&factor, &other));

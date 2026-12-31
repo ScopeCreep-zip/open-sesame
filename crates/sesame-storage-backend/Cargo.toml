@@ -15,5 +15,14 @@ workspace = true
 # platform crate, or wire protocol is a dependency in any category.
 sesame-storage-types = { workspace = true }
 sesame-types = { workspace = true }
-serde = { workspace = true }
+dcbor = { workspace = true }
 thiserror = { workspace = true }
+
+# The one reading of a `stat` every backend makes of the path it manages
+# (`specification::Node`).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+sesame-types = { workspace = true, features = ["test-seams"] }
+tempfile = { workspace = true }

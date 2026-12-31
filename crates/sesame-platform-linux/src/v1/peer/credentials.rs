@@ -11,7 +11,7 @@ use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 use libc::c_int;
-use sesame_types::v1::PeerAttestation;
+use sesame_types::v1::{PeerAttestation, PeerAttestations};
 
 use super::PeerError;
 use super::abi::{self, PIDFD_INFO_CGROUPID, PIDFD_INFO_CREDS, PIDFD_INFO_PID, PidfdInfo};
@@ -166,17 +166,15 @@ pub fn capture(socket: BorrowedFd<'_>) -> Result<PeerIdentity, PeerError> {
     })
 }
 
-/// The members of [`PeerAttestation`] the running kernel lacks, in their
-/// own order. Each is asked of the kernel with the call [`capture`] and
-/// the listener make of it, on a socket pair and a pidfd of this process,
-/// as `sandbox::kernel_gaps` asks the sandbox's. It takes no privilege,
-/// needs no helper and changes nothing. A member that cannot be asked is
-/// absent.
+/// The members of [`PeerAttestation`] the running kernel lacks. Each is
+/// asked of the kernel with the call [`capture`] and the listener make of
+/// it, on a socket pair and a pidfd of this process, as
+/// `sandbox::kernel_gaps` asks the sandbox's. It takes no privilege, needs
+/// no helper and changes nothing. A member that cannot be asked is absent.
 #[must_use]
-pub fn absent() -> Vec<PeerAttestation> {
-    PeerAttestation::ALL
-        .iter()
-        .copied()
+pub fn absent() -> PeerAttestations {
+    PeerAttestations::ALL
+        .members()
         .filter(|member| !present(*member))
         .collect()
 }
@@ -464,9 +462,6 @@ mod tests {
     #[test]
     fn the_kernels_absent_members_are_the_ones_admission_and_the_listener_lack() {
         let lacking = absent();
-        let mut ordered = lacking.clone();
-        ordered.sort();
-        assert_eq!(lacking, ordered, "in the kind's own order");
         let (socket, _peer) = rustix::net::socketpair(
             rustix::net::AddressFamily::UNIX,
             rustix::net::SocketType::SEQPACKET,
@@ -476,7 +471,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             capture(socket.as_fd()).is_ok(),
-            !lacking.iter().any(|member| member.required()),
+            !lacking.members().any(PeerAttestation::required),
             "{lacking:?}"
         );
         let held = crate::v1::peer::listener::hold_options(socket.as_fd());
@@ -484,7 +479,7 @@ mod tests {
             held.is_ok_and(|held| held
                 .unsupported
                 .contains(&crate::v1::peer::listener::SO_PASSRIGHTS)),
-            lacking.contains(&PeerAttestation::DescriptorRefusal),
+            lacking.contains(PeerAttestation::DescriptorRefusal),
             "{lacking:?}"
         );
     }

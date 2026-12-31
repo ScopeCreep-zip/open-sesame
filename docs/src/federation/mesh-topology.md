@@ -2,8 +2,9 @@
 
 > **Design Intent.** This page describes a peer-to-peer federation mesh where Open Sesame
 > installations synchronize state without a central authority. The identity model
-> (`InstallationId`, `OrganizationNamespace`), Noise IK transport (`core-ipc`), and attestation
-> types (`Attestation::RemoteAttestation`) exist in the type system today. The gossip protocol,
+> (`InstallationId`, `OrganizationNamespace`) and attestation types
+> (`Attestation::RemoteAttestation`) exist in the type system today, and the local bus
+> (`sesame-bus`) already runs over Noise IK. The gossip protocol,
 > CRDT-based state merging, and convergence guarantees described below are architectural
 > targets.
 

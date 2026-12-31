@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use sesame_layout::v1::Layout;
 use sesame_storage_protocol::v1::{
-    self as helper, AuditCustodyRequest, CallError, CustodyOperation, CustodyResult,
-    HelperCapability, HelperError, HelperErrorCode, MAX_MESSAGE_SIZE,
+    self as helper, AuditCustodyRequest, CallError, CustodyOperation, CustodyResult, HelperError,
+    HelperErrorCode, MAX_MESSAGE_SIZE,
 };
 use sesame_types::v1::exact::driver::Governance;
 use sesame_types::v1::{
-    AuditCheckpoint, AuditGenesis, ConnectionMeter, CustodyAcknowledgement, Error, GuardedRecord,
-    Result,
+    AuditCheckpoint, AuditGenesis, AuditHash, ConnectionMeter, CustodyAcknowledgement, Error,
+    GuardedRecord, HelperCapability, InstallationUuid, Result,
 };
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ type Failure = AsyncCallError<Unanswered>;
 
 /// Custody of one installation's audit checkpoints, at the helper.
 pub struct RemoteCustody {
-    installation: Uuid,
+    installation: InstallationUuid,
     genesis: AuditGenesis,
     authority: [u8; 32],
     channel: Channel,
@@ -52,7 +52,7 @@ impl RemoteCustody {
         owner: &Arc<Governance>,
         io: &impl ExchangeClock,
         layout: &Layout,
-        installation: Uuid,
+        installation: InstallationUuid,
         audit_authority: [u8; 32],
     ) -> Result<Self> {
         Self::enrolled(owner, io, layout, installation, audit_authority)
@@ -78,15 +78,10 @@ impl RemoteCustody {
         owner: &Arc<Governance>,
         io: &impl ExchangeClock,
         layout: &Layout,
-        installation: Uuid,
+        installation: InstallationUuid,
         audit_authority: [u8; 32],
     ) -> Result<Option<Self>> {
-        let mut channel = Channel {
-            owner: Arc::clone(owner),
-            helper: Arc::new(Helper::of(layout)?),
-            connection: None,
-            meter: Arc::new(ConnectionMeter::default()),
-        };
+        let mut channel = Channel::of(owner, layout)?;
         let asked = channel
             .request(io, installation, CustodyOperation::Retained)
             .await;
@@ -99,12 +94,10 @@ impl RemoteCustody {
             checkpoint,
         } = *result
         else {
-            return Err(Error::Other(format!(
-                "the storage helper answers the retained audit history of installation \
-                 {installation} with an acknowledgement"
-            )));
+            return Err(another_answer("the retained audit history", &result));
         };
         let origin = genesis.verify(genesis.log_id, installation, &audit_authority)?;
+        let custody_authority = *custody_authority.as_array();
         if custody_authority == audit_authority {
             return Err(Error::Other(
                 "the audit signing authority and the custody authority are one key; custody is \
@@ -126,6 +119,35 @@ impl RemoteCustody {
         }))
     }
 
+    /// The digest under `hash` of the checkpoint journal the helper holds of
+    /// `installation`'s history in an earlier schema, or `None` where it
+    /// holds none. A new genesis names it
+    /// (`provisioned::EarlierHistory::resolve`).
+    ///
+    /// # Errors
+    ///
+    /// The helper is not reached, is of another protocol or refuses.
+    pub async fn sealed(
+        owner: &Arc<Governance>,
+        io: &impl ExchangeClock,
+        layout: &Layout,
+        installation: InstallationUuid,
+        hash: AuditHash,
+    ) -> Result<Option<[u8; 32]>> {
+        let asked = Channel::of(owner, layout)?
+            .request(io, installation, CustodyOperation::Sealed { hash })
+            .await;
+        let Asked::Answered(result) = asked.map_err(not_answered)? else {
+            return Err(Error::Other(
+                "the storage helper answers the earlier audit history as one not enrolled".into(),
+            ));
+        };
+        match *result {
+            CustodyResult::Sealed { journal } => Ok(journal.map(|digest| *digest.as_array())),
+            other => Err(another_answer("the earlier audit history", &other)),
+        }
+    }
+
     /// The count of this custody's connection to the helper.
     #[must_use]
     pub fn meter(&self) -> Arc<ConnectionMeter> {
@@ -144,7 +166,7 @@ impl RemoteCustody {
         owner: &Arc<Governance>,
         io: &impl Steps<Io: ExchangeClock>,
         layout: &Layout,
-        installation: Uuid,
+        installation: InstallationUuid,
         audit_authority: [u8; 32],
         enroll: impl AsyncFnOnce() -> Result<()>,
     ) -> Result<Self> {
@@ -178,7 +200,7 @@ impl RemoteCustody {
     ) -> Result<CustodyAcknowledgement> {
         checkpoint.verify(
             self.genesis.digest(),
-            &self.genesis.authority,
+            self.genesis.authority.as_array(),
             checkpoint.sequence,
             checkpoint.head,
         )?;
@@ -186,7 +208,7 @@ impl RemoteCustody {
             .call(
                 io,
                 CustodyOperation::Acknowledge {
-                    checkpoint: checkpoint.clone(),
+                    checkpoint: *checkpoint,
                 },
             )
             .await?
@@ -195,11 +217,10 @@ impl RemoteCustody {
                 acknowledgement.verify(&self.authority, checkpoint)?;
                 Ok(acknowledgement)
             }
-            CustodyResult::Retained { .. } => Err(Error::Other(format!(
-                "the storage helper answers the acknowledgement of the audit checkpoint at \
-                 sequence {} with its retained checkpoint",
-                checkpoint.sequence
-            ))),
+            other => Err(another_answer(
+                "a retained checkpoint's acknowledgement",
+                &other,
+            )),
         }
     }
 
@@ -316,6 +337,14 @@ impl Drop for Attempt<'_> {
     }
 }
 
+/// A reply of another kind than `asked` is answered with.
+fn another_answer(asked: &str, answer: &CustodyResult) -> Error {
+    Error::Other(format!(
+        "the storage helper answers {asked} with {}",
+        answer.kind()
+    ))
+}
+
 fn not_answered(error: Failure) -> Error {
     Error::audit_custody("audit custody is not answered")(error)
 }
@@ -356,17 +385,14 @@ impl<I: ExchangeClock> HistoricalCheckpointCustody<I> for RemoteCustody {
                 let checkpoint = &proof.checkpoint;
                 checkpoint.verify(
                     self.genesis.digest(),
-                    &self.genesis.authority,
+                    self.genesis.authority.as_array(),
                     sequence,
                     checkpoint.head,
                 )?;
                 proof.verify(&self.authority, checkpoint)?;
                 Ok(proof)
             }
-            CustodyResult::Retained { .. } => Err(Error::Other(format!(
-                "the storage helper answers the audit checkpoint at sequence {sequence} with its \
-                 retained checkpoint"
-            ))),
+            other => Err(another_answer("a historical audit checkpoint", &other)),
         }
     }
 }
@@ -378,10 +404,10 @@ impl<I: ExchangeClock> CheckpointCustody<I> for RemoteCustody {
                 genesis,
                 custody_authority,
                 checkpoint,
-            } if genesis == self.genesis && custody_authority == self.authority => {
+            } if genesis == self.genesis && *custody_authority.as_array() == self.authority => {
                 checkpoint.verify(
                     self.genesis.digest(),
-                    &self.genesis.authority,
+                    self.genesis.authority.as_array(),
                     checkpoint.sequence,
                     checkpoint.head,
                 )?;
@@ -393,11 +419,7 @@ impl<I: ExchangeClock> CheckpointCustody<I> for RemoteCustody {
                  its genesis or authority differs"
                     .into(),
             )),
-            CustodyResult::Acknowledged(_) => Err(Error::Other(
-                "the storage helper answers the retained audit checkpoint with an \
-                 acknowledgement"
-                    .into(),
-            )),
+            other => Err(another_answer("the retained audit checkpoint", &other)),
         }
     }
 
@@ -411,8 +433,8 @@ impl<I: ExchangeClock> CheckpointCustody<I> for RemoteCustody {
             .call(
                 io,
                 CustodyOperation::Commit {
-                    expected: expected.clone(),
-                    next: next.clone(),
+                    expected: *expected,
+                    next: *next,
                 },
             )
             .await?
@@ -421,11 +443,7 @@ impl<I: ExchangeClock> CheckpointCustody<I> for RemoteCustody {
                 acknowledgement.verify(&self.authority, next)?;
                 Ok(acknowledgement)
             }
-            CustodyResult::Retained { .. } => Err(Error::Other(format!(
-                "the storage helper answers the commit of the audit checkpoint at sequence {} \
-                 with its retained checkpoint",
-                next.sequence
-            ))),
+            other => Err(another_answer("an audit checkpoint's commit", &other)),
         }
     }
 }
@@ -533,7 +551,7 @@ impl Helper {
                 &mut connection,
                 &Uuid::new_v4().to_string(),
                 env!("CARGO_PKG_VERSION"),
-                &[HelperCapability::AuditCustody],
+                HelperCapability::AuditCustody.into(),
             )
             .await
             .map_err(|error| match error {
@@ -580,12 +598,22 @@ enum Asked {
 }
 
 impl Channel {
+    /// The channel to the helper `layout` places, no connection opened yet.
+    fn of(owner: &Arc<Governance>, layout: &Layout) -> Result<Self> {
+        Ok(Self {
+            owner: Arc::clone(owner),
+            helper: Arc::new(Helper::of(layout)?),
+            connection: None,
+            meter: Arc::new(ConnectionMeter::default()),
+        })
+    }
+
     /// Negotiate on each new connection. Keep the original encoded operation
     /// across the single reconnect allowed after a refused send.
     async fn request(
         &mut self,
         io: &impl ExchangeClock,
-        installation_id: Uuid,
+        installation_id: InstallationUuid,
         operation: CustodyOperation,
     ) -> std::result::Result<Asked, Failure> {
         let scheduler = sesame_storage_tokio::v1::TokioIo::new(io.expires(), CustodyErrors);
@@ -618,7 +646,9 @@ impl Channel {
             )
             .await
         {
-            Ok(result) => Ok(Asked::Answered(Box::new(result))),
+            // Custody's answer is public and of fixed width: it is copied out
+            // of the reply, which is released here.
+            Ok(result) => Ok(Asked::Answered(Box::new(*result))),
             Err(AsyncCallError::Call(CallError::Helper(HelperError {
                 code: HelperErrorCode::PreconditionUnmet,
             }))) => Ok(Asked::NotEnrolled),
@@ -753,7 +783,7 @@ mod tests {
                 measured.held,
                 measured.opened,
                 measured.closed_by_peer,
-                measured.completed,
+                measured.completed(),
                 measured.failed
             ),
             (true, 1, 1, 1, 0)
@@ -796,7 +826,7 @@ mod tests {
         .await;
         let measured = meter.measured();
         assert_eq!(
-            (measured.held, measured.failed, measured.completed),
+            (measured.held, measured.failed, measured.completed()),
             (false, 1, 0)
         );
         let failure = not_answered(answer.unwrap_err());

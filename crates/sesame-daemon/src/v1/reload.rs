@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sesame_bus::v1::dialler::Dialler;
 use sesame_config::v1::{ConfigSnapshot, ConfigState};
 use sesame_types::v1::{
-    ApplicationFailure, ConfigApplication, ConfigConsumerStatus, ConfigRevision, Event,
-    PrivateCause, ReconcileStatus, RestartField,
+    ApplicationFailure, ConfigApplication, ConfigAttempt, ConfigConsumerStatus, ConfigRevision,
+    Event, PrivateCause, ReconcileStatus, RestartField,
 };
-use uuid::Uuid;
 
 #[derive(Debug)]
 struct Applied {
@@ -180,7 +179,7 @@ impl ConfigApplicationState {
     pub(crate) fn begin(&self) -> anyhow::Result<Reload> {
         let snapshot = self.observed.snapshot()?;
         snapshot.status.reconciliation.into_result()?;
-        let attempt = Uuid::new_v4();
+        let attempt = ConfigAttempt::new();
         let fields = {
             let mut applied = self.lock();
             let fields = self.restart_fields(&snapshot, applied.snapshot.as_ref())?;
@@ -215,7 +214,7 @@ pub struct Reload {
     /// Coherent candidate to prepare and apply. Boxed: a reload travels in
     /// every daemon's wake-up enum beside small variants.
     pub snapshot: Box<ConfigSnapshot>,
-    attempt: Uuid,
+    attempt: ConfigAttempt,
     state: ConfigApplicationState,
     finished: bool,
 }
@@ -223,7 +222,7 @@ pub struct Reload {
 impl Reload {
     /// Correlates an asynchronous resource acknowledgement with this attempt.
     #[must_use]
-    pub fn attempt(&self) -> Uuid {
+    pub fn attempt(&self) -> ConfigAttempt {
         self.attempt
     }
 
@@ -348,7 +347,11 @@ mod tests {
         let state = watch.application();
         let mut previous = state.observed.snapshot().unwrap();
         let installation = |machine| {
-            sesame_config::v1::InstallationConfig::new(Uuid::from_u128(7), None, Some(machine))
+            sesame_config::v1::InstallationConfig::new(
+                uuid::Uuid::from_u128(7),
+                None,
+                Some(machine),
+            )
         };
         previous.installation = Some(installation("one"));
         let mut candidate = previous.clone();

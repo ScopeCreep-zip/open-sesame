@@ -1,28 +1,46 @@
 //! The PDS daemons: the one definition of each daemon's name, which is
 //! also its bus identity (its keypair name) and its seccomp profile name.
 
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
+
+use super::exact::identifier::Build;
+
 /// A PDS daemon.
-/// Wire variants: 0 `Profile`, 1 `Secrets`, 2 `Wm`, 3 `Launcher`, 4 `Clipboard`,
-/// 5 `Input`, 6 `Snippets`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
 )]
 #[repr(u8)]
 pub enum Daemon {
     /// The bus server and profile orchestrator.
-    Profile = 0,
+    #[cbor(n = 0)]
+    Profile,
     /// The secrets broker.
-    Secrets = 1,
+    #[cbor(n = 1)]
+    Secrets,
     /// The window switcher overlay.
-    Wm = 2,
+    #[cbor(n = 2)]
+    Wm,
     /// The application launcher.
-    Launcher = 3,
+    #[cbor(n = 3)]
+    Launcher,
     /// The clipboard history.
-    Clipboard = 4,
+    #[cbor(n = 4)]
+    Clipboard,
     /// The keyboard capture.
-    Input = 5,
+    #[cbor(n = 5)]
+    Input,
     /// The snippets.
-    Snippets = 6,
+    #[cbor(n = 6)]
+    Snippets,
 }
 
 // Each executable name is also the bus identity and the keypair name.
@@ -116,15 +134,15 @@ impl Daemon {
     /// to start applications. The secrets daemon alone has a network
     /// namespace of its own.
     #[must_use]
-    pub const fn unit_protections(self) -> &'static [super::UnitProtection] {
+    pub const fn unit_protections(self) -> super::UnitProtections {
         use super::UnitProtection::{Home, Network, SessionBus, System};
-        match self {
+        super::UnitProtections::of(match self {
             Self::Secrets => &[System, Home, SessionBus, Network],
             Self::Launcher => &[System, Home],
             Self::Profile | Self::Wm | Self::Clipboard | Self::Input | Self::Snippets => {
                 &[System, Home, SessionBus]
             }
-        }
+        })
     }
 
     /// The directories the daemon writes in, which its service keeps
@@ -181,14 +199,14 @@ impl Daemon {
 }
 
 /// A session identity. A recorded identity alone grants no clearance.
-/// Wire variants: 0 `Daemon` (0 `daemon`), 1 `User`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum Principal {
-    Daemon(Daemon) = 0,
+    #[cbor(n = 0)]
+    Daemon(Daemon),
     /// The CLI uses the user's own key. Confined daemons only receive their own key.
-    User = 1,
+    #[cbor(n = 1)]
+    User,
 }
 
 impl Principal {
@@ -283,67 +301,6 @@ impl std::fmt::Display for Daemon {
     }
 }
 
-// Only distinct members travel; bit positions are an inline storage detail.
-macro_rules! members {
-    ($set:ident, $member:ident, $description:literal, $($name:ident = $code:literal => $label:literal),+ $(,)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
-        #[repr(u8)]
-        pub enum $member { $($name = $code),+ }
-
-        configuration_names!($member { $($name => $label),+ });
-        const _: () = assert!($member::ALL.len() <= u32::BITS as usize);
-
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-        pub struct $set(u32);
-
-        impl super::exact::Members for $set {
-            type Item = $member;
-
-            fn insert(&mut self, item: Self::Item) -> bool {
-                let previous = self.0;
-                self.0 |= 1 << (item as u8);
-                self.0 != previous
-            }
-
-            fn members(&self) -> impl Iterator<Item = Self::Item> + '_ {
-                $member::ALL.into_iter().filter(|item| self.0 & (1 << (*item as u8)) != 0)
-            }
-        }
-
-        impl $set {
-            /// # Errors
-            /// Rejects repeated declarations before reporting the set.
-            pub fn new(items: impl IntoIterator<Item = $member>) -> Result<Self, &'static str> {
-                use super::exact::Members;
-                let mut set = Self::default();
-                for item in items {
-                    if !set.insert(item) {
-                        return Err(concat!("repeated ", $description));
-                    }
-                }
-                Ok(set)
-            }
-
-            pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-                super::exact::Members::members(self).map($member::name)
-            }
-        }
-
-        impl serde::Serialize for $set {
-            fn serialize<S: serde::Serializer>(&self, writer: S) -> Result<S::Ok, S::Error> {
-                serde::Serialize::serialize(&super::exact::Distinct(*self), writer)
-            }
-        }
-
-        impl<'de> serde::Deserialize<'de> for $set {
-            fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-                let super::exact::Distinct(set) = serde::Deserialize::deserialize(reader)?;
-                Ok(set)
-            }
-        }
-    };
-}
-
 members!(BusCapabilities, BusCapability, "bus capability",
     Wm = 0 => "wm", WindowSwitcher = 1 => "window-switcher",
     Launcher = 2 => "launcher", FuzzySearch = 3 => "fuzzy-search",
@@ -366,34 +323,36 @@ members!(DaemonCapabilities, DaemonCapability, "daemon capability",
 /// What a daemon announces of itself on the bus (`DaemonStarted`): sent at
 /// startup and again by its client after each key rotation, so the two
 /// are the same value.
-/// Wire keys: 0 `incarnation`, 1 `version`, 2 `capabilities`, 3 `confinement`, 4 `process`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct DaemonAnnouncement {
     /// The process's incarnation: made once when the process starts and
     /// the same in every announcement it sends. A daemon's id is its
     /// key's, which a rotation changes and a restart does not; the
     /// incarnation is the reverse. A daemon announced under an incarnation
     /// other than the one it last announced has started again.
-    pub incarnation: uuid::Uuid,
-    #[serde(with = "super::exact::identifier::build")]
-    pub version: String,
+    #[cbor(n = 0)]
+    pub incarnation: super::Incarnation,
+    #[cbor(n = 1)]
+    pub version: Build,
     /// Its bus capabilities.
+    #[cbor(n = 2)]
     pub capabilities: BusCapabilities,
     /// What it runs confined by, as it applied it.
+    #[cbor(n = 3)]
     pub confinement: super::Confinement,
     /// What its process runs under beside its confinement, read before its
     /// sandbox applied.
+    #[cbor(n = 4)]
     pub process: super::ProcessEnforcement,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
 
     #[test]
     fn capability_sets_refuse_duplicates_and_unknown_members() {
-        use crate::v1::{archive, exact};
         assert_eq!(
             BusCapabilities::new([BusCapability::Wm; 2]),
             Err("repeated bus capability")
@@ -402,26 +361,53 @@ mod tests {
             DaemonCapabilities::new([DaemonCapability::Notify; 2]),
             Err("repeated daemon capability")
         );
-        for bytes in [b"\x02\x01\x01".as_slice(), b"\x01\x11", b"\x02\x00"] {
-            assert!(exact::decode::<BusCapabilities>(bytes).is_err());
-            assert!(exact::decode::<DaemonCapabilities>(bytes).is_err());
-        }
-        assert!(archive::decode::<BusCapabilities>(br#"["Wm","Wm"]"#).is_err());
-        assert!(archive::decode::<DaemonCapabilities>(br#"["Notify","Notify"]"#).is_err());
-        assert_eq!(
-            exact::decode::<BusCapabilities>(b"\x02\x01\x00")
-                .unwrap()
-                .names()
-                .collect::<Vec<_>>(),
-            ["wm", "window-switcher"]
+        // A set is the integer of its members' bits: 3 is the first two.
+        vector(
+            &BusCapabilities::new([BusCapability::WindowSwitcher, BusCapability::Wm]).unwrap(),
+            &[0x03],
         );
-        assert_eq!(
-            exact::decode::<DaemonCapabilities>(b"\x02\x10\x00")
-                .unwrap()
-                .names()
-                .collect::<Vec<_>>(),
-            ["BusClient", "Custody"]
+        vector(&BusCapabilities::default(), &[0x00]);
+        complete(&[0x03], |set: &BusCapabilities| {
+            assert_eq!(set.names().collect::<Vec<_>>(), ["wm", "window-switcher"]);
+        });
+        // Bits 0 and 16: the first and the last daemon capability.
+        complete(
+            &[0x1a, 0x00, 0x01, 0x00, 0x01],
+            |set: &DaemonCapabilities| {
+                assert_eq!(set.names().collect::<Vec<_>>(), ["BusClient", "Custody"]);
+            },
         );
+        // Eleven bus capabilities and seventeen daemon capabilities: the
+        // next bit of each is no member's.
+        vector(
+            &BusCapabilities::new(BusCapability::ALL).unwrap(),
+            &[0x19, 0x07, 0xff],
+        );
+        refuses::<BusCapabilities>(&[0x19, 0x08, 0x00]);
+        refuses::<DaemonCapabilities>(&[0x1a, 0x00, 0x02, 0x00, 0x00]);
+        // A sequence of members is no set.
+        refuses::<BusCapabilities>(&[0x82, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn a_daemon_and_a_principal_are_stated_by_number() {
+        use Daemon::{Clipboard, Input, Launcher, Profile, Secrets, Snippets, Wm};
+        wire_cases(&[
+            (&[0x00][..], Profile),
+            (&[0x01], Secrets),
+            (&[0x02], Wm),
+            (&[0x03], Launcher),
+            (&[0x04], Clipboard),
+            (&[0x05], Input),
+            (&[0x06], Snippets),
+        ]);
+        wire_cases(&[
+            (&[0x82, 0x00, 0x03][..], Principal::Daemon(Launcher)),
+            (&[0x01], Principal::User),
+        ]);
+        // A daemon the registry does not hold, and a name in place of a number.
+        refuses::<Principal>(&[0x82, 0x00, 0x07]);
+        refuses::<Principal>(b"\x64user");
     }
 
     #[test]

@@ -26,9 +26,8 @@
 
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes, TryClone, TryReserveError};
 use sesame_platform_linux::v1::membership::{CgroupScope, ScopeEvents, ScopeHandle};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyFile, Hold, TrustedDirectory, held};
 use sesame_storage_engine::v1::authentication::AuthorizationError;
@@ -45,8 +44,10 @@ use sesame_storage_types::v1::session::{
     LaunchOutcome, LeaseRecord, LeaseReference, LeaseState, SessionBootMismatch, SessionStatus,
     SuspensionReason,
 };
-use sesame_types::v1::exact::driver::Governance;
-use sesame_types::v1::{LEASE_ATTACH_DEADLINE, PrivateCause, archive};
+use sesame_types::v1::exact::driver::{Carries, Governance};
+use sesame_types::v1::exact::duration::WallTime;
+use sesame_types::v1::exact::{self, Decode, Encode, EncodeError, Payload};
+use sesame_types::v1::{LEASE_ATTACH_DEADLINE, PrivateCause};
 
 use super::authentication::context::{AuthenticatedClient, PlanBinding};
 
@@ -94,7 +95,7 @@ const WRITER_LOCK: &str = "leases.lock";
 
 /// Names of records and holds: `lease.<id>.<generation>.<suffix>`.
 const NAME_PREFIX: &str = "lease.";
-const RECORD_SUFFIX: &str = ".json";
+const RECORD_SUFFIX: &str = ".record";
 const SCOPE_SUFFIX: &str = ".scope";
 const HOLD_SUFFIX: &str = ".ref";
 
@@ -112,11 +113,12 @@ pub enum LeaseCustodyError {
     #[error("lease record encoding failed")]
     Encoding(#[source] PrivateCause),
     #[error("lease storage unavailable")]
-    Storage(#[from] std::collections::TryReserveError),
+    Storage(#[from] TryReserveError),
     #[error("scope evidence contradicts unconsumed lease; recovery required")]
     UnexpectedScope,
+    /// The record is over its bound, or its storage was refused.
     #[error("lease record output failed")]
-    Output(#[source] sesame_types::v1::OutputError),
+    Output(#[source] EncodeError),
     #[error("lease identity entropy unavailable")]
     Entropy(#[from] EntropyError),
     #[error("the wall clock cannot represent the lease's attach deadline")]
@@ -173,7 +175,7 @@ struct Durability {
 }
 
 impl Durability {
-    fn reserve_evidence(&mut self) -> Result<(), std::collections::TryReserveError> {
+    fn reserve_evidence(&mut self) -> Result<(), TryReserveError> {
         #[cfg(test)]
         if std::mem::take(&mut self.refuse_evidence) {
             return self.unobserved.try_reserve(usize::MAX);
@@ -191,12 +193,15 @@ enum Unobserved {
     Established(Established),
 }
 
-/// Wire keys: 0 `reference`, 1 `session`, 2 `scope`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The membership a native attachment established, as its side record
+/// stores it. A closed record.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 struct Established {
+    #[cbor(n = 0)]
     reference: LeaseReference,
+    #[cbor(n = 1)]
     session: SessionId,
+    #[cbor(n = 2)]
     scope: WorkloadScope,
 }
 
@@ -231,7 +236,7 @@ impl TryFrom<&ScopeWire<'_>> for WorkloadScope {
             return Err(LeaseCustodyError::ReferenceMismatch);
         }
         wire.check_owner()?;
-        Ok(Self::try_from(&wire.evidence.scope)?)
+        Ok(wire.evidence.scope.try_clone()?)
     }
 }
 
@@ -244,30 +249,37 @@ enum Write {
     Replace,
 }
 
-/// Wire keys: 0 `reference`, 1 `owner`, 2 `issuer_process`, 3 `status`,
-/// 4 `issued_at`, 5 `attach_deadline`, 6 `attachment_digest` (32 bytes).
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One issuance as its record stores it. A closed record: every key is
+/// stated.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 struct LeaseWire {
+    #[cbor(n = 0)]
     reference: LeaseReference,
+    #[cbor(n = 1)]
     owner: RecoveryPrincipal,
     /// The issuing process's pidfs inode, a process identity within this
     /// boot (logind's `PIDFDID`), for audit and listing.
+    #[cbor(n = 2)]
     issuer_process: u64,
+    #[cbor(n = 3)]
     status: SessionStatus,
-    issued_at: SystemTime,
-    attach_deadline: SystemTime,
-    #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")]
-    attachment_digest: [u8; 32],
+    #[cbor(n = 4)]
+    issued_at: WallTime,
+    #[cbor(n = 5)]
+    attach_deadline: WallTime,
+    /// The key derived from the attach token, never the token.
+    #[cbor(n = 6)]
+    attachment_digest: FixedBytes<32>,
 }
 
-impl sesame_types::v1::exact::Payload for LeaseWire {
+impl Payload for LeaseWire {
     type Storage = Vec<u8>;
 }
 
-impl archive::Record for LeaseWire {
-    type Limits = LeaseRecord;
-}
+/// The lease file contract carries an issuance and its scope evidence, each
+/// in a file of its own.
+impl Carries<LeaseWire> for LeaseRecord {}
+impl Carries<Established> for LeaseRecord {}
 
 // Only a checked, independently owned issuance can advance or be published.
 struct RetainedLease {
@@ -278,16 +290,14 @@ impl TryFrom<&LeaseWire> for RetainedLease {
     type Error = LeaseCustodyError;
 
     fn try_from(wire: &LeaseWire) -> Result<Self, Self::Error> {
-        Self::retain(wire, SessionStatus::try_from)
+        Self::retain(wire, SessionStatus::try_clone)
     }
 }
 
 impl RetainedLease {
-    fn retain<'a>(
-        wire: &'a LeaseWire,
-        acquire: impl FnOnce(
-            &'a SessionStatus,
-        ) -> Result<SessionStatus, std::collections::TryReserveError>,
+    fn retain(
+        wire: &LeaseWire,
+        acquire: impl FnOnce(&SessionStatus) -> Result<SessionStatus, TryReserveError>,
     ) -> Result<Self, LeaseCustodyError> {
         if wire.status.lease_id != wire.reference.lease_id {
             return Err(LeaseCustodyError::ReferenceMismatch);
@@ -295,7 +305,7 @@ impl RetainedLease {
         wire.status.validate()?;
         Ok(Self {
             record: LeaseWire {
-                owner: RecoveryPrincipal::try_from(&wire.owner)?,
+                owner: wire.owner.try_clone()?,
                 status: acquire(&wire.status)?,
                 ..*wire
             },
@@ -303,12 +313,8 @@ impl RetainedLease {
     }
 }
 
-impl sesame_types::v1::exact::Payload for Established {
+impl Payload for Established {
     type Storage = Vec<u8>;
-}
-
-impl archive::Record for Established {
-    type Limits = LeaseRecord;
 }
 
 impl RetainedLease {
@@ -459,10 +465,15 @@ impl LeaseCustody {
             launch: LaunchOutcome::NotAttempted,
             exit: None,
         };
-        let issued_at = self.clock.wall_now();
-        let attach_deadline = issued_at
-            .checked_add(LEASE_ATTACH_DEADLINE)
-            .ok_or(LeaseCustodyError::Clock)?;
+        // A clock before the epoch, or a deadline it cannot state, issues
+        // nothing.
+        let now = self.clock.wall_now();
+        let recorded = |at| WallTime::try_from(at).map_err(|_| LeaseCustodyError::Clock);
+        let issued_at = recorded(now)?;
+        let attach_deadline = recorded(
+            now.checked_add(LEASE_ATTACH_DEADLINE)
+                .ok_or(LeaseCustodyError::Clock)?,
+        )?;
         let retained = RetainedLease {
             record: LeaseWire {
                 reference: lease,
@@ -471,7 +482,7 @@ impl LeaseCustody {
                 status,
                 issued_at,
                 attach_deadline,
-                attachment_digest: credential_key(token.as_bytes()),
+                attachment_digest: credential_key(token.as_bytes()).into(),
             },
         };
         // The hold first: a record names only a hold that exists, and a
@@ -528,7 +539,8 @@ impl LeaseCustody {
         if !retained.record.status.state.unconsumed() {
             return Err(LeaseCustodyError::NotPending);
         }
-        if !credential_matches(request.token.as_bytes(), retained.record.attachment_digest) {
+        let digest = *retained.record.attachment_digest.as_array();
+        if !credential_matches(request.token.as_bytes(), digest) {
             return Err(LeaseCustodyError::CredentialRefused);
         }
         self.check_scope(&retained)?;
@@ -615,7 +627,7 @@ impl LeaseCustody {
     ) -> Result<(), LeaseCustodyError> {
         let checked = retained
             .advance(LeaseState::Attached {
-                scope: WorkloadScope::try_from(scope)?,
+                scope: scope.try_clone()?,
             })
             .and_then(|()| retained.record.status.validate().map_err(Into::into));
         let result = checked.and_then(|()| publish(retained));
@@ -655,11 +667,21 @@ impl LeaseCustody {
         durability: &mut Durability,
         retained: &mut RetainedLease,
     ) -> Result<(), LeaseCustodyError> {
-        if self.clock.wall_now() > retained.record.attach_deadline {
+        if self.past_deadline(&retained.record) {
             self.end(durability, retained, LeaseState::Expired)?;
             return Err(LeaseCustodyError::Expired);
         }
         Ok(())
+    }
+
+    /// Whether the wall clock is past `record`'s attach deadline. A
+    /// deadline this host's clock cannot represent is past: it admits no
+    /// attach.
+    fn past_deadline(&self, record: &LeaseWire) -> bool {
+        record
+            .attach_deadline
+            .get()
+            .is_none_or(|deadline| self.clock.wall_now() > deadline)
     }
 
     /// The workload's scope is observed empty. Decided again under the
@@ -797,7 +819,7 @@ impl LeaseCustody {
                         Ok((events, true)) => watches.push(Watch {
                             lease,
                             watched: Watched::Scope {
-                                scope: WorkloadScope::try_from(scope)?,
+                                scope: scope.try_clone()?,
                                 events,
                             },
                         }),
@@ -905,14 +927,16 @@ impl LeaseCustody {
         Ok(())
     }
 
-    fn read_record<
-        T: archive::Record<Limits = LeaseRecord> + sesame_types::v1::exact::DecodeOwned,
-        R,
-    >(
+    /// The record in file `name`, lent to `admit`: what outlives the read
+    /// is what `admit` retains of it. `None` where no such file exists.
+    fn read_record<T: Decode, R>(
         &self,
         name: &str,
         admit: impl FnOnce(&T) -> Result<R, LeaseCustodyError>,
-    ) -> Result<Option<R>, LeaseCustodyError> {
+    ) -> Result<Option<R>, LeaseCustodyError>
+    where
+        LeaseRecord: Carries<T>,
+    {
         let scope = self.governance.scope::<LeaseRecord>();
         self.records
             .read_file(name, scope.file_bytes())
@@ -923,15 +947,11 @@ impl LeaseCustody {
                 other => LeaseCustodyError::Files(other),
             })?
             .map(|bytes| {
-                let wire = archive::decode_local::<T>(&scope, &bytes).map_err(|source| {
-                    if let Some((class, line, column)) = source.position() {
-                        tracing::error!(?class, line, column, "lease record decoding failed");
-                    } else {
-                        tracing::error!(class = ?source.class(), "lease record decoding failed");
-                    }
-                    LeaseCustodyError::Invalid(source.into())
-                })?;
-                admit(&wire)
+                // A record that does not decode states its class and no more.
+                scope.decode(&bytes, admit).map_err(|class| {
+                    tracing::error!(?class, "lease record decoding failed");
+                    LeaseCustodyError::Invalid(PrivateCause::new(class))
+                })?
             })
             .transpose()
     }
@@ -1020,16 +1040,20 @@ impl LeaseCustody {
         }
     }
 
-    fn encode(
+    fn encode<T: Payload<Storage = Vec<u8>> + Encode>(
         &self,
-        retained: &(
-             impl archive::Record<Limits = LeaseRecord, Storage = Vec<u8>>
-             + sesame_types::v1::exact::Encode
-         ),
-    ) -> Result<Vec<u8>, LeaseCustodyError> {
-        archive::encode_public(&self.governance.scope(), retained).map_err(|error| match error {
-            archive::PublicError::Output(cause) => LeaseCustodyError::Output(cause),
-            archive::PublicError::Invalid(cause) => LeaseCustodyError::Encoding(cause),
+        retained: &T,
+    ) -> Result<Vec<u8>, LeaseCustodyError>
+    where
+        LeaseRecord: Carries<T>,
+    {
+        exact::encode_bounded(&self.governance.scope::<LeaseRecord>(), retained).map_err(|error| {
+            match error {
+                EncodeError::Codec(cause) => LeaseCustodyError::Encoding(cause),
+                bound @ (EncodeError::TooLarge
+                | EncodeError::Allocation(_)
+                | EncodeError::Unavailable) => LeaseCustodyError::Output(bound),
+            }
         })
     }
 }

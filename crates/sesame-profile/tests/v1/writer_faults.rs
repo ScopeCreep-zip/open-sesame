@@ -72,14 +72,15 @@ fn action() -> AuditAction {
     }
 }
 
+/// A sink that keeps the first record it was given, as it was given.
 struct ObservedSink {
     file: File,
-    address: Arc<OnceLock<usize>>,
+    first: Arc<OnceLock<Vec<u8>>>,
 }
 
 impl AuditRecordSink for ObservedSink {
     fn persist_record(&mut self, record: &sesame_types::v1::log_frame::Frame) -> io::Result<()> {
-        self.address.get_or_init(|| record.stored().as_ptr().addr());
+        self.first.get_or_init(|| record.stored().to_vec());
         self.file.persist_record(record)
     }
 }
@@ -97,8 +98,8 @@ async fn enroll(owner: &Arc<Governance>, checkpoints: &std::path::Path) -> Histo
     let public = key.public_key();
     let genesis = AuditGenesis::create(
         AuditHash::Blake3,
-        Uuid::from_u128(1),
-        Uuid::from_u128(2),
+        sesame_types::v1::AuditLogId::new(Uuid::from_u128(1)).unwrap(),
+        sesame_types::v1::InstallationUuid::from_uuid(Uuid::from_u128(2)),
         &key,
     )
     .unwrap();
@@ -108,7 +109,7 @@ async fn enroll(owner: &Arc<Governance>, checkpoints: &std::path::Path) -> Histo
         owner,
         &io,
         open(checkpoints),
-        initial.clone(),
+        initial,
         public,
         custody_key(),
     )
@@ -124,7 +125,7 @@ async fn enroll(owner: &Arc<Governance>, checkpoints: &std::path::Path) -> Histo
             authority: &public,
         },
         &initial,
-        "",
+        &[],
     )
     .await
     .unwrap();
@@ -180,7 +181,8 @@ async fn cancelled_acknowledgement_keeps_the_durable_frame_for_reconciliation() 
     assert_eq!(writer.sequence(), 0);
     assert!(writer.append(&io, action()).await.is_err());
     let receipt = writer.reconcile_checkpoint(&io).await.unwrap().unwrap();
-    assert_eq!(receipt.proof().record.frame().stored(), persisted);
+    // The receipt's record is the one persisted, byte for byte as stored.
+    assert_eq!(receipt.proof().record.stored().unwrap().stored(), persisted);
     assert_eq!(writer.sequence(), 1);
     assert_eq!(std::fs::read(records).unwrap(), persisted);
     assert_eq!(std::fs::read(checkpoints).unwrap(), committed);
@@ -200,7 +202,7 @@ async fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_r
     } = enroll(&owner, &checkpoints).await;
     let public = key.public_key();
     let origin = genesis.digest();
-    let address = Arc::new(OnceLock::new());
+    let first = Arc::new(OnceLock::new());
     let identity = HistoryIdentity {
         genesis: &genesis,
         log_id: genesis.log_id,
@@ -213,14 +215,14 @@ async fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_r
         &io,
         ObservedSink {
             file: open(&records),
-            address: Arc::clone(&address),
+            first: Arc::clone(&first),
         },
         LostAcknowledgement {
             inner: custody,
             loss: Some(Loss::Error),
         },
         SigningHistory {
-            genesis: genesis.clone(),
+            genesis,
             authority: key,
             agent: None,
         },
@@ -247,9 +249,11 @@ async fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_r
     assert_eq!(std::fs::read(&records).unwrap(), persisted);
     assert!(writer.append(&io, action()).await.is_err());
     let receipt = writer.reconcile_checkpoint(&io).await.unwrap().unwrap();
-    let frame = receipt.proof().record.frame().stored();
-    assert_eq!(frame.as_ptr().addr(), *address.get().unwrap());
-    assert_eq!(frame, persisted.as_slice());
+    // What the sink was given, what the log holds and what the receipt
+    // carries are one record: nothing was encoded a second time.
+    let frame = receipt.proof().record.stored().unwrap();
+    assert_eq!(frame.stored(), first.get().unwrap().as_slice());
+    assert_eq!(frame.stored(), persisted.as_slice());
     assert_eq!(
         receipt
             .verify(identity, &custody_key().public_key())
@@ -262,7 +266,7 @@ async fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_r
     assert_eq!(std::fs::read(&records).unwrap(), persisted);
     let receipt = writer.append_and_reconcile(&io, action()).await.unwrap();
     assert_eq!(receipt.checkpoint().sequence, 2);
-    let final_checkpoint = writer.checkpoint().clone();
+    let final_checkpoint = *writer.checkpoint();
     drop(writer);
     let io = RuntimeIo::within(sesame_types::v1::AUDIT_READ_TIMEOUT);
     let custody = FileCheckpointCustody::open(
@@ -276,7 +280,7 @@ async fn lost_acknowledgement_reconciles_without_duplicate_record_and_survives_r
     .await
     .unwrap();
     assert_eq!(custody.current(), &final_checkpoint);
-    let contents = std::fs::read_to_string(&records).unwrap();
+    let contents = std::fs::read(&records).unwrap();
     let verified =
         AuthenticatedAuditHead::verify(&owner, &io, identity, custody.current(), &contents)
             .await
@@ -288,8 +292,9 @@ struct InterruptedSink(File);
 
 impl AuditRecordSink for InterruptedSink {
     fn persist_record(&mut self, record: &sesame_types::v1::log_frame::Frame) -> io::Result<()> {
+        // Half of a whole stored record: its header and part of its payload.
         let record = record.stored();
-        assert_eq!(record.last(), Some(&b'\n'));
+        assert_eq!(record.len() % 8, 0);
         self.0.write_all(&record[..record.len() / 2])?;
         self.0.sync_all()?;
         Err(io::Error::other(
@@ -312,7 +317,7 @@ async fn partial_record_cannot_advance_custody_or_be_retried_as_a_checkpoint() {
     } = enroll(&owner, &checkpoints).await;
     let public = key.public_key();
     let origin = genesis.digest();
-    let initial = replay.checkpoint.clone();
+    let initial = replay.checkpoint;
     let io = RuntimeIo::within(sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT);
     let mut writer = AuthenticatedAuditWriter::resume(
         &owner,
@@ -320,7 +325,7 @@ async fn partial_record_cannot_advance_custody_or_be_retried_as_a_checkpoint() {
         InterruptedSink(open(&records)),
         custody,
         SigningHistory {
-            genesis: genesis.clone(),
+            genesis,
             authority: key,
             agent: None,
         },
@@ -332,8 +337,13 @@ async fn partial_record_cannot_advance_custody_or_be_retried_as_a_checkpoint() {
     assert!(writer.append_and_reconcile(&io, action()).await.is_err());
     let partial = std::fs::read(&records).unwrap();
     assert_ne!(partial.len(), 0);
+    // Its header states more than the file holds: a record cut short.
+    let mut torn = sesame_types::v1::log_frame::Replay::new(&partial[..], u64::MAX);
     assert!(
-        !partial.contains(&b'\n'),
+        matches!(
+            torn.read(sesame_types::v1::AuditFrame::LIMIT),
+            Ok(sesame_types::v1::log_frame::Step::Incomplete(_))
+        ),
         "partial append completed a frame"
     );
     assert!(writer.reconcile_checkpoint(&io).await.is_err());

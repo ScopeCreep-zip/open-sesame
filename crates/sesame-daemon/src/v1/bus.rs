@@ -4,9 +4,11 @@ use anyhow::Context;
 use sesame_bus::v1::carried::Refusal;
 use sesame_bus::v1::dialler::{Asked, Attempts, Dialler};
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::Decode;
+use sesame_types::v1::exact::identifier::Build;
 use sesame_types::v1::{
-    BusCapabilities, BusCapability, Confinement, Daemon, DaemonAnnouncement, Event, Reply,
-    SecurityLevel,
+    BusCapabilities, BusCapability, Confinement, Daemon, DaemonAnnouncement, Event, Incarnation,
+    Reply, SecurityLevel,
 };
 
 /// A daemon on the bus: which daemon (its name is its principal and its
@@ -20,9 +22,9 @@ pub struct DaemonIdentity {
 
 /// This process's incarnation: made on first use and the same for the
 /// process's life, so every announcement the process sends states it.
-fn incarnation() -> uuid::Uuid {
-    static INCARNATION: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
-    *INCARNATION.get_or_init(uuid::Uuid::new_v4)
+fn incarnation() -> Incarnation {
+    static INCARNATION: std::sync::OnceLock<Incarnation> = std::sync::OnceLock::new();
+    *INCARNATION.get_or_init(Incarnation::new)
 }
 
 impl DaemonIdentity {
@@ -34,15 +36,17 @@ impl DaemonIdentity {
     ///
     /// Before [`crate::v1::confine`] has run.
     /// # Errors
-    /// Refuses repeated capabilities, invalid build identifiers or unavailable storage.
+    /// Refuses repeated capabilities and an invalid build identifier.
     pub fn announcement(&self, confinement: Confinement) -> anyhow::Result<DaemonAnnouncement> {
-        use sesame_types::v1::{exact, own_text};
-        exact::identifier::build::admit(self.version).map_err(anyhow::Error::msg)?;
+        let version = self
+            .version
+            .parse::<Build>()
+            .map_err(|_| anyhow::anyhow!("the daemon's version is no build identifier"))?;
         let capabilities =
             BusCapabilities::new(self.capabilities.iter().copied()).map_err(anyhow::Error::msg)?;
         Ok(DaemonAnnouncement {
             incarnation: incarnation(),
-            version: own_text(self.version)?,
+            version,
             capabilities,
             confinement,
             process: crate::v1::enforcement::process_enforcement().clone(),
@@ -100,7 +104,10 @@ pub async fn announce_started(
 /// Give `reply` as the answer `owed`. An answer the session does not take
 /// (it ended, or the reply is larger than a message) is logged with the
 /// reply's name: the session tells the asker its request went unanswered.
-pub fn answer<R>(owed: Asked<R>, reply: &Reply) -> impl std::future::Future<Output = ()> {
+pub fn answer<R, W: Decode>(
+    owed: Asked<R, W>,
+    reply: &Reply,
+) -> impl std::future::Future<Output = ()> {
     let send = owed.reply(reply);
     async move {
         if let Err(error) = send.await {
@@ -113,7 +120,7 @@ pub fn answer<R>(owed: Asked<R>, reply: &Reply) -> impl std::future::Future<Outp
 /// whoever reads the asker's error: the answer to a request this daemon
 /// serves and could not carry out. A refusal the session does not take is
 /// logged: the session tells the asker its request went unanswered.
-pub async fn refuse<R>(owed: Asked<R>, refusal: Refusal, detail: &str) {
+pub async fn refuse<R, W: Decode>(owed: Asked<R, W>, refusal: Refusal, detail: &str) {
     if let Err(error) = owed.refuse(refusal, detail).await {
         tracing::warn!(%refusal, %error, "a request's refusal was not taken by the session");
     }

@@ -4,10 +4,11 @@
 //! Each profile's vault is unlocked and locked on its own; there is no
 //! state in which "the daemon" is locked.
 
+use dcbor::TryClone;
 use sesame_crypto::v1::{KeyContext, SecureBytes};
 use sesame_layout::v1::{Layout, VaultFile};
 use sesame_secrets::v1::{JitDelivery, SecretsStore, SqlCipherStore};
-use sesame_types::v1::{AuthFactorId, Error, HkdfAlgorithm, Result, TrustProfileName};
+use sesame_types::v1::{AuthFactorId, Error, HkdfAlgorithm, Result, TrustProfileName, VaultLocks};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError};
 use std::sync::Arc;
@@ -197,30 +198,28 @@ impl VaultState {
     /// The layout errors; the vault directory not listed (its absence is
     /// no vault, not an error); an entry with a vault file's extension
     /// that is not a file or not named for a profile; refused reply storage.
-    pub(crate) fn inventory(
-        &self,
-    ) -> std::result::Result<sesame_types::v1::VaultLocks, InventoryError> {
+    pub(crate) fn inventory(&self) -> std::result::Result<VaultLocks, InventoryError> {
         self.inventory_with(|| 1)
     }
 
     fn inventory_with(
         &self,
         mut slot: impl FnMut() -> usize,
-    ) -> std::result::Result<sesame_types::v1::VaultLocks, InventoryError> {
+    ) -> std::result::Result<VaultLocks, InventoryError> {
         let dir = self
             .layout
             .vaults_dir()
             .map_err(|error| InventoryError::Layout(sesame_types::v1::PrivateCause::new(error)))?;
-        let mut states = HashMap::new();
+        let mut states = VaultLocks::default();
         let mut include = |profile: Cow<'_, TrustProfileName>| {
-            if !states.contains_key(profile.as_ref()) {
+            if states.get(&*profile).is_none() {
                 states.try_reserve(slot())?;
                 let name = match profile {
-                    Cow::Borrowed(name) => TrustProfileName::try_from(name)?,
+                    Cow::Borrowed(name) => name.try_clone()?,
                     Cow::Owned(name) => name,
                 };
                 let locked = !self.master_keys.contains_key(&name);
-                states.insert(name, locked);
+                states.insert(name, locked)?;
             }
             Ok::<_, TryReserveError>(())
         };
@@ -253,7 +252,7 @@ impl VaultState {
             }
             include(Cow::Owned(profile))?;
         }
-        Ok(states.try_into()?)
+        Ok(states)
     }
 
     /// `profile`'s open vault.
@@ -406,8 +405,12 @@ impl VaultState {
     /// not the open vaults.
     pub(crate) fn active_profiles(
         &self,
-    ) -> std::result::Result<Vec<TrustProfileName>, std::collections::TryReserveError> {
-        let mut profiles = TrustProfileName::retain_all(self.active_profiles.iter())?;
+    ) -> std::result::Result<Vec<TrustProfileName>, TryReserveError> {
+        let mut profiles = Vec::new();
+        profiles.try_reserve_exact(self.active_profiles.len())?;
+        for profile in &self.active_profiles {
+            profiles.push(profile.try_clone()?);
+        }
         profiles.sort_unstable();
         Ok(profiles)
     }

@@ -200,7 +200,7 @@ impl RecordFault {
         match self {
             Self::Malformed => {
                 assert!(matches!(error, LeaseCustodyError::Invalid(_)));
-                assert!(PrivateCause::decoder_position(error).is_some());
+                assert!(PrivateCause::decode_class(error).is_some());
                 assert_eq!(lease_error(error).code, HelperErrorCode::RecoveryRequired);
             }
             Self::Oversized => {
@@ -237,7 +237,7 @@ fn invalid_records_block_every_open_before_expiration_or_cleanup() {
         let second = fixture.issued();
         // Pin the public filenames independently of the listing filters. A
         // suffix change must not make both writer and reader skip the test.
-        let suffix = if side { "scope" } else { "json" };
+        let suffix = if side { "scope" } else { "record" };
         let name = format!("{}.{suffix}", base_name(second.lease));
         let invalid = fixture.records.join(&name);
         assert_eq!(invalid.exists(), !side);
@@ -247,10 +247,11 @@ fn invalid_records_block_every_open_before_expiration_or_cleanup() {
             scope: scope(fixture.boot),
         };
         let bytes = match fault {
-            Fault::Malformed => b"{".to_vec(),
+            // A map that states seven entries and holds none.
+            Fault::Malformed => vec![0xa7],
             Fault::Oversized => {
                 let limit = fixture.custody.governance.scope::<LeaseRecord>().bytes();
-                vec![b' '; limit + 1]
+                vec![0; limit + 1]
             }
             Fault::WrongReference if !side => {
                 std::fs::read(fixture.records.join(record_name(first.lease))).unwrap()
@@ -861,7 +862,9 @@ fn full_attachment(fixture: &Fixture, issued: &IssuedLease) -> LeaseWire {
         })
         .unwrap();
     let mut record = retained.record;
-    // A comma and one digit per element; a two-digit element fills an odd byte.
+    // The handle is a byte string: each further byte is one byte of the
+    // record, and a string of 256 bytes or more has a head of three bytes
+    // where the four-byte handle has one.
     let room = fixture.custody.governance.scope::<LeaseRecord>().bytes()
         - fixture.custody.encode(&record).unwrap().len();
     let LeaseState::Attached {
@@ -871,8 +874,7 @@ fn full_attachment(fixture: &Fixture, issued: &IssuedLease) -> LeaseWire {
         panic!("expected Linux membership");
     };
     let mut bytes = handle.as_ref().to_vec();
-    bytes.resize(bytes.len() + room / 2, 1);
-    bytes[0] = if room.is_multiple_of(2) { 1 } else { 10 };
+    bytes.resize(bytes.len() + room - 2, 1);
     *handle = bytes.try_into().unwrap();
     record
 }
@@ -897,9 +899,7 @@ fn an_unwritable_suspension_remains_visible_on_every_read() {
             Some(&observed),
             SuspensionReason::ScopeUnavailable
         ),
-        Err(LeaseCustodyError::Output(
-            sesame_types::v1::OutputError::TooLarge
-        ))
+        Err(LeaseCustodyError::Output(EncodeError::TooLarge))
     ));
     let expected = LeaseState::Suspended {
         scope: Some(observed.clone()),
@@ -938,16 +938,22 @@ fn terminal_publication_retires_scope_evidence_even_when_suspension_cannot_fit()
     custody
         .retain(&mut custody.decide().unwrap(), &record, Write::Replace)
         .unwrap();
-    let observed = WorkloadScope::LinuxCgroup {
-        boot_id: fixture.boot,
-        handle_type: 1,
-        handle: vec![1; 8000].try_into().unwrap(),
-    };
-    let evidence = Established {
+    let established = |handle: usize| Established {
         reference: issued.lease,
         session: issued.status.session_id,
-        scope: observed.clone(),
+        scope: WorkloadScope::LinuxCgroup {
+            boot_id: fixture.boot,
+            handle_type: 1,
+            handle: vec![1; handle].try_into().unwrap(),
+        },
     };
+    // Evidence that fills its record exactly: a suspension holds the same
+    // scope beside the lease's other fields, so it cannot fit. From 256
+    // bytes on, each byte of the handle is one byte of the record.
+    let room = custody.governance.scope::<LeaseRecord>().bytes()
+        - custody.encode(&established(256)).unwrap().len();
+    let evidence = established(256 + room);
+    let observed = evidence.scope.clone();
     let name = scope_name(issued.lease);
     custody
         .records
@@ -1280,7 +1286,16 @@ fn primary_and_side_records_retain_independent_membership_after_admission() {
         .advance(LeaseState::Attached { scope: membership })
         .unwrap();
     let bytes = fixture.custody.encode(&issuance.record).unwrap();
-    let mut wire: LeaseWire = archive::decode(&bytes).unwrap();
+    // The stored record is lent; what is changed below is a copy retained
+    // from it.
+    let mut wire = fixture
+        .custody
+        .governance
+        .scope::<LeaseRecord>()
+        .decode(&bytes, |stored: &LeaseWire| RetainedLease::try_from(stored))
+        .unwrap()
+        .unwrap()
+        .record;
     wire.status.lease_id = LeaseId::from(key());
     assert!(matches!(
         RetainedLease::retain(&wire, |_| panic!("retained substituted lease")),
@@ -1324,10 +1339,10 @@ fn scope_evidence_requires_the_consumed_issuance_session_and_boot() {
     custody
         .retain(&mut custody.decide().unwrap(), &retained, Write::Replace)
         .unwrap();
-    for input in [
-        b"{".as_slice(),
-        br#"{"session":"00000000-0000-4000-8000-000000000001","sess\u0069on":"private"}"#,
-    ] {
+    // A map cut short of its entries, and `{1: h'..', 1: "private"}`: a
+    // session stated twice.
+    let twice = [&[0xa2, 0x01, 0x50][..], &[1; 16], b"\x01\x67private"].concat();
+    for input in [&[0xa3][..], &twice] {
         use std::error::Error as _;
         custody.records.replace_file(&name, input).unwrap();
         let (result, log) = capture_log(tracing::Level::ERROR, || {
@@ -1338,8 +1353,9 @@ fn scope_evidence_requires_the_consumed_issuance_session_and_boot() {
         assert!(private.is::<PrivateCause>());
         assert!(private.source().is_none());
         assert_eq!(log.matches("lease record decoding failed").count(), 1);
-        let (class, line, column) = PrivateCause::decoder_position(&error).unwrap();
-        assert!(log.contains(&format!("class={class:?} line={line} column={column}")));
+        // The log states the refusal's class and nothing of the record.
+        let class = PrivateCause::decode_class(&error).unwrap();
+        assert!(log.contains(&format!("class={class:?}")));
         assert!(!format!("{error:?} {error} {log} {:?}", lease_error(&error)).contains("private"));
     }
     let mut evidence = Established {
@@ -1540,11 +1556,11 @@ fn attachment_errno_is_logged_once_and_stays_local() {
     assert_eq!(line.matches("errno=13").count(), 1);
     assert!(error.source().unwrap().is::<PrivateCause>());
     assert_eq!(PrivateCause::errno(&error), Some(13));
-    assert_eq!(
-        serde_json::to_string(&lease_error(&error)).unwrap(),
-        r#"{"code":"IoError"}"#
-    );
-    let record = std::fs::read_to_string(fixture.records.join(record_name(lease.lease))).unwrap();
+    // The answer is its code, and the record has no field for more.
+    let sesame_storage_protocol::v1::HelperError { code } = lease_error(&error);
+    assert_eq!(code, HelperErrorCode::IoError);
+    let stored = std::fs::read(fixture.records.join(record_name(lease.lease))).unwrap();
+    let record = String::from_utf8_lossy(&stored);
     assert!(!record.contains("errno"));
     assert!(!record.contains("os error 13"));
     assert!(!record.contains("Permission denied"));
@@ -1849,11 +1865,8 @@ fn native_failure_detail_never_enters_custody_listing_or_errors() {
         "native membership was not established"
     );
     assert!(!format!("{error:?} {error}").contains("private"));
-    assert!(
-        !serde_json::to_string(&lease_error(&error))
-            .unwrap()
-            .contains("private")
-    );
+    let sesame_storage_protocol::v1::HelperError { code } = lease_error(&error);
+    assert_eq!(code, HelperErrorCode::IoError);
     let boot = fixture.boot;
     let fixture = fixture.reopen(boot);
     let status = fixture.custody.recover(&owner(), lease.lease).unwrap();
@@ -2044,7 +2057,10 @@ fn a_lease_is_listed_to_its_owner_and_the_administrator_and_no_one_else() {
     let listed = fixture.custody.list(&owner()).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].lease, lease.lease);
-    assert_eq!(listed[0].issued_at, fixture.clock.wall_now());
+    assert_eq!(
+        listed[0].issued_at,
+        WallTime::try_from(fixture.clock.wall_now()).unwrap()
+    );
     let uid = effective_uid();
     let stranger = AuthenticatedClient::unix_peer(uid.wrapping_add(1), uid, &[], 9);
     if uid != 0 {
@@ -2109,13 +2125,17 @@ fn retained_record_bound_includes_the_complete_native_handle() {
     let scope = fixture.custody.governance.scope::<LeaseRecord>();
     let bytes = fixture.custody.encode(&record).unwrap();
     assert_eq!(bytes.len(), scope.bytes());
-    let wire = archive::decode_local::<LeaseWire>(&scope, &bytes).unwrap();
+    let retain = |stored: &LeaseWire| RetainedLease::try_from(stored);
+    let retained = scope.decode(&bytes, retain).unwrap().unwrap();
+    // A record one byte over what its scope admits is not read.
     assert!(matches!(
-        archive::decode_local::<LeaseWire>(&scope.within_transport(bytes.len() - 1), &bytes),
-        Err(error) if error.codec_class() == sesame_types::v1::exact::DecodeError::LocalResource
+        scope
+            .within_transport(bytes.len() - 1)
+            .decode(&bytes, |_: &LeaseWire| panic!(
+                "an oversized record was lent"
+            )),
+        Err::<(), _>(exact::DecodeError::Malformed)
     ));
-    let retained = RetainedLease::try_from(&wire).unwrap();
-    drop(wire);
     assert_eq!(retained.record.status, record.status);
     let LeaseState::Attached {
         scope: WorkloadScope::LinuxCgroup { handle, .. },
@@ -2123,18 +2143,13 @@ fn retained_record_bound_includes_the_complete_native_handle() {
     else {
         panic!("expected Linux membership");
     };
+    // One byte more of handle is one byte past the bound.
     let mut oversized = handle.as_ref().to_vec();
-    oversized[1] = 10;
+    oversized.push(1);
     *handle = oversized.try_into().unwrap();
-    assert_eq!(
-        serde_json::to_vec(&record).unwrap().len(),
-        scope.bytes() + 1
-    );
     assert!(matches!(
         fixture.custody.encode(&record),
-        Err(LeaseCustodyError::Output(
-            sesame_types::v1::OutputError::TooLarge
-        ))
+        Err(LeaseCustodyError::Output(EncodeError::TooLarge))
     ));
 }
 
@@ -2156,9 +2171,7 @@ fn a_record_over_the_bound_is_refused_and_writes_nothing() {
         fixture
             .custody
             .transition(&owner(), lease.lease, &expected, next),
-        Err(LeaseCustodyError::Output(
-            sesame_types::v1::OutputError::TooLarge
-        ))
+        Err(LeaseCustodyError::Output(EncodeError::TooLarge))
     ));
     assert_eq!(std::fs::read(fixture.records.join(name)).unwrap(), bytes);
     let unchanged = fixture.custody.recover(&owner(), lease.lease).unwrap();

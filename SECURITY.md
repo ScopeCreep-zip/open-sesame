@@ -25,8 +25,8 @@ All secret-carrying types (`SecureBytes`, `SecureVec`, `SensitiveBytes`) are bac
 - **Fallback** to `mmap(MAP_ANONYMOUS)` with `mlock(2)` + `MADV_DONTDUMP` on older kernels, logged at ERROR with
   compliance impact statement
 - **Zero-copy secret lifecycle** -- derived keys go directly from stack arrays into ProtectedAlloc; SecureBytes
-  transfers to SensitiveBytes without heap intermediaries; custom serde Visitor deserializes directly from postcard
-  input buffers into ProtectedAlloc
+  transfers to SensitiveBytes without heap intermediaries; the bus codec copies a received secret straight from
+  its frame into ProtectedAlloc and keeps no other copy of the message
 
 ### Process Isolation
 
@@ -142,8 +142,6 @@ Tracked as individual GitHub issues:
   signature (upstream)
 - [#8](https://github.com/ScopeCreep-zip/open-sesame/issues/8) -- `SecureBytes::new(Vec)` retains brief heap exposure
   for external API returns
-- [#9](https://github.com/ScopeCreep-zip/open-sesame/issues/9) -- Serde `visit_byte_buf` fallback creates heap copy for
-  non-postcard deserializers
 - [#10](https://github.com/ScopeCreep-zip/open-sesame/issues/10) -- `memfd_secret` unavailable fallback degrades to mmap
   with direct-map exposure
 - [#11](https://github.com/ScopeCreep-zip/open-sesame/issues/11) -- SIGKILL/OOM kill bypasses volatile zeroing in Drop

@@ -3,28 +3,26 @@
 //!
 //! An end that asks is in session with the hub, not with the daemon that
 //! serves its request. The serving daemon's session is with the hub too,
-//! so what it knows of the asker is what the hub states: the name the hub
-//! admitted the asker under, and the asker's key. The hub is the one end
+//! so what it knows of the asker is what the hub states: the principal the
+//! hub admitted the asker as, and the asker's key. The hub is the one end
 //! entitled to state them, because it is the one that admitted the asker;
 //! a daemon believes them because they arrive on its session with the hub
 //! and from nowhere else. Nothing an asker writes in its own request names
 //! it.
 
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 use rekindle_transport_ipc::v4::wire::failure::FailureCode;
-use serde::{Deserialize, Serialize};
-use sesame_types::v1::{Daemon, DaemonId, Request};
+use sesame_types::v1::exact::Classified;
+use sesame_types::v1::{Daemon, DaemonId, Principal, Request};
 
-/// Who asked, as the hub admitted it.
-/// Wire keys: 0 name (registered principal identifier), 1 peer (32 bytes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Asker<N = String> {
-    /// The name its key is registered under (`sesame_types::v1::Principal::name`):
-    /// the hub admits no end under none.
-    pub name: N,
+/// Who asked, as the hub admitted it: the hub admits no end but a principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+pub struct Asker {
+    #[cbor(n = 0)]
+    principal: Principal,
     /// Its id: the hash of the static key its session authenticated.
-    #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")]
-    pub peer: [u8; 32],
+    #[cbor(n = 1)]
+    peer: FixedBytes<32>,
 }
 
 /// The daemon id of the end whose key id is `peer`.
@@ -42,56 +40,46 @@ pub fn daemon_id(peer: &[u8; 32]) -> DaemonId {
 }
 
 impl Asker {
-    pub(super) fn registered(
-        name: &str,
-        peer: [u8; 32],
-        reserve: impl FnOnce(&str) -> Result<String, std::collections::TryReserveError>,
-    ) -> Result<Self, std::collections::TryReserveError> {
-        Ok(Self {
-            name: reserve(name)?,
-            peer,
-        })
+    pub(super) const fn new(principal: Principal, peer: [u8; 32]) -> Self {
+        Self {
+            principal,
+            peer: FixedBytes::new(peer),
+        }
+    }
+
+    /// The hub, asking of its own accord.
+    #[must_use]
+    pub const fn hub(peer: [u8; 32]) -> Self {
+        Self::new(Principal::Daemon(Daemon::Profile), peer)
+    }
+
+    #[must_use]
+    pub const fn principal(&self) -> Principal {
+        self.principal
     }
 
     /// The asker's daemon id ([`daemon_id`]).
     #[must_use]
     pub fn daemon_id(&self) -> DaemonId {
-        daemon_id(&self.peer)
-    }
-
-    /// The hub, asking of its own accord.
-    #[must_use]
-    pub fn hub(peer: [u8; 32]) -> Self {
-        Self {
-            name: Daemon::Profile.name().to_owned(),
-            peer,
-        }
+        daemon_id(self.peer.as_array())
     }
 }
 
-/// A request on its way from the hub to the daemon that serves it.
-/// Wire keys: 0 asker, 1 request (original admitted payload).
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A request on its way from the hub to the daemon that serves it. The hub
+/// carries a request it was asked as the bytes it inspected
+/// (`Carried<&Inspected<Request>, &Asker>`), which encode as this type does.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct Carried<R = Request, A = Asker> {
+    #[cbor(n = 0)]
     pub asker: A,
+    #[cbor(n = 1)]
     pub request: R,
 }
 
-// Only the fixed public session identity may precede a classified body.
-impl<R: sesame_types::v1::exact::Payload> sesame_types::v1::exact::Payload for Carried<R, &Asker> {
-    type Storage = R::Storage;
-}
-
-impl<R> TryFrom<&Carried<R, Asker<&str>>> for Asker {
-    type Error = std::collections::TryReserveError;
-
-    fn try_from(envelope: &Carried<R, Asker<&str>>) -> Result<Self, Self::Error> {
-        Self::registered(
-            envelope.asker.name,
-            envelope.asker.peer,
-            sesame_types::v1::own_text,
-        )
+/// Only the fixed public session identity precedes the request.
+impl<R: Classified, A> Classified for Carried<R, A> {
+    fn is_sensitive(&self) -> bool {
+        self.request.is_sensitive()
     }
 }
 
@@ -175,33 +163,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admitted_identity_outlives_the_borrowed_envelope() {
-        let name = String::from(Daemon::Profile.name());
-        let envelope = Carried {
-            asker: Asker {
-                name: name.as_str(),
-                peer: [7; 32],
-            },
-            request: (),
-        };
-        let identity = Asker::try_from(&envelope).unwrap();
-        assert_ne!(identity.name.as_ptr(), envelope.asker.name.as_ptr());
-        drop(name);
-        assert_eq!(identity, Asker::hub([7; 32]));
-    }
-
-    #[test]
     fn a_daemon_id_is_its_keys_and_another_keys_is_another() {
         let (one, other) = ([0x11; 32], [0x22; 32]);
         assert_eq!(daemon_id(&one), daemon_id(&one));
         assert_ne!(daemon_id(&one), daemon_id(&other));
         assert_eq!(
-            Asker {
-                name: "user".to_owned(),
-                peer: one
-            }
-            .daemon_id(),
+            Asker::new(Principal::User, one).daemon_id(),
             daemon_id(&one)
+        );
+        assert_eq!(
+            Asker::hub(one).principal(),
+            Principal::Daemon(Daemon::Profile)
         );
     }
 

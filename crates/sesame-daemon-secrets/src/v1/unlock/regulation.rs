@@ -23,11 +23,12 @@
 
 use crate::v1::persistence::RegulationFile;
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use dcbor::bounded::decode::construction::in_place::CanonicalMap;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, TryClone};
 use sesame_types::v1::exact::driver::{Contract, Governance};
-use sesame_types::v1::exact::sequence::Inline;
-use sesame_types::v1::exact::{Ordered, PublicText};
-use sesame_types::v1::{PrivateCause, TrustProfileName, archive, own_text};
+use sesame_types::v1::exact::identifier::Text;
+use sesame_types::v1::exact::{self, DecodeError};
+use sesame_types::v1::{PrivateCause, TrustProfileName, own_text};
 use std::collections::TryReserveError;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,43 +83,74 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Wire keys: 0 `failures` (ordered milliseconds), 1 `refused_until`.
-#[derive(Default, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The failures a record holds at most: the one that reaches the bound
+/// starts a ban and is never kept beside them.
+const SAMPLES: usize = MAX_FAILURES - 1;
+
+/// One requester's failures against one profile. A live record's are in
+/// order, at most [`SAMPLES`] of them, in storage reserved for all of them
+/// ([`Record::reserved`]), so counting one more acquires nothing.
+#[derive(CBORBoundedEncodable, CBORBoundedDecodable)]
 struct Record {
-    #[serde(with = "sesame_types::v1::exact::sequence")]
-    failures: History,
+    #[cbor(n = 0)]
+    failures: Vec<Moment>,
+    #[cbor(n = 1)]
     refused_until: Option<Moment>,
 }
 
-// The threshold failure starts a ban and is never stored as a sample.
-#[derive(Default, Clone, Copy)]
-struct History {
-    samples: [Moment; MAX_FAILURES - 1],
-    used: usize,
+/// Why a table is not kept from a record that lends it.
+#[derive(Debug)]
+enum Unretained {
+    /// Its samples are more than a record holds, or out of order.
+    Invalid,
+    Storage(TryReserveError),
 }
 
-impl Inline for History {
-    type Item = Moment;
-
-    fn values(&self) -> &[Moment] {
-        &self.samples[..self.used]
-    }
-
-    fn push(&mut self, moment: Moment) -> bool {
-        if self.values().last().is_some_and(|last| *last > moment) {
-            return false;
-        }
-        let Some(slot) = self.samples.get_mut(self.used) else {
-            return false;
-        };
-        *slot = moment;
-        self.used += 1;
-        true
+impl From<TryReserveError> for Unretained {
+    fn from(error: TryReserveError) -> Self {
+        Self::Storage(error)
     }
 }
 
 impl Record {
+    /// A live record of what this lent one holds, once its samples are what
+    /// a record's are, with storage for every failure it can still count.
+    fn admitted(&self) -> Result<Self, Unretained> {
+        if self.failures.len() > SAMPLES || !self.failures.is_sorted() {
+            return Err(Unretained::Invalid);
+        }
+        let mut record = Self::reserved()?;
+        record.failures.extend_from_slice(&self.failures);
+        record.refused_until = self.refused_until;
+        Ok(record)
+    }
+
+    /// No failure yet, with storage for every one it can hold.
+    fn reserved() -> Result<Self, TryReserveError> {
+        let mut failures = Vec::new();
+        failures.try_reserve_exact(SAMPLES)?;
+        Ok(Self {
+            failures,
+            refused_until: None,
+        })
+    }
+
+    /// Count a failure at `now`: until when it is refused, and whether it
+    /// counted. A failure while refused does not.
+    fn fail(&mut self, now: Moment) -> (Option<Moment>, bool) {
+        if let Some(until) = self.refusal(now) {
+            return (Some(until), false);
+        }
+        self.prune(now);
+        if self.failures.len() < SAMPLES {
+            self.failures.push(now);
+        } else {
+            self.failures.clear();
+            self.refused_until = Some(now.saturating_add(millis(BAN_TIME)));
+        }
+        (self.refused_until, true)
+    }
+
     fn refusal(&self, now: Moment) -> Option<Moment> {
         self.refused_until.filter(|until| {
             until
@@ -128,64 +160,46 @@ impl Record {
     }
 
     fn prune(&mut self, now: Moment) -> bool {
-        let before = (self.failures.used, self.refused_until);
-        let samples = self.failures.values();
-        let start = samples.partition_point(|&time| time < now.saturating_sub(millis(FIND_TIME)));
-        let end = samples.partition_point(|&time| time <= now);
-        self.failures.samples.copy_within(start..end, 0);
-        self.failures.used = end - start;
+        let before = (self.failures.len(), self.refused_until);
+        let counted = now.saturating_sub(millis(FIND_TIME))..=now;
+        self.failures.retain(|time| counted.contains(time));
         self.refused_until = self.refusal(now);
-        before != (self.failures.used, self.refused_until)
+        before != (self.failures.len(), self.refused_until)
     }
 }
 
-/// Two distinct maps: byte-exact requester, then ruled profile name.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Wire(Ordered<PublicText, Profiles>);
+type Profiles = CanonicalMap<TrustProfileName, Record>;
 
-impl sesame_types::v1::exact::Payload for Wire {
-    type Storage = Vec<u8>;
-}
-
-impl archive::Record for Wire {
-    type Limits = Records;
-}
-
-type Profiles = Ordered<TrustProfileName, Record>;
-
-#[derive(Default, Serialize)]
-#[serde(transparent)]
-struct Records(Ordered<String, Profiles>);
-
-impl TryFrom<&Wire> for Records {
-    type Error = TryReserveError;
-
-    fn try_from(wire: &Wire) -> Result<Self, Self::Error> {
-        Self::retain(&wire.0, own_text)
-    }
-}
+/// The table, as it is kept and as its file holds it: by requester, in its
+/// exact spelling, then by profile. The file is the table's one encoding,
+/// so a repeated or misplaced key, another field, or anything after it is
+/// no table.
+#[derive(Default, CBORBoundedEncodable, CBORBoundedDecodable)]
+struct Records(CanonicalMap<Text, Profiles>);
 
 impl Records {
-    fn retain(
-        rows: &Ordered<impl AsRef<str>, Profiles>,
-        mut copy: impl FnMut(&str) -> Result<String, TryReserveError>,
-    ) -> Result<Self, TryReserveError> {
+    /// A live table of what this lent one holds, every name and record in
+    /// its own storage.
+    fn admitted(&self) -> Result<Self, Unretained> {
         let mut records = Self::default();
-        records.0.try_reserve(rows.iter().len())?;
-        for (requester, profiles) in rows.iter() {
-            let mut retained = Profiles::default();
-            retained.try_reserve(profiles.iter().len())?;
-            for (name, stored) in profiles.iter() {
-                retained.set(TrustProfileName::try_from(name)?, *stored)?;
+        records.0.try_reserve(self.0.len())?;
+        for (requester, stored) in self.0.iter() {
+            let mut profiles = Profiles::default();
+            profiles.try_reserve(stored.len())?;
+            for (name, record) in stored.iter() {
+                profiles.insert(name.try_clone()?, record.admitted()?)?;
             }
-            records.0.set(copy(requester.as_ref())?, retained)?;
+            records.0.insert(requester.try_clone()?, profiles)?;
         }
         Ok(records)
     }
 
     fn get(&self, requester: &str, profile: &TrustProfileName) -> Option<&Record> {
         self.0.get(requester)?.get(profile)
+    }
+
+    fn get_mut(&mut self, requester: &str, profile: &TrustProfileName) -> Option<&mut Record> {
+        self.0.get_mut(requester)?.get_mut(profile)
     }
 
     async fn publication(&self, owner: &Governance) -> anyhow::Result<Vec<u8>> {
@@ -198,11 +212,7 @@ impl Records {
         owner: &Governance,
         deadline: impl Future<Output = ()>,
     ) -> anyhow::Result<Vec<u8>> {
-        let scope = owner.scope::<Self>();
-        scope
-            .run(deadline, |turn| archive::encode_public(turn, self))
-            .await?
-            .map_err(anyhow::Error::new)
+        Ok(exact::encode_bounded_async(&owner.scope::<Self>(), self, deadline).await??)
     }
 }
 
@@ -230,13 +240,14 @@ impl<'a> Clearance<'a> {
 /// A successful or cancelled check discards the reservation without adding a row.
 pub(super) struct Attempt<'a> {
     regulator: &'a mut Regulator,
-    requester: String,
+    requester: Text,
     profile: TrustProfileName,
     fresh: Profiles,
+    record: Record,
     now: Moment,
 }
 
-impl sesame_types::v1::exact::Payload for Records {
+impl exact::Payload for Records {
     type Storage = Vec<u8>;
 }
 
@@ -296,33 +307,17 @@ impl Regulator {
         let scope = owner.scope::<Records>();
         let records = match file.read(scope.file_bytes())? {
             None => Records::default(),
-            Some(bytes) => {
-                let wire = archive::decode_local::<Wire>(&scope, &bytes)
-                    .inspect_err(|source| {
-                        if let Some((class, line, column)) = source.position() {
-                            tracing::error!(
-                                ?class,
-                                line,
-                                column,
-                                "unlock regulation decoding failed"
-                            );
-                        }
-                    })
-                    .map_err(|error| {
-                        let resource = error.codec_class()
-                            == sesame_types::v1::exact::DecodeError::LocalResource;
-                        let cause = anyhow::Error::new(PrivateCause::from(error));
-                        if resource {
-                            return cause.context("unlock regulation storage unavailable");
-                        }
-                        cause.context(format!(
-                            "{} in the operations directory is not a table of unlock attempts; \
-                     remove it to count from nothing",
-                            RegulationFile::NAME
-                        ))
-                    })?;
-                Records::try_from(&wire).context("unlock regulation storage unavailable")?
-            }
+            // The stored table is lent; what is kept is a copy of it, made
+            // once every record in it holds what a record can.
+            Some(bytes) => match scope.decode(&bytes, Records::admitted) {
+                Ok(Ok(records)) => records,
+                Ok(Err(Unretained::Storage(error))) => {
+                    return Err(anyhow::Error::new(PrivateCause::from(error))
+                        .context("unlock regulation storage unavailable"));
+                }
+                Ok(Err(Unretained::Invalid)) => return Err(not_a_table(DecodeError::Malformed)),
+                Err(class) => return Err(not_a_table(class)),
+            },
         };
         let mut regulator = Self {
             owner,
@@ -332,7 +327,8 @@ impl Regulator {
         };
         // Startup precedes the runtime and bus admission.
         if regulator.prune(now) {
-            let bytes = archive::encode_public(&regulator.owner.scope(), &regulator.records);
+            let bytes =
+                exact::encode_bounded(&regulator.owner.scope::<Records>(), &regulator.records);
             regulator.publish(bytes.map_err(anyhow::Error::new));
         }
         if let Some(error) = regulator.failure.take() {
@@ -341,13 +337,19 @@ impl Regulator {
         Ok(regulator)
     }
 
+    /// Fill the empty table to exactly its bound with one failure at `now`
+    /// by a requester whose name takes what the rest of the table leaves.
     #[cfg(test)]
     pub(crate) async fn fill_to_limit(&mut self, now: Moment) -> String {
-        let overhead = br#"{"":{"work":{"failures":[],"refused_until":null}}}"#.len();
-        let name = "a".repeat(Records::BYTES - overhead - now.to_string().len());
-        self.failed(&name, &crate::v1::test_support::profile("work"), now)
-            .await
-            .unwrap();
+        // Every name from 64 KiB on has a head of one length, so what the
+        // table takes beside this one it takes beside the name sought.
+        let work = crate::v1::test_support::profile("work");
+        let measured = "a".repeat(1 << 16);
+        let mut probe = Self::in_memory();
+        probe.failed(&measured, &work, now).await.unwrap();
+        let table = exact::encode_bounded(&probe.owner.scope::<Records>(), &probe.records).unwrap();
+        let name = "a".repeat(Records::BYTES - (table.len() - measured.len()));
+        self.failed(&name, &work, now).await.unwrap();
         name
     }
 
@@ -435,8 +437,9 @@ impl Regulator {
         mut slots: impl FnMut() -> usize,
     ) -> Result<Attempt<'_>, TryReserveError> {
         // The live table grows only after every detached allocation succeeds.
-        let owned_requester = own_text(requester)?;
-        let owned_profile = TrustProfileName::try_from(profile)?;
+        let owned_requester = Text::from(own_text(requester)?);
+        let owned_profile = profile.try_clone()?;
+        let record = Record::reserved()?;
         let mut fresh = Profiles::default();
         if let Some(profiles) = self.records.0.get_mut(requester) {
             if profiles.get(profile).is_none() {
@@ -451,6 +454,7 @@ impl Regulator {
             requester: owned_requester,
             profile: owned_profile,
             fresh,
+            record,
             now,
         })
     }
@@ -484,35 +488,37 @@ impl<'a> Attempt<'a> {
             requester,
             profile,
             mut fresh,
+            mut record,
             now,
         } = self;
         if regulator.failure.is_some() {
             return regulator.check_health().map(|()| None);
         }
-        let mut record = regulator
+        let counted = regulator
             .records
-            .get(&requester, &profile)
-            .copied()
-            .unwrap_or_default();
-        record.prune(now);
-        if record.refused_until.is_some() {
-            return Ok(record.refused_until);
-        }
-        if !record.failures.push(now) {
-            record.failures.used = 0;
-            record.refused_until = Some(now.saturating_add(millis(BAN_TIME)));
-        }
-        let refused = record.refused_until;
-        let result = if let Some(profiles) = regulator.records.0.get_mut(requester.as_str()) {
-            profiles.set(profile, record)
+            .get_mut(requester.as_str(), &profile)
+            .map(|kept| kept.fail(now));
+        let (refused, changed) = if let Some(counted) = counted {
+            counted
         } else {
-            fresh
-                .set(profile, record)
-                .and_then(|()| regulator.records.0.set(requester, fresh))
+            let counted = record.fail(now);
+            // Each slot was reserved before the key was verified.
+            let kept = if let Some(profiles) = regulator.records.0.get_mut(requester.as_str()) {
+                profiles.insert(profile, record).map(drop)
+            } else {
+                fresh
+                    .insert(profile, record)
+                    .and_then(|_| regulator.records.0.insert(requester, fresh))
+                    .map(drop)
+            };
+            if let Err(error) = kept {
+                regulator.failure = Some(error.into());
+                return regulator.check_health().map(|()| None);
+            }
+            counted
         };
-        if let Err(error) = result {
-            regulator.failure = Some(error.into());
-            return regulator.check_health().map(|()| None);
+        if !changed {
+            return Ok(refused);
         }
         regulator.keep(encode).await;
         regulator.check_health().map(|()| refused)
@@ -531,7 +537,10 @@ impl Regulator {
         self.check_health()
             .map_err(|_| anyhow::anyhow!("unlock regulation unavailable"))?;
         let replacement = if self.records.get(requester, profile).is_some() {
-            let mut records = Records::retain(&self.records.0, own_text)?;
+            let mut records = self.records.admitted().map_err(|refused| match refused {
+                Unretained::Storage(error) => anyhow::Error::new(error),
+                Unretained::Invalid => anyhow::anyhow!("live regulation record is invalid"),
+            })?;
             let profiles = records
                 .0
                 .get_mut(requester)
@@ -563,10 +572,10 @@ impl Regulator {
 
     fn prune(&mut self, now: Moment) -> bool {
         let mut changed = false;
-        self.records.0.retain_mut(|_, profiles| {
-            profiles.retain_mut(|_, record| {
+        self.records.0.retain(|_, profiles| {
+            profiles.retain(|_, record| {
                 changed |= record.prune(now);
-                let live = record.refused_until.is_some() || record.failures.used != 0;
+                let live = record.refused_until.is_some() || !record.failures.is_empty();
                 changed |= !live;
                 live
             });
@@ -582,9 +591,24 @@ impl Regulator {
         self.records
             .0
             .iter()
-            .map(|(_, profiles)| profiles.iter().len())
+            .map(|(_, profiles)| profiles.len())
             .sum()
     }
+}
+
+/// The refusal of a file that is no table, logged once with its class: all
+/// that is said of its contents.
+fn not_a_table(class: DecodeError) -> anyhow::Error {
+    tracing::error!(?class, "unlock regulation decoding failed");
+    let cause = anyhow::Error::new(PrivateCause::new(class));
+    if class == DecodeError::LocalResource {
+        return cause.context("unlock regulation storage unavailable");
+    }
+    cause.context(format!(
+        "{} in the operations directory is not a table of unlock attempts; remove it to count \
+         from nothing",
+        RegulationFile::NAME
+    ))
 }
 
 #[cfg(test)]
@@ -594,57 +618,65 @@ mod tests {
 
     const START: Moment = 1_800_000_000_000;
 
+    fn encoded(regulator: &Regulator) -> Vec<u8> {
+        exact::encode_bounded(&regulator.owner.scope::<Records>(), &regulator.records).unwrap()
+    }
+
+    /// `{h'user': {"work": record}}`.
+    fn user_at_work(record: &[u8]) -> Vec<u8> {
+        [&b"\xa1\x44user\xa1\x64work"[..], record].concat()
+    }
+
     #[test]
     fn repeated_milliseconds_count_separately_and_the_threshold_is_never_a_sample() {
         let owner = Governance::start();
         let scope = owner.scope::<Records>();
-        let input = br#"{"user":{"work":{"failures":[1,1,2,2],"refused_until":null}}}"#;
-        let wire = archive::decode_local::<Wire>(&scope, input).unwrap();
-        let records = Records::try_from(&wire).unwrap();
-        drop(wire);
-        assert_eq!(archive::encode_public(&scope, &records).unwrap(), input);
+        // `{0: [1, 1, 2, 2]}`: no refusal is stated by its absence.
+        let stored = user_at_work(b"\xa1\x00\x84\x01\x01\x02\x02");
+        let records = scope.decode(&stored, Records::admitted).unwrap().unwrap();
+        assert_eq!(exact::encode_bounded(&scope, &records).unwrap(), stored);
+        // Five samples, and four out of order: a table no regulator keeps.
         for invalid in [
-            br#"{"user":{"work":{"failures":[1,1,2,2,2]}}}"#.as_slice(),
-            br#"{"user":{"work":{"failures":[1,1,2,1]}}}"#,
-            br#"{"user":{"work":{"failures":[-1]}}}"#,
+            &b"\xa1\x00\x85\x01\x01\x02\x02\x02"[..],
+            b"\xa1\x00\x84\x01\x01\x02\x01",
         ] {
             assert!(matches!(
-                archive::decode_local::<Wire>(&scope, invalid),
-                Err(error) if error.codec_class() == sesame_types::v1::exact::DecodeError::Malformed
+                scope.decode(&user_at_work(invalid), Records::admitted),
+                Ok(Err(Unretained::Invalid))
+            ));
+        }
+        // A time before the epoch, and a refusal that is stated as nothing.
+        for invalid in [&b"\xa1\x00\x81\x20"[..], b"\xa2\x00\x80\x01\xf6"] {
+            assert!(matches!(
+                scope.decode(&user_at_work(invalid), |_: &Records| ()),
+                Err(DecodeError::Malformed)
             ));
         }
     }
 
     #[test]
     fn restart_retains_independent_keys_and_only_complete_tables() {
-        let input =
-            br#"{"z":{"work":{"failures":[1,2]}},"a":{"home":{"failures":[],"refused_until":9}}}"#;
+        // `{h'a': {"home": {0: [], 1: 9}}, h'z': {"work": {0: [1, 2]}}}`.
+        let stored = b"\xa2\x41a\xa1\x64home\xa2\x00\x80\x01\x09\
+                       \x41z\xa1\x64work\xa1\x00\x82\x01\x02";
         let owner = Governance::start();
         let scope = owner.scope::<Records>();
-        let wire = archive::decode_local::<Wire>(&scope, input).unwrap();
-        let mut copies = 0;
-        let refused = Records::retain(&wire.0, |name| {
-            copies += 1;
-            if copies == 2 {
-                String::new().try_reserve_exact(usize::MAX)?;
-            }
-            own_text(name)
-        });
-        assert!(refused.is_err());
-        assert_eq!(copies, 2);
-        let records = Records::try_from(&wire).unwrap();
-        for ((name, profiles), (other, retained)) in wire.0.iter().zip(records.0.iter()) {
-            assert_eq!(name.as_ref(), other.as_str());
-            assert_ne!(name.as_ref().as_ptr(), other.as_ptr());
-            let (before, _) = profiles.iter().next().unwrap();
-            let (after, _) = retained.iter().next().unwrap();
-            assert_ne!(before.as_ptr(), after.as_ptr());
-        }
-        drop(wire);
-        assert_eq!(
-            archive::encode_public(&scope, &records).unwrap(),
-            br#"{"a":{"home":{"failures":[],"refused_until":9}},"z":{"work":{"failures":[1,2],"refused_until":null}}}"#
-        );
+        let records = scope
+            .decode(stored, |table: &Records| {
+                let records = table.admitted().unwrap();
+                for ((name, profiles), (other, kept)) in table.0.iter().zip(records.0.iter()) {
+                    assert_eq!(name, other);
+                    assert_ne!(name.as_str().as_ptr(), other.as_str().as_ptr());
+                    let (before, _) = profiles.iter().next().unwrap();
+                    let (after, record) = kept.iter().next().unwrap();
+                    assert_ne!(before.as_ptr(), after.as_ptr());
+                    // Room for every failure it can count.
+                    assert!(record.failures.capacity() >= SAMPLES);
+                }
+                records
+            })
+            .unwrap();
+        assert_eq!(exact::encode_bounded(&scope, &records).unwrap(), stored);
     }
 
     #[tokio::test]
@@ -661,7 +693,7 @@ mod tests {
             assert_eq!(regulator.records.0.capacity(), 0);
         }
         regulator.failed("user", &work, START).await.unwrap();
-        let before = archive::encode_public(&regulator.owner.scope(), &regulator.records).unwrap();
+        let before = encoded(&regulator);
         for (name, slots) in [("other", 2), ("user", 1)] {
             let home = profile("home");
             for stop in 1..=slots {
@@ -674,10 +706,7 @@ mod tests {
                 assert_eq!(calls, stop);
             }
             drop(regulator.prepare(name, &home, START).unwrap());
-            assert_eq!(
-                archive::encode_public(&regulator.owner.scope(), &regulator.records).unwrap(),
-                before
-            );
+            assert_eq!(encoded(&regulator), before);
         }
         regulator
             .failed("user", &profile("home"), START)
@@ -812,27 +841,17 @@ mod tests {
         }
         assert!(regulator.check_health().is_err());
         assert_eq!(
-            regulator
-                .records
-                .get("user", &work)
-                .unwrap()
-                .failures
-                .values(),
+            regulator.records.get("user", &work).unwrap().failures,
             [START, START + 1]
         );
-        regulator.publish(Ok(b"{}".to_vec()));
+        regulator.publish(Ok(vec![0xa0]));
         assert!(regulator.check_health().is_err());
         assert!(regulator.failed("user", &work, START).await.is_err());
         regulator.sweep(START + millis(FIND_TIME) + 1).await;
         let reopened = regulator.reopen(START).unwrap();
         assert!(reopened.check_health().is_ok());
         assert_eq!(
-            reopened
-                .records
-                .get("user", &work)
-                .unwrap()
-                .failures
-                .values(),
+            reopened.records.get("user", &work).unwrap().failures,
             [START]
         );
     }
@@ -869,7 +888,7 @@ mod tests {
             .unwrap()
             .publish()
             .unwrap();
-        assert_eq!(stored_table(&reopened), b"{}");
+        assert_eq!(stored_table(&reopened), [0xa0]);
         assert_eq!(reopened.reopen(START).unwrap().len(), 0);
     }
 
@@ -913,35 +932,39 @@ mod tests {
     #[test]
     fn ambiguous_or_invalid_records_never_reset_regulation() {
         for input in [
-            r#"{"user":{"work":{"failures":[1]}},"user":{}}"#,
-            r#"{"user":{},"\u0075ser":{}}"#,
-            r#"{"user":{"work":{"failures":[],"fail\u0075res":[1]}}}"#,
-            r#"{"user":{"work":{"failures":[1]},"\u0077ork":{"failures":[2]}}}"#,
-            r#"{"user":{"work":{"failures":[2,1]}}}"#,
-            r#"{"user":{"work":{"failures":[1,2,3,4,5]}}}"#,
-            r#"{"user":{"work":{"failures":[1],"private_marker":true}}}"#,
-            r#"{"user":{"-private_marker":{"failures":[1]}}}"#,
-            "{}{}",
+            // A requester, a profile and a field stated twice.
+            &b"\xa2\x44user\xa1\x64work\xa1\x00\x81\x01\x44user\xa0"[..],
+            b"\xa1\x44user\xa2\x64work\xa1\x00\x81\x01\x64work\xa1\x00\x81\x02",
+            b"\xa1\x44user\xa1\x64work\xa2\x00\x80\x00\x81\x01",
+            // Requesters out of the table's order.
+            b"\xa2\x42zz\xa0\x41a\xa0",
+            // Samples out of order, and one more than a record holds.
+            b"\xa1\x44user\xa1\x64work\xa1\x00\x82\x02\x01",
+            b"\xa1\x44user\xa1\x64work\xa1\x00\x85\x01\x02\x03\x04\x05",
+            // Another field, and a profile that is no name.
+            b"\xa1\x44user\xa1\x64work\xa2\x00\x81\x01\x02\x6eprivate_marker",
+            b"\xa1\x44user\xa1\x6f-private_marker\xa1\x00\x81\x01",
+            // Two tables, a table cut short, and the earlier text form.
+            b"\xa0\xa0",
+            b"\xa1\x44user",
+            br#"{"user":{"work":{"failures":[1]}}}"#,
         ] {
             let (root, file) = kept();
             let path = sesame_layout::v1::Layout::under(root.path())
                 .operations_dir()
                 .unwrap()
                 .join(RegulationFile::NAME);
-            file.replace(input.as_bytes()).unwrap();
+            file.replace(input).unwrap();
             let (result, log) = sesame_logging::v1::capture_log(tracing::Level::ERROR, || {
                 Regulator::open(Arc::new(Governance::start()), file, START)
             });
             let error = result.err().unwrap();
             assert_eq!(log.matches("unlock regulation decoding failed").count(), 1);
-            assert!(
-                log.contains("class=") && log.contains("line=1 column="),
-                "{log}"
-            );
+            assert!(log.contains("class="), "{log}");
             assert!(!log.contains("private_marker"));
-            assert!(sesame_types::v1::PrivateCause::decoder_position(error.as_ref()).is_some());
+            assert!(PrivateCause::decode_class(error.as_ref()).is_some());
             assert!(!format!("{error:#} {error:?}").contains("private_marker"));
-            assert_eq!(std::fs::read(path).unwrap(), input.as_bytes());
+            assert_eq!(std::fs::read(path).unwrap(), input);
         }
     }
 
@@ -965,10 +988,8 @@ mod tests {
         assert_eq!(stored.len(), Records::BYTES);
         let failure = regulator.failed(&name, &work, 2).await.unwrap_err();
         assert!(matches!(
-            failure.downcast_ref::<archive::PublicError>(),
-            Some(archive::PublicError::Output(
-                sesame_types::v1::OutputError::TooLarge
-            ))
+            failure.downcast_ref::<exact::EncodeError>(),
+            Some(exact::EncodeError::TooLarge)
         ));
         assert!(regulator.check_health().is_err());
         assert!(regulator.failed("user", &work, 3).await.is_err());
@@ -979,27 +1000,17 @@ mod tests {
                 .is_err()
         );
         regulator.sweep(START).await;
-        regulator.publish(Ok(b"{}".to_vec()));
+        regulator.publish(Ok(vec![0xa0]));
         assert!(matches!(
             regulator
                 .check_health()
                 .unwrap_err()
-                .downcast_ref::<archive::PublicError>(),
-            Some(archive::PublicError::Output(
-                sesame_types::v1::OutputError::TooLarge
-            ))
+                .downcast_ref::<exact::EncodeError>(),
+            Some(exact::EncodeError::TooLarge)
         ));
         assert_eq!(stored_table(&regulator), stored);
         let reopened = regulator.reopen(2).unwrap();
-        assert_eq!(
-            reopened
-                .records
-                .get(&name, &work)
-                .unwrap()
-                .failures
-                .values(),
-            [1]
-        );
+        assert_eq!(reopened.records.get(&name, &work).unwrap().failures, [1]);
     }
 
     #[tokio::test]
@@ -1013,22 +1024,12 @@ mod tests {
         let corrected = regulator.reopen(START + 1).unwrap();
         let mut reopened = corrected.reopen(START + 2).unwrap();
         assert_eq!(
-            reopened
-                .records
-                .get("user", &work)
-                .unwrap()
-                .failures
-                .values(),
+            reopened.records.get("user", &work).unwrap().failures,
             [START, START + 1]
         );
         reopened.sweep(START + millis(FIND_TIME) + 1).await;
         assert_eq!(
-            reopened
-                .records
-                .get("user", &work)
-                .unwrap()
-                .failures
-                .values(),
+            reopened.records.get("user", &work).unwrap().failures,
             [START + 1]
         );
     }

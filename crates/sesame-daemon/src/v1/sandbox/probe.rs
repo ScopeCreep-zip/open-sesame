@@ -305,9 +305,7 @@ impl Probe {
         // No storage helper started this child: every helper protection is
         // off for it, as `service::enter` states of a process the user's
         // service manager runs.
-        crate::v1::enforcement::state_helper(
-            <sesame_types::v1::HelperProtection as sesame_types::v1::Condition>::ALL.to_vec(),
-        );
+        crate::v1::enforcement::state_helper(sesame_types::v1::HelperProtections::ALL);
         let mut allowed = allowed_calls(self.capabilities);
         if let Some(without) = marker(WITHOUT) {
             allowed.remove(without.to_string_lossy().as_ref());

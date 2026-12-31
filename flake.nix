@@ -18,7 +18,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     konductor = {
-      url = "github:braincraftio/konductor";
+      url = "github:sesameos/konductor";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
       # konductor takes open-sesame as an input; this flake is that input,

@@ -342,7 +342,7 @@ impl Capture {
             }
             None => field(b"absent"),
         }
-        sesame_types::v1::ConfigRevision(*hash.finalize().as_bytes())
+        sesame_types::v1::ConfigRevision::new(*hash.finalize().as_bytes())
     }
 
     /// The layers of `layout` as they are now, read outside any
@@ -580,6 +580,13 @@ fn merge_tables(lower: &mut toml::Table, higher: toml::Table) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sesame_types::v1::{
+        HelperProtections, ProcessProtections, SandboxProtections, UnitProtections,
+    };
+
+    fn tag(name: &str) -> sesame_types::v1::LaunchTag {
+        name.parse().unwrap()
+    }
 
     #[test]
     fn profile_override_is_loaded_and_confined_to_its_owner() {
@@ -671,14 +678,14 @@ mod tests {
             let config = merged(&layers);
             assert_eq!(
                 config.global.sandbox.require.protections(),
-                [Filesystem, Scopes, PathnameSockets]
+                SandboxProtections::of(&[Filesystem, Scopes, PathnameSockets])
             );
             assert_eq!(config.global.audit.custody.level(), Require);
         }
         let unset = merged(&[strict, "[global]\ndefault_profile = \"work\"\n"]);
         assert_eq!(
             unset.global.sandbox.require.protections(),
-            [Filesystem, Scopes]
+            SandboxProtections::of(&[Filesystem, Scopes])
         );
         assert_eq!(unset.global.audit.custody.level(), Require);
         let none = merged(&[lax]);
@@ -732,7 +739,7 @@ mod tests {
             .sandbox
             .require
             .hold(
-                &[sesame_types::v1::SandboxProtection::Udp],
+                SandboxProtections::from(sesame_types::v1::SandboxProtection::Udp),
                 "Host runs Linux 7.1.0.",
             )
             .unwrap_err();
@@ -771,11 +778,11 @@ mod tests {
             let config = merged(&layers);
             assert_eq!(
                 config.global.sandbox.require_unit.protections(),
-                [System, Home, Network]
+                UnitProtections::of(&[System, Home, Network])
             );
             assert_eq!(
                 config.global.sandbox.require.protections(),
-                [sesame_types::v1::SandboxProtection::Scopes]
+                SandboxProtections::from(sesame_types::v1::SandboxProtection::Scopes)
             );
         }
         let config = merged(&[one, "[global]\ndefault_profile = \"work\"\n", other]);
@@ -785,7 +792,7 @@ mod tests {
         let unset = merged(&[one, "[global.sandbox]\nrequire_unit = []\n"]);
         assert_eq!(
             unset.global.sandbox.require_unit.protections(),
-            [System, Network]
+            UnitProtections::of(&[System, Network])
         );
         assert_eq!(unset.global.sandbox.require_unit.origin(), "layer-0.toml");
     }
@@ -799,10 +806,13 @@ mod tests {
         let other = "[global.sandbox]\nrequire_helper = [\"serving\"]\n";
         for layers in [[one, other], [other, one]] {
             let floor = merged(&layers).global.sandbox.require_helper;
-            assert_eq!(floor.protections(), [Serving, DescriptorRefusal]);
+            assert_eq!(
+                floor.protections(),
+                HelperProtections::of(&[Serving, DescriptorRefusal])
+            );
             assert_eq!(floor.origin(), "layer-0.toml, layer-1.toml");
-            assert_eq!(floor.hold(&[], ""), Ok(()));
-            assert!(floor.hold(&[Serving], "").unwrap_err().starts_with(
+            assert_eq!(floor.hold(HelperProtections::EMPTY, ""), Ok(()));
+            assert!(floor.hold(Serving.into(), "").unwrap_err().starts_with(
                 "Policy: [global.sandbox] require_helper includes serving. Source: \
                      layer-0.toml, layer-1.toml. serving: not enforced."
             ));
@@ -820,9 +830,12 @@ mod tests {
             let config = merged(&layers);
             assert_eq!(
                 config.global.sandbox.require_process.protections(),
-                [Untraceable]
+                ProcessProtections::from(Untraceable)
             );
-            assert_eq!(config.global.sandbox.require_unit.protections(), []);
+            assert_eq!(
+                config.global.sandbox.require_unit.protections(),
+                UnitProtections::EMPTY
+            );
         }
         assert_eq!(
             merged(&[empty, stated])
@@ -1147,7 +1160,7 @@ mod tests {
         let bindings = &config.profiles["default"].wm.key_bindings;
         let defaults = crate::v1::schema::WmConfig::default().key_bindings;
         assert_eq!(bindings["v"].apps, ["vivaldi"]);
-        assert_eq!(bindings["v"].launch.as_deref(), Some("vivaldi"));
+        assert_eq!(bindings["v"].launch_name(), Some("vivaldi"));
         assert_eq!(bindings.len(), defaults.len());
         for (key, binding) in &defaults {
             if key != "v" {
@@ -1179,14 +1192,14 @@ mod tests {
         ]);
         let w = &config.profiles["default"].wm.key_bindings["w"];
         assert_eq!(w.role, Some(sesame_types::v1::AppRole::WebBrowser));
-        assert_eq!(w.launch.as_deref(), Some("firefox"));
-        assert_eq!(w.tags, ["dev"]);
+        assert_eq!(w.launch_name(), Some("firefox"));
+        assert_eq!(w.tags, [tag("dev")]);
         let cleared = merged(&[
             "[profiles.default.wm.key_bindings.w]\nlaunch = \"firefox\"\n",
             "[profiles.default.wm.key_bindings.w]\nlaunch = \"\"\nrole = \"none\"\n",
         ]);
         let w = &cleared.profiles["default"].wm.key_bindings["w"];
-        assert_eq!((w.role, w.launch.as_deref()), (None, None));
+        assert_eq!((w.role, w.launch_name()), (None, None));
     }
 
     #[test]
@@ -1199,7 +1212,7 @@ mod tests {
         ]);
         let bindings = &config.profiles["default"].wm.key_bindings;
         assert_eq!(bindings["g"].apps, ["custom-app"]);
-        assert_eq!(bindings["g"].tags, ["my-tag"]);
+        assert_eq!(bindings["g"].tags, [tag("my-tag")]);
         assert_eq!(bindings["f"].apps, ["firefox"]);
     }
 
@@ -1247,7 +1260,7 @@ mod tests {
         assert_eq!(lp.devshell.as_deref(), Some("/workspace#rust"));
         assert_eq!(
             parsed.profiles["default"].wm.key_bindings["g"].tags,
-            vec!["dev-rust"]
+            [tag("dev-rust")]
         );
     }
 }

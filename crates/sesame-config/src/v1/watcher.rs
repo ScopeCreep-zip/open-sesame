@@ -106,7 +106,7 @@ impl ConfigState {
             current: Arc::new(RwLock::new(AcceptedState {
                 config,
                 installation: None,
-                revision: ConfigRevision([0; 32]),
+                revision: ConfigRevision::new([0; 32]),
                 observation: uuid::Uuid::new_v4(),
                 status: ConfigStatus {
                     reconciliation: ReconcileStatus::Pending,

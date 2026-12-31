@@ -11,7 +11,7 @@ crate or configuration. Controls that depend on design-intent features are marke
 | Control | Title | Open Sesame Mechanism | Status |
 | --- | --- | --- | --- |
 | AC-3 | Access Enforcement | `SecurityLevel` clearance hierarchy (`core-types/src/security.rs`): `Open < Internal < ProfileScoped < SecretsOnly`. Each daemon registers at a clearance level; messages are routed only to peers at sufficient clearance. `CapabilitySet` enforces per-agent authorization. | Implemented |
-| AC-4 | Information Flow Enforcement | IPC bus enforces sender clearance: a daemon cannot emit messages above its own `SecurityLevel`. Recipient filtering ensures low-clearance daemons never receive high-clearance messages (`core-ipc/src/server.rs`). | Implemented |
+| AC-4 | Information Flow Enforcement | A bus session carries nothing above the `SecurityLevel` its key is registered at, whether it sends or subscribes. Each operation states who may ask it and each event the one daemon that may publish it (`sesame-bus/src/v1/serve.rs`). | Implemented |
 | AC-6 | Least Privilege | Per-daemon Landlock filesystem sandboxing, seccomp-bpf syscall allowlists, systemd `NoNewPrivileges=yes`. | Implemented |
 | AC-6(1) | Authorize Access to Security Functions | `Capability::Admin`, `Capability::Unlock`, `Capability::Lock` restricted to agents with explicit grants. Delegation narrows scope via `CapabilitySet.intersection()`. | Implemented |
 | AC-6(9) | Log Use of Privileged Functions | BLAKE3 hash-chained audit log records all vault operations (`core-profile`). | Implemented |
@@ -41,7 +41,7 @@ crate or configuration. Controls that depend on design-intent features are marke
 
 | Control | Title | Open Sesame Mechanism | Status |
 | --- | --- | --- | --- |
-| SC-8 | Transmission Confidentiality and Integrity | Noise IK protocol: X25519 + ChaChaPoly + BLAKE2s with forward secrecy. All IPC authenticated and encrypted. | Implemented |
+| SC-8 | Transmission Confidentiality and Integrity | Noise IK handshake: X25519 + ChaChaPoly + BLAKE2s with forward secrecy; every message after it sealed with AES-256-GCM. All IPC authenticated and encrypted. | Implemented |
 | SC-12 | Cryptographic Key Establishment and Management | BLAKE3 domain-separated key hierarchy. Master key derived from auth factors. Sub-keys derived via `BLAKE3 derive_key` with unique context strings per purpose. | Implemented |
 | SC-13 | Cryptographic Protection | `CryptoConfig` (`core-types/src/crypto.rs`) with configurable algorithm selection. `GovernanceCompatible` profile uses NIST-approved algorithms (PBKDF2-SHA256, HKDF-SHA256, AES-GCM, SHA-256). | Implemented |
 | SC-28 | Protection of Information at Rest | SQLCipher: AES-256-CBC + HMAC-SHA512 per page. Per-profile encryption keys. | Implemented |
@@ -130,12 +130,15 @@ NIST-approved algorithms:
 | --- | --- | --- |
 | KDF | Argon2id | PBKDF2-SHA256 (600K iterations) |
 | HKDF | BLAKE3 | HKDF-SHA256 |
-| Noise cipher | ChaChaPoly | AES-256-GCM |
-| Noise hash | BLAKE2s | SHA-256 |
+| Bus handshake cipher | ChaChaPoly | AES-256-GCM |
+| Bus handshake hash | BLAKE2s | SHA-256 |
+| Bus message encryption | AES-256-GCM | AES-256-GCM |
+| Bus envelope and header authentication | BLAKE3 | BLAKE3 |
 | Audit hash | BLAKE3 | SHA-256 |
 
-The `GovernanceCompatible` profile uses algorithms that have FIPS 140-validated
-implementations in widely-used cryptographic libraries. Open Sesame itself is not
+Except for BLAKE3 on the IPC bus, which no configuration replaces, the `GovernanceCompatible`
+profile uses algorithms that have FIPS 140-validated implementations in widely-used cryptographic
+libraries. Open Sesame itself is not
 FIPS-validated; deployments requiring FIPS validation must use a FIPS-validated
 cryptographic provider at the library level. See
 [Cryptographic Inventory](cryptographic-inventory.md) for the full algorithm inventory.

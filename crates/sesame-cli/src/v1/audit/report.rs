@@ -3,7 +3,7 @@
 
 use serde::{Serialize, Serializer};
 use sesame_profile::v1::transition::TransitionRecord;
-use sesame_profile::v1::{AuditAction, AuditEntry, AuditPredecessor, IsolatedResource, Refused};
+use sesame_profile::v1::{AuditAction, AuditEntry, IsolatedResource, Refused};
 use sesame_types::v1 as domain;
 use uuid::Uuid;
 
@@ -13,34 +13,44 @@ pub(super) struct Entry<'a> {
     sequence: u64,
     timestamp_ms: u64,
     action: Action<'a>,
-    prev_hash: Hash,
+    prev_hash: Hash<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_id: Option<Uuid>,
 }
 
-struct Hash(AuditPredecessor);
+/// A digest as `sesame audit` spells it: 64 lowercase hexadecimal digits.
+pub(super) struct Hash<'a>(pub(super) &'a [u8; 32]);
 
-impl Serialize for Hash {
+impl std::fmt::Display for Hash<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl Serialize for Hash<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
+        serializer.collect_str(self)
     }
 }
 
 impl<'a> From<&'a AuditEntry> for Entry<'a> {
     fn from(entry: &'a AuditEntry) -> Self {
+        // An entry's schema is the one it was read under: its field holds no
+        // other, and is its own.
         let AuditEntry {
             sequence,
             timestamp_ms,
             action,
             prev_hash,
             agent_id,
+            ..
         } = entry;
         Self {
-            schema_version: domain::AuditSchema.into(),
+            schema_version: domain::AuditSchema::CURRENT.into(),
             sequence: *sequence,
             timestamp_ms: *timestamp_ms,
             action: action.into(),
-            prev_hash: Hash(*prev_hash),
+            prev_hash: Hash(prev_hash.as_array()),
             agent_id: agent_id.map(Uuid::from),
         }
     }
@@ -74,12 +84,12 @@ impl<'a> From<&'a domain::TransitionIntent> for Intent<'a> {
             compensates,
         } = intent;
         Self {
-            operation_id: *operation_id,
+            operation_id: (*operation_id).into(),
             target: (*target).into(),
             profile,
             requested_by: (*requested_by).into(),
             desired: availability(*desired),
-            compensates: *compensates,
+            compensates: compensates.map(Uuid::from),
         }
     }
 }
@@ -130,7 +140,7 @@ impl<'a> From<&'a TransitionRecord> for Transition<'a> {
                 operation_id,
                 reason,
             } => Self::Unresolved {
-                operation_id: *operation_id,
+                operation_id: (*operation_id).into(),
                 reason: match reason {
                     TransitionUncertainty::Unanswered => "Unanswered",
                     TransitionUncertainty::NoTimeToConfirm => "NoTimeToConfirm",
@@ -152,7 +162,7 @@ impl<'a> From<&'a Refused> for Refusal<'a> {
     fn from(refused: &'a Refused) -> Self {
         match refused {
             Refused::Operation { name } => Self::Operation {
-                name: name.as_ref(),
+                name: name.as_str(),
             },
             Refused::SessionClosed { refusals } => Self::SessionClosed {
                 refusals: *refusals,
@@ -182,9 +192,15 @@ impl<'a> From<&'a domain::AgentType> for Agent<'a> {
         use domain::AgentType;
         match agent {
             AgentType::Human => Self::Human,
-            AgentType::AI { model_family } => Self::Ai { model_family },
-            AgentType::Service { unit } => Self::Service { unit },
-            AgentType::Extension { manifest_hash } => Self::Extension { manifest_hash },
+            AgentType::AI { model_family } => Self::Ai {
+                model_family: model_family.as_str(),
+            },
+            AgentType::Service { unit } => Self::Service {
+                unit: unit.as_str(),
+            },
+            AgentType::Extension { manifest_hash } => Self::Extension {
+                manifest_hash: manifest_hash.as_array(),
+            },
         }
     }
 }
@@ -218,14 +234,14 @@ impl<'a> From<&'a domain::InstallationId> for Installation<'a> {
             machine_binding,
         } = installation;
         Self {
-            id: *id,
+            id: (*id).into(),
             org_ns: org_ns.as_ref().map(|org| Organization {
-                domain: &org.domain,
-                namespace: org.namespace,
+                domain: org.domain.as_str(),
+                namespace: org.namespace.into(),
             }),
-            namespace: *namespace,
+            namespace: (*namespace).into(),
             machine_binding: machine_binding.as_ref().map(|binding| Binding {
-                binding_hash: &binding.binding_hash,
+                binding_hash: binding.binding_hash.as_array(),
                 binding_type: match binding.binding_type {
                     domain::MachineBindingType::MachineId => "MachineId",
                     domain::MachineBindingType::TpmBound => "TpmBound",
@@ -240,18 +256,20 @@ struct Scope<'a> {
     capabilities: Members<'a>,
 }
 
-struct Members<'a>(&'a [domain::Capability]);
+/// The members in the set's own order, that of their encodings: the bare
+/// capabilities by number, then those with fields.
+struct Members<'a>(&'a domain::CapabilitySet);
 
 impl Serialize for Members<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(Permission::from))
+        serializer.collect_seq(self.0.members().map(Permission::from))
     }
 }
 
 impl<'a> From<&'a domain::CapabilitySet> for Scope<'a> {
     fn from(scope: &'a domain::CapabilitySet) -> Self {
         Self {
-            capabilities: Members(scope.members()),
+            capabilities: Members(scope),
         }
     }
 }
@@ -280,17 +298,18 @@ enum Permission<'a> {
 
 impl<'a> From<&'a domain::Capability> for Permission<'a> {
     fn from(member: &'a domain::Capability) -> Self {
-        use domain::Capability;
+        use domain::{Capability, exact::identifier::Identifier};
+        let pattern = |pattern: &'a Option<Identifier>| pattern.as_ref().map(Identifier::as_str);
         match member {
             Capability::Admin => Self::Admin,
             Capability::SecretRead { key_pattern } => Self::SecretRead {
-                key_pattern: key_pattern.as_deref(),
+                key_pattern: pattern(key_pattern),
             },
             Capability::SecretWrite { key_pattern } => Self::SecretWrite {
-                key_pattern: key_pattern.as_deref(),
+                key_pattern: pattern(key_pattern),
             },
             Capability::SecretDelete { key_pattern } => Self::SecretDelete {
-                key_pattern: key_pattern.as_deref(),
+                key_pattern: pattern(key_pattern),
             },
             Capability::SecretList => Self::SecretList,
             Capability::ProfileActivate => Self::ProfileActivate,
@@ -304,7 +323,7 @@ impl<'a> From<&'a domain::Capability> for Permission<'a> {
             Capability::Lock => Self::Lock,
             Capability::Delegate { max_depth, scope } => Self::Delegate {
                 max_depth: *max_depth,
-                scope: scope.into(),
+                scope: scope.get().into(),
             },
             Capability::ExtensionInstall => Self::ExtensionInstall,
             Capability::ExtensionManage => Self::ExtensionManage,
@@ -340,7 +359,7 @@ impl From<domain::Principal> for Principal {
     }
 }
 
-fn failure(reason: &domain::TransitionFailure) -> &'static str {
+fn failure(reason: domain::TransitionFailure) -> &'static str {
     use domain::TransitionFailure;
     match reason {
         TransitionFailure::Conflict => "Conflict",
@@ -441,7 +460,7 @@ enum Action<'a> {
         profile: &'a str,
         key: Option<&'a str>,
         requester: Uuid,
-        requester_principal: Option<Principal>,
+        requester_principal: Principal,
         outcome: &'static str,
     },
     BusSendRefused {
@@ -509,6 +528,7 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
     fn from(action: &'a AuditAction) -> Self {
         use domain::{
             AgentDisconnect, AuthorizationDenial, DelegationRevocation, FederationTermination,
+            exact::identifier::{ProductDomain, SecretKey},
         };
         match action {
             AuditAction::ProfileTransitionExecuted { execution } => {
@@ -536,13 +556,13 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
             AuditAction::ProfileActivationFailed { target, reason } => {
                 Self::ProfileActivationFailed {
                     target: (*target).into(),
-                    reason: failure(reason),
+                    reason: failure(*reason),
                 }
             }
             AuditAction::ProfileDeactivationFailed { target, reason } => {
                 Self::ProfileDeactivationFailed {
                     target: (*target).into(),
-                    reason: failure(reason),
+                    reason: failure(*reason),
                 }
             }
             AuditAction::DefaultProfileChanged { previous, current } => {
@@ -569,7 +589,7 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
                 secret_ref,
             } => Self::SecretAccessed {
                 profile_id: (*profile_id).into(),
-                secret_ref,
+                secret_ref: secret_ref.as_str(),
             },
             AuditAction::KeyRotationStarted {
                 principal,
@@ -604,9 +624,9 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
             } => Self::SecretOperationAudited {
                 action: secret_action(*action),
                 profile,
-                key: key.as_deref(),
+                key: key.as_ref().map(SecretKey::as_str),
                 requester: (*requester).into(),
-                requester_principal: requester_principal.map(Principal::from),
+                requester_principal: (*requester_principal).into(),
                 outcome: secret_outcome(*outcome),
             },
             AuditAction::BusSendRefused {
@@ -640,27 +660,27 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
                 machine_binding_present,
             } => Self::InstallationCreated {
                 id: id.into(),
-                org: org.as_ref().map(AsRef::as_ref),
+                org: org.as_ref().map(ProductDomain::as_str),
                 machine_binding_present: *machine_binding_present,
             },
             AuditAction::AuthorizationRequired {
                 request_id,
                 operation,
             } => Self::AuthorizationRequired {
-                request_id: *request_id,
-                operation: operation.as_ref(),
+                request_id: (*request_id).into(),
+                operation: operation.as_str(),
             },
             AuditAction::AuthorizationGranted {
                 request_id,
                 delegator,
                 scope,
             } => Self::AuthorizationGranted {
-                request_id: *request_id,
+                request_id: (*request_id).into(),
                 delegator: (*delegator).into(),
                 scope: scope.into(),
             },
             AuditAction::AuthorizationDenied { request_id, reason } => Self::AuthorizationDenied {
-                request_id: *request_id,
+                request_id: (*request_id).into(),
                 reason: match reason {
                     AuthorizationDenial::InsufficientAttestation => "InsufficientAttestation",
                     AuthorizationDenial::Policy => "Policy",
@@ -668,14 +688,14 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
                 },
             },
             AuditAction::AuthorizationTimeout { request_id } => Self::AuthorizationTimeout {
-                request_id: *request_id,
+                request_id: (*request_id).into(),
             },
             AuditAction::DelegationRevoked {
                 delegation_id,
                 revoker,
                 reason,
             } => Self::DelegationRevoked {
-                delegation_id: *delegation_id,
+                delegation_id: (*delegation_id).into(),
                 revoker: (*revoker).into(),
                 reason: match reason {
                     DelegationRevocation::Expired => "Expired",
@@ -687,19 +707,19 @@ impl<'a> From<&'a AuditAction> for Action<'a> {
                 delegation_id,
                 renewal_source,
             } => Self::HeartbeatRenewed {
-                delegation_id: *delegation_id,
+                delegation_id: (*delegation_id).into(),
                 renewal_source: (*renewal_source).into(),
             },
             AuditAction::FederationSessionEstablished {
                 session_id,
                 remote_installation,
             } => Self::FederationSessionEstablished {
-                session_id: *session_id,
+                session_id: (*session_id).into(),
                 remote_installation: remote_installation.into(),
             },
             AuditAction::FederationSessionTerminated { session_id, reason } => {
                 Self::FederationSessionTerminated {
-                    session_id: *session_id,
+                    session_id: (*session_id).into(),
                     reason: match reason {
                         FederationTermination::PeerDisconnected => "PeerDisconnected",
                         FederationTermination::LocallyClosed => "LocallyClosed",
@@ -720,22 +740,22 @@ mod tests {
 
     #[test]
     fn display_preserves_the_decomposed_key_and_omits_an_absent_agent() {
-        let entry = AuditEntry {
-            sequence: 9,
-            timestamp_ms: 11,
-            action: AuditAction::SecretOperationAudited {
+        let entry = AuditEntry::new(
+            9,
+            11,
+            AuditAction::SecretOperationAudited {
                 action: domain::SecretAction::Get,
                 profile: domain::TrustProfileName::try_from("work").unwrap(),
-                key: Some("e\u{301}".to_owned()),
+                key: Some(domain::exact::identifier::SecretKey::new("e\u{301}").unwrap()),
                 requester: domain::DaemonId::from_uuid(Uuid::from_u128(1)),
-                requester_principal: Some(domain::Principal::Daemon(domain::Daemon::Launcher)),
+                requester_principal: domain::Principal::Daemon(domain::Daemon::Launcher),
                 outcome: domain::SecretOutcome::Success,
             },
-            prev_hash: [0xab; 32].into(),
-            agent_id: None,
-        };
+            [0xab; 32],
+            None,
+        );
         let expected = concat!(
-            r#"{"schema_version":2,"sequence":9,"timestamp_ms":11,"action":{"SecretOperationAudited":{"action":"Get","profile":"work","key":""#,
+            r#"{"schema_version":3,"sequence":9,"timestamp_ms":11,"action":{"SecretOperationAudited":{"action":"Get","profile":"work","key":""#,
             "e\u{301}",
             r#"","requester":"00000000-0000-0000-0000-000000000001","requester_principal":{"Daemon":"Launcher"},"outcome":"Success"}},"#,
             r#""prev_hash":"abababababababababababababababababababababababababababababababab"}"#
@@ -749,10 +769,11 @@ mod tests {
     #[test]
     fn nested_delegations_and_transition_evidence_keep_their_cli_shapes() {
         use domain::{Capability, CapabilitySet, ProfileAvailability, TransitionOutcome};
-        let scope = CapabilitySet::try_from([Capability::Delegate {
-            max_depth: 1,
-            scope: CapabilitySet::try_from([Capability::Admin]).unwrap(),
-        }])
+        let scope = CapabilitySet::try_from([Capability::delegate(
+            1,
+            CapabilitySet::try_from([Capability::Admin]).unwrap(),
+        )
+        .unwrap()])
         .unwrap();
         assert_eq!(
             serde_json::to_string(&Scope::from(&scope)).unwrap(),
@@ -761,7 +782,7 @@ mod tests {
         let action = AuditAction::ProfileTransitionExecuted {
             execution: domain::TransitionExecution {
                 intent: domain::TransitionIntent {
-                    operation_id: Uuid::from_u128(1),
+                    operation_id: domain::TransitionId::new(Uuid::from_u128(1)).unwrap(),
                     target: domain::ProfileId::from_uuid(Uuid::from_u128(2)),
                     profile: domain::TrustProfileName::try_from("work").unwrap(),
                     requested_by: domain::DaemonId::from_uuid(Uuid::from_u128(3)),

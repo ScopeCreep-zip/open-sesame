@@ -1,47 +1,52 @@
 //! Immutable lifecycle intent and operation-specific execution evidence.
 
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
-use super::{DaemonId, Error, ProfileId, Reply, Result, TrustProfileName};
+use super::exact::{Payload, driver};
+use super::{DaemonId, Error, ProfileId, Reply, Result, TransitionId, TrustProfileName};
 
-/// Wire variants: 0 `Active`, 1 `Inactive`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum ProfileAvailability {
-    Active = 0,
-    Inactive = 1,
+    #[cbor(n = 0)]
+    Active,
+    #[cbor(n = 1)]
+    Inactive,
 }
 
-/// Wire keys: 0 `operation_id`, 1 `target`, 2 `profile` (ruled name), 3 `requested_by`,
-/// 4 `desired`, 5 `compensates`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What is asked of one profile, once. Its operation is never nil and never
+/// its own compensation's: the first by its type, the second by [`validate`].
+///
+/// [`validate`]: TransitionIntent::validate
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct TransitionIntent {
-    pub operation_id: Uuid,
+    #[cbor(n = 0)]
+    pub operation_id: TransitionId,
+    #[cbor(n = 1)]
     pub target: ProfileId,
+    #[cbor(n = 2)]
     pub profile: TrustProfileName,
+    #[cbor(n = 3)]
     pub requested_by: DaemonId,
+    #[cbor(n = 4)]
     pub desired: ProfileAvailability,
-    pub compensates: Option<Uuid>,
+    #[cbor(n = 5)]
+    pub compensates: Option<TransitionId>,
 }
 
 /// The two independently persisted columns of one lifecycle operation.
 pub enum LifecycleRecord {}
 
-impl super::exact::driver::Contract for LifecycleRecord {
+impl driver::Contract for LifecycleRecord {
     const BYTES: usize = 4096;
 }
 
-impl super::archive::Record for TransitionIntent {
-    type Limits = LifecycleRecord;
-}
+impl driver::Carries<TransitionIntent> for LifecycleRecord {}
+impl driver::Carries<TransitionExecution> for LifecycleRecord {}
 
-impl super::archive::Record for TransitionExecution {
-    type Limits = LifecycleRecord;
-}
-
-impl super::exact::Payload for TransitionIntent {
+impl Payload for TransitionIntent {
     type Storage = Vec<u8>;
 }
 
@@ -68,17 +73,14 @@ impl TransitionIntent {
         }
     }
 
-    /// Validate operation, target, requester, and compensation identities.
+    /// Validate target, requester, and compensation identities.
     ///
     /// # Errors
-    /// Returns an error for nil identities or self-compensation.
+    /// Returns an error for a nil target or requester, or self-compensation.
     pub fn validate(&self) -> Result<()> {
-        if self.operation_id.is_nil()
-            || self.target.as_uuid().is_nil()
+        if self.target.as_uuid().is_nil()
             || self.requested_by.as_uuid().is_nil()
-            || self
-                .compensates
-                .is_some_and(|id| id.is_nil() || id == self.operation_id)
+            || self.compensates == Some(self.operation_id)
         {
             return Err(Error::Other(
                 "lifecycle intent contains an invalid identity".into(),
@@ -150,32 +152,37 @@ impl TransitionIntent {
             TransitionResult::Reported(
                 TransitionStatus::Executed(_) | TransitionStatus::Interrupted { .. },
             ) => TransitionResult::Refused(TransitionFailure::Conflict),
-            TransitionResult::Refused(failure) => TransitionResult::Refused(failure.clone()),
+            TransitionResult::Refused(failure) => TransitionResult::Refused(*failure),
             TransitionResult::Uncertain(reason) => TransitionResult::Uncertain(*reason),
         }
     }
 }
 
-/// Wire variants: 0 `Applied`, 1 `Rejected`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum TransitionOutcome {
-    Applied = 0,
-    Rejected = 1,
+    #[cbor(n = 0)]
+    Applied,
+    #[cbor(n = 1)]
+    Rejected,
 }
 
 /// Historical evidence never grants a new live authorization.
-/// Wire keys: 0 `intent`, 1 `executor`, 2 `actual`, 3 `outcome`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 pub struct TransitionExecution {
+    #[cbor(n = 0)]
     pub intent: TransitionIntent,
+    #[cbor(n = 1)]
     pub executor: DaemonId,
+    #[cbor(n = 2)]
     pub actual: ProfileAvailability,
+    #[cbor(n = 3)]
     pub outcome: TransitionOutcome,
 }
 
-impl super::exact::Payload for TransitionExecution {
+impl Payload for TransitionExecution {
     type Storage = Vec<u8>;
 }
 
@@ -200,28 +207,31 @@ impl TransitionExecution {
 }
 
 /// Unknown is absence of an admitted operation, never a storage read failure.
-/// Wire variants: 0 `Unknown`, 1 `Interrupted` (0 `intent`, 1 `executor`), 2 `Executed` (0 `execution`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum TransitionStatus {
-    Unknown = 0,
+    #[cbor(n = 0)]
+    Unknown,
+    #[cbor(n = 1)]
     Interrupted {
+        #[cbor(n = 0)]
         intent: TransitionIntent,
+        #[cbor(n = 1)]
         executor: DaemonId,
-    } = 1,
-    Executed(TransitionExecution) = 2,
+    },
+    #[cbor(n = 2)]
+    Executed(TransitionExecution),
 }
 
-/// Wire variants: 0 `Reported` (0 `status`), 1 `Refused` (0 `failure`),
-/// 2 `Uncertain` (0 `reason`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum TransitionResult<S = TransitionStatus> {
-    Reported(S) = 0,
-    Refused(TransitionFailure) = 1,
-    Uncertain(TransitionUncertainty) = 2,
+    #[cbor(n = 0)]
+    Reported(S),
+    #[cbor(n = 1)]
+    Refused(TransitionFailure),
+    #[cbor(n = 2)]
+    Uncertain(TransitionUncertainty),
 }
 
 impl From<std::result::Result<TransitionStatus, TransitionFailure>> for TransitionResult {
@@ -233,14 +243,17 @@ impl From<std::result::Result<TransitionStatus, TransitionFailure>> for Transiti
     }
 }
 
-/// Wire variants: 0 `Unanswered`, 1 `NoTimeToConfirm`, 2 `Unknown`, 3 `Interrupted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum TransitionUncertainty {
-    Unanswered = 0,
-    NoTimeToConfirm = 1,
-    Unknown = 2,
-    Interrupted = 3,
+    #[cbor(n = 0)]
+    Unanswered,
+    #[cbor(n = 1)]
+    NoTimeToConfirm,
+    #[cbor(n = 2)]
+    Unknown,
+    #[cbor(n = 3)]
+    Interrupted,
 }
 
 impl std::fmt::Display for TransitionUncertainty {
@@ -254,14 +267,17 @@ impl std::fmt::Display for TransitionUncertainty {
     }
 }
 
-/// Wire variants: 0 `Conflict`, 1 `Unauthorized`, 2 `InvalidIntent`, 3 `PersistenceUnavailable`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum TransitionFailure {
-    Conflict = 0,
-    Unauthorized = 1,
-    InvalidIntent = 2,
-    PersistenceUnavailable = 3,
+    #[cbor(n = 0)]
+    Conflict,
+    #[cbor(n = 1)]
+    Unauthorized,
+    #[cbor(n = 2)]
+    InvalidIntent,
+    #[cbor(n = 3)]
+    PersistenceUnavailable,
 }
 
 /// Why a transition failed, as its asker, the hub's announcement and the
@@ -286,10 +302,13 @@ impl std::fmt::Display for TransitionFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::exact::test_seams::{refuses, vector, wire_cases};
+    use dcbor::TryClone;
+    use uuid::Uuid;
 
     fn intent() -> TransitionIntent {
         TransitionIntent {
-            operation_id: Uuid::new_v4(),
+            operation_id: TransitionId::generate(),
             target: ProfileId::new(),
             profile: TrustProfileName::try_from("work").unwrap(),
             requested_by: DaemonId::new(),
@@ -302,12 +321,146 @@ mod tests {
         intent.answer(Ok(status))
     }
 
+    /// The identifier whose last byte is `n`, as it is encoded.
+    fn id(n: u8) -> [u8; 17] {
+        let mut wire = [0; 17];
+        wire[0] = 0x50;
+        wire[16] = n;
+        wire
+    }
+
+    fn uuid(n: u8) -> Uuid {
+        Uuid::from_u128(n.into())
+    }
+
+    /// Operation 7 on profile 8, asked by daemon 9, with its encoding.
+    fn literal() -> (TransitionIntent, Vec<u8>) {
+        let value = TransitionIntent {
+            operation_id: TransitionId::new(uuid(7)).unwrap(),
+            target: ProfileId::from_uuid(uuid(8)),
+            profile: TrustProfileName::try_from("work").unwrap(),
+            requested_by: DaemonId::from_uuid(uuid(9)),
+            desired: ProfileAvailability::Active,
+            compensates: None,
+        };
+        let wire = [
+            &[0xa5, 0][..],
+            &id(7),
+            &[1],
+            &id(8),
+            b"\x02\x64work\x03",
+            &id(9),
+            &[4, 0],
+        ]
+        .concat();
+        (value, wire)
+    }
+
+    #[test]
+    fn an_intent_is_a_closed_record_whose_operation_is_never_nil() {
+        let (mut value, wire) = literal();
+        vector(&value, &wire);
+        // A compensation names its parent under key 5.
+        value.compensates = Some(TransitionId::new(uuid(6)).unwrap());
+        let mut compensation = wire.clone();
+        compensation[0] = 0xa6;
+        compensation.push(5);
+        compensation.extend(id(6));
+        vector(&value, &compensation);
+
+        let replaced = |at: usize, with: &[u8]| {
+            let mut changed = compensation.clone();
+            changed.splice(at..at + with.len(), with.iter().copied());
+            changed
+        };
+        // A nil operation, a nil parent, an unlisted availability.
+        refuses::<TransitionIntent>(&replaced(2, &id(0)));
+        refuses::<TransitionIntent>(&replaced(compensation.len() - 17, &id(0)));
+        refuses::<TransitionIntent>(&replaced(compensation.len() - 19, &[2]));
+        // An unknown key after the last, and the name's key absent.
+        let mut extended = compensation.clone();
+        extended[0] = 0xa7;
+        extended.extend([6, 0]);
+        refuses::<TransitionIntent>(&extended);
+        let missing = [&[0xa4, 0][..], &id(7), &[1], &id(8), &[3], &id(9), &[4, 0]].concat();
+        refuses::<TransitionIntent>(&missing);
+
+        assert!(TransitionId::new(Uuid::nil()).is_err());
+        value.compensates = Some(value.operation_id);
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn statuses_and_results_bind_numbers_to_their_evidence() {
+        let (intent, wire) = literal();
+        let execution = TransitionExecution {
+            intent: intent.clone(),
+            executor: DaemonId::from_uuid(uuid(4)),
+            actual: ProfileAvailability::Inactive,
+            outcome: TransitionOutcome::Rejected,
+        };
+        let executed = [&[0xa4, 0][..], &wire, &[1], &id(4), &[2, 1, 3, 1]].concat();
+        vector(&execution, &executed);
+        let interrupted = [&[0x82, 1, 0xa2, 0][..], &wire, &[1], &id(4)].concat();
+        let reported = [&[0x82, 2][..], &executed].concat();
+        wire_cases(&[
+            (&[0][..], TransitionStatus::Unknown),
+            (
+                &interrupted[..],
+                TransitionStatus::Interrupted {
+                    intent,
+                    executor: DaemonId::from_uuid(uuid(4)),
+                },
+            ),
+            (&reported[..], TransitionStatus::Executed(execution)),
+        ]);
+        wire_cases::<TransitionResult>(&[
+            (
+                &[0x82, 0, 0][..],
+                TransitionResult::Reported(TransitionStatus::Unknown),
+            ),
+            (
+                &[0x82, 1, 3],
+                TransitionResult::Refused(TransitionFailure::PersistenceUnavailable),
+            ),
+            (
+                &[0x82, 2, 1],
+                TransitionResult::Uncertain(TransitionUncertainty::NoTimeToConfirm),
+            ),
+        ]);
+        // No reason is a text, and no failure has number 4.
+        refuses::<TransitionResult>(b"\x82\x02\x67private");
+        refuses::<TransitionResult>(&[0x82, 1, 4]);
+    }
+
+    #[test]
+    fn every_closed_choice_has_one_number() {
+        use ProfileAvailability as A;
+        use TransitionFailure as F;
+        use TransitionOutcome as O;
+        use TransitionUncertainty as U;
+        wire_cases(&[(&[0][..], A::Active), (&[1], A::Inactive)]);
+        wire_cases(&[(&[0][..], O::Applied), (&[1], O::Rejected)]);
+        wire_cases(&[
+            (&[0][..], U::Unanswered),
+            (&[1], U::NoTimeToConfirm),
+            (&[2], U::Unknown),
+            (&[3], U::Interrupted),
+        ]);
+        wire_cases(&[
+            (&[0][..], F::Conflict),
+            (&[1], F::Unauthorized),
+            (&[2], F::InvalidIntent),
+            (&[3], F::PersistenceUnavailable),
+        ]);
+    }
+
     #[test]
     fn receipt_refusals_require_the_exact_operation() {
         let intent = intent();
         let refused = |operation_id, failure| Reply::ProfileReceipt {
             operation_id,
-            result: super::super::ReceiptResult::Refused { failure },
+            result: super::super::ReceiptResult::Refused(failure),
         };
         for (answer, expected) in [
             (
@@ -322,7 +475,10 @@ mod tests {
                 TransitionFailure::PersistenceUnavailable,
             ),
             (
-                refused(Uuid::nil(), TransitionFailure::PersistenceUnavailable),
+                refused(
+                    TransitionId::generate(),
+                    TransitionFailure::PersistenceUnavailable,
+                ),
                 TransitionFailure::Conflict,
             ),
             (Reply::WmActivateOverlay, TransitionFailure::Conflict),
@@ -342,7 +498,7 @@ mod tests {
         let TransitionResult::Reported(borrowed) = intent.status_in(&message) else {
             panic!("expected interrupted status");
         };
-        let retained = TransitionStatus::try_from(borrowed).unwrap();
+        let retained = borrowed.try_clone().unwrap();
         let Reply::ProfileTransition {
             result: TransitionResult::Reported(TransitionStatus::Interrupted { intent: source, .. }),
             ..
@@ -388,7 +544,7 @@ mod tests {
         );
         let message = reply(&substituted, TransitionStatus::Unknown);
         let mut different = intent.clone();
-        different.operation_id = Uuid::new_v4();
+        different.operation_id = TransitionId::generate();
         assert_eq!(
             different.status_in(&message),
             TransitionResult::Refused(TransitionFailure::Conflict)
@@ -425,48 +581,23 @@ mod tests {
     }
 
     #[test]
-    fn uncertainty_requires_a_correlated_complete_reply() {
-        use crate::v1::{BorrowedReply, MessageStorage, exact};
-        let mut request = intent();
-        request.operation_id = Uuid::from_u128(7);
-        for (reason, code) in [
-            (TransitionUncertainty::Unanswered, 0),
-            (TransitionUncertainty::NoTimeToConfirm, 1),
-            (TransitionUncertainty::Unknown, 2),
-            (TransitionUncertainty::Interrupted, 3),
+    fn uncertainty_is_read_only_by_the_operation_it_answers() {
+        let request = intent();
+        for reason in [
+            TransitionUncertainty::Unanswered,
+            TransitionUncertainty::NoTimeToConfirm,
+            TransitionUncertainty::Unknown,
+            TransitionUncertainty::Interrupted,
         ] {
             let answer = request.answer_uncertain(reason);
-            let MessageStorage::Public(message) = answer.storage() else {
-                panic!("uncertainty carries no private body");
-            };
-            let mut bytes = [
-                4, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 2, code,
-            ];
-            assert_eq!(exact::encode(&message).unwrap(), bytes);
-            let view = BorrowedReply::inspect(&bytes).unwrap();
-            let retained = view
-                .protect::<std::collections::TryReserveError>(
-                    |_| panic!("unexpected private bytes"),
-                    |_| panic!("unexpected private text"),
-                )
-                .unwrap();
             assert_eq!(
-                request.status_in(&retained),
+                request.status_in(&answer),
                 TransitionResult::Uncertain(reason)
             );
             assert_eq!(
-                intent().status_in(&retained),
+                intent().status_in(&answer),
                 TransitionResult::Refused(TransitionFailure::Conflict)
             );
-            assert!(BorrowedReply::inspect(&bytes[..19]).is_err());
-            let mut suffixed = bytes.to_vec();
-            suffixed.push(0);
-            assert!(BorrowedReply::inspect(&suffixed).is_err());
-            let mut unknown_result = bytes;
-            unknown_result[18] = 3;
-            assert!(BorrowedReply::inspect(&unknown_result).is_err());
-            bytes[19] = 4;
-            assert!(BorrowedReply::inspect(&bytes).is_err());
         }
     }
 }

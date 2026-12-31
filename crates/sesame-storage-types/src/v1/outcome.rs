@@ -6,7 +6,7 @@
 //! required interruption is derived from the deferrals, never set
 //! independently.
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone};
 
 use super::diagnostic::StorageDiagnostic;
 use super::plan::{InterruptionRequirement, OperationId, StorageEffect};
@@ -14,31 +14,42 @@ use super::state::WorkspaceStorageState;
 
 /// Portable result classification. Numeric process exit codes belong to the
 /// application; this vocabulary preserves distinctions across interfaces.
-/// Wire variants: 0 converged, 1 changed, 2 deferred, 3 busy, 4 denied,
-/// 5 stale, 6 failed, 7 indeterminate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum StorageOutcomeKind {
-    Converged = 0,
-    Changed = 1,
-    Deferred = 2,
-    Busy = 3,
-    Denied = 4,
-    Stale = 5,
-    Failed = 6,
-    Indeterminate = 7,
+    #[cbor(n = 0)]
+    Converged,
+    #[cbor(n = 1)]
+    Changed,
+    #[cbor(n = 2)]
+    Deferred,
+    #[cbor(n = 3)]
+    Busy,
+    #[cbor(n = 4)]
+    Denied,
+    #[cbor(n = 5)]
+    Stale,
+    #[cbor(n = 6)]
+    Failed,
+    #[cbor(n = 7)]
+    Indeterminate,
 }
 
-/// Result of applying or recovering a workspace storage operation.
-/// Wire keys: 0 operation, 1 state, 2 completed, 3 already satisfied, 4 deferred, 5 warnings.
-#[derive(Debug, Clone)]
-#[cfg_attr(unix, derive(Serialize, Deserialize), serde(deny_unknown_fields))]
+/// Result of applying or recovering a workspace storage operation. A closed
+/// record; every list is stated, empty or not.
+#[derive(Debug, Clone, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct WorkspaceStorageOutcome {
+    #[cbor(n = 0)]
     operation_id: OperationId,
+    #[cbor(n = 1)]
     state: WorkspaceStorageState,
+    #[cbor(n = 2)]
     completed: Vec<CompletedAction>,
+    #[cbor(n = 3)]
     already_satisfied: Vec<StorageEffect>,
+    #[cbor(n = 4)]
     deferred: Vec<DeferredAction>,
+    #[cbor(n = 5)]
     warnings: Vec<StorageDiagnostic>,
 }
 
@@ -108,33 +119,50 @@ impl WorkspaceStorageOutcome {
 }
 
 /// How the helper established the postcondition after an attempt.
-/// Wire variants: 0 executed, 1 converged despite command failure, 2 verified on recovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
 #[repr(u8)]
 pub enum Completion {
-    Executed = 0,
-    ConvergedAfterError = 1,
-    VerifiedOnRecovery = 2,
+    #[cbor(n = 0)]
+    Executed,
+    /// The postcondition held although the command failed.
+    #[cbor(n = 1)]
+    ConvergedAfterError,
+    #[cbor(n = 2)]
+    VerifiedOnRecovery,
 }
 
-/// Wire keys: 0 effect, 1 completion evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An effect and the evidence of its completion: a closed record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct CompletedAction {
+    #[cbor(n = 0)]
     pub effect: StorageEffect,
+    #[cbor(n = 1)]
     pub completion: Completion,
 }
 
 /// Why an action takes effect only later.
-/// Wire variants: 0 reboot, 1 approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    CBORBoundedEncodable,
+    CBORBoundedDecodable,
+    CBORTryClone,
+)]
 #[repr(u8)]
 pub enum DeferralReason {
     /// A reboot activates the change (for example `synthetic.conf`).
-    RebootRequired = 0,
+    #[cbor(n = 0)]
+    RebootRequired,
     /// A background item awaits user approval
     /// (`SMAppService` `RequiresApproval`).
-    ApprovalRequired = 1,
+    #[cbor(n = 1)]
+    ApprovalRequired,
 }
 
 impl DeferralReason {
@@ -148,12 +176,13 @@ impl DeferralReason {
     }
 }
 
-/// An action that takes effect only after user or system action.
-/// Wire keys: 0 effect, 1 reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An action that takes effect only after user or system action: a closed
+/// record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct DeferredAction {
+    #[cbor(n = 0)]
     pub effect: StorageEffect,
+    #[cbor(n = 1)]
     pub reason: DeferralReason,
 }
 
@@ -233,40 +262,63 @@ mod tests {
 
     #[test]
     fn outcomes_admit_only_the_effect_and_its_typed_evidence() {
-        use sesame_types::v1::{archive, exact};
+        use sesame_types::v1::exact::test_seams::{refuses, vector, wire_cases};
+        wire_cases(&[
+            (&[0x00][..], Completion::Executed),
+            (&[0x01], Completion::ConvergedAfterError),
+            (&[0x02], Completion::VerifiedOnRecovery),
+        ]);
+        wire_cases(&[
+            (&[0x00][..], DeferralReason::RebootRequired),
+            (&[0x01], DeferralReason::ApprovalRequired),
+        ]);
+        // `{0: 4, 1: n}`: a mount and how it was completed.
         for (code, completion) in [
             (0, Completion::Executed),
             (1, Completion::ConvergedAfterError),
             (2, Completion::VerifiedOnRecovery),
         ] {
-            assert_eq!(
-                exact::decode::<CompletedAction>(&[4, code]).unwrap(),
-                CompletedAction {
+            vector(
+                &CompletedAction {
                     effect: StorageEffect::Mount,
-                    completion
-                }
+                    completion,
+                },
+                &[0xa2, 0x00, 0x04, 0x01, code],
             );
         }
-        assert_eq!(
-            exact::decode::<DeferredAction>(&[1, 1]).unwrap(),
-            deferred(DeferralReason::ApprovalRequired)
+        vector(
+            &deferred(DeferralReason::ApprovalRequired),
+            &[0xa2, 0x00, 0x01, 0x01, 0x01],
         );
-        for bytes in [&[14, 0][..], &[1], &[1, 3], &[1, 0, 0]] {
-            assert!(exact::decode::<CompletedAction>(bytes).is_err());
-            assert!(exact::decode::<DeferredAction>(bytes).is_err());
+        for refused in [
+            // An effect past the last, no evidence, evidence past the last,
+            // a narrative beside it, and the positional pair.
+            &[0xa2, 0x00, 0x0e, 0x01, 0x00][..],
+            &[0xa1, 0x00, 0x01],
+            &[0xa2, 0x00, 0x01, 0x01, 0x03],
+            b"\xa3\x00\x01\x01\x00\x02\x67private",
+            &[0x82, 0x01, 0x00],
+        ] {
+            refuses::<CompletedAction>(refused);
+            refuses::<DeferredAction>(refused);
         }
-        assert!(exact::decode::<DeferredAction>(&[1, 2]).is_err());
-        assert!(
-            archive::decode::<CompletedAction>(
-                br#"{"effect":"Mount","completion":"Executed","detail":"private"}"#
-            )
-            .is_err()
-        );
-        assert!(
-            archive::decode::<DeferredAction>(
-                br#"{"effect":"Mount","reason":"RebootRequired","detail":"private"}"#
-            )
-            .is_err()
-        );
+        refuses::<DeferredAction>(&[0xa2, 0x00, 0x01, 0x01, 0x02]);
+    }
+
+    #[test]
+    fn a_result_is_classified_by_number() {
+        use StorageOutcomeKind::{
+            Busy, Changed, Converged, Deferred, Denied, Failed, Indeterminate, Stale,
+        };
+        sesame_types::v1::exact::test_seams::wire_cases(&[
+            (&[0x00][..], Converged),
+            (&[0x01], Changed),
+            (&[0x02], Deferred),
+            (&[0x03], Busy),
+            (&[0x04], Denied),
+            (&[0x05], Stale),
+            (&[0x06], Failed),
+            (&[0x07], Indeterminate),
+        ]);
     }
 }

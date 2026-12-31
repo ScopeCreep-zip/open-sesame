@@ -1,100 +1,91 @@
 # Protocol Evolution
 
-This page documents how the Open Sesame IPC protocol is versioned and how its schema changes. The
+This page documents how Open Sesame's internal formats are encoded and how their schemas change. The
 governing rule: every binary on a bus is built from one compilation unit and deployed together, so
-there is exactly one wire format at a time and no decode path for any other.
+there is exactly one form of each message at a time and no decode path for any other.
 
-## One Format, No Compatibility Decode
+## One Encoding
 
-The schema is the `EventKind` enum in `core-types/src/events.rs`, carried in the `Message<T>`
-envelope of `core-ipc/src/message.rs`. Neither has a compatibility path:
+Every internal contract is deterministic CBOR (dCBOR): the messages on the bus, the storage helper's
+requests and replies, the launch specification, and every record kept on disk. A value has exactly
+one encoding, so equal values have equal bytes and equal digests.
 
-- `EventKind` has no catch-all variant. A discriminant the decoder does not know is a decode error,
-  not a silently ignored event.
-- No field carries `#[serde(default)]`. A message missing a field is a decode error, not a message
-  completed with defaults.
+`sesame_types::v1::exact` is the only module that runs the codec. Each contract declares the most
+bytes it can occupy, and encoding and decoding are held to it. Formats another program or an
+operator writes stay as they are: the configuration is TOML, `--json` output is JSON, and the
+system journal and Apple's tools are read in their own formats.
 
-A bus where one binary is older than another is a deployment fault, and it fails loudly at the first
-message rather than misinterpreting one. `core-types` tests pin both properties:
-`an_unknown_variant_is_a_decode_error` (JSON and postcard) and `a_missing_field_is_a_decode_error`.
+## No Compatibility Decode
 
-## Postcard Encoding Properties
+The bus carries four types, declared in `sesame-types/src/v1/events.rs` and
+`sesame-bus/src/v1/carried.rs`: a `Request`, the `Carried` request the hub forwards with its asker's
+identity, a `Reply` and an `Event`. The direction of a message selects its type. A receiver never
+tries one after another.
 
-The IPC bus uses `postcard` for all serialization. Its encoding is what makes the rule above
-necessary.
+- **Records are closed.** A field the receiver does not know, a field stated twice and a missing
+  required field are each refused. An optional field that is absent is omitted, never written as
+  null.
+- **Variants are closed.** A number the receiver does not know is refused.
+- **One item, whole.** Bytes after the value, a value cut short, and any encoding other than the
+  canonical one are refused.
 
-### Externally-Tagged Enums
+A bus where one binary is older than another is a deployment fault. It fails at the first message
+that differs rather than misinterpreting one.
 
-`EventKind` uses serde's default externally-tagged representation; postcard does not support
-adjacently tagged enums (`#[serde(tag = "...", content = "...")]`). Postcard encodes the variant as
-a varint index, followed by the variant's fields in declaration order. A variant is identified by
-its position in the enum.
+## Fields and Variants Are Numbered
 
-### Positional Field Encoding
+Every field and variant declares its number beside it:
 
-Postcard encodes struct and variant fields positionally, by declaration order, not by name. Every
-field is always serialized: an `Option` field is written as its `None` tag, never skipped
-(`skip_serializing_if` would shift every later field). A decoder built from other source reads a
-different sequence of fields; the wire version and the single compilation unit exist so that this
-never happens on a running bus.
+```rust
+#[cbor(n = 1)]
+ClipboardClear {
+    #[cbor(n = 0)]
+    profile: TrustProfileName,
+},
+```
 
-## Wire Version Field
+The number, not the declaration order or the Rust name, is what is written. Reordering or renaming a
+declaration changes no byte. Changing a number changes the format, and two equal numbers in one type
+do not compile.
 
-`Message<T>` begins with `wire_version: u8`, the `WIRE_VERSION` constant of `message.rs` (currently
-`5`), stamped by `Message::new()`. The source documents the contract:
+| Rust declaration | On the wire |
+| ------------------------- | ----------------------------------- |
+| record | map from field number to value |
+| variant without fields | its number |
+| variant with named fields | `[number, {field number: value}]` |
+| variant with a payload | `[number, payload]` |
+| secret or arbitrary text | byte string, in its exact spelling |
 
-> WIRE FORMAT CONTRACT:
->
-> Fields in positional order: `wire_version`, `msg_id`, `correlation_id`, `sender`, `timestamp`,
-> `payload`, `security_level`, `verified_sender_name`, `origin_installation`, `agent_id`,
-> `trust_snapshot` (v3), `expects_response` (v4).
->
-> Every binary on a bus is built from one compilation unit and deployed together; there is no decode
-> path for other versions.
+## Changing a Message
 
-The version records envelope and payload schema generations:
-
-- **v2:** 8 fields (`wire_version` through `verified_sender_name`).
-- **v3:** 11 fields (adds `origin_installation`, `agent_id`, `trust_snapshot`).
-- **v4:** 12 fields (adds `expects_response`: the bus records a pending request only for a sender
-  that waits for its response).
-- **v5:** configuration status requests and responses, revision-bearing `ConfigReloaded`, explicit
-  inventory errors in status responses, and `PolicyUnavailable` secret denials. The envelope retains
-  its twelve fields.
-
-There is no version negotiation and no version-conditional decoding: every daemon on a bus runs the
-same version.
-
-## Changing the Schema
-
-Any change to `EventKind` or `Message<T>` (a variant added, removed, or reordered; a field added,
-removed, reordered, or retyped) changes the wire format. The procedure is the same for all of them:
-
-1. Make the change in `core-types` or `core-ipc`.
-2. For an `EventKind` variant, add or update its arm in the `impl_event_debug!` invocation at the
-   bottom of `events.rs`. The macro is exhaustive, so a missing arm is a compile error. A variant
-   carrying secret material goes in the `sensitive` section with its secret fields marked
-   `REDACTED`; every other variant goes in the `transparent` section.
-3. Increment `WIRE_VERSION` for every wire schema change, including payload changes. Update
-   `MessageContext` when a new envelope field is populated by the sender.
+1. Change the declaration, giving a new field or variant the next number.
+2. For a variant, place it in the `named_and_redacted!` table of its message: under `sensitive` when
+   its encoding needs storage that is erased, else under `transparent`. The table is matched
+   exhaustively, so a missing variant does not compile. A new request also needs its rule in
+   `sesame-bus/src/v1/serve.rs`, which decides who may ask it.
+3. Update the literal bytes the type's tests compare against. They are written by hand, so an
+   unintended change to the format fails them.
 4. Rebuild and deploy every binary together.
 
-## Sensitivity Redaction
+## Stored Records
 
-The `Debug` implementation of `EventKind` is generated by `impl_event_debug!`, which separates
-sensitive variants from transparent ones. The sensitive variants are `SecretGetResponse` (`value`),
-`SecretSet` (`value`), and `FactorSubmit` (`key_material`): their secret-bearing fields render as
-`[REDACTED; N bytes]`. The secret bytes themselves travel in `SensitiveBytes`, whose own `Debug` is
-redacted and whose storage is protected memory.
+A record kept on disk outlives the binary that wrote it, so it states its schema where it has more
+than one: the audit history, the storage journal, the lifecycle store, the boot enrollment and the
+vault metadata. A reader accepts its own schema and refuses every other before it recovers, repairs
+or removes anything. Nothing is translated from an earlier schema.
+
+## Redaction
+
+The `Debug` form of every message is its variant's name and no field, whether or not the variant
+holds a secret. Secret bytes travel in `SensitiveBytes`, which is built directly in protected
+memory, and private text in `GuardedText`, which is erased when released. Both print their length
+alone.
 
 ## What a Deployment Must Change Together
 
-Because there is one wire format, these change only by rebuilding and redeploying every binary:
-
-- `EventKind` variants and their fields.
-- The `Message<T>` envelope.
-- The framing layer (length-prefix format, encryption chunking).
-- The Noise handshake parameters.
+- The four message types and everything they contain.
+- The storage helper's requests and replies.
+- The transport's framing and handshake.
 
 ## See Also
 

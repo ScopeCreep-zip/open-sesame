@@ -13,6 +13,8 @@ use sesame_profile::v1::audit::provisioned::{
 };
 use sesame_types::v1::AUDIT_READ_TIMEOUT;
 use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::lines::{Line, PendingLine};
+use sesame_types::v1::log_frame::Step;
 use sesame_types::v1::{AuditCheckpoint, AuditCustody, AuditGenesis};
 
 use sesame_platform_unix::v1::custody::TrustedDirectory;
@@ -32,6 +34,68 @@ pub(super) fn files<'a>(
         owner,
         directory,
         io: READ.step(),
+    }
+}
+
+/// The digest under `hash` of the checkpoint journal of `installation`'s
+/// history in an earlier schema, from the one custody that holds it: this
+/// account's directory, or the storage helper where it is installed.
+///
+/// # Errors
+///
+/// A custody is not read, the earlier release still records, or the
+/// earlier history's checkpoints are in neither custody or in both.
+pub(super) async fn earlier_history(
+    owner: &std::sync::Arc<Governance>,
+    layout: &Layout,
+    directory: &std::sync::Arc<TrustedDirectory>,
+    installation: sesame_types::v1::InstallationUuid,
+    hash: sesame_types::v1::AuditHash,
+) -> sesame_types::v1::Result<Option<[u8; 32]>> {
+    use sesame_profile::v1::audit::remote::{RemoteCustody, helper_installed};
+
+    let account = files(owner, directory).earlier(hash).await?;
+    let host = layout.clone();
+    let installed = READ
+        .step()
+        .blocking(move || helper_installed(&host))
+        .await?;
+    let helper = if installed {
+        RemoteCustody::sealed(owner, &READ.step(), layout, installation, hash).await?
+    } else {
+        None
+    };
+    account.resolve(helper)
+}
+
+/// Hold `genesis` to the earlier history `found` now, and state how far
+/// that reaches.
+///
+/// # Errors
+///
+/// The earlier journal is not the one the genesis names, or the genesis
+/// names none and one is here.
+fn hold_earlier(genesis: &AuditGenesis, found: Option<[u8; 32]>) -> anyhow::Result<Option<String>> {
+    let named = genesis.sealed.map(|digest| *digest.as_array());
+    match (named, found) {
+        (None, None) => Ok(None),
+        (Some(named), Some(found)) if named == found => Ok(Some(format!(
+            "{} the earlier audit history is the one this history names.",
+            "OK:".green().bold()
+        ))),
+        (Some(named), None) => Ok(Some(format!(
+            "{} this history names an earlier one that is not here. The {:?} digest of its \
+             checkpoint journal is {}.",
+            "WARN:".yellow().bold(),
+            genesis.hash,
+            report::Hash(&named)
+        ))),
+        (Some(_), Some(_)) => Err(anyhow::anyhow!(
+            "the earlier audit history's checkpoint journal changed after this history named it"
+        )),
+        (None, Some(_)) => Err(anyhow::anyhow!(
+            "an earlier audit history is here and this history does not name it"
+        )),
     }
 }
 
@@ -81,7 +145,7 @@ pub(crate) async fn cmd_audit_verify(
         .await?
         .context("no installation identity; run `sesame init`")?;
     anyhow::ensure!(
-        trust.installation_id == installation.id,
+        *trust.installation_id.as_uuid() == installation.id,
         "the audit trust is installation {}'s; this installation is {}",
         trust.installation_id,
         installation.id
@@ -104,6 +168,18 @@ pub(crate) async fn cmd_audit_verify(
     )
     .await?;
     let witness = witnessing.hold(&READ, &head, &mut custody).await?;
+    let earlier = hold_earlier(
+        &genesis,
+        earlier_history(
+            owner,
+            layout,
+            &directory,
+            trust.installation_id,
+            genesis.hash,
+        )
+        .await
+        .context("the earlier audit history is not read")?,
+    )?;
     let standing = AuditCustody {
         holder: custody.holder(),
         witnessed: matches!(&witness, Witness::Held(report) if report.highest.is_some()),
@@ -114,36 +190,10 @@ pub(crate) async fn cmd_audit_verify(
         recovery.head.sequence(),
         standing.held()
     );
-    match &witness {
-        Witness::None => {}
-        Witness::Unread(why) => println!(
-            "{} the system journal's witness is not read: {why}",
-            "WARN:".yellow().bold()
-        ),
-        Witness::Held(report) => {
-            match report.highest {
-                Some(highest) => println!(
-                    "{} the system journal witnessed {} checkpoints up to sequence {highest}; \
-                     {} later records are not witnessed.",
-                    "OK:".green().bold(),
-                    report.witnessed,
-                    report.unwitnessed
-                ),
-                None => println!(
-                    "{} the system journal holds no witnessed checkpoint of this log.",
-                    "WARN:".yellow().bold()
-                ),
-            }
-            if report.set_aside > 0 {
-                println!(
-                    "{} {} journal entries under the witness's identifier are not this \
-                     writer's checkpoints of this log.",
-                    "note:".yellow().bold(),
-                    report.set_aside
-                );
-            }
-        }
+    if let Some(earlier) = earlier {
+        println!("{earlier}");
     }
+    witness.print();
     if let Some(undetected) = standing.undetected() {
         println!("{} {undetected}", "WARN:".yellow().bold());
     }
@@ -164,6 +214,44 @@ enum Witness {
     Unread(String),
     /// The history holds to what the journal witnessed.
     Held(WitnessReport),
+}
+
+impl Witness {
+    /// Print how far the witness reaches; nothing where the host has none.
+    fn print(&self) {
+        let report = match self {
+            Self::None => return,
+            Self::Unread(why) => {
+                println!(
+                    "{} the system journal's witness is not read: {why}",
+                    "WARN:".yellow().bold()
+                );
+                return;
+            }
+            Self::Held(report) => report,
+        };
+        match report.highest {
+            Some(highest) => println!(
+                "{} the system journal witnessed {} checkpoints up to sequence {highest}; \
+                 {} later records are not witnessed.",
+                "OK:".green().bold(),
+                report.witnessed,
+                report.unwitnessed
+            ),
+            None => println!(
+                "{} the system journal holds no witnessed checkpoint of this log.",
+                "WARN:".yellow().bold()
+            ),
+        }
+        if report.set_aside > 0 {
+            println!(
+                "{} {} journal entries under the witness's identifier are not this \
+                 writer's checkpoints of this log.",
+                "note:".yellow().bold(),
+                report.set_aside
+            );
+        }
+    }
 }
 
 /// What the system journal holds of a log's witness, read before the
@@ -224,7 +312,7 @@ async fn query_journal(
             let mut input = tokio::io::BufReader::new(pipe);
             Witnessed::read(
                 owner,
-                async |limit| journal_frame(&mut input, limit).await,
+                async |limit| journal_line(&mut input, limit).await,
                 genesis,
                 uid,
                 || tokio::time::sleep_until(deadline),
@@ -239,19 +327,22 @@ async fn query_journal(
     }
 }
 
-async fn journal_frame(
+/// One line of `journalctl`'s JSON output, the journal's own format: the
+/// same bounded line the synchronous cursor reads, fed from a pipe.
+async fn journal_line(
     input: &mut (impl tokio::io::AsyncBufRead + Unpin),
     limit: u64,
-) -> Result<sesame_types::v1::log_frame::Step, sesame_types::v1::log_frame::Failure> {
+) -> Result<Step<Line>, sesame_types::v1::log_frame::Failure> {
+    use sesame_types::v1::log_frame::Pending as _;
     use tokio::io::AsyncBufReadExt;
-    let mut frame = sesame_types::v1::log_frame::PendingFrame::new(limit, 0, u64::MAX);
+    let mut line = PendingLine::new(limit, 0, u64::MAX);
     loop {
         let mut available = match input.fill_buf().await {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             result => result?,
         };
         let length = available.len();
-        let result = frame.feed(&mut available);
+        let result = line.feed(&mut available);
         let consumed = length - available.len();
         input.consume(consumed);
         if let Some(step) = result? {
@@ -261,27 +352,26 @@ async fn journal_frame(
 }
 
 #[tokio::test]
-async fn journal_pipe_keeps_frame_boundaries_and_reports_a_partial_tail() {
-    use sesame_types::v1::log_frame::Step;
+async fn journal_pipe_keeps_line_boundaries_and_reports_a_partial_tail() {
     for capacity in [1, 3, 128] {
         let mut input = tokio::io::BufReader::with_capacity(capacity, b"ab\nc\nd".as_slice());
         for expected in [b"ab".as_slice(), b"c"] {
-            let Step::Complete(frame) = journal_frame(&mut input, 3).await.unwrap() else {
+            let Step::Complete(line) = journal_line(&mut input, 3).await.unwrap() else {
                 panic!("lost a complete journal entry");
             };
-            assert_eq!(frame.payload(), expected);
+            assert_eq!(line.text(), expected);
         }
         assert!(matches!(
-            journal_frame(&mut input, 3).await.unwrap(),
+            journal_line(&mut input, 3).await.unwrap(),
             Step::Incomplete(bytes) if bytes == b"d"
         ));
     }
     let mut too_long = b"abc\n".as_slice();
-    assert!(journal_frame(&mut too_long, 3).await.is_err());
+    assert!(journal_line(&mut too_long, 3).await.is_err());
     assert_eq!(too_long, b"\n");
     let mut empty = b"".as_slice();
     assert!(matches!(
-        journal_frame(&mut empty, 3).await.unwrap(),
+        journal_line(&mut empty, 3).await.unwrap(),
         Step::End
     ));
 }
@@ -399,7 +489,7 @@ pub(crate) async fn cmd_audit_recover(
     let installation = AuditInstallation {
         log_id: trust.log_id,
         installation_id: trust.installation_id,
-        custody_authority: trust.custody_authority,
+        custody_authority: *trust.custody_authority.as_array(),
         hash,
     };
     let writer = custody
@@ -526,7 +616,7 @@ async fn verify_against<R: Read + Send + 'static>(
             genesis,
             log_id: trust.log_id,
             installation_id: trust.installation_id,
-            authority: &genesis.authority,
+            authority: genesis.authority.as_array(),
         },
         &checkpoint,
         BufReader::new(log),
@@ -717,8 +807,8 @@ mod tests {
         let authority = AuditAuthority::from_seed(Zeroizing::new([seed; 32]));
         let genesis = AuditGenesis::create(
             AuditHash::Blake3,
-            Uuid::new_v4(),
-            Uuid::new_v4(),
+            sesame_types::v1::AuditLogId::new(Uuid::new_v4()).expect("a history's identity"),
+            sesame_types::v1::InstallationUuid::from_uuid(Uuid::new_v4()),
             &authority,
         )
         .expect("a genesis");
@@ -728,10 +818,35 @@ mod tests {
             log_id: genesis.log_id,
             installation_id: genesis.installation_id,
             custodian: sesame_types::v1::CustodyHolder::Helper,
-            custody_authority: [0xC5; 32],
+            custody_authority: [0xC5; 32].into(),
         };
-        assert_ne!(trust.custody_authority, authority.public_key());
+        assert_ne!(*trust.custody_authority.as_array(), authority.public_key());
         (trust, genesis, checkpoint)
+    }
+
+    /// A history is held to the earlier one it names: the same journal is
+    /// stated, one that is gone is a warning with the digest to compare,
+    /// and one that changed or was never named is an error.
+    #[test]
+    fn an_earlier_history_is_held_to_what_the_genesis_names() {
+        let authority = AuditAuthority::from_seed(Zeroizing::new([1; 32]));
+        let (_, first, _) = installation(1);
+        let after = AuditGenesis::succeeding(
+            AuditHash::Blake3,
+            first.log_id,
+            first.installation_id,
+            Some([0x66; 32]),
+            &authority,
+        )
+        .unwrap();
+        assert!(hold_earlier(&first, None).unwrap().is_none());
+        assert!(hold_earlier(&first, Some([0x66; 32])).is_err());
+        assert!(hold_earlier(&after, Some([0x67; 32])).is_err());
+        let held = hold_earlier(&after, Some([0x66; 32])).unwrap().unwrap();
+        assert!(held.contains("OK:"), "{held}");
+        let gone = hold_earlier(&after, None).unwrap().unwrap();
+        assert!(gone.contains("WARN:"), "{gone}");
+        assert!(gone.contains(&"66".repeat(32)), "{gone}");
     }
 
     #[tokio::test]
@@ -808,7 +923,7 @@ mod tests {
             &io,
             &trust,
             &genesis,
-            async || Ok(checkpoint.clone()),
+            async || Ok(checkpoint),
             || Ok(&b""[..]),
         )
         .await
@@ -820,8 +935,9 @@ mod tests {
             &io,
             &trust,
             &genesis,
-            async || Ok(checkpoint.clone()),
-            || Ok(&b"{\"partial\""[..]),
+            async || Ok(checkpoint),
+            // A record's header, cut short.
+            || Ok(&b"\x10\0\0"[..]),
         )
         .await
         .expect("a history with bytes past its checkpoint");
@@ -829,7 +945,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_line_caught_mid_write_is_left_for_the_next_read() {
+    async fn a_record_caught_mid_write_is_left_for_the_next_read() {
         let owner = Governance::start();
         let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
         let directory = std::sync::Arc::new(root.held());
@@ -839,16 +955,29 @@ mod tests {
         let file = open_log(&directory).unwrap().unwrap();
         let mut out = Vec::new();
         assert_eq!(tail(&owner, &file, 10, &mut out).await.unwrap(), 0);
-        let record = |n| {
-            format!(
-                "{{\"schema_version\":2,\"sequence\":{n},\"timestamp_ms\":0,\"action\":{{\"PostureEvaluated\":{{\"composite\":500}}}},\"prev_hash\":\"{}\"}}\n",
-                "0".repeat(64)
+        // Whole stored records, linked to nothing: display claims no
+        // commitment.
+        let record = |sequence: u64| {
+            sesame_types::v1::exact::encode_frame(
+                &owner.scope::<sesame_types::v1::AuditFrame>(),
+                &sesame_profile::v1::AuditEntry::new(
+                    sequence,
+                    0,
+                    sesame_profile::v1::AuditAction::PostureEvaluated {
+                        composite: sesame_types::v1::PerMille::try_from(500).unwrap(),
+                    },
+                    [0; 32],
+                    None,
+                ),
             )
+            .unwrap()
+            .stored()
+            .to_vec()
         };
-        let first = record(8) + &record(3);
-        writer.append(first.as_bytes()).unwrap();
+        let first = [record(8), record(3)].concat();
+        writer.append(&first).unwrap();
         let last = record(5);
-        writer.append(&last.as_bytes()[..10]).unwrap();
+        writer.append(&last[..10]).unwrap();
         let position = tail(&owner, &file, 0, &mut out).await.unwrap();
         assert_eq!(position, u64::try_from(first.len()).unwrap());
         assert_eq!(out, b"");
@@ -859,7 +988,7 @@ mod tests {
                 .unwrap(),
             position
         );
-        writer.append(&last.as_bytes()[10..]).unwrap();
+        writer.append(&last[10..]).unwrap();
         let end = follow_from(&owner, &directory, &file, position, &mut out)
             .await
             .unwrap();
@@ -875,7 +1004,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        directory.replace_file(name, first.as_bytes()).unwrap();
+        directory.replace_file(name, &first).unwrap();
         assert!(
             follow_from(&owner, &directory, &file, 0, &mut Vec::new())
                 .await
@@ -885,16 +1014,19 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_complete_entries_are_never_echoed() {
-        use sesame_types::v1::exact::driver::Contract;
-        const SIZE: usize = sesame_types::v1::AuditFrame::BYTES + 1;
-        static OVERSIZE: [u8; SIZE] = [b'x'; SIZE];
+        use sesame_types::v1::log_frame::Frame;
         let owner = Governance::start();
         let mut file = tempfile::tempfile().unwrap();
+        // A whole record holding a text, one holding no item at all, a
+        // header no writer makes, and a header of one byte more than a
+        // record's limit (65537, seven zeros) with what follows it.
+        let text = Frame::holding(b"\x67private", u64::MAX).unwrap();
+        let bytes = Frame::holding(b"private\xff", u64::MAX).unwrap();
         for input in [
-            &b"{\"private\":1}\n"[..],
-            b"private\xff\n",
-            b"\n",
-            &OVERSIZE,
+            text.stored(),
+            bytes.stored(),
+            &[0; 8][..],
+            b"\x01\0\x01\0\0\0\0\x07private",
         ] {
             file.set_len(0).unwrap();
             file.rewind().unwrap();

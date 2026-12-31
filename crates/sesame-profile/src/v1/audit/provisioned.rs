@@ -17,14 +17,15 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, FixedBytes};
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_platform_unix::v1::custody::{CustodyError, CustodyPolicy, TrustedDirectory};
 use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::exact::{self, Decode, EncodeAsync, Payload};
 use sesame_types::v1::{
-    AuditCheckpoint, AuditGenesis, AuditHash, AuditSigner, CustodyHolder, Error, Result,
+    AuditCheckpoint, AuditGenesis, AuditHash, AuditLogId, AuditSigner, CustodyHolder, Error,
+    InstallationUuid, PrivateCause, Result,
 };
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::attestation::AuditAuthority;
@@ -149,22 +150,23 @@ pub struct Provisioning<'a, I> {
 /// holds its checkpoints, and the custodian's public key, which is not the
 /// writer's. The custodian recorded is the one the log is opened with:
 /// one that is not reached is an error, never a reason to use another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-/// Wire keys: 0 log, 1 installation, 2 custodian, 3 custody authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct InstallationTrust {
-    pub log_id: Uuid,
-    pub installation_id: Uuid,
+    #[cbor(n = 0)]
+    pub log_id: AuditLogId,
+    #[cbor(n = 1)]
+    pub installation_id: InstallationUuid,
+    #[cbor(n = 2)]
     pub custodian: CustodyHolder,
-    #[serde(deserialize_with = "sesame_types::v1::exact::fixed::tuple")]
-    pub custody_authority: [u8; 32],
+    #[cbor(n = 3)]
+    pub custody_authority: FixedBytes<32>,
 }
 
 impl Contract for InstallationTrust {
     const BYTES: usize = 4096;
 }
 
-impl sesame_types::v1::exact::Payload for InstallationTrust {
+impl Payload for InstallationTrust {
     type Storage = Vec<u8>;
 }
 
@@ -176,7 +178,7 @@ impl InstallationTrust {
     ///
     /// `authority` is another key.
     pub fn answered_under(&self, authority: [u8; 32]) -> Result<()> {
-        if authority == self.custody_authority {
+        if &authority == self.custody_authority.as_array() {
             Ok(())
         } else {
             Err(Error::Other(
@@ -204,7 +206,93 @@ pub struct AuditEnrollment {
     pub initial: AuditCheckpoint,
 }
 
+/// The account's own checkpoint journal of an earlier schema.
+const SEALED_CHECKPOINTS: &str = match AuditFile::Checkpoints.sealed_name() {
+    Some(name) => name,
+    None => panic!("the checkpoint journal had another name"),
+};
+
+/// What this account's directory holds of an audit history kept in an
+/// earlier schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierHistory {
+    /// None of its files.
+    Absent,
+    /// Its checkpoint journal, of this digest.
+    Sealed([u8; 32]),
+    /// Files of it and no checkpoint journal: the storage helper kept it.
+    HeldElsewhere,
+}
+
+impl EarlierHistory {
+    /// The one earlier history a new genesis names, `helper` being the
+    /// digest of the journal the storage helper holds, where it holds one.
+    ///
+    /// # Errors
+    ///
+    /// The history's checkpoints are in neither custody, or in both: a new
+    /// history would begin without naming what came before it, or naming
+    /// half of it.
+    pub fn resolve(self, helper: Option<[u8; 32]>) -> Result<Option<[u8; 32]>> {
+        match (self, helper) {
+            (Self::Absent, helper) => Ok(helper),
+            (Self::Sealed(journal), None) | (Self::HeldElsewhere, Some(journal)) => {
+                Ok(Some(journal))
+            }
+            (Self::HeldElsewhere, None) => Err(Error::Other(
+                "an earlier audit history is here and its checkpoints are not: the storage \
+                 helper that kept them is not installed or no longer holds them. Nothing is \
+                 recorded over it; install the helper, or move the earlier files to an archive"
+                    .into(),
+            )),
+            (Self::Sealed(_), Some(_)) => Err(Error::Other(
+                "an earlier audit history has checkpoints both in this account and at the \
+                 storage helper: its handover did not finish. Finish it with the earlier \
+                 release's `sesame audit adopt-helper`"
+                    .into(),
+            )),
+        }
+    }
+}
+
 impl<I: AuditIo> Provisioning<'_, I> {
+    /// What this directory holds of an earlier schema's history, its
+    /// journal digested under `hash`.
+    ///
+    /// # Errors
+    /// A file fails custody or its I/O, or the earlier release still
+    /// records.
+    pub async fn earlier(&self, hash: AuditHash) -> Result<EarlierHistory> {
+        let journal =
+            super::custody::sealed_journal(&self.io, self.directory, SEALED_CHECKPOINTS, hash)
+                .await
+                .map_err(|error| match error {
+                    super::custody::DirectoryCustodyError::Custody(error) => error,
+                    other => Error::audit_custody(
+                        "the earlier audit history's checkpoints are not readable",
+                    )(other),
+                })?;
+        if let Some(journal) = journal {
+            return Ok(EarlierHistory::Sealed(journal));
+        }
+        let directory = Arc::clone(self.directory);
+        self.io
+            .blocking(move || {
+                for name in AuditFile::ALL
+                    .into_iter()
+                    .filter_map(AuditFile::sealed_name)
+                {
+                    if directory.exists(name).map_err(Error::audit_custody(
+                        "the earlier audit history's files are not readable",
+                    ))? {
+                        return Ok(EarlierHistory::HeldElsewhere);
+                    }
+                }
+                Ok(EarlierHistory::Absent)
+            })
+            .await
+    }
+
     /// Restore the writer without creating a missing signing key.
     ///
     /// # Errors
@@ -240,22 +328,27 @@ impl<I: AuditIo> Provisioning<'_, I> {
             .await
     }
 
-    async fn read<
-        T: sesame_types::v1::exact::DecodeOwned + sesame_types::v1::exact::Payload + Contract,
-    >(
+    async fn read<T: Decode + Payload + Contract + Copy>(
         &self,
         scope: &Scope<'_, T>,
         file: AuditFile,
         detail: &'static str,
     ) -> Result<(Option<T>, Option<Vec<u8>>)> {
         let snapshot = self.snapshot(file, scope.file_bytes(), detail).await?;
+        let Some(bytes) = &snapshot else {
+            return Ok((None, None));
+        };
         let value = scope
-            .run(self.io.deadline(), |turn| {
-                decode_snapshot(turn, snapshot.as_deref(), detail)
-            })
+            .hold_async::<T>(bytes, self.io.deadline())
             .await
-            .map_err(Error::audit_custody("audit file decoding stopped"))??;
-        Ok((value, snapshot))
+            .map_err(Error::audit_custody("audit file decoding stopped"))?
+            .map_err(|class| Error::InvalidRecord {
+                detail,
+                cause: PrivateCause::new(class),
+            })?;
+        // These records are inline fields alone, so what is kept is the
+        // copy of what the codec lent.
+        Ok((Some(*value), snapshot))
     }
 
     /// # Errors
@@ -290,17 +383,16 @@ impl<I: AuditIo> Provisioning<'_, I> {
             .map(|(value, _)| value)
     }
 
+    /// A provisioned file's whole contents: one record, with nothing before
+    /// or after it.
     async fn encode<T>(&self, value: &T) -> Result<Vec<u8>>
     where
-        T: sesame_types::v1::exact::Payload<Storage = Vec<u8>>
-            + Contract
-            + sesame_types::v1::exact::Encode,
+        T: Payload<Storage = Vec<u8>> + Contract + EncodeAsync,
     {
-        let scope = self.owner.scope::<T>();
-        scope
-            .run(self.io.deadline(), |turn| json(turn, value))
+        exact::encode_bounded_async(&self.owner.scope::<T>(), value, self.io.deadline())
             .await
             .map_err(Error::audit_custody("audit file encoding stopped"))?
+            .map_err(Error::audit_custody("an audit file does not encode"))
     }
 
     async fn publish(&self, file: AuditFile, bytes: Vec<u8>) -> Result<bool> {
@@ -317,17 +409,20 @@ impl<I: AuditIo> Provisioning<'_, I> {
     /// Provision this account's writer for `installation_id`, its history
     /// hashed under `hash`: the signing seed and the genesis, each made only
     /// when absent (a second run, or a racing one, continues from what is
-    /// there), and the enrollment the helper's custody is asked to hold.
+    /// there), and the enrollment the helper's custody is asked to hold. The
+    /// genesis names `sealed`, the earlier history this one follows
+    /// ([`EarlierHistory::resolve`]).
     ///
     /// # Errors
     ///
     /// A file fails custody or is malformed, entropy is unavailable, or the
-    /// published genesis is another installation's, another key's, or under
-    /// another algorithm.
+    /// published genesis is another installation's, another key's, under
+    /// another algorithm, or names another earlier history than `sealed`.
     pub async fn provision(
         &self,
         hash: AuditHash,
-        installation_id: Uuid,
+        installation_id: InstallationUuid,
+        sealed: Option<[u8; 32]>,
     ) -> Result<AuditEnrollment> {
         let directory = Arc::clone(self.directory);
         let authority = self
@@ -337,7 +432,12 @@ impl<I: AuditIo> Provisioning<'_, I> {
         let genesis = if let Some(genesis) = self.load_genesis().await? {
             genesis
         } else {
-            let made = AuditGenesis::create(hash, Uuid::new_v4(), installation_id, &authority)?;
+            let mut entropy = [0_u8; 16];
+            getrandom::fill(&mut entropy).map_err(Error::audit_custody(
+                "entropy for the audit history's identity is unavailable",
+            ))?;
+            let log = AuditLogId::from_random_bytes(entropy);
+            let made = AuditGenesis::succeeding(hash, log, installation_id, sealed, &authority)?;
             if self
                 .publish(AuditFile::Genesis, self.encode(&made).await?)
                 .await?
@@ -355,6 +455,13 @@ impl<I: AuditIo> Provisioning<'_, I> {
                 "the audit genesis is under {:?}; the configuration hashes under {hash:?}",
                 genesis.hash
             )));
+        }
+        if genesis.sealed != sealed.map(FixedBytes::new) {
+            return Err(Error::InvalidHistory(
+                "the earlier audit history is not the one the audit genesis names: its \
+                 checkpoint journal changed, or is gone, since the genesis was signed"
+                    .into(),
+            ));
         }
         let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &authority)?;
         Ok(AuditEnrollment { genesis, initial })
@@ -424,14 +531,16 @@ impl<I: AuditIo> Provisioning<'_, I> {
                 "the audit trust does not record custody the account keeps".into(),
             ));
         }
-        if custody_authority == writer_authority || custody_authority == held.custody_authority {
+        if custody_authority == writer_authority
+            || &custody_authority == held.custody_authority.as_array()
+        {
             return Err(Error::Other(
                 "the helper's custody key is the writer's or the account custodian's".into(),
             ));
         }
         let trust = InstallationTrust {
             custodian: CustodyHolder::Helper,
-            custody_authority,
+            custody_authority: custody_authority.into(),
             ..held
         };
         let scope = self.owner.scope::<InstallationTrust>();
@@ -505,18 +614,6 @@ fn create(
     }
 }
 
-fn json<
-    T: sesame_types::v1::exact::Payload<Storage = Vec<u8>>
-        + Contract
-        + sesame_types::v1::exact::Encode,
->(
-    scope: &Scope<'_, T>,
-    value: &T,
-) -> Result<Vec<u8>> {
-    sesame_types::v1::archive::encode_public(scope, value)
-        .map_err(Error::audit_custody("an audit file does not encode"))
-}
-
 /// The user's configuration directory, held as the audit files' custody
 /// states: this user's alone, `0700`, its files `0600`.
 ///
@@ -544,30 +641,22 @@ pub(super) fn seed(directory: &TrustedDirectory) -> Result<Option<Zeroizing<[u8;
     ))
 }
 
-fn decode_snapshot<
-    T: sesame_types::v1::exact::DecodeOwned + sesame_types::v1::exact::Payload + Contract,
->(
-    scope: &Scope<'_, T>,
-    snapshot: Option<&[u8]>,
-    detail: &'static str,
-) -> Result<Option<T>> {
-    snapshot
-        .map(|bytes| {
-            sesame_types::v1::archive::decode_local::<T>(scope, bytes).map_err(|error| {
-                Error::InvalidRecord {
-                    detail,
-                    cause: error.into(),
-                }
-            })
-        })
-        .transpose()
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use sesame_types::v1::{Diagnostic, PrivateCause, archive};
+    use sesame_types::v1::Diagnostic;
+    use sesame_types::v1::exact::test_seams::finished as complete;
+    use sesame_types::v1::exact::{DecodeError, EncodeError};
     use std::error::Error as _;
+    use uuid::Uuid;
+
+    fn installation() -> InstallationUuid {
+        InstallationUuid::from_uuid(Uuid::new_v4())
+    }
+
+    fn log() -> AuditLogId {
+        AuditLogId::new(Uuid::new_v4()).unwrap()
+    }
 
     #[tokio::test(start_paused = true)]
     async fn replay_renews_only_between_frames() {
@@ -647,14 +736,6 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::v1::audit) fn complete<T>(future: impl Future<Output = T>) -> T {
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let std::task::Poll::Ready(result) = std::pin::pin!(future).poll(&mut cx) else {
-            panic!("immediate audit operation suspended");
-        };
-        result
-    }
-
     #[test]
     fn stopped_provisioning_never_publishes_and_a_stale_handover_never_retires() {
         use sesame_types::v1::exact::driver::Stopped;
@@ -668,64 +749,121 @@ pub(super) mod tests {
                 expire: turns.map(|n| std::rc::Rc::new(std::cell::Cell::new(n))),
             },
         };
-        let id = Uuid::new_v4();
+        let id = installation();
         assert!(complete(files(None).load_authority()).is_err());
         assert!(!directory.exists(AuditFile::Seed.file_name()).unwrap());
-        for turns in [0, 1] {
-            let error = complete(files(Some(turns)).provision(AuditHash::Blake3, id)).unwrap_err();
-            assert_eq!(
-                error
-                    .source()
-                    .unwrap()
-                    .downcast_ref::<PrivateCause>()
-                    .unwrap()
-                    .inspect::<Stopped>(),
-                Some(&Stopped::Deadline)
-            );
-            assert_eq!(complete(files(None).load_genesis()).unwrap(), None);
-            assert_eq!(owner.active(), 0);
-        }
+        // The first codec call of a new history encodes its genesis.
+        let error = complete(files(Some(0)).provision(AuditHash::Blake3, id, None)).unwrap_err();
+        assert_eq!(
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<PrivateCause>()
+                .unwrap()
+                .inspect::<Stopped>(),
+            Some(&Stopped::Deadline)
+        );
+        assert_eq!(complete(files(None).load_genesis()).unwrap(), None);
+        assert_eq!(owner.active(), 0);
         let active = files(None);
-        let enrollment = complete(active.provision(AuditHash::Blake3, id)).unwrap();
+        let enrollment = complete(active.provision(AuditHash::Blake3, id, None)).unwrap();
+        let writer = *enrollment.genesis.authority.as_array();
         assert_eq!(
             complete(active.load_authority()).unwrap().public_key(),
-            enrollment.genesis.authority
+            writer
         );
         let held = InstallationTrust {
             log_id: enrollment.genesis.log_id,
             installation_id: id,
             custodian: CustodyHolder::Account,
-            custody_authority: [1; 32],
+            custody_authority: [1; 32].into(),
         };
         assert!(complete(files(Some(0)).record_trust(&enrollment, held)).is_err());
         assert_eq!(complete(active.load_trust()).unwrap(), None);
         complete(active.record_trust(&enrollment, held)).unwrap();
         assert!(complete(active.record_trust(&enrollment, held)).is_err());
         let stale = InstallationTrust {
-            log_id: Uuid::new_v4(),
+            log_id: log(),
             ..held
         };
         for (attempt, expected) in [(files(None), stale), (files(Some(1)), held)] {
             assert!(
-                complete(attempt.record_helper_custody(
-                    expected,
-                    enrollment.genesis.authority,
-                    [2; 32],
-                    |_| panic!("retired before publication")
-                ))
+                complete(
+                    attempt.record_helper_custody(expected, writer, [2; 32], |_| panic!(
+                        "retired before publication"
+                    ))
+                )
                 .is_err()
             );
             assert_eq!(complete(active.load_trust()).unwrap(), Some(held));
         }
-        let adopted = complete(active.record_helper_custody(
-            held,
-            enrollment.genesis.authority,
-            [2; 32],
-            |_| Ok(()),
-        ))
-        .unwrap();
+        let adopted =
+            complete(active.record_helper_custody(held, writer, [2; 32], |_| Ok(()))).unwrap();
         assert_eq!(adopted.custodian, CustodyHolder::Helper);
         assert_eq!(complete(active.load_trust()).unwrap(), Some(adopted));
+    }
+
+    /// An upgraded account: its new genesis names the journal it kept, a
+    /// second run finds the same, and a journal that changed since, or is
+    /// gone, stops it. The earlier files are left as they were.
+    #[test]
+    fn a_new_history_names_the_earlier_one_and_refuses_one_that_changed() {
+        let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
+        let directory = Arc::new(root.held());
+        let owner = Governance::start();
+        let files = Provisioning {
+            owner: &owner,
+            directory: &directory,
+            io: Immediate { expire: None },
+        };
+        let hash = AuditHash::Blake3;
+        let id = installation();
+        let earlier = || complete(files.earlier(hash)).unwrap();
+        assert_eq!(earlier(), EarlierHistory::Absent);
+        // The records without their checkpoints: another custody kept them.
+        directory.create_file("audit.jsonl", b"{}\n").unwrap();
+        assert_eq!(earlier(), EarlierHistory::HeldElsewhere);
+        directory
+            .create_file(SEALED_CHECKPOINTS, b"{\"sequence\":0}\n")
+            .unwrap();
+        let mut digester = sesame_types::v1::Digester::new(hash);
+        digester.update(b"{\"sequence\":0}\n");
+        let journal = *digester.finish().as_bytes();
+        assert_eq!(earlier(), EarlierHistory::Sealed(journal));
+
+        let sealed = earlier().resolve(None).unwrap();
+        let made = complete(files.provision(hash, id, sealed)).unwrap();
+        assert_eq!(made.genesis.sealed, Some(journal.into()));
+        assert_eq!(complete(files.provision(hash, id, sealed)).unwrap(), made);
+        directory
+            .replace_file(SEALED_CHECKPOINTS, b"{\"sequence\":1}\n")
+            .unwrap();
+        for changed in [earlier().resolve(None).unwrap(), None] {
+            assert_ne!(changed, sealed);
+            assert!(matches!(
+                complete(files.provision(hash, id, changed)),
+                Err(Error::InvalidHistory(_))
+            ));
+        }
+        assert_eq!(
+            directory.read_file("audit.jsonl", 64).unwrap().unwrap(),
+            b"{}\n"
+        );
+    }
+
+    /// Every case of the two custodies: one history is named, and one whose
+    /// checkpoints are nowhere or in two places is an error.
+    #[test]
+    fn an_earlier_history_is_named_from_the_one_custody_that_holds_it() {
+        use EarlierHistory::{Absent, HeldElsewhere, Sealed};
+        let (account, helper) = ([1; 32], [2; 32]);
+        assert_eq!(Absent.resolve(None).unwrap(), None);
+        assert_eq!(Absent.resolve(Some(helper)).unwrap(), Some(helper));
+        assert_eq!(Sealed(account).resolve(None).unwrap(), Some(account));
+        assert_eq!(HeldElsewhere.resolve(Some(helper)).unwrap(), Some(helper));
+        assert!(HeldElsewhere.resolve(None).is_err());
+        assert!(Sealed(account).resolve(Some(helper)).is_err());
+        assert!(Sealed(account).resolve(Some(account)).is_err());
     }
 
     #[test]
@@ -740,54 +878,86 @@ pub(super) mod tests {
         };
         let scope = owner.scope::<InstallationTrust>();
         let original = InstallationTrust {
-            log_id: Uuid::new_v4(),
-            installation_id: Uuid::new_v4(),
+            log_id: AuditLogId::new(Uuid::from_u128(7)).unwrap(),
+            installation_id: InstallationUuid::from_uuid(Uuid::from_u128(9)),
             custodian: CustodyHolder::Account,
-            custody_authority: [7; 32],
+            custody_authority: [7; 32].into(),
         };
-        let mut bytes = json(&scope, &original).unwrap();
-        bytes.resize(scope.bytes(), b' ');
+        let uuid = |last: u8| [&[0x50][..], &[0; 15], &[last]].concat();
+        // {0: log, 1: installation, 2: 1 (the account), 3: authority}
+        let bytes = [
+            &[0xa4, 0x00][..],
+            &uuid(7),
+            &[0x01],
+            &uuid(9),
+            &[0x02, 0x01, 0x03, 0x58, 0x20],
+            &[7; 32],
+        ]
+        .concat();
+        assert_eq!(complete(files.encode(&original)).unwrap(), bytes);
         let name = AuditFile::Installation.file_name();
         directory.create_file(name, &bytes).unwrap();
+        // A file longer than the grant is refused by custody, unread.
         assert!(matches!(
             complete(files.trust_snapshot(&scope.within_transport(bytes.len() - 1))),
             Err(Error::AuditCustody { .. })
         ));
         assert_eq!(complete(files.load_trust()).unwrap(), Some(original));
-        bytes.push(b'!');
+        let refused = |contents: &[u8]| {
+            directory.replace_file(name, contents).unwrap();
+            let Err(Error::InvalidRecord { cause, .. }) = complete(files.load_trust()) else {
+                panic!("an invalid trust was read");
+            };
+            *cause.inspect::<DecodeError>().unwrap()
+        };
+        // A byte after the record, a record cut short, a fifth field, the nil
+        // history, a custodian of no kind and an authority of 31 bytes.
+        assert_eq!(
+            refused(&[&bytes[..], &[0x00]].concat()),
+            DecodeError::Trailing
+        );
+        assert_eq!(refused(&bytes[..bytes.len() - 1]), DecodeError::Malformed);
+        let mut extended = bytes.clone();
+        extended[0] = 0xa5;
+        extended.extend_from_slice(&[0x04, 0x00]);
+        assert_eq!(refused(&extended), DecodeError::Malformed);
+        let mut nil = bytes.clone();
+        assert_eq!(nil[18], 0x07);
+        nil[18] = 0x00;
+        assert_eq!(refused(&nil), DecodeError::Malformed);
+        let mut unknown = bytes.clone();
+        assert_eq!(unknown[37..39], [0x02, 0x01]);
+        unknown[38] = 0x02;
+        assert_eq!(refused(&unknown), DecodeError::Malformed);
+        let short = [&bytes[..39], &[0x03, 0x58, 0x1f], &[7; 31]].concat();
+        assert_eq!(refused(&short), DecodeError::Malformed);
         directory.replace_file(name, &bytes).unwrap();
-        assert!(matches!(
-            complete(files.load_trust()),
-            Err(Error::AuditCustody { .. })
-        ));
-        directory.replace_file(name, b"!").unwrap();
-        let error = complete(files.load_trust()).unwrap_err();
-        assert!(matches!(error, Error::InvalidRecord { .. }));
-        assert!(PrivateCause::decoder_position(&error).is_some());
+        assert_eq!(complete(files.load_trust()).unwrap(), Some(original));
     }
 
     #[test]
     fn provisioning_failures_keep_typed_private_causes() {
-        #[derive(Serialize)]
+        #[derive(CBORBoundedEncodable)]
         struct Oversized(String);
         impl Contract for Oversized {
             const BYTES: usize = 4096;
         }
-        impl sesame_types::v1::exact::Payload for Oversized {
+        impl Payload for Oversized {
             type Storage = Vec<u8>;
         }
 
         let root = sesame_platform_unix::v1::test_seams::CustodyRoot::new();
-        let directory = root.held();
+        let directory = Arc::new(root.held());
         directory
             .create_file(AuditFile::Seed.file_name(), b"private")
             .unwrap();
         let failed = seed(&directory).unwrap_err();
-        let oversized = json(
-            &Governance::start().scope(),
-            &Oversized("private".repeat(1024)),
-        )
-        .unwrap_err();
+        let files = Provisioning {
+            owner: &Governance::start(),
+            directory: &directory,
+            io: Immediate { expire: None },
+        };
+        let oversized = complete(files.encode(&Oversized("private".repeat(1024)))).unwrap_err();
         for error in [&failed, &oversized] {
             assert!(matches!(error, Error::AuditCustody { .. }));
             assert!(error.source().unwrap().is::<PrivateCause>());
@@ -803,14 +973,14 @@ pub(super) mod tests {
                 .inspect::<super::super::custody::DirectoryCustodyError>()
                 .is_some()
         );
-        assert!(
+        assert!(matches!(
             oversized
                 .source()
                 .unwrap()
                 .downcast_ref::<PrivateCause>()
                 .unwrap()
-                .inspect::<archive::PublicError>()
-                .is_some()
-        );
+                .inspect::<EncodeError>(),
+            Some(EncodeError::TooLarge)
+        ));
     }
 }

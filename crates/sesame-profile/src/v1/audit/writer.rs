@@ -7,19 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::attestation::AuditAuthority;
 use super::history::{
-    AuthenticatedAuditHead, HistoricalReader, HistoryIdentity, Record, invalid_history,
+    AuthenticatedAuditHead, HistoricalReader, HistoryIdentity, Receipted, Record, invalid_history,
 };
 use super::provisioned::{AuditIo, Steps};
 use super::receipt::Receipt;
 use super::recovery::{RecoveryArchive, recover_file};
 use crate::v1::{AuditAction, AuditEntry};
-use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::{self, driver::Governance};
 use sesame_types::v1::log_frame::Frame;
 use sesame_types::v1::{
-    AgentId, AuditCheckpoint, AuditDigest, AuditFrame, AuditGenesis, AuditHash, AuditSigner,
-    CustodyAcknowledgement, Error, Result, TransitionIntent,
+    AgentId, AuditCheckpoint, AuditDigest, AuditFrame, AuditGenesis, AuditHash, AuditLogId,
+    AuditSigner, CustodyAcknowledgement, Error, InstallationUuid, Result, TransitionIntent,
 };
-use uuid::Uuid;
 
 /// Independently retained checkpoint authority. A successful commit means the
 /// checkpoint is durable; compare-and-swap must reject a stale expected head.
@@ -52,10 +51,11 @@ pub trait HistoricalCheckpointCustody<I: AuditIo>: CheckpointCustody<I> {
 }
 
 /// Persistence boundary for complete audit records. Implementations must make
-/// both bytes and the terminating newline durable before returning success.
+/// every stored byte of the record durable before returning success.
 /// `Write::flush` alone is insufficient: it only drains userspace buffers.
 pub trait AuditRecordSink: Send + 'static {
-    /// Persist the supplied frame verbatim, including its final newline.
+    /// Persist the supplied record's stored bytes verbatim: its header, its
+    /// payload and its padding.
     /// # Errors
     /// Returns any failure to write and durably synchronize the complete record.
     fn persist_record(&mut self, record: &Frame) -> io::Result<()>;
@@ -78,8 +78,8 @@ pub struct SigningHistory {
 /// Installation-provisioned trust, supplied independently of the log contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditInstallation {
-    pub log_id: Uuid,
-    pub installation_id: Uuid,
+    pub log_id: AuditLogId,
+    pub installation_id: InstallationUuid,
     pub custody_authority: [u8; 32],
     /// The configured `[crypto] audit_hash`: the algorithm the history is
     /// hashed under.
@@ -119,7 +119,9 @@ enum Persistence {
 }
 
 struct Pending {
-    record: Record,
+    /// The persisted record with the copy of its bytes its receipt carries,
+    /// made before the sink was touched.
+    record: Receipted,
     checkpoint: AuditCheckpoint,
 }
 
@@ -221,7 +223,9 @@ impl<C> AuthenticatedAuditWriter<File, C> {
         let Some(entry) = self.find_execution(io, file, intent).await? else {
             return Ok(None);
         };
-        let acknowledgement = self.custody.historical(io, entry.entry().sequence).await?;
+        let sequence = entry.entry().sequence;
+        let entry = entry.receipted()?;
+        let acknowledgement = self.custody.historical(io, sequence).await?;
         let receipt = Receipt::committed(entry, acknowledgement);
         receipt.verify(
             HistoryIdentity {
@@ -404,27 +408,29 @@ impl<W: AuditRecordSink, C> AuthenticatedAuditWriter<W, C> {
             .map_err(Error::audit_custody("audit clock precedes the epoch"))?;
         let timestamp_ms = u64::try_from(elapsed.as_millis())
             .map_err(Error::audit_custody("audit timestamp overflow"))?;
-        let entry = AuditEntry {
+        let entry = AuditEntry::new(
             sequence,
             timestamp_ms,
             action,
-            prev_hash: (*self.head.digest().as_bytes()).into(),
-            agent_id: self.agent,
-        };
+            *self.head.digest().as_bytes(),
+            self.agent,
+        );
         let scope = self.owner.scope::<AuditFrame>();
-        let frame = scope
-            .run(io.deadline(), |turn| {
-                sesame_types::v1::archive::frame(turn, &entry)
-                    .map_err(Error::audit_custody("audit record encoding refused"))
-            })
+        let frame = exact::encode_frame_async(&scope, &entry, io.deadline())
             .await
-            .map_err(Error::audit_custody("audit record encoding stopped"))??;
+            .map_err(Error::audit_custody("audit record encoding stopped"))?
+            .map_err(Error::audit_custody("audit record encoding refused"))?;
+        // The record is admitted through the reader before it is signed or
+        // persisted: what is written is what replay constructs.
         let record = Record::admit(&self.owner, io, frame).await?;
         let digest = record.link(self.head.origin(), self.head.digest())?;
         let checkpoint = AuditCheckpoint::create(&self.genesis, sequence, digest, &self.authority)?;
+        let pending = Pending {
+            record: record.receipted()?,
+            checkpoint,
+        };
         // Any error after touching the sink leaves an uncertain persisted tail.
         // The old committed head remains authoritative and further writes stop.
-        let pending = Pending { record, checkpoint };
         self.state = Persistence::RecoveryRequired;
         let writer = Arc::clone(&self.writer);
         let pending = io
@@ -432,7 +438,7 @@ impl<W: AuditRecordSink, C> AuthenticatedAuditWriter<W, C> {
                 writer
                     .lock()
                     .map_err(|_| Error::Other("audit sink poisoned".into()))?
-                    .persist_record(pending.record.frame())
+                    .persist_record(pending.record.record().frame())
                     .map_err(Error::Io)?;
                 Ok(pending)
             })

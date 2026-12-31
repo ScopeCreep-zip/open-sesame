@@ -216,11 +216,11 @@ async fn establish_canonical_root(
     let spec = sesame_storage_types::v1::policy::WorkspaceStorageSpec::default_for_user(owner);
     let mut storage = crate::v1::storage::installed(governance, layout, interaction);
 
-    let state = storage
+    let inspected = storage
         .inspect(&spec)
         .await
         .context("inspecting workspace storage")?;
-    for diagnostic in &state.diagnostics {
+    for diagnostic in &inspected.state.diagnostics {
         match diagnostic.severity() {
             DiagnosticSeverity::Error | DiagnosticSeverity::Warning => {
                 eprintln!(
@@ -234,10 +234,14 @@ async fn establish_canonical_root(
         }
     }
 
-    let plan = storage
+    drop(inspected);
+
+    // The reply holds the plan and its token until this function returns.
+    let prepared = storage
         .plan(&spec)
         .await
         .context("planning workspace storage")?;
+    let plan = &prepared.plan;
     if !plan.effects().is_empty() {
         eprintln!("Workspace storage plan:");
         for effect in plan.effects() {
@@ -272,11 +276,11 @@ async fn establish_canonical_root(
         return Ok(false);
     }
 
-    let outcome = storage
+    let applied = storage
         .apply(plan.approve())
         .await
         .context("applying the workspace storage plan")?;
-    report_outcome(&outcome);
+    report_outcome(&applied.outcome);
     Ok(true)
 }
 
@@ -527,10 +531,11 @@ async fn storage_operation(
     let client = |interaction| crate::v1::storage::installed(governance, layout, interaction);
     match cmd {
         WorkspaceStorageCmd::Status { operation } => {
-            let status = client(AuthorizationInteraction::Refused)
+            let reply = client(AuthorizationInteraction::Refused)
                 .status(operation)
                 .await
                 .with_context(|| format!("reading workspace storage operation {operation}"))?;
+            let status = &reply.status;
             println!("Operation:    {operation}");
             println!("State:        {}", operation_state(&status.state));
             if status.pending_interruption != InterruptionRequirement::None {
@@ -548,11 +553,11 @@ async fn storage_operation(
             Ok(())
         }
         WorkspaceStorageCmd::Recover { operation, ask } => {
-            let outcome = client(ask.interaction())
+            let recovered = client(ask.interaction())
                 .authorize_recovery(operation)
                 .await
                 .with_context(|| format!("recovering workspace storage operation {operation}"))?;
-            report_outcome(&outcome);
+            report_outcome(&recovered.outcome);
             Ok(())
         }
         WorkspaceStorageCmd::Verify { operation } => {

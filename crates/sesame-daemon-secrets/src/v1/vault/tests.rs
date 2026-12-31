@@ -304,7 +304,7 @@ fn the_inventory_is_every_vault_file_on_disk_and_everything_held() {
     // No directory: only what is held.
     state.active_profiles.insert(profile("runtime"));
     let initial = state.inventory().unwrap();
-    assert_eq!(initial.iter().len(), 1);
+    assert_eq!(initial.len(), 1);
     assert_eq!(initial.get(&profile("runtime")), Some(&true));
     std::fs::create_dir_all(&dir).unwrap();
     for (index, kind) in VaultFile::ALL.into_iter().enumerate() {
@@ -316,7 +316,7 @@ fn the_inventory_is_every_vault_file_on_disk_and_everything_held() {
         .master_keys
         .insert(profile("vault0"), master_key(vec![1; 32]));
     let inventory = state.inventory().unwrap();
-    assert_eq!(inventory.iter().len(), VaultFile::ALL.len() + 1);
+    assert_eq!(inventory.len(), VaultFile::ALL.len() + 1);
     assert_eq!(inventory.get(&profile("vault0")), Some(&false));
     for index in 1..VaultFile::ALL.len() {
         assert_eq!(

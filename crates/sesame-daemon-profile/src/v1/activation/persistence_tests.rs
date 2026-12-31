@@ -9,8 +9,9 @@ use sesame_profile::v1::audit::writer::{
     AuditRecordSink, AuditResumeState, AuthenticatedAuditWriter, SigningHistory,
 };
 use sesame_types::v1::{
-    AuditCheckpoint, AuditGenesis, AuditHash, AuditSigner, DaemonId, NoiseCipher, NoiseHash,
-    ProfileAvailability, ProfileId, TransitionFailure, TransitionIntent, TrustProfileName,
+    AuditCheckpoint, AuditGenesis, AuditHash, AuditLogId, AuditSigner, DaemonId, InstallationUuid,
+    NoiseCipher, NoiseHash, ProfileAvailability, ProfileId, TransitionFailure, TransitionId,
+    TransitionIntent, TrustProfileName,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -22,7 +23,9 @@ struct FailedSink;
 
 impl AuditRecordSink for FailedSink {
     fn persist_record(&mut self, record: &sesame_types::v1::log_frame::Frame) -> io::Result<()> {
-        assert_eq!(record.stored().last(), Some(&b'\n'));
+        // A whole stored record: its header, its payload and its padding.
+        assert_eq!(record.stored().len() % 8, 0);
+        assert!(record.stored().len() > record.payload().len());
         Err(io::Error::other("the record is not durable"))
     }
 }
@@ -53,7 +56,7 @@ async fn an_intent_that_is_not_recorded_is_not_asked_of_the_secrets_daemon() {
     .await
     .unwrap();
     let intent = TransitionIntent {
-        operation_id: Uuid::new_v4(),
+        operation_id: TransitionId::generate(),
         target: ProfileId::new(),
         profile: TrustProfileName::try_from("work").unwrap(),
         requested_by: DaemonId::new(),
@@ -63,15 +66,20 @@ async fn an_intent_that_is_not_recorded_is_not_asked_of_the_secrets_daemon() {
     let signer = AuditAuthority::from_seed(Zeroizing::new([7; 32]));
     let custodian = CustodyAuthority::from_seed(Zeroizing::new([8; 32]));
     let custody_authority = custodian.public_key();
-    let genesis =
-        AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer).unwrap();
+    let genesis = AuditGenesis::create(
+        AuditHash::Blake3,
+        AuditLogId::new(Uuid::new_v4()).unwrap(),
+        InstallationUuid::from_uuid(Uuid::new_v4()),
+        &signer,
+    )
+    .unwrap();
     let origin = genesis.digest();
     let initial = AuditCheckpoint::create(&genesis, 0, origin, &signer).unwrap();
     let custody = FileCheckpointCustody::enroll(
         &owner,
         &io,
         tempfile::tempfile().unwrap(),
-        initial.clone(),
+        initial,
         signer.public_key(),
         custodian,
     )
@@ -87,7 +95,7 @@ async fn an_intent_that_is_not_recorded_is_not_asked_of_the_secrets_daemon() {
             authority: &signer.public_key(),
         },
         &initial,
-        "",
+        &[],
     )
     .await
     .unwrap();

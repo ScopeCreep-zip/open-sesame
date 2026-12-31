@@ -7,10 +7,9 @@ use rusqlite::Connection;
 use sesame_platform_unix::v1::test_seams::CustodyRoot;
 use sesame_secrets::v1::lifecycle::LifecycleError;
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionIntent,
+    DaemonId, ProfileAvailability, ProfileId, TransitionExecution, TransitionId, TransitionIntent,
     TransitionOutcome, TransitionStatus, TrustProfileName,
 };
-use uuid::Uuid;
 
 use super::OperationCustody;
 
@@ -103,7 +102,7 @@ fn directory() -> (CustodyRoot, PathBuf) {
 
 fn intent() -> TransitionIntent {
     TransitionIntent {
-        operation_id: Uuid::new_v4(),
+        operation_id: TransitionId::generate(),
         target: ProfileId::new(),
         profile: TrustProfileName::try_from("work").unwrap(),
         requested_by: DaemonId::new(),
@@ -204,7 +203,7 @@ fn caller_loss_after_row_confirmation_rolls_back_without_poisoning() {
     let (_root, path) = directory();
     let mut custody = open(&path).unwrap();
     let request = intent();
-    let retained = TransitionIntent::try_from(&request).unwrap();
+    let retained = request.clone();
     run(async {
         let (confirmed, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
@@ -214,9 +213,9 @@ fn caller_loss_after_row_confirmation_rolls_back_without_poisoning() {
                 let mut polls = 0;
                 let paused = std::future::poll_fn(|cx| {
                     polls += 1;
-                    // Admission and publication of the encode turn, then
-                    // admission and publication of the transactional turn.
-                    if polls == 4 {
+                    // Admission and publication of the record's preparation,
+                    // of its write and of the transactional turn.
+                    if polls == 6 {
                         confirmed.take().unwrap().send(()).unwrap();
                         wait.recv_timeout(sesame_types::v1::TRANSITION_REPLY_TIMEOUT)
                             .unwrap();
@@ -275,7 +274,7 @@ fn production_writer_failure_closes_admission_until_custody_reopens() {
     for mutation in ["INSERT", "UPDATE"] {
         let (_root, path) = directory();
         drop(open(&path).unwrap());
-        let connection = Connection::open(path.join("operations/lifecycle.db")).unwrap();
+        let connection = Connection::open(path.join("operations/transitions.db")).unwrap();
         connection
             .execute_batch(&format!(
                 "CREATE TRIGGER reject_mutation BEFORE {mutation} ON lifecycle_operations
@@ -356,8 +355,8 @@ fn renamed_parent_cannot_redirect_sqlite_journal_or_execution() {
     let intent = intent();
     let executor = DaemonId::new();
     run(custody.admit(&intent, executor, deadline())).unwrap();
-    assert!(!path.join("operations/lifecycle.db").exists());
-    assert!(moved.join("lifecycle.db").exists());
+    assert!(!path.join("operations/transitions.db").exists());
+    assert!(moved.join("transitions.db").exists());
     run(custody.shutdown()).unwrap();
     fs::remove_dir(path.join("operations")).unwrap();
     fs::rename(&moved, path.join("operations")).unwrap();
@@ -372,7 +371,7 @@ fn renamed_parent_cannot_redirect_sqlite_journal_or_execution() {
 #[test]
 fn database_and_hot_journal_aliases_are_rejected_before_sqlite_open() {
     let _no_spawn = no_spawn();
-    for name in ["lifecycle.db", "lifecycle.db-journal"] {
+    for name in ["transitions.db", "transitions.db-journal"] {
         for hard_link in [false, true] {
             let (_root, path) = directory();
             drop(open(&path).unwrap());
@@ -403,8 +402,8 @@ fn descriptor_vfs_refuses_general_paths_and_traversal() {
         | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
     for candidate in [
         path.join("ordinary.db"),
-        PathBuf::from("/proc/self/fd/1/../lifecycle.db"),
-        PathBuf::from("/proc/self/fd/not-a-descriptor/lifecycle.db"),
+        PathBuf::from("/proc/self/fd/1/../transitions.db"),
+        PathBuf::from("/proc/self/fd/not-a-descriptor/transitions.db"),
     ] {
         assert!(rusqlite::Connection::open_with_flags_and_vfs(candidate, flags, name).is_err());
     }

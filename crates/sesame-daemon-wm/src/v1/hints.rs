@@ -226,8 +226,8 @@ mod tests {
     fn binding(apps: &[&str], launch: Option<&str>) -> WmKeyBinding {
         WmKeyBinding {
             apps: apps.iter().map(|&a| a.to_owned()).collect(),
-            launch: launch.map(str::to_owned),
-            tags: vec!["dev".into()],
+            launch: launch.map(|name| name.parse().unwrap()),
+            tags: vec!["dev".parse().unwrap()],
             ..WmKeyBinding::default()
         }
     }
@@ -475,7 +475,7 @@ mod tests {
         );
         assert_eq!(badge(&["ghostty"], &bindings), UNKEYED);
         assert_eq!(
-            launch_binding(&ids, &bindings).and_then(|b| b.launch.as_deref()),
+            launch_binding(&ids, &bindings).and_then(WmKeyBinding::launch_name),
             Some("firefox"),
             "b covers it but launches nothing; a is off"
         );
@@ -486,7 +486,7 @@ mod tests {
     fn bindings_are_found_by_key_ignoring_case() {
         let bindings = BTreeMap::from([("g".to_owned(), binding(&["ghostty"], Some("ghostty")))]);
         assert_eq!(
-            binding_for_key('G', &bindings).and_then(|b| b.launch.as_deref()),
+            binding_for_key('G', &bindings).and_then(WmKeyBinding::launch_name),
             Some("ghostty")
         );
         assert!(binding_for_key('z', &bindings).is_none());

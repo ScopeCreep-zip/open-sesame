@@ -1,9 +1,11 @@
 //! The helper exchange carries one bounded record in each direction.
 //! Only the envelope types select a decoder or publish encoded bytes.
 
-use sesame_types::v1::exact::driver::Scope;
-use sesame_types::v1::exact::{DecodeError, DecodeOwned, Encode, Payload};
-use sesame_types::v1::{GuardedRecord, OutputError, archive};
+use dcbor::TryClone;
+use sesame_types::v1::GuardedRecord;
+use sesame_types::v1::exact::driver::{Carries, Contract, Scope, Stopped};
+use sesame_types::v1::exact::identifier::Identifier;
+use sesame_types::v1::exact::{self, Decode, DecodeError, Encode, EncodeError, Held, Payload};
 
 use super::service::ServiceEnd;
 use super::session::{AttachRequest, AttachToken, StageRequest};
@@ -11,14 +13,10 @@ use super::{CallError, HelperErrorCode, HelperRequest, HelperResponse, MAX_MESSA
 
 // Private to this module: an envelope has exactly one storage class and
 // one ceiling. Nested credentials cannot be sent as standalone records.
-trait Envelope: archive::Record + Encode + DecodeOwned {
+trait Envelope: Payload + Encode + Decode {
+    /// What the record's shape alone does not hold it to.
     fn validate(&self) -> Result<(), RecordError> {
         Ok(())
-    }
-
-    fn checked(self) -> Result<Self, RecordError> {
-        self.validate()?;
-        Ok(self)
     }
 }
 
@@ -34,25 +32,27 @@ impl Payload for StageRequest {
     type Storage = ::sesame_types::v1::GuardedRecord;
 }
 
-impl Payload for super::session::AttachToken {
+impl Payload for AttachToken {
     type Storage = ::sesame_types::v1::GuardedRecord;
+}
+
+impl Payload for ServiceEnd {
+    type Storage = Vec<u8>;
 }
 
 impl super::private::Direction for HelperRequest {}
 impl super::private::Direction for HelperResponse {}
 
-impl archive::Record for HelperRequest {
-    type Limits = Message<Self>;
-}
-
-impl archive::Record for HelperResponse {
-    type Limits = Message<Self>;
-}
+/// A direction's scope carries that direction's envelope and no other record.
+impl<T: super::private::Direction> Carries<T> for Message<T> {}
 
 impl Envelope for HelperRequest {}
+impl Envelope for ServiceEnd {}
+
 impl Envelope for HelperResponse {
+    /// Only the refusal of an unreadable request lacks its identifier.
     fn validate(&self) -> Result<(), RecordError> {
-        if self.request_id.is_empty()
+        if self.request_id.is_none()
             && !matches!(
                 self.result,
                 super::HelperResult::Error(super::HelperError {
@@ -72,19 +72,6 @@ impl Envelope for StageRequest {
             return Err(RecordError(Failure::Codec(DecodeError::Unsupported)));
         }
         Ok(())
-    }
-}
-
-impl Payload for ServiceEnd {
-    type Storage = Vec<u8>;
-}
-
-impl Envelope for ServiceEnd {
-    fn validate(&self) -> Result<(), RecordError> {
-        match self {
-            Self::Exited { status: 0 } => Err(RecordError::INVALID),
-            Self::Success | Self::Exited { .. } | Self::Failed { .. } => Ok(()),
-        }
     }
 }
 
@@ -182,51 +169,116 @@ impl RecordError {
     }
 }
 
-fn encode<T: Envelope<Storage = GuardedRecord>>(
-    scope: &Scope<'_, T::Limits>,
-    value: &T,
-) -> Result<GuardedRecord, RecordError> {
-    value.validate()?;
-    archive::encode_guarded(scope, value).map_err(|kind| match kind {
-        archive::GuardedError::TooLarge => RecordError(Failure::OutputTooLarge),
-        archive::GuardedError::Allocation(_) => RecordError::ALLOCATION,
-        archive::GuardedError::Invalid => RecordError::INVALID,
-    })
-}
-
-impl From<archive::PublicError> for RecordError {
-    fn from(error: archive::PublicError) -> Self {
+impl From<EncodeError> for RecordError {
+    fn from(error: EncodeError) -> Self {
         match error {
-            archive::PublicError::Output(OutputError::TooLarge) => Self(Failure::OutputTooLarge),
-            archive::PublicError::Output(OutputError::Allocation(_)) => Self::ALLOCATION,
-            archive::PublicError::Invalid(_) => Self::INVALID,
+            EncodeError::TooLarge => Self(Failure::OutputTooLarge),
+            EncodeError::Allocation(_) | EncodeError::Unavailable => Self::ALLOCATION,
+            EncodeError::Codec(_) => Self::INVALID,
         }
     }
 }
 
-fn read<T: Envelope>(scope: &Scope<'_, T::Limits>, record: &[u8]) -> Result<T, RecordError> {
-    archive::decode_record(scope, record).map_err(|error| match error {
-        archive::InputError::TooLarge => RecordError(Failure::InputTooLarge),
-        archive::InputError::Codec(class) => RecordError(Failure::Codec(class)),
-    })
+fn encode<T: Envelope<Storage = GuardedRecord>>(
+    scope: &Scope<'_, impl Carries<T>>,
+    value: &T,
+) -> Result<GuardedRecord, RecordError> {
+    value.validate()?;
+    Ok(exact::encode_guarded_bounded(scope, value)?)
+}
+
+/// A record over its scope's bound is refused by its length, before the
+/// codec reads it.
+fn bounded<C: Contract>(scope: &Scope<'_, C>, record: &[u8]) -> Result<(), RecordError> {
+    if record.len() > scope.bytes() {
+        return Err(RecordError(Failure::InputTooLarge));
+    }
+    Ok(())
+}
+
+fn codec(class: DecodeError) -> RecordError {
+    RecordError(Failure::Codec(class))
+}
+
+/// Construct one valid record and keep it with its owner.
+fn hold<T: Envelope, C: Carries<T>>(
+    scope: &Scope<'_, C>,
+    record: &[u8],
+) -> Result<Held<T>, RecordError> {
+    bounded(scope, record)?;
+    valid(scope.hold::<T>(record))
+}
+
+/// [`hold`] for a task: stepped, yielding between slices.
+async fn hold_async<T: Envelope, C: Carries<T>>(
+    scope: &Scope<'_, C>,
+    record: &[u8],
+    deadline: impl Future<Output = ()>,
+) -> Result<Result<Held<T>, RecordError>, Stopped> {
+    if let Err(error) = bounded(scope, record) {
+        return Ok(Err(error));
+    }
+    Ok(valid(scope.hold_async::<T>(record, deadline).await?))
+}
+
+fn valid<T: Envelope>(held: Result<Held<T>, DecodeError>) -> Result<Held<T>, RecordError> {
+    let held = held.map_err(codec)?;
+    held.validate()?;
+    Ok(held)
+}
+
+impl HelperRequest {
+    /// [`Self::encode`] for a task: stepped, yielding between slices.
+    pub(super) async fn encode_async(
+        &self,
+        scope: &Scope<'_, Message<Self>>,
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Result<GuardedRecord, RecordError>, Stopped> {
+        if let Err(error) = self.validate() {
+            return Ok(Err(error));
+        }
+        let encoded = exact::encode_guarded_async(scope, self, deadline).await?;
+        Ok(encoded.map_err(RecordError::from))
+    }
+}
+
+impl HelperResponse {
+    /// [`Self::decode`] for a task: stepped, yielding between slices.
+    pub(super) async fn decode_async(
+        scope: &Scope<'_, Message<Self>>,
+        record: &[u8],
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Result<Held<Self>, RecordError>, Stopped> {
+        hold_async(scope, record, deadline).await
+    }
 }
 
 impl ServiceEnd {
     /// Encode the complete outcome before writing to the hold.
     ///
     /// # Errors
-    /// Refuses a zero failure status, oversized record or encoding failure.
-    pub fn encode(&self, scope: &Scope<'_, Self>) -> Result<Vec<u8>, RecordError> {
-        self.validate()?;
-        archive::encode_public(scope, self).map_err(Into::into)
+    /// `Stopped` when `deadline` completes first; then an oversized record or
+    /// an encoding failure.
+    pub async fn encode_async(
+        &self,
+        scope: &Scope<'_, Self>,
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Result<Vec<u8>, RecordError>, Stopped> {
+        let encoded = exact::encode_bounded_async(scope, self, deadline).await?;
+        Ok(encoded.map_err(RecordError::from))
     }
 
     /// Decode the complete stream after EOF.
     ///
     /// # Errors
-    /// Refuses oversized, malformed or trailing records and zero failure status.
-    pub fn decode(scope: &Scope<'_, Self>, record: &[u8]) -> Result<Self, RecordError> {
-        read::<Self>(scope, record)?.checked()
+    /// `Stopped` when `deadline` completes first; then an oversized,
+    /// malformed or trailing record.
+    pub async fn decode_async(
+        scope: &Scope<'_, Self>,
+        record: &[u8],
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Result<Held<Self>, RecordError>, Stopped> {
+        hold_async(scope, record, deadline).await
     }
 }
 
@@ -240,13 +292,16 @@ impl StageRequest {
     }
 
     /// Release the handoff credential before opening the helper connection.
-    /// Only the independently guarded outgoing attachment survives.
+    /// Only the independently guarded outgoing attachment survives: the
+    /// decoded handoff is lent for the copy and released with the call.
     ///
     /// # Errors
     /// Refuses incompatible, malformed, trailing and oversized records.
     pub fn decode(scope: &Scope<'_, Self>, record: &[u8]) -> Result<AttachRequest, RecordError> {
-        let handoff: Self = read(scope, record)?;
-        AttachRequest::try_from(&handoff)
+        bounded(scope, record)?;
+        scope
+            .decode(record, |handoff: &Self| AttachRequest::try_from(handoff))
+            .map_err(codec)?
     }
 }
 
@@ -266,12 +321,13 @@ impl TryFrom<&StageRequest> for AttachRequest {
     }
 }
 
-fn correlation(id: &str) -> Result<String, RecordError> {
+/// A caller's identifier for one exchange, held to the identifier's rule.
+fn correlation(id: &str) -> Result<Identifier, RecordError> {
     if id.len() > MAX_MESSAGE_SIZE {
         return Err(RecordError(Failure::OutputTooLarge));
     }
-    sesame_types::v1::exact::identifier::admit(id).map_err(|_| RecordError::INVALID)?;
-    sesame_types::v1::own_text(id).map_err(|_| RecordError::ALLOCATION)
+    let copy = sesame_types::v1::own_text(id).map_err(|_| RecordError::ALLOCATION)?;
+    Identifier::new(copy).map_err(|_| RecordError::INVALID)
 }
 
 /// The initial answer is a correlated internal refusal. A session may
@@ -280,10 +336,11 @@ impl TryFrom<&HelperRequest> for HelperResponse {
     type Error = RecordError;
 
     fn try_from(request: &HelperRequest) -> Result<Self, Self::Error> {
-        Ok(Self::refusal(
-            correlation(&request.request_id)?,
-            HelperErrorCode::Internal,
-        ))
+        let request_id = request
+            .request_id
+            .try_clone()
+            .map_err(|_| RecordError::ALLOCATION)?;
+        Ok(Self::refusal(Some(request_id), HelperErrorCode::Internal))
     }
 }
 
@@ -298,12 +355,16 @@ impl HelperRequest {
         })
     }
 
-    /// Decode one request before session admission.
+    /// Decode one request before session admission, and keep it with its
+    /// owner: a session reads the operation through the holder.
     ///
     /// # Errors
     /// Refuses an oversized, malformed or trailing record.
-    pub fn decode(scope: &Scope<'_, Message<Self>>, record: &[u8]) -> Result<Self, RecordError> {
-        read::<Self>(scope, record)?.checked()
+    pub fn decode(
+        scope: &Scope<'_, Message<Self>>,
+        record: &[u8],
+    ) -> Result<Held<Self>, RecordError> {
+        hold(scope, record)
     }
 
     pub(super) fn encode(
@@ -315,13 +376,24 @@ impl HelperRequest {
 }
 
 impl HelperResponse {
-    /// Only an undecodable request lacks a correlation identifier.
+    /// A refusal of the request `request_id` names. Only an undecodable
+    /// request has none, and only [`HelperErrorCode::InvalidRequest`]
+    /// refuses one.
     #[must_use]
-    pub fn refusal(request_id: String, code: HelperErrorCode) -> Self {
+    pub const fn refusal(request_id: Option<Identifier>, code: HelperErrorCode) -> Self {
         Self {
             request_id,
             result: super::HelperResult::Error(super::HelperError { code }),
         }
+    }
+
+    /// Whether this answers the request sent under `request_id`, byte for
+    /// byte.
+    #[must_use]
+    pub fn answers(&self, request_id: &str) -> bool {
+        self.request_id
+            .as_ref()
+            .is_some_and(|echoed| echoed.as_str() == request_id)
     }
 
     /// Keep the wipe guard through the transport's last use.
@@ -335,52 +407,93 @@ impl HelperResponse {
     pub(super) fn decode(
         scope: &Scope<'_, Message<Self>>,
         record: &[u8],
-    ) -> Result<Self, RecordError> {
-        read::<Self>(scope, record)?.checked()
+    ) -> Result<Held<Self>, RecordError> {
+        hold(scope, record)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use sesame_types::v1::exact::driver::Governance;
+    use sesame_types::v1::exact::test_seams::finished;
+
+    /// `[11, {}]`: a listing of leases, which asks nothing.
+    const LIST: &[u8] = &[0x82, 0x0b, 0xa0];
+    /// `[14, {0: 20}]` and `[14, {0: 19}]`: the refusals `InvalidRequest`
+    /// and `Internal`.
+    const UNREADABLE: &[u8] = &[0x82, 0x0e, 0xa1, 0x00, 0x14];
+    const INTERNAL: &[u8] = &[0x82, 0x0e, 0xa1, 0x00, 0x13];
+
+    /// `{0: h'id', 1: body}`, or `{1: body}` for no identifier.
+    pub(crate) fn envelope(id: Option<&[u8]>, body: &[u8]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        match id {
+            Some(id) => {
+                wire.extend([0xa2, 0x00, 0x40 | u8::try_from(id.len()).unwrap()]);
+                wire.extend(id);
+            }
+            None => wire.push(0xa1),
+        }
+        wire.push(0x01);
+        wire.extend(body);
+        wire
+    }
 
     #[test]
     fn only_an_unreadable_request_can_lack_correlation() {
         let owner = Governance::start();
-        for bytes in [
-            br#"{"request_id":"","operation":{"ListLeases":{}}}"#.as_slice(),
-            br#"{"request_id":"r\u0000","operation":{"ListLeases":{}}}"#,
-        ] {
+        // A request with an empty identifier, one with a control character,
+        // and one with none.
+        for id in [Some(&b""[..]), Some(b"r\0"), None] {
             assert_eq!(
-                HelperRequest::decode(&owner.scope(), bytes).unwrap_err(),
+                HelperRequest::decode(&owner.scope(), &envelope(id, LIST)).unwrap_err(),
                 RecordError::INVALID
             );
         }
-        for bytes in [
-            br#"{"request_id":"","result":{"Error":{"code":"Internal"}}}"#.as_slice(),
-            br#"{"request_id":"","result":{"Leases":{"leases":[]}}}"#,
-            br#"{"request_id":"r\n","result":{"Error":{"code":"InvalidRequest"}}}"#,
+        // `[11, {0: []}]`: no leases.
+        let leases = [0x82, 0x0b, 0xa1, 0x00, 0x80];
+        for wire in [
+            envelope(None, INTERNAL),
+            envelope(None, &leases),
+            envelope(Some(b""), UNREADABLE),
+            envelope(Some(b"r\n"), UNREADABLE),
         ] {
             assert_eq!(
-                HelperResponse::decode(&owner.scope(), bytes).unwrap_err(),
-                RecordError::INVALID
+                HelperResponse::decode(&owner.scope(), &wire).unwrap_err(),
+                RecordError::INVALID,
+                "{wire:02x?}"
             );
         }
-        let missing = br#"{"request_id":"","result":{"Error":{"code":"InvalidRequest"}}}"#;
-        let refusal = HelperResponse::decode(&owner.scope(), missing).unwrap();
+        let missing = envelope(None, UNREADABLE);
+        let refusal = HelperResponse::decode(&owner.scope(), &missing).unwrap();
+        assert!(!refusal.answers(""));
         assert_eq!(refusal.encode(&owner.scope()).unwrap().as_ref(), missing);
-        let invalid = HelperResponse::refusal(String::new(), HelperErrorCode::Internal);
+        let invalid = HelperResponse::refusal(None, HelperErrorCode::Internal);
         assert_eq!(
             invalid.encode(&owner.scope()).unwrap_err(),
             RecordError::INVALID
         );
-        let request = br#"{"request_id":"e\u0301\"","operation":{"ListLeases":{}}}"#;
-        let decoded = HelperRequest::decode(&owner.scope(), request).unwrap();
-        let response = HelperResponse::try_from(&decoded).unwrap();
+        // An identifier is echoed in its own spelling, never composed.
+        let spelled = "e\u{301}\"";
+        let request = envelope(Some(spelled.as_bytes()), LIST);
+        let decoded = HelperRequest::decode(&owner.scope(), &request).unwrap();
+        let response = HelperResponse::try_from(&*decoded).unwrap();
         drop(decoded);
-        assert_eq!(response.request_id, "e\u{301}\"");
-        assert_ne!(response.request_id, "é\"");
+        assert!(response.answers(spelled));
+        assert!(!response.answers("é\""));
+        assert_eq!(
+            response.encode(&owner.scope()).unwrap().as_ref(),
+            envelope(Some(spelled.as_bytes()), INTERNAL)
+        );
+    }
+
+    #[test]
+    fn a_caller_s_identifier_is_held_to_the_rule_before_anything_is_sent() {
+        for refused in ["", "r\0", "r\u{85}"] {
+            assert_eq!(correlation(refused).unwrap_err(), RecordError::INVALID);
+        }
+        assert_eq!(correlation("r 1").unwrap().as_str(), "r 1");
     }
 
     #[test]
@@ -427,88 +540,21 @@ mod tests {
                 refusal.is_none()
             );
         }
-        let record = br#"{"Exited":{"status":1,"st\u0061tus":2}}"#;
+        for (error, class) in [
+            (EncodeError::TooLarge, "record exceeds size limit"),
+            (EncodeError::Unavailable, "record allocation refused"),
+        ] {
+            assert_eq!(RecordError::from(error).class(), class);
+        }
+        // `[1, {0: 1, 0: 2}]`: a status stated twice.
         let owner = Governance::start();
-        assert_eq!(
-            ServiceEnd::decode(&owner.scope(), record),
-            Err(RecordError::INVALID)
-        );
-    }
-
-    #[test]
-    fn a_record_ends_after_one_value_and_json_whitespace() {
-        let owner = Governance::start();
-        let scope = owner.scope::<ServiceEnd>();
-        let mut bytes = b"\"Success\" \r\n".to_vec();
-        bytes.resize(scope.bytes(), b' ');
-        assert_eq!(ServiceEnd::decode(&scope, &bytes), Ok(ServiceEnd::Success));
-        bytes.push(b' ');
-        assert_eq!(
-            ServiceEnd::decode(&scope, &bytes),
-            Err(RecordError(Failure::InputTooLarge))
-        );
-        assert_eq!(
-            ServiceEnd::decode(&scope, br#""Success" false"#),
-            Err(RecordError(Failure::Codec(DecodeError::Trailing)))
-        );
-        assert_eq!(
-            ServiceEnd::decode(&scope, b"tru"),
-            Err(RecordError::INVALID)
-        );
-    }
-
-    #[test]
-    fn changed_output_length_is_malformed_in_both_directions() {
-        #[derive(serde::Deserialize)]
-        struct Changing(std::cell::Cell<bool>);
-        impl Payload for Changing {
-            type Storage = GuardedRecord;
-        }
-        impl Envelope for Changing {}
-        impl sesame_types::v1::exact::driver::Contract for Changing {
-            const BYTES: usize = 16;
-        }
-        impl serde::Serialize for Changing {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let long = self.0.replace(!self.0.get());
-                serializer.serialize_str(if long { "long" } else { "x" })
-            }
-        }
-        for long in [true, false] {
-            let error = encode(
-                &Governance::start().scope(),
-                &Changing(std::cell::Cell::new(long)),
-            )
-            .unwrap_err();
-            assert_eq!(error, RecordError::INVALID);
-            assert_eq!(error.codec_class(), DecodeError::Malformed);
-        }
-    }
-
-    #[test]
-    fn failure_after_a_prefix_never_publishes_it() {
-        #[derive(serde::Deserialize)]
-        struct Refused;
-        impl Payload for Refused {
-            type Storage = GuardedRecord;
-        }
-        impl Envelope for Refused {}
-        impl sesame_types::v1::exact::driver::Contract for Refused {
-            const BYTES: usize = 1024;
-        }
-        impl serde::Serialize for Refused {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                use serde::ser::SerializeSeq;
-                let mut sequence = serializer.serialize_seq(None)?;
-                sequence.serialize_element(&"x".repeat(700))?;
-                Err(serde::ser::Error::custom("private marker"))
-            }
-        }
-        let owner = Governance::start();
-        let scope = owner.scope::<Refused>();
-        assert_eq!(encode(&scope, &Refused).unwrap_err(), RecordError::INVALID);
-        let error = encode(&scope.within_transport(512), &Refused).unwrap_err();
-        assert_eq!(error.codec_class(), DecodeError::LocalResource);
-        assert_eq!(error.request_refusal(), None);
+        let twice = [0x82, 0x01, 0xa2, 0x00, 0x01, 0x00, 0x02];
+        let scope = owner.scope();
+        let refused = finished(ServiceEnd::decode_async(
+            &scope,
+            &twice,
+            std::future::pending(),
+        ));
+        assert_eq!(refused.unwrap().unwrap_err(), RecordError::INVALID);
     }
 }

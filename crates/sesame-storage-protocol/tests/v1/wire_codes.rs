@@ -1,240 +1,288 @@
+//! The number of every operation, result, custody request and refusal, in
+//! bytes written by hand. A payload's own form is pinned beside its type;
+//! here each is the shortest that its variant admits.
+
 use sesame_storage_protocol::v1::{
-    ConditionObservation, HelperCapability, HelperErrorCode, MutationResult, service::ServiceEnd,
+    ConditionObservation, CustodyOperation, CustodyResult, HelperErrorCode, HelperOperation,
+    HelperResult, MutationResult,
 };
 use sesame_storage_types::v1::ContentDigest;
-use sesame_types::v1::exact::test_seams::{inspect_cases, unit_cases, wire_cases};
+use sesame_types::v1::AuditHash;
+use sesame_types::v1::exact::test_seams::{BYTES, complete, inspect_cases, string, wire_cases};
 
-const ID: &[u8] = b"\x100123456789abcdef";
-const OTHER: &[u8] = b"\x10fedcba9876543210";
-const TOKEN: &[u8] = &[7; 32];
-const CHECKPOINT: &[u8] = &[0; 131];
-
-fn genesis() -> Vec<u8> {
-    // Schema, hash, log, installation, authority and signature.
-    [&[2, 0], ID, OTHER, &[5; 32], &[6; 64]].concat()
-}
+#[expect(dead_code, reason = "each test of the protocol states a part of them")]
+#[path = "literals.rs"]
+mod literals;
+use literals::{
+    EVIDENCE, NEGOTIATE, SPEC, STATE, acknowledged, apply, authorize_recovery, checkpoint, genesis,
+    id, lease, numbered, outcome, plan, refusal, secret, session,
+};
 
 #[test]
 fn custody_operation_codes() {
-    use sesame_storage_protocol::v1::CustodyOperation as C;
-    let origin = genesis();
-    let mut next = [0; 131];
-    next[33] = 7;
+    use CustodyOperation as C;
+    let enroll = numbered(
+        0,
+        &[
+            &[0xa3, 0x00],
+            &genesis(),
+            &[0x01],
+            &checkpoint(0),
+            &[0x02],
+            EVIDENCE,
+        ],
+    );
+    let commit = numbered(3, &[&[0xa2, 0x00], &checkpoint(0), &[0x01], &checkpoint(7)]);
+    let acknowledge = numbered(4, &[&[0xa1, 0x00], &checkpoint(0)]);
     inspect_cases(
         &[
-            (&[&[0][..], &origin, CHECKPOINT, &[0, 0]].concat(), 0),
-            (&[1], 1),
-            (&[2, 9], 2),
-            (&[&[3], CHECKPOINT, &next].concat(), 3),
-            (&[&[4], CHECKPOINT].concat(), 4),
+            (&enroll[..], 0),
+            (&[0x01], 1),
+            (&[0x82, 0x02, 0xa1, 0x00, 0x09], 2),
+            (&commit, 3),
+            (&acknowledge, 4),
+            // An earlier history, under SHA-256.
+            (&[0x82, 0x05, 0xa1, 0x00, 0x01], 5),
         ],
-        |operation: C, &code| match operation {
+        |operation: &C, &code| match operation {
             C::Enroll {
                 genesis,
                 initial,
                 authorization,
             } => {
                 assert_eq!(code, 0);
-                assert_eq!(genesis.authority, [5; 32]);
+                assert_eq!(genesis.authority.as_array(), &[5; 32]);
                 assert_eq!(initial.sequence, 0);
                 assert!(authorization.proof.is_none());
             }
             C::Retained => assert_eq!(code, 1),
-            C::Historical { sequence } => assert_eq!((code, sequence), (2, 9)),
+            C::Historical { sequence } => assert_eq!((code, *sequence), (2, 9)),
             C::Commit { expected, next } => {
                 assert_eq!((code, expected.sequence, next.sequence), (3, 0, 7));
             }
             C::Acknowledge { checkpoint } => assert_eq!((code, checkpoint.sequence), (4, 0)),
+            C::Sealed { hash } => assert_eq!((code, *hash), (5, AuditHash::Sha256)),
         },
     );
 }
 
 #[test]
 fn custody_result_codes() {
-    use sesame_storage_protocol::v1::CustodyResult as C;
-    let origin = genesis();
-    inspect_cases(
+    use CustodyResult as C;
+    let retained = numbered(
+        0,
         &[
-            (&[&[0][..], &origin, &[4; 32], CHECKPOINT].concat(), 0),
-            (&[&[1], CHECKPOINT, &[3; 64]].concat(), 1),
+            &[0xa3, 0x00],
+            &genesis(),
+            &[0x01],
+            &string(BYTES, &[4; 32]),
+            &[0x02],
+            &checkpoint(0),
         ],
-        |result: C, &code| match result {
+    );
+    let sealed = numbered(2, &[&[0xa1, 0x00], &string(BYTES, &[6; 32])]);
+    inspect_cases(
+        &[(&retained[..], 0), (&acknowledged(), 1), (&sealed, 2)],
+        |result: &C, &code| match result {
             C::Retained {
                 genesis,
                 custody_authority,
                 checkpoint,
             } => {
                 assert_eq!(code, 0);
-                assert_eq!(genesis.authority, [5; 32]);
-                assert_eq!(custody_authority, [4; 32]);
+                assert_eq!(genesis.authority.as_array(), &[5; 32]);
+                assert_eq!(custody_authority.as_array(), &[4; 32]);
                 assert_eq!(checkpoint.sequence, 0);
             }
             C::Acknowledged(ack) => assert_eq!((code, ack.checkpoint.sequence), (1, 0)),
+            C::Sealed { journal } => {
+                let journal = journal.expect("a journal is held");
+                assert_eq!((code, journal.as_array()), (2, &[6; 32]));
+            }
         },
     );
 }
 
 #[test]
 fn helper_operation_codes() {
-    use sesame_storage_protocol::v1::HelperOperation as O;
-    let spec: &[u8] = b"\x02/w\x01a\x01\x00\x00\x01v\x00\xed\x03\x00\x00";
-    inspect_cases(
-        &[
-            (b"\x00\x06\x01v", 0),
-            (&[&[1], spec].concat(), 1),
-            (&[&[2], spec].concat(), 2),
-            (&[&[3], ID, TOKEN, &[0, 0]].concat(), 3),
-            (&[&[4], ID].concat(), 4),
-            (&[&[5], ID].concat(), 5),
-            (&[&[6], ID, TOKEN].concat(), 6),
-            (&[&[7], ID, &[0, 1]].concat(), 7),
-            (&[&[8], ID, &[1], TOKEN].concat(), 8),
-            (&[&[9], ID, &[1]].concat(), 9),
-            (&[&[10], ID].concat(), 10),
-            (&[11], 11),
-            (&[12, 1, 0, 0], 12),
-            (&[13, 1], 13),
-        ],
-        |operation: O, &code| {
-            let observed = match operation {
-                O::Negotiate(_) => 0,
-                O::Inspect(_) => 1,
-                O::Prepare(_) => 2,
-                O::Apply(_) => 3,
-                O::Status(_) => 4,
-                O::Verify(_) => 5,
-                O::Cancel(_) => 6,
-                O::AuthorizeRecovery(_) => 7,
-                O::Attach(_) => 8,
-                O::AuditCustody(_) => 9,
-                O::IssueLease(_) => 10,
-                O::ListLeases(_) => 11,
-                O::RunService(_) => 12,
-                O::ReloadService(_) => 13,
-            };
-            assert_eq!(observed, code);
-        },
-    );
+    use HelperOperation as O;
+    let named = |number| numbered(number, &[&[0xa1, 0x00], &id()]);
+    let cases = [
+        NEGOTIATE.to_vec(),
+        numbered(1, &[&[0xa1, 0x00], SPEC]),
+        numbered(2, &[&[0xa1, 0x00], SPEC]),
+        apply(EVIDENCE),
+        named(4),
+        named(5),
+        numbered(6, &[&[0xa2, 0x00], &id(), &[0x01], &secret(7)]),
+        authorize_recovery(),
+        numbered(8, &[&[0xa2, 0x00], &lease(), &[0x01], &secret(7)]),
+        // Custody of an installation is asked what it retains.
+        numbered(9, &[&[0xa2, 0x00], &id(), &[0x01, 0x01]]),
+        named(10),
+        numbered(11, &[&[0xa0]]),
+        // The secrets daemon.
+        numbered(12, &[&[0xa2, 0x00, 0x01, 0x01], EVIDENCE]),
+        numbered(13, &[&[0xa1, 0x00, 0x01]]),
+    ];
+    let table: Vec<(&[u8], usize)> = cases
+        .iter()
+        .enumerate()
+        .map(|(code, wire)| (&wire[..], code))
+        .collect();
+    inspect_cases(&table, |operation: &O, &code| {
+        let observed = match operation {
+            O::Negotiate(_) => 0,
+            O::Inspect(_) => 1,
+            O::Prepare(_) => 2,
+            O::Apply(_) => 3,
+            O::Status(_) => 4,
+            O::Verify(_) => 5,
+            O::Cancel(_) => 6,
+            O::AuthorizeRecovery(_) => 7,
+            O::Attach(_) => 8,
+            O::AuditCustody(_) => 9,
+            O::IssueLease(_) => 10,
+            O::ListLeases(_) => 11,
+            O::RunService(_) => 12,
+            O::ReloadService(_) => 13,
+        };
+        assert_eq!(observed, code);
+    });
 }
 
+/// Every result under its number, in the table's order, and the refusal
+/// after the last.
 #[test]
 fn helper_result_codes() {
-    use sesame_storage_protocol::v1::HelperResult;
-    let state: &[u8] = &[2, 3, 4, 3, 2, 5, 1, 1, 0, 1, 0, 1, 0];
-    let status = [OTHER, ID, OTHER, &[0, 0, 0]].concat();
-    let outcome = [ID, state, &[0; 4]].concat();
-    inspect_cases(
-        &[
-            (b"\x00\x06\x01v\x00\x00\x00", "Negotiated"),
-            (&[&[1], state].concat(), "Inspected"),
-            (&[&[2], ID, TOKEN, &[0; 64], &[0; 8]].concat(), "Prepared"),
-            (&[&[3][..], &outcome].concat(), "Applied"),
-            (&[&[4], ID, &[4, 0, 0]].concat(), "Status"),
-            (&[&[5], state, &[1, 0]].concat(), "Verified"),
-            (&[&[6], ID].concat(), "Cancelled"),
-            (&[&[7], ID, &outcome].concat(), "RecoveryAuthorized"),
-            (&[&[8], ID, &[1], &status].concat(), "Attached"),
-            (&[&[9, 1], CHECKPOINT, &[3; 64]].concat(), "AuditCustody"),
-            (&[&[10], ID, &[1], TOKEN, &status].concat(), "LeaseIssued"),
-            (&[11, 0], "Leases"),
-            (b"\x0c\x09a.service", "ServiceRunning"),
-            (b"\x0d\x09a.service", "ServiceReloaded"),
-            (&[14, 21], "Error"),
-        ],
-        |result: HelperResult, &name| assert_eq!(result.variant_name(), name),
-    );
-}
-
-#[test]
-fn helper_capability_codes() {
-    use HelperCapability as C;
-    unit_cases(
-        &[
-            (&[0], C::Inspect),
-            (&[1], C::Plan),
-            (&[2], C::Apply),
-            (&[3], C::Verify),
-            (&[4], C::Status),
-            (&[5], C::Cancel),
-            (&[6], C::AuthorizeRecovery),
-            (&[7], C::Attach),
-            (&[8], C::AuditCustody),
-            (&[9], C::Lease),
-            (&[10], C::Service),
-        ],
-        |value| value as u8,
-    );
+    let unit = b"\xa1\x00\x69a.service";
+    let cases = [
+        // A hello that offers nothing, with every protection in effect.
+        (
+            numbered(
+                0,
+                &[&[0xa4, 0x00, 0x07, 0x01, 0x61, b'v', 0x02, 0x00, 0x03, 0x00]],
+            ),
+            "Negotiated",
+        ),
+        (numbered(1, &[&[0xa1, 0x00], STATE]), "Inspected"),
+        (numbered(2, &[&[0xa1, 0x00], &plan()]), "Prepared"),
+        (numbered(3, &[&[0xa1, 0x00], &outcome()]), "Applied"),
+        // `{0: {0: operation, 1: 0, 2: 0, 3: 0}}`: established.
+        (
+            numbered(
+                4,
+                &[
+                    &[0xa1, 0x00, 0xa4, 0x00],
+                    &id(),
+                    &[0x01, 0x00, 0x02, 0x00, 0x03, 0x00],
+                ],
+            ),
+            "Status",
+        ),
+        // `{0: state, 1: true, 2: 0}`: met, with no interruption.
+        (
+            numbered(5, &[&[0xa3, 0x00], STATE, &[0x01, 0xf5, 0x02, 0x00]]),
+            "Verified",
+        ),
+        (numbered(6, &[&[0xa1, 0x00], &id()]), "Cancelled"),
+        (
+            numbered(7, &[&[0xa2, 0x00], &id(), &[0x01], &outcome()]),
+            "RecoveryAuthorized",
+        ),
+        (
+            numbered(8, &[&[0xa2, 0x00], &lease(), &[0x01], &session()]),
+            "Attached",
+        ),
+        (numbered(9, &[&acknowledged()]), "AuditCustody"),
+        (
+            numbered(
+                10,
+                &[
+                    &[0xa3, 0x00],
+                    &lease(),
+                    &[0x01],
+                    &secret(7),
+                    &[0x02],
+                    &session(),
+                ],
+            ),
+            "LeaseIssued",
+        ),
+        (numbered(11, &[&[0xa1, 0x00, 0x80]]), "Leases"),
+        (numbered(12, &[unit]), "ServiceRunning"),
+        (numbered(13, &[unit]), "ServiceReloaded"),
+        // An I/O error.
+        (refusal(21), "Error"),
+    ];
+    // One literal per row of the table, and the refusal: none is left out,
+    // and each literal's own number is its place.
+    assert_eq!(cases.len(), 15);
+    for (number, (wire, name)) in (0..).zip(&cases) {
+        assert_eq!(wire[..2], [0x82, number], "{name}");
+        complete(wire, |result: &HelperResult| {
+            assert_eq!(result.variant_name(), *name);
+        });
+    }
 }
 
 #[test]
 fn helper_error_codes() {
     use HelperErrorCode as E;
-    unit_cases(
-        &[
-            (&[0], E::ProtocolIncompatible),
-            (&[1], E::NotNegotiated),
-            (&[2], E::CapabilityUnavailable),
-            (&[3], E::AuthenticationFailed),
-            (&[4], E::AuthorizationRequired),
-            (&[5], E::AuthorizationDenied),
-            (&[6], E::AuthorizationCancelled),
-            (&[7], E::AuthorizationInvalid),
-            (&[8], E::AuthorizationExpired),
-            (&[9], E::AuthorizationFailed),
-            (&[10], E::UnexpectedAuthorization),
-            (&[11], E::StalePlan),
-            (&[12], E::Conflict),
-            (&[13], E::PreconditionUnmet),
-            (&[14], E::MutationBusy),
-            (&[15], E::PendingAuthorization),
-            (&[16], E::RecoveryRequired),
-            (&[17], E::UnknownOperation),
-            (&[18], E::Unsupported),
-            (&[19], E::Internal),
-            (&[20], E::InvalidRequest),
-            (&[21], E::IoError),
-        ],
-        |value| value as u8,
-    );
-}
-
-#[test]
-fn service_end_codes() {
     wire_cases(&[
-        (&[0], ServiceEnd::Success),
-        (&[1, 7], ServiceEnd::Exited { status: 7 }),
-        (
-            b"\x02\x03e\xcc\x81",
-            ServiceEnd::Failed {
-                result: "e\u{301}".into(),
-            },
-        ),
+        (&[0][..], E::ProtocolIncompatible),
+        (&[1], E::NotNegotiated),
+        (&[2], E::CapabilityUnavailable),
+        (&[3], E::AuthenticationFailed),
+        (&[4], E::AuthorizationRequired),
+        (&[5], E::AuthorizationDenied),
+        (&[6], E::AuthorizationCancelled),
+        (&[7], E::AuthorizationInvalid),
+        (&[8], E::AuthorizationExpired),
+        (&[9], E::AuthorizationFailed),
+        (&[10], E::UnexpectedAuthorization),
+        (&[11], E::StalePlan),
+        (&[12], E::Conflict),
+        (&[13], E::PreconditionUnmet),
+        (&[14], E::MutationBusy),
+        (&[15], E::PendingAuthorization),
+        (&[16], E::RecoveryRequired),
+        (&[17], E::UnknownOperation),
+        (&[18], E::Unsupported),
+        (&[19], E::Internal),
+        (&[20], E::InvalidRequest),
+        (&[21], E::IoError),
     ]);
-    assert!(sesame_types::v1::exact::decode::<ServiceEnd>(b"\x02\x01\xff").is_err());
+    assert_eq!(E::ALL.len(), 22);
 }
 
 #[test]
 fn condition_observation_codes() {
     let evidence = ContentDigest::from_bytes(*b"0123456789abcdef0123456789abcdef");
+    // `[n, {0: h'..'}]`.
+    let stated = |number| {
+        numbered(
+            number,
+            &[
+                &[0xa1, 0x00],
+                &string(BYTES, b"0123456789abcdef0123456789abcdef"),
+            ],
+        )
+    };
     wire_cases(&[
-        (&[0], ConditionObservation::Unobserved),
-        (
-            b"\x010123456789abcdef0123456789abcdef",
-            ConditionObservation::Satisfied { evidence },
-        ),
-        (
-            b"\x020123456789abcdef0123456789abcdef",
-            ConditionObservation::Unmet { evidence },
-        ),
+        (&[0][..], ConditionObservation::Unobserved),
+        (&stated(1), ConditionObservation::Satisfied { evidence }),
+        (&stated(2), ConditionObservation::Unmet { evidence }),
     ]);
 }
 
 #[test]
 fn mutation_result_codes() {
     wire_cases(&[
-        (&[0], MutationResult::Succeeded),
+        (&[0][..], MutationResult::Succeeded),
+        // `[1, {0: 21}]`.
         (
-            &[1, 21],
+            &[0x82, 0x01, 0xa1, 0x00, 0x15],
             MutationResult::Failed {
                 error: HelperErrorCode::IoError,
             },

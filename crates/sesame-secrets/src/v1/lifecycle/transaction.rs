@@ -4,29 +4,21 @@ use rusqlite::Transaction;
 
 use super::LifecycleError;
 
-pub(super) enum Change<T> {
-    Read(T),
-    Write(T),
-}
-
+/// End `transaction`: a success is committed, whether or not it wrote, and a
+/// failure is rolled back. A commit of nothing written changes nothing, so a
+/// transaction that only read needs no end of its own.
 pub(super) fn finish<T>(
     transaction: Transaction<'_>,
-    result: Result<Change<T>, LifecycleError>,
+    result: Result<T, LifecycleError>,
 ) -> Result<T, LifecycleError> {
     match result {
-        Ok(Change::Read(value)) => {
-            transaction.rollback()?;
-            Ok(value)
-        }
-        Ok(Change::Write(value)) => {
-            // Calling Transaction::commit consumes its owner on failure; its
-            // destructor then discards rollback errors. Keep ownership until
-            // both the commit result and any required rollback are checked.
-            match transaction.execute_batch("COMMIT") {
-                Ok(()) => Ok(value),
-                Err(error) => rollback(transaction, LifecycleError::from(error)),
-            }
-        }
+        // Calling Transaction::commit consumes its owner on failure; its
+        // destructor then discards rollback errors. Keep ownership until
+        // both the commit result and any required rollback are checked.
+        Ok(value) => match transaction.execute_batch("COMMIT") {
+            Ok(()) => Ok(value),
+            Err(error) => rollback(transaction, LifecycleError::from(error)),
+        },
         Err(error) => rollback(transaction, error),
     }
 }

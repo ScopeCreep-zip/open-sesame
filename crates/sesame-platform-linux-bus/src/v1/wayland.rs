@@ -9,7 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
-use sesame_types::v1::WindowId;
+use sesame_types::v1::exact::identifier::Identifier;
+use sesame_types::v1::{AppId, WindowId};
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
 use wayland_client::{Connection, EventQueue};
 
@@ -97,10 +98,11 @@ pub(crate) struct Toplevel<H> {
 }
 
 impl<H> Toplevel<H> {
-    /// Whether the toplevel is listed: one without an app id is not, since
-    /// no hint or binding can name it.
+    /// Whether the toplevel is listed: one whose app id is empty or holds a
+    /// control character is not, since no hint or binding can name it. The
+    /// id is its client's to choose.
     fn listed(&self) -> bool {
-        !self.app_id.is_empty()
+        Identifier::check(&self.app_id).is_ok()
     }
 
     /// Whether the toplevel is the listed, activated (focused) window an
@@ -109,9 +111,10 @@ impl<H> Toplevel<H> {
         self.listed() && self.state.activated
     }
 
-    /// The window the toplevel lists as.
-    fn window(&self) -> sesame_types::v1::Window {
-        self.state.window(self.id, &self.app_id, self.title.clone())
+    /// The window the toplevel lists as; none when it is not listed.
+    fn window(&self) -> Option<sesame_types::v1::Window> {
+        let app_id = AppId::new(self.app_id.as_str()).ok()?;
+        Some(self.state.window(self.id, app_id, self.title.as_str()))
     }
 }
 
@@ -139,7 +142,7 @@ impl<H: Clone> Toplevels<H> {
     /// it, and report it when it became the focused window (it was not
     /// focused, listed, or known before).
     pub(crate) fn commit(&mut self, toplevel: Toplevel<H>) {
-        let report = toplevel.focused().then(|| toplevel.window());
+        let report = toplevel.window().filter(|window| window.is_focused);
         let id = toplevel.id;
         let existing = self.entries.iter_mut().find(|entry| entry.id == id);
         let was_focused = if let Some(entry) = existing {
@@ -162,11 +165,7 @@ impl<H: Clone> Toplevels<H> {
 
     /// The listed windows, in the compositor's announcement order.
     pub(crate) fn windows(&self) -> Vec<sesame_types::v1::Window> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.listed())
-            .map(Toplevel::window)
-            .collect()
+        self.entries.iter().filter_map(Toplevel::window).collect()
     }
 
     /// The request handle of toplevel `id`.
@@ -261,16 +260,11 @@ impl ToplevelState {
     /// The window `id` of `app_id`, titled `title`, in this state.
     pub(crate) fn window(
         self,
-        id: sesame_types::v1::WindowId,
-        app_id: &str,
-        title: String,
+        id: WindowId,
+        app_id: AppId,
+        title: &str,
     ) -> sesame_types::v1::Window {
-        let mut window = sesame_types::v1::Window::new(
-            id,
-            sesame_types::v1::AppId::new(app_id),
-            title,
-            self.activated,
-        );
+        let mut window = sesame_types::v1::Window::new(id, app_id, title, self.activated);
         window.is_minimized = Some(self.minimized);
         window.is_fullscreen = Some(self.fullscreen);
         window
@@ -434,15 +428,19 @@ mod tests {
         assert_eq!(reported, [a, b, a]);
     }
 
-    /// An activated toplevel without an app id is not listed, so it is not
-    /// reported; it is once its app id arrives while still activated.
+    /// An activated toplevel without an app id, or with one that names
+    /// nothing, is not listed, so it is not reported; it is once its app id
+    /// arrives while still activated.
     #[test]
     fn an_unlisted_window_is_reported_once_listed() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut toplevels = Toplevels::new(tx);
         let c = WindowId::new();
-        toplevels.commit(toplevel(c, "", true));
-        assert!(rx.try_recv().is_err(), "unlisted");
+        for unlisted in ["", "c\n", "\u{1b}[2J"] {
+            toplevels.commit(toplevel(c, unlisted, true));
+            assert!(rx.try_recv().is_err(), "unlisted: {unlisted:?}");
+            assert!(toplevels.windows().is_empty(), "{unlisted:?}");
+        }
         toplevels.commit(toplevel(c, "c", true));
         assert_eq!(rx.try_recv().map(|window| window.id), Ok(c));
         assert!(rx.try_recv().is_err(), "once");
@@ -494,7 +492,7 @@ mod tests {
                 fullscreen: true,
             }
         );
-        let window = state.window(sesame_types::v1::WindowId::new(), "firefox", "Docs".into());
+        let window = state.window(WindowId::new(), AppId::new("firefox").unwrap(), "Docs");
         assert!(!window.is_focused);
         assert_eq!(window.is_minimized, Some(true));
         assert_eq!(window.is_fullscreen, Some(true));

@@ -78,6 +78,8 @@ in
       "atomicwrites-0.4.2" = "sha256-QZSuGPrJXh+svMeFWqAXoqZQxLq/WfIiamqvjJNVhxA=";
       "cosmic-text-0.19.0" = "sha256-1CA6i1HCk403aDe8afNa0mbp21a4SVkj8RdeOlXAIvY=";
       "cosmic-theme-1.0.0" = "sha256-QgZqsfHpg7+JwV7IT1Fa/nBanm2JVI4ohN0yBFGt6/E=";
+      # The governed codec (one revision serves dcbor and dcbor-derive).
+      "dcbor-0.25.2" = "sha256-kgGwGj+dmGlvskPemtjHTcAydBGhcNekccq2XGQQQsA=";
       "smithay-clipboard-0.8.0" = "sha256-GojAFRbhJcP0Rpr+v9WOivgW9x38PZdeBWTbMhkDB3A=";
       "window_clipboard-0.4.1" = "sha256-WO3JFbE+6ESRAfkxrnEFeZyGuhUHLOKOVHcGQyHwoK0=";
       # The bus transport (one revision of the Rekindle repository serves

@@ -6,14 +6,110 @@
 //! name, the canonical mount name), never device nodes or display
 //! labels alone, so a persisted condition cannot be satisfied by a
 //! different volume that happens to share a label.
+//!
+//! Every field is of a type that holds its own domain: a name is one path
+//! component, a path is an absolute target, a UUID is never nil and a mode
+//! holds permission bits alone. A recorded condition is therefore in the
+//! native domain by being a condition at all, and is replayed by copying it.
 
-use std::path::PathBuf;
+use std::path::Path;
 
-use super::mount::{absolute_target, component};
-use serde::{Deserialize, Serialize};
-use sesame_storage_backend::v1::{BackendError, InvalidIntent, NativeIntent};
-use sesame_storage_types::v1::identity::StorageIdentity;
+use dcbor::{
+    CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, Rule, State, Step, TryClone,
+    ValueRule, Verbatim,
+};
+use sesame_storage_backend::v1::{BackendError, NativeIntent, ReplayError};
+use sesame_storage_types::v1::identity::{ResourceUuid, StorageIdentity};
+use sesame_storage_types::v1::specification::PermissionMode;
+use sesame_types::v1::exact::identifier::Component;
 use uuid::Uuid;
+
+/// One name beside others in a directory, of a volume, or of a launchd
+/// service: not empty, neither `.` nor `..`, with no separator and no
+/// control character, in its exact spelling.
+pub type Name = Verbatim<String, Component>;
+
+/// An absolute path to one target, as text: `/`, then names separated by
+/// one `/` each, every one a [`Name`]'s spelling. No name is empty, `.` or
+/// `..`, so the path names its target and nothing reached through it.
+///
+/// State 1 follows a separator, states 2 and 3 a name that is `.` or `..`
+/// so far, and state 4 any other name, where alone a path may end.
+pub enum AbsoluteTarget {}
+
+impl ValueRule for AbsoluteTarget {
+    const RULE: Rule = {
+        const NAME: u16 = 4;
+        Rule::new(&[
+            State::open(&[Step::chars('/', '/', 1)]),
+            State::open(&[
+                Step::chars(' ', '-', NAME),
+                Step::chars('.', '.', 2),
+                Step::chars('0', '~', NAME),
+                Step::chars('\u{A0}', char::MAX, NAME),
+            ]),
+            State::open(&[
+                Step::chars(' ', '-', NAME),
+                Step::chars('.', '.', 3),
+                Step::chars('0', '~', NAME),
+                Step::chars('\u{A0}', char::MAX, NAME),
+            ]),
+            State::open(&[
+                Step::chars(' ', '.', NAME),
+                Step::chars('0', '~', NAME),
+                Step::chars('\u{A0}', char::MAX, NAME),
+            ]),
+            State::ending(&[
+                Step::chars(' ', '.', NAME),
+                Step::chars('/', '/', 1),
+                Step::chars('0', '~', NAME),
+                Step::chars('\u{A0}', char::MAX, NAME),
+            ]),
+        ])
+    };
+}
+
+/// A mount point, or a path something is mounted at.
+pub type Target = Verbatim<String, AbsoluteTarget>;
+
+/// `text` as a [`Name`].
+///
+/// # Errors
+///
+/// It is no single name: what it would have named is not acted on.
+pub fn name(text: &str) -> Result<Name, BackendError> {
+    Name::new(text).map_err(|_| BackendError::Inconsistent {
+        detail: format!("{text:?} is not one name; nothing is planned for it"),
+    })
+}
+
+/// `path` as a [`Target`].
+///
+/// # Errors
+///
+/// It is not UTF-8, not absolute, or holds a component that is no name.
+pub fn target(path: &Path) -> Result<Target, BackendError> {
+    path.to_str()
+        .and_then(|text| Target::new(text).ok())
+        .ok_or_else(|| BackendError::Inconsistent {
+            detail: format!(
+                "{} is not an absolute path of names alone; nothing is planned for it",
+                path.display()
+            ),
+        })
+}
+
+/// `uuid` as the identity of a container or a volume.
+///
+/// # Errors
+///
+/// It is the nil UUID, which identifies nothing.
+pub fn resource(uuid: Uuid) -> Result<ResourceUuid, BackendError> {
+    ResourceUuid::new(uuid).map_err(|_| BackendError::MalformedEvidence {
+        tool: "diskutil",
+        detail: "an APFS identity is the nil UUID".into(),
+    })
+}
 
 /// The volume an action or a condition is about.
 ///
@@ -24,25 +120,27 @@ use uuid::Uuid;
 /// that from the identity the driver hands every call (the one the
 /// creation's postcondition observes, kept in the driver's durable
 /// record). No journaled action carries a placeholder identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone,
+)]
+#[repr(u8)]
 pub enum VolumeRef {
     /// The volume `volume` of container `container`.
-    Known { container: Uuid, volume: Uuid },
+    #[cbor(n = 0)]
+    Known {
+        #[cbor(n = 0)]
+        container: ResourceUuid,
+        #[cbor(n = 1)]
+        volume: ResourceUuid,
+    },
     /// The volume the operation establishes.
+    #[cbor(n = 1)]
     Established,
 }
 
 impl VolumeRef {
-    pub(super) fn valid(self) -> bool {
-        match self {
-            Self::Established => true,
-            Self::Known { container, volume } => !container.is_nil() && !volume.is_nil(),
-        }
-    }
-
-    /// The container and volume UUIDs this reference names, given the
-    /// identity the operation holds.
+    /// The container and volume this reference names, given the identity
+    /// the operation holds.
     ///
     /// # Errors
     ///
@@ -51,7 +149,7 @@ impl VolumeRef {
     pub fn resolve(
         self,
         established: Option<&StorageIdentity>,
-    ) -> Result<(Uuid, Uuid), BackendError> {
+    ) -> Result<(ResourceUuid, ResourceUuid), BackendError> {
         match (self, established) {
             (Self::Known { container, volume }, _) => Ok((container, volume)),
             (
@@ -60,7 +158,7 @@ impl VolumeRef {
                     container_uuid,
                     volume_uuid,
                 }),
-            ) => Ok((*container_uuid.as_uuid(), *volume_uuid.as_uuid())),
+            ) => Ok((*container_uuid, *volume_uuid)),
             (Self::Established, Some(other)) => Err(BackendError::Inconsistent {
                 detail: format!(
                     "the operation establishes {other:?}, which is not an APFS volume; an \
@@ -77,76 +175,165 @@ impl VolumeRef {
     }
 }
 
-/// A condition on the workspace storage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A condition on the workspace storage, recorded as itself.
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+#[repr(u8)]
 pub enum MacOsCondition {
     /// No APFS volume anywhere is named `name`.
-    NoVolumeNamed { name: String },
+    #[cbor(n = 0)]
+    NoVolumeNamed {
+        #[cbor(n = 0)]
+        name: Name,
+    },
     /// Exactly one APFS volume is named `name`, in the container
     /// `container`, and it reports a volume UUID.
-    UniqueVolumeNamed { container: Uuid, name: String },
+    #[cbor(n = 1)]
+    UniqueVolumeNamed {
+        #[cbor(n = 0)]
+        container: ResourceUuid,
+        #[cbor(n = 1)]
+        name: Name,
+    },
     /// `volume` is listed, in its container.
-    VolumeIdentity { volume: VolumeRef },
+    #[cbor(n = 2)]
+    VolumeIdentity {
+        #[cbor(n = 0)]
+        volume: VolumeRef,
+    },
     /// `volume` is named `name`.
-    VolumeNamed { volume: VolumeRef, name: String },
+    #[cbor(n = 3)]
+    VolumeNamed {
+        #[cbor(n = 0)]
+        volume: VolumeRef,
+        #[cbor(n = 1)]
+        name: Name,
+    },
     /// Ownership (`GlobalPermissionsEnabled`) is enabled on `volume`.
-    OwnershipEnabled { volume: VolumeRef },
+    #[cbor(n = 4)]
+    OwnershipEnabled {
+        #[cbor(n = 0)]
+        volume: VolumeRef,
+    },
     /// `synthetic.conf` contains (or, when `present` is false, does not
     /// contain) the plain directory entry `name`.
-    SyntheticEntry { name: String, present: bool },
+    #[cbor(n = 5)]
+    SyntheticEntry {
+        #[cbor(n = 0)]
+        name: Name,
+        #[cbor(n = 1)]
+        present: bool,
+    },
     /// The synthetic directory `/name` exists at the root.
-    MountPointExists { name: String },
+    #[cbor(n = 6)]
+    MountPointExists {
+        #[cbor(n = 0)]
+        name: Name,
+    },
     /// `fstab` holds the managed entry naming `volume` for `mount_point`
     /// (or, when `present` is false, does not hold it).
+    #[cbor(n = 7)]
     FstabEntry {
-        mount_point: PathBuf,
+        #[cbor(n = 0)]
+        mount_point: Target,
+        #[cbor(n = 1)]
         volume: VolumeRef,
+        #[cbor(n = 2)]
         present: bool,
     },
     /// `fstab` names `volume` for `mount_point`, under the managed
     /// options or any other.
-    FstabNames { mount_point: PathBuf, volume: Uuid },
+    #[cbor(n = 8)]
+    FstabNames {
+        #[cbor(n = 0)]
+        mount_point: Target,
+        #[cbor(n = 1)]
+        volume: ResourceUuid,
+    },
     /// `fstab` has no entry for `mount_point`.
-    NoFstabEntry { mount_point: PathBuf },
+    #[cbor(n = 9)]
+    NoFstabEntry {
+        #[cbor(n = 0)]
+        mount_point: Target,
+    },
     /// Nothing is mounted at `path`.
-    NothingMountedAt { path: PathBuf },
+    #[cbor(n = 10)]
+    NothingMountedAt {
+        #[cbor(n = 0)]
+        path: Target,
+    },
     /// `volume` is mounted at `mount_point`.
+    #[cbor(n = 11)]
     MountedAt {
-        mount_point: PathBuf,
+        #[cbor(n = 0)]
+        mount_point: Target,
+        #[cbor(n = 1)]
         volume: VolumeRef,
     },
     /// The root of `volume`, mounted at `mount_point`, is owned by
     /// `uid:gid` with permission bits `mode`.
+    #[cbor(n = 12)]
     RootOwnership {
-        mount_point: PathBuf,
+        #[cbor(n = 0)]
+        mount_point: Target,
+        #[cbor(n = 1)]
         volume: VolumeRef,
+        #[cbor(n = 2)]
         uid: u32,
+        #[cbor(n = 3)]
         gid: u32,
-        mode: u32,
+        #[cbor(n = 4)]
+        mode: PermissionMode,
     },
     /// The enrollment records exactly `volume` and `mount_point`.
+    #[cbor(n = 13)]
     Enrolled {
+        #[cbor(n = 0)]
         volume: VolumeRef,
-        mount_point: PathBuf,
+        #[cbor(n = 1)]
+        mount_point: Target,
     },
     /// The host is enrolled to mount an APFS volume at `mount_point`.
-    EnrollmentRecorded { mount_point: PathBuf },
+    #[cbor(n = 14)]
+    EnrollmentRecorded {
+        #[cbor(n = 0)]
+        mount_point: Target,
+    },
     /// The host is enrolled to no volume.
+    #[cbor(n = 15)]
     NotEnrolled,
     /// `volume` is listed and `diskutil` reports it mounted nowhere.
-    VolumeNotMounted { volume: Uuid },
+    #[cbor(n = 16)]
+    VolumeNotMounted {
+        #[cbor(n = 0)]
+        volume: ResourceUuid,
+    },
     /// The boot mounter `LaunchDaemon` `label` is registered with launchd
     /// and the installed plist is the one this build renders.
-    BootServiceCurrent { label: String },
+    #[cbor(n = 17)]
+    BootServiceCurrent {
+        #[cbor(n = 0)]
+        label: Name,
+    },
     /// A `LaunchDaemon` `label` is registered, or a plist for it is
     /// installed, or both.
-    BootServiceInstalled { label: String },
+    #[cbor(n = 18)]
+    BootServiceInstalled {
+        #[cbor(n = 0)]
+        label: Name,
+    },
     /// No `LaunchDaemon` `label` is registered and no plist for it is
     /// installed.
-    BootServiceAbsent { label: String },
+    #[cbor(n = 19)]
+    BootServiceAbsent {
+        #[cbor(n = 0)]
+        label: Name,
+    },
     /// No volume with UUID `volume` exists.
-    VolumeAbsent { volume: Uuid },
+    #[cbor(n = 20)]
+    VolumeAbsent {
+        #[cbor(n = 0)]
+        volume: ResourceUuid,
+    },
 }
 
 impl sesame_types::v1::exact::Payload for MacOsCondition {
@@ -156,144 +343,12 @@ impl sesame_types::v1::exact::Payload for MacOsCondition {
 impl NativeIntent for MacOsCondition {
     type Durable = Self;
 
-    fn try_retain(&self) -> Result<Self, std::collections::TryReserveError> {
-        use sesame_types::v1::{own_path, own_text};
-        Ok(match *self {
-            Self::NoVolumeNamed { ref name } => Self::NoVolumeNamed {
-                name: own_text(name)?,
-            },
-            Self::UniqueVolumeNamed {
-                container,
-                ref name,
-            } => Self::UniqueVolumeNamed {
-                container,
-                name: own_text(name)?,
-            },
-            Self::VolumeIdentity { volume } => Self::VolumeIdentity { volume },
-            Self::VolumeNamed { volume, ref name } => Self::VolumeNamed {
-                volume,
-                name: own_text(name)?,
-            },
-            Self::OwnershipEnabled { volume } => Self::OwnershipEnabled { volume },
-            Self::SyntheticEntry { ref name, present } => Self::SyntheticEntry {
-                name: own_text(name)?,
-                present,
-            },
-            Self::MountPointExists { ref name } => Self::MountPointExists {
-                name: own_text(name)?,
-            },
-            Self::FstabEntry {
-                ref mount_point,
-                volume,
-                present,
-            } => Self::FstabEntry {
-                mount_point: own_path(mount_point)?,
-                volume,
-                present,
-            },
-            Self::FstabNames {
-                ref mount_point,
-                volume,
-            } => Self::FstabNames {
-                mount_point: own_path(mount_point)?,
-                volume,
-            },
-            Self::NoFstabEntry { ref mount_point } => Self::NoFstabEntry {
-                mount_point: own_path(mount_point)?,
-            },
-            Self::NothingMountedAt { ref path } => Self::NothingMountedAt {
-                path: own_path(path)?,
-            },
-            Self::MountedAt {
-                ref mount_point,
-                volume,
-            } => Self::MountedAt {
-                mount_point: own_path(mount_point)?,
-                volume,
-            },
-            Self::RootOwnership {
-                ref mount_point,
-                volume,
-                uid,
-                gid,
-                mode,
-            } => Self::RootOwnership {
-                mount_point: own_path(mount_point)?,
-                volume,
-                uid,
-                gid,
-                mode,
-            },
-            Self::Enrolled {
-                volume,
-                ref mount_point,
-            } => Self::Enrolled {
-                volume,
-                mount_point: own_path(mount_point)?,
-            },
-            Self::EnrollmentRecorded { ref mount_point } => Self::EnrollmentRecorded {
-                mount_point: own_path(mount_point)?,
-            },
-            Self::NotEnrolled => Self::NotEnrolled,
-            Self::VolumeNotMounted { volume } => Self::VolumeNotMounted { volume },
-            Self::BootServiceCurrent { ref label } => Self::BootServiceCurrent {
-                label: own_text(label)?,
-            },
-            Self::BootServiceInstalled { ref label } => Self::BootServiceInstalled {
-                label: own_text(label)?,
-            },
-            Self::BootServiceAbsent { ref label } => Self::BootServiceAbsent {
-                label: own_text(label)?,
-            },
-            Self::VolumeAbsent { volume } => Self::VolumeAbsent { volume },
-        })
-    }
-
     fn durable(&self) -> &Self {
         self
     }
 
-    fn replay(value: Self) -> Result<Self, InvalidIntent> {
-        let valid = match &value {
-            Self::NoVolumeNamed { name }
-            | Self::SyntheticEntry { name, .. }
-            | Self::MountPointExists { name } => component(name),
-            Self::UniqueVolumeNamed { container, name } => !container.is_nil() && component(name),
-            Self::VolumeIdentity { volume } | Self::OwnershipEnabled { volume } => volume.valid(),
-            Self::VolumeNamed { volume, name } => volume.valid() && component(name),
-            Self::FstabEntry {
-                mount_point,
-                volume,
-                ..
-            }
-            | Self::MountedAt {
-                mount_point,
-                volume,
-            }
-            | Self::Enrolled {
-                mount_point,
-                volume,
-            } => absolute_target(mount_point) && volume.valid(),
-            Self::RootOwnership {
-                mount_point,
-                volume,
-                mode,
-                ..
-            } => absolute_target(mount_point) && volume.valid() && *mode <= 0o7777,
-            Self::FstabNames {
-                mount_point,
-                volume,
-            } => absolute_target(mount_point) && !volume.is_nil(),
-            Self::NoFstabEntry { mount_point }
-            | Self::EnrollmentRecorded { mount_point }
-            | Self::NothingMountedAt { path: mount_point } => absolute_target(mount_point),
-            Self::BootServiceCurrent { label }
-            | Self::BootServiceInstalled { label }
-            | Self::BootServiceAbsent { label } => component(label),
-            Self::VolumeNotMounted { volume } | Self::VolumeAbsent { volume } => !volume.is_nil(),
-            Self::NotEnrolled => true,
-        };
-        valid.then_some(value).ok_or(InvalidIntent)
+    fn replay(stored: &Self) -> Result<Self, ReplayError> {
+        Ok(stored.try_clone()?)
     }
 
     fn reclaim(self) {
@@ -301,72 +356,151 @@ impl NativeIntent for MacOsCondition {
     }
 }
 
+/// Literals the tests of this crate's records share: bytes written by hand.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sesame_types::v1::archive;
+pub(super) mod literals {
+    use super::{Name, ResourceUuid, Target, Uuid, VolumeRef};
 
-    const CONTAINER: &str = "C621463F-3A0E-4B83-B07C-3E3F1A12B7D9";
-    const VOLUME: &str = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
+    pub(crate) const CONTAINER: &str = "C621463F-3A0E-4B83-B07C-3E3F1A12B7D9";
+    pub(crate) const VOLUME: &str = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
 
-    fn known() -> VolumeRef {
+    /// `h'c621463f…b7d9'`: the container's sixteen bytes, as a byte string.
+    pub(crate) const CONTAINER_BYTES: &[u8] =
+        b"\x50\xc6\x21\x46\x3f\x3a\x0e\x4b\x83\xb0\x7c\x3e\x3f\x1a\x12\xb7\xd9";
+    /// `h'a1b2c3d4…7890'`: the volume's.
+    pub(crate) const VOLUME_BYTES: &[u8] =
+        b"\x50\xa1\xb2\xc3\xd4\xe5\xf6\x78\x90\xab\xcd\xef\x12\x34\x56\x78\x90";
+    /// `h'/workspace'`.
+    pub(crate) const WORKSPACE: &[u8] = b"\x4a/workspace";
+    /// `h'/Volumes/Workspace'`.
+    pub(crate) const AUTOMOUNT: &[u8] = b"\x52/Volumes/Workspace";
+    /// `[1]`'s content: the volume the operation establishes.
+    pub(crate) const ESTABLISHED: &[u8] = b"\x01";
+
+    /// `[0, {0: container, 1: volume}]`: the known volume.
+    pub(crate) fn known_bytes() -> Vec<u8> {
+        [
+            &b"\x82\x00\xa2\x00"[..],
+            CONTAINER_BYTES,
+            b"\x01",
+            VOLUME_BYTES,
+        ]
+        .concat()
+    }
+
+    /// `[n, {fields}]` over the literals `fields` joins.
+    pub(crate) fn recorded(number: u8, count: u8, fields: &[&[u8]]) -> Vec<u8> {
+        [&[0x82, number, 0xa0 | count][..], &fields.concat()].concat()
+    }
+
+    pub(crate) fn uuid(text: &str) -> Uuid {
+        Uuid::parse_str(text).unwrap()
+    }
+
+    pub(crate) fn id(text: &str) -> ResourceUuid {
+        ResourceUuid::new(uuid(text)).unwrap()
+    }
+
+    pub(crate) fn known() -> VolumeRef {
         VolumeRef::Known {
-            container: Uuid::parse_str(CONTAINER).unwrap(),
-            volume: Uuid::parse_str(VOLUME).unwrap(),
+            container: id(CONTAINER),
+            volume: id(VOLUME),
         }
     }
 
-    #[test]
-    fn conditions_round_trip_and_reject_unknown_fields() {
-        let condition = MacOsCondition::FstabEntry {
-            mount_point: PathBuf::from("/workspace"),
-            volume: VolumeRef::Established,
-            present: true,
-        };
-        let json = serde_json::to_string(&condition).unwrap();
-        assert_eq!(
-            archive::decode::<MacOsCondition>(json.as_bytes()).unwrap(),
-            condition
-        );
-        let tampered = json.replacen("\"present\"", "\"present\":true,\"extra\"", 1);
-        assert!(archive::decode::<MacOsCondition>(tampered.as_bytes()).is_err());
+    pub(crate) fn named(text: &str) -> Name {
+        Name::new(text).unwrap()
     }
 
+    pub(crate) fn at(path: &str) -> Target {
+        Target::new(path).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literals::{
+        AUTOMOUNT, CONTAINER, CONTAINER_BYTES, ESTABLISHED, VOLUME, VOLUME_BYTES, WORKSPACE, at,
+        id, known, known_bytes, named, recorded, uuid,
+    };
+    use super::*;
+    use sesame_types::v1::exact::test_seams::{complete, refuses, vector, wire_cases};
+
+    /// A name is one path component and a target an absolute path of names
+    /// alone: nothing made as either reaches beside or above what it names.
     #[test]
-    fn identity_bearing_conditions_carry_uuids_not_labels() {
-        let json = serde_json::to_string(&MacOsCondition::MountedAt {
-            mount_point: PathBuf::from("/workspace"),
-            volume: known(),
-        })
-        .unwrap();
-        assert!(json.contains(&VOLUME.to_ascii_lowercase()));
-        assert!(!json.contains("Workspace"));
+    fn names_and_targets_name_one_thing() {
+        for (text, admitted) in [
+            ("Workspace", true),
+            ("Work Space", true),
+            ("...", true),
+            ("a.b", true),
+            ("e\u{301}", true),
+            ("", false),
+            (".", false),
+            ("..", false),
+            ("a/b", false),
+            ("a\nb", false),
+            ("a\0b", false),
+            ("\u{85}", false),
+        ] {
+            assert_eq!(Name::new(text).is_ok(), admitted, "{text:?}");
+            assert_eq!(name(text).is_ok(), admitted, "{text:?}");
+        }
+        for (path, admitted) in [
+            ("/workspace", true),
+            ("/Volumes/Work Space", true),
+            ("/a/.../b", true),
+            ("/a.b/..c", true),
+            ("/", false),
+            ("", false),
+            ("workspace", false),
+            ("//workspace", false),
+            ("/workspace/", false),
+            ("/a//b", false),
+            ("/a/./b", false),
+            ("/a/../b", false),
+            ("/a/..", false),
+            ("/.", false),
+            ("/a\nb", false),
+            ("/a\0b", false),
+        ] {
+            assert_eq!(Target::new(path).is_ok(), admitted, "{path:?}");
+            assert_eq!(target(Path::new(path)).is_ok(), admitted, "{path:?}");
+        }
+        assert!(resource(Uuid::nil()).is_err());
+        assert_eq!(resource(uuid(VOLUME)).unwrap(), id(VOLUME));
     }
 
+    /// A volume reference is an identity of two UUIDs, neither nil, or what
+    /// the operation establishes.
     #[test]
     fn a_volume_reference_is_an_identity_or_what_the_operation_establishes() {
-        assert_eq!(
-            serde_json::to_string(&VolumeRef::Established).unwrap(),
-            "\"Established\""
-        );
-        assert!(
-            archive::decode::<VolumeRef>(
-                format!(r#"{{"Known":{{"volume":"{VOLUME}"}}}}"#).as_bytes()
-            )
-            .is_err(),
-            "an identity without its container does not decode"
-        );
-        assert_eq!(
-            archive::decode::<VolumeRef>(&serde_json::to_vec(&known()).unwrap()).unwrap(),
-            known()
+        wire_cases(&[
+            (&known_bytes()[..], known()),
+            (ESTABLISHED, VolumeRef::Established),
+        ]);
+        // An identity without its container, and one whose volume is nil.
+        refuses::<VolumeRef>(&[&b"\x82\x00\xa1\x01"[..], VOLUME_BYTES].concat());
+        refuses::<VolumeRef>(
+            &[
+                &b"\x82\x00\xa2\x00"[..],
+                CONTAINER_BYTES,
+                b"\x01\x50",
+                &[0; 16],
+            ]
+            .concat(),
         );
     }
 
     #[test]
     fn what_the_operation_establishes_resolves_only_from_an_apfs_identity_it_holds() {
-        let container = Uuid::parse_str(CONTAINER).unwrap();
-        let volume = Uuid::parse_str(VOLUME).unwrap();
-        let held = StorageIdentity::apfs(container, volume).unwrap();
+        let container = id(CONTAINER);
+        let volume = id(VOLUME);
+        let held = StorageIdentity::Apfs {
+            container_uuid: container,
+            volume_uuid: volume,
+        };
         assert_eq!(
             VolumeRef::Established.resolve(Some(&held)).unwrap(),
             (container, volume)
@@ -379,125 +513,229 @@ mod tests {
         assert!(error.contains("has established none"), "{error}");
     }
 
-    /// One value of every variant. The match is exhaustive on purpose: a
-    /// new variant fails to compile here until it is added to the list
-    /// that the round-trip test below journals and reads back.
-    pub(super) fn every_variant() -> Vec<MacOsCondition> {
-        let container = Uuid::parse_str(CONTAINER).unwrap();
-        let volume = Uuid::parse_str(VOLUME).unwrap();
-        let mount_point = PathBuf::from("/workspace");
-        let label = || "io.example.mounter".to_owned();
-        let all = vec![
-            MacOsCondition::NoVolumeNamed {
-                name: "Workspace-0".into(),
-            },
-            MacOsCondition::UniqueVolumeNamed {
-                container,
-                name: "Workspace-0".into(),
-            },
-            MacOsCondition::VolumeIdentity { volume: known() },
-            MacOsCondition::VolumeNamed {
-                volume: VolumeRef::Established,
-                name: "Workspace".into(),
-            },
-            MacOsCondition::OwnershipEnabled { volume: known() },
-            MacOsCondition::SyntheticEntry {
-                name: "workspace".into(),
-                present: true,
-            },
-            MacOsCondition::MountPointExists {
-                name: "workspace".into(),
-            },
-            MacOsCondition::FstabEntry {
-                mount_point: mount_point.clone(),
-                volume: known(),
-                present: true,
-            },
-            MacOsCondition::FstabNames {
-                mount_point: mount_point.clone(),
-                volume,
-            },
-            MacOsCondition::NoFstabEntry {
-                mount_point: mount_point.clone(),
-            },
-            MacOsCondition::NothingMountedAt {
-                path: PathBuf::from("/Volumes/Workspace"),
-            },
-            MacOsCondition::MountedAt {
-                mount_point: mount_point.clone(),
-                volume: known(),
-            },
-            MacOsCondition::RootOwnership {
-                mount_point: mount_point.clone(),
-                volume: VolumeRef::Established,
-                uid: 501,
-                gid: 20,
-                mode: 0o755,
-            },
-            MacOsCondition::Enrolled {
-                volume: known(),
-                mount_point: mount_point.clone(),
-            },
-            MacOsCondition::EnrollmentRecorded { mount_point },
-            MacOsCondition::NotEnrolled,
-            MacOsCondition::VolumeNotMounted { volume },
-            MacOsCondition::BootServiceCurrent { label: label() },
-            MacOsCondition::BootServiceInstalled { label: label() },
-            MacOsCondition::BootServiceAbsent { label: label() },
-            MacOsCondition::VolumeAbsent { volume },
-        ];
-        for condition in &all {
-            match condition {
-                MacOsCondition::NoVolumeNamed { .. }
-                | MacOsCondition::UniqueVolumeNamed { .. }
-                | MacOsCondition::VolumeIdentity { .. }
-                | MacOsCondition::VolumeNamed { .. }
-                | MacOsCondition::OwnershipEnabled { .. }
-                | MacOsCondition::SyntheticEntry { .. }
-                | MacOsCondition::MountPointExists { .. }
-                | MacOsCondition::FstabEntry { .. }
-                | MacOsCondition::FstabNames { .. }
-                | MacOsCondition::NoFstabEntry { .. }
-                | MacOsCondition::NothingMountedAt { .. }
-                | MacOsCondition::MountedAt { .. }
-                | MacOsCondition::RootOwnership { .. }
-                | MacOsCondition::Enrolled { .. }
-                | MacOsCondition::EnrollmentRecorded { .. }
-                | MacOsCondition::NotEnrolled
-                | MacOsCondition::VolumeNotMounted { .. }
-                | MacOsCondition::BootServiceCurrent { .. }
-                | MacOsCondition::BootServiceInstalled { .. }
-                | MacOsCondition::BootServiceAbsent { .. }
-                | MacOsCondition::VolumeAbsent { .. } => {}
-            }
-        }
-        all
+    /// Every condition as the journal records it, one literal per variant
+    /// in the order of their numbers: a variant added without its literal
+    /// is the number after the last, which the table requires refused.
+    /// Identity-bearing conditions carry UUIDs and never a label.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table: a literal per variant, in the order of their numbers"
+    )]
+    fn every_variant() -> Vec<(Vec<u8>, MacOsCondition)> {
+        let known_bytes = known_bytes();
+        let label = b"\x52io.example.mounter";
+        let reserved = b"\x4bWorkspace-0";
+        let mode = b"\x19\x01\xed";
+        vec![
+            (
+                recorded(0, 1, &[b"\x00", reserved]),
+                MacOsCondition::NoVolumeNamed {
+                    name: named("Workspace-0"),
+                },
+            ),
+            (
+                recorded(1, 2, &[b"\x00", CONTAINER_BYTES, b"\x01", reserved]),
+                MacOsCondition::UniqueVolumeNamed {
+                    container: id(CONTAINER),
+                    name: named("Workspace-0"),
+                },
+            ),
+            (
+                recorded(2, 1, &[b"\x00", &known_bytes]),
+                MacOsCondition::VolumeIdentity { volume: known() },
+            ),
+            (
+                recorded(3, 2, &[b"\x00", ESTABLISHED, b"\x01\x49Workspace"]),
+                MacOsCondition::VolumeNamed {
+                    volume: VolumeRef::Established,
+                    name: named("Workspace"),
+                },
+            ),
+            (
+                recorded(4, 1, &[b"\x00", &known_bytes]),
+                MacOsCondition::OwnershipEnabled { volume: known() },
+            ),
+            (
+                recorded(5, 2, &[b"\x00\x49workspace\x01\xf5"]),
+                MacOsCondition::SyntheticEntry {
+                    name: named("workspace"),
+                    present: true,
+                },
+            ),
+            (
+                recorded(6, 1, &[b"\x00\x49workspace"]),
+                MacOsCondition::MountPointExists {
+                    name: named("workspace"),
+                },
+            ),
+            (
+                recorded(
+                    7,
+                    3,
+                    &[b"\x00", WORKSPACE, b"\x01", &known_bytes, b"\x02\xf5"],
+                ),
+                MacOsCondition::FstabEntry {
+                    mount_point: at("/workspace"),
+                    volume: known(),
+                    present: true,
+                },
+            ),
+            (
+                recorded(8, 2, &[b"\x00", WORKSPACE, b"\x01", VOLUME_BYTES]),
+                MacOsCondition::FstabNames {
+                    mount_point: at("/workspace"),
+                    volume: id(VOLUME),
+                },
+            ),
+            (
+                recorded(9, 1, &[b"\x00", WORKSPACE]),
+                MacOsCondition::NoFstabEntry {
+                    mount_point: at("/workspace"),
+                },
+            ),
+            (
+                recorded(10, 1, &[b"\x00", AUTOMOUNT]),
+                MacOsCondition::NothingMountedAt {
+                    path: at("/Volumes/Workspace"),
+                },
+            ),
+            (
+                recorded(11, 2, &[b"\x00", WORKSPACE, b"\x01", &known_bytes]),
+                MacOsCondition::MountedAt {
+                    mount_point: at("/workspace"),
+                    volume: known(),
+                },
+            ),
+            (
+                recorded(
+                    12,
+                    5,
+                    &[
+                        b"\x00",
+                        WORKSPACE,
+                        b"\x01",
+                        ESTABLISHED,
+                        b"\x02\x19\x01\xf5\x03\x14\x04",
+                        mode,
+                    ],
+                ),
+                MacOsCondition::RootOwnership {
+                    mount_point: at("/workspace"),
+                    volume: VolumeRef::Established,
+                    uid: 501,
+                    gid: 20,
+                    mode: PermissionMode::new(0o755).unwrap(),
+                },
+            ),
+            (
+                recorded(13, 2, &[b"\x00", &known_bytes, b"\x01", WORKSPACE]),
+                MacOsCondition::Enrolled {
+                    volume: known(),
+                    mount_point: at("/workspace"),
+                },
+            ),
+            (
+                recorded(14, 1, &[b"\x00", WORKSPACE]),
+                MacOsCondition::EnrollmentRecorded {
+                    mount_point: at("/workspace"),
+                },
+            ),
+            (vec![0x0f], MacOsCondition::NotEnrolled),
+            (
+                recorded(16, 1, &[b"\x00", VOLUME_BYTES]),
+                MacOsCondition::VolumeNotMounted { volume: id(VOLUME) },
+            ),
+            (
+                recorded(17, 1, &[b"\x00", label]),
+                MacOsCondition::BootServiceCurrent {
+                    label: named("io.example.mounter"),
+                },
+            ),
+            (
+                recorded(18, 1, &[b"\x00", label]),
+                MacOsCondition::BootServiceInstalled {
+                    label: named("io.example.mounter"),
+                },
+            ),
+            (
+                recorded(19, 1, &[b"\x00", label]),
+                MacOsCondition::BootServiceAbsent {
+                    label: named("io.example.mounter"),
+                },
+            ),
+            (
+                recorded(20, 1, &[b"\x00", VOLUME_BYTES]),
+                MacOsCondition::VolumeAbsent { volume: id(VOLUME) },
+            ),
+        ]
     }
 
     #[test]
-    fn every_variant_round_trips_through_the_journal_encoding() {
+    fn every_condition_is_recorded_under_its_number() {
         let all = every_variant();
         assert_eq!(all.len(), 21);
-        for condition in all {
-            let json = serde_json::to_string(&condition).unwrap();
-            let back: MacOsCondition = archive::decode(json.as_bytes()).unwrap();
-            let admitted = MacOsCondition::replay(back).unwrap();
-            let retained = admitted.try_retain().unwrap();
-            admitted.reclaim();
-            assert_eq!(retained, condition, "{json}");
-            retained.reclaim();
-        }
-        assert_eq!(
-            MacOsCondition::replay(MacOsCondition::VolumeAbsent {
-                volume: Uuid::nil()
-            }),
-            Err(InvalidIntent)
-        );
-        assert_eq!(
-            MacOsCondition::replay(MacOsCondition::NothingMountedAt {
-                path: "/Volumes/../other".into()
-            }),
-            Err(InvalidIntent)
+        let cases: Vec<(&[u8], MacOsCondition)> = all
+            .iter()
+            .map(|(wire, condition)| (wire.as_slice(), condition.clone()))
+            .collect();
+        wire_cases(&cases);
+        // A condition is replayed from the record that lends it, into
+        // storage of its own.
+        let (wire, condition) = &all[7];
+        complete(wire, |stored: &MacOsCondition| {
+            let replayed = MacOsCondition::replay(stored).unwrap();
+            assert_eq!(&replayed, condition);
+            let (
+                MacOsCondition::FstabEntry {
+                    mount_point: copy, ..
+                },
+                MacOsCondition::FstabEntry {
+                    mount_point: lent, ..
+                },
+            ) = (&replayed, stored)
+            else {
+                panic!("expected an fstab entry, got {stored:?}");
+            };
+            assert_ne!(copy.as_str().as_ptr(), lent.as_str().as_ptr());
+            replayed.reclaim();
+        });
+    }
+
+    /// What replay refused of a decoded condition is now no condition: an
+    /// extra field, the nil volume, a path through `..`, and a mode past
+    /// the permission bits are each refused where they are read.
+    #[test]
+    fn a_record_outside_the_native_domain_is_no_condition() {
+        // `[7, {0: "/workspace", 1: 1, 2: true, 3: 0}]`
+        refuses::<MacOsCondition>(&recorded(
+            7,
+            4,
+            &[
+                b"\x00",
+                WORKSPACE,
+                b"\x01",
+                ESTABLISHED,
+                b"\x02\xf5\x03\x00",
+            ],
+        ));
+        refuses::<MacOsCondition>(&recorded(20, 1, &[b"\x00\x50", &[0; 16]]));
+        refuses::<MacOsCondition>(&recorded(10, 1, &[b"\x00\x51/Volumes/../other"]));
+        refuses::<MacOsCondition>(&recorded(
+            12,
+            5,
+            &[
+                b"\x00",
+                WORKSPACE,
+                b"\x01",
+                ESTABLISHED,
+                b"\x02\x00\x03\x00\x04\x19\x10\x00",
+            ],
+        ));
+        vector(
+            &MacOsCondition::NothingMountedAt {
+                path: at("/Volumes/..other"),
+            },
+            &recorded(10, 1, &[b"\x00\x50/Volumes/..other"]),
         );
     }
 }

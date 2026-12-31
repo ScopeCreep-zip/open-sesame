@@ -6,11 +6,8 @@ with capabilities enforced from its manifest.
 
 ## Current Implementation Status
 
-As of this writing, the extension host is scaffolded but not fully wired into
-the daemon runtime. The crate declares dependencies on `wasmtime`,
-`wasmtime-wasi`, `core-types`, `core-config`, `core-ipc`, and `extension-sdk`.
-The public module (`extension-host/src/lib.rs`) contains documentation comments
-describing the intended architecture but no exported functions or types yet.
+The extension host is not implemented. `sesame-extension-host` is a workspace
+crate that declares no dependencies, and no daemon runs an extension.
 The sections below describe the design that these crates are being built toward.
 
 ## Wasmtime Runtime Configuration
@@ -62,8 +59,8 @@ Planned capability categories:
 - **secret-write** -- Store or update a secret. Requires explicit user
   approval on first use.
 - **config-read** -- Read configuration values from `core-config`.
-- **ipc-publish** -- Publish an `EventKind` message to the IPC bus at the
-  extension's clearance level.
+- **ipc-publish** -- Publish an `Event` to the IPC bus at the extension's
+  clearance level.
 - **clipboard-write** -- Write to the clipboard via daemon-clipboard.
 - **notification** -- Display a desktop notification.
 

@@ -5,19 +5,27 @@
 //! about the workspace volume. Evidence comes from the volume's own
 //! `FileVault` and `Locked` fields in `diskutil apfs list`.
 
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
+
 use super::diskutil::ApfsVolume;
 
-/// Encryption evidence for one volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Encryption evidence for one volume, as the evidence of a plan records
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
+#[repr(u8)]
 pub enum VolumeEncryption {
     /// `FileVault` is enabled on this volume and it is unlocked.
+    #[cbor(n = 0)]
     Encrypted,
     /// `FileVault` is enabled but the volume is locked: no credential is
     /// available to mount it.
+    #[cbor(n = 1)]
     EncryptedLocked,
     /// `FileVault` is not enabled on this volume.
+    #[cbor(n = 2)]
     Unencrypted,
     /// `diskutil` reported no encryption state for this volume.
+    #[cbor(n = 3)]
     Unknown,
 }
 
@@ -60,6 +68,17 @@ mod tests {
             VolumeEncryption::EncryptedLocked
         );
         assert_eq!(classify(&workspace(SINGLE)), VolumeEncryption::Unencrypted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_state_is_recorded_under_its_number() {
+        sesame_types::v1::exact::test_seams::wire_cases(&[
+            (&[0x00][..], VolumeEncryption::Encrypted),
+            (&[0x01][..], VolumeEncryption::EncryptedLocked),
+            (&[0x02][..], VolumeEncryption::Unencrypted),
+            (&[0x03][..], VolumeEncryption::Unknown),
+        ]);
     }
 
     #[test]

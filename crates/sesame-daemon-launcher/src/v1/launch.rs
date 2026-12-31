@@ -34,15 +34,18 @@
 use crate::v1::catalog::{Catalog, Entry};
 use crate::v1::default_apps;
 use crate::v1::{environment, exec, gpu, spawn, terminal};
+use dcbor::TryClone;
+use dcbor::bounded::decode::construction::in_place::CanonicalMap;
 use sesame_bus::v1::dialler::Dialler;
 use sesame_layout::v1::Layout;
 use sesame_platform_linux_bus::v1::application::{self, Activation, ActivationError};
 use sesame_platform_linux_bus::v1::{dbus::Session, switcheroo::Provider};
-use sesame_types::v1::exact::Ordered;
+use sesame_types::v1::exact::identifier::{BusName, Identifier, Text, Variable};
 use sesame_types::v1::{
-    AppRole, LAUNCH_DEADLINE, LaunchDenial, LaunchExecuteRequest, LaunchFailure, LaunchFault,
-    LaunchOutcome, LaunchTarget, LaunchUnconfirmed, LaunchedProcess, PrivateCause, REPLY_TIMEOUT,
-    Reply, SecretDenialReason, SecretsRequest, SecurityLevel, TrustProfileName, own_text,
+    AppRole, GuardedText, LAUNCH_DEADLINE, LaunchDenial, LaunchExecuteRequest, LaunchFailure,
+    LaunchFault, LaunchOutcome, LaunchTag, LaunchTarget, LaunchUnconfirmed, LaunchedProcess,
+    PrivateCause, REPLY_TIMEOUT, Reply, SecretDenialReason, SecretRead, SecretsRequest,
+    SecurityLevel, TrustProfileName, own_path, own_text,
 };
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -50,13 +53,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 /// How long switcheroo-control may take to list the GPUs; past it the
 /// default GPU is used.
 const GPU_DEADLINE: Duration = Duration::from_secs(2);
 
-type Secrets = Ordered<String, (String, TrustProfileName)>;
+type Secrets = CanonicalMap<String, (String, TrustProfileName)>;
 
 fn storage(_: std::collections::TryReserveError) -> LaunchFault {
     LaunchFault::Storage
@@ -141,10 +143,7 @@ impl Launcher {
         self.starter
             .get_or_try_init(|| async {
                 let helper = own_text(&self.helper).map_err(storage)?;
-                let mut root = std::path::PathBuf::new();
-                root.try_reserve_exact(proc_root.as_os_str().len())
-                    .map_err(storage)?;
-                root.push(proc_root);
+                let root = own_path(proc_root).map_err(storage)?;
                 spawn::Starter::connect(session, helper, root, Arc::clone(&self.governance))
                     .await
                     .map_err(|reason| LaunchFailure::Denied(unavailable(reason)))
@@ -214,41 +213,46 @@ impl Composition {
     }
 }
 
-/// Compose the launch profiles `tags` name. A tag is `name` (in
-/// `default_profile`) or `profile:name`.
+/// Compose the launch profiles `tags` name, one without a trust profile in
+/// `default_profile`.
 fn compose(
     config: &sesame_config::v1::Config,
-    tags: &[String],
-    default_profile: &str,
+    tags: &[LaunchTag],
+    default_profile: &TrustProfileName,
 ) -> Result<Composition, LaunchFailure> {
     let mut composition = Composition::default();
     for tag in tags {
-        let (tp_name, lp_name) = parse_tag(tag, default_profile);
-        let owner = TrustProfileName::try_from(tp_name).map_err(|error| profile_failure(&error))?;
-        let Some(tp) = config.profiles.get(tp_name) else {
-            return Err(LaunchDenial::ProfileNotFound { profile: owner }.into());
+        let owner = tag.profile.as_ref().unwrap_or(default_profile);
+        let Some(tp) = config.profiles.get(owner.as_ref()) else {
+            return Err(LaunchDenial::ProfileNotFound {
+                profile: owner.try_clone().map_err(storage)?,
+            }
+            .into());
         };
-        let Some(lp) = tp.launch_profiles.get(lp_name) else {
+        let Some(lp) = tp.launch_profiles.get(tag.name.as_str()) else {
             return Err(LaunchDenial::LaunchProfileNotFound {
-                profile: owner,
-                launch_profile: own_text(lp_name).map_err(storage)?,
+                profile: owner.try_clone().map_err(storage)?,
+                launch_profile: tag.name.try_clone().map_err(storage)?,
             }
             .into());
         };
         for (name, value) in &lp.env {
             composition
                 .env
-                .set(own_text(name).map_err(storage)?, guarded_value(value)?)
+                .insert(
+                    own_text(name).map_err(storage)?,
+                    GuardedText::try_from(value.as_str()).map_err(storage)?,
+                )
                 .map_err(storage)?;
         }
         for secret in &lp.secrets {
             composition
                 .secrets
-                .set(
+                .insert(
                     secret_env_var(secret)?,
                     (
                         own_text(secret).map_err(storage)?,
-                        TrustProfileName::try_from(&owner).map_err(storage)?,
+                        owner.try_clone().map_err(storage)?,
                     ),
                 )
                 .map_err(storage)?;
@@ -263,33 +267,21 @@ fn compose(
     Ok(composition)
 }
 
-fn guarded_value(value: &str) -> Result<Zeroizing<String>, LaunchFault> {
-    let mut copy = Zeroizing::new(String::new());
-    copy.try_reserve_exact(value.len()).map_err(storage)?;
-    copy.push_str(value);
-    Ok(copy)
-}
-
 enum SecretAnswer<'a> {
-    Value(Zeroizing<String>),
+    Value(GuardedText),
     Denied(&'a SecretDenialReason),
 }
 
 fn secret_answer<'a>(reply: &'a Reply, expected: &str) -> Result<SecretAnswer<'a>, LaunchFault> {
-    let Reply::SecretGet { key, value, denial } = reply else {
-        return Err(LaunchFault::SecretRead);
+    let value = match reply {
+        Reply::SecretGet(SecretRead::Denied(reason)) => return Ok(SecretAnswer::Denied(reason)),
+        Reply::SecretGet(SecretRead::Found { key, value }) if key.as_str() == expected => value,
+        _ => return Err(LaunchFault::SecretRead),
     };
-    if let Some(reason) = denial {
-        if !key.is_empty() || !value.as_bytes().is_empty() {
-            return Err(LaunchFault::SecretRead);
-        }
-        return Ok(SecretAnswer::Denied(reason));
-    }
-    if key != expected {
-        return Err(LaunchFault::SecretRead);
-    }
     let text = std::str::from_utf8(value.as_bytes()).map_err(|_| LaunchFault::SecretEncoding)?;
-    guarded_value(text).map(SecretAnswer::Value)
+    GuardedText::try_from(text)
+        .map(SecretAnswer::Value)
+        .map_err(storage)
 }
 
 /// Fetch every secret of `secrets` into `env`, each asked of the secrets
@@ -306,8 +298,8 @@ async fn fetch_secrets(
     let mut missing_count: u32 = 0;
     for (env_var, (secret_name, profile)) in secrets.iter() {
         let request = SecretsRequest::SecretGet {
-            profile: TrustProfileName::try_from(profile).map_err(storage)?,
-            key: own_text(secret_name).map_err(storage)?,
+            profile: profile.try_clone().map_err(storage)?,
+            key: Text::from(own_text(secret_name).map_err(storage)?),
         };
         let reply = client
             .ask(&request.into(), SecurityLevel::Internal, REPLY_TIMEOUT)
@@ -318,7 +310,7 @@ async fn fetch_secrets(
             })?;
         match secret_answer(&reply, secret_name)? {
             SecretAnswer::Value(value) => {
-                env.set(own_text(env_var).map_err(storage)?, value)
+                env.insert(own_text(env_var).map_err(storage)?, value)
                     .map_err(storage)?;
             }
             SecretAnswer::Denied(
@@ -326,7 +318,7 @@ async fn fetch_secrets(
             ) => {
                 if !locked_profiles.contains(profile) {
                     locked_profiles.try_reserve(1).map_err(storage)?;
-                    locked_profiles.push(TrustProfileName::try_from(profile).map_err(storage)?);
+                    locked_profiles.push(profile.try_clone().map_err(storage)?);
                 }
             }
             SecretAnswer::Denied(SecretDenialReason::NotFound) => {
@@ -398,7 +390,7 @@ struct Plan<'a> {
     /// The entry's file (`GIO_LAUNCHED_DESKTOP_FILE`, the unit's source).
     desktop_file: &'a str,
     /// The declared desktop action to run.
-    action: Option<&'a str>,
+    action: Option<&'a Identifier>,
     /// The trust profile the launch runs under (`SESAME_PROFILE`).
     profile: &'a str,
     composition: Composition,
@@ -410,11 +402,8 @@ struct Plan<'a> {
 
 impl Plan<'_> {
     fn search_path(&self) -> Option<&OsStr> {
-        self.composition
-            .env
-            .get("PATH")
-            .map(|path| OsStr::new(path.as_str()))
-            .or(self.inherited_path.as_deref())
+        let composed: Option<&str> = self.composition.env.get("PATH").map(AsRef::as_ref);
+        composed.map(OsStr::new).or(self.inherited_path.as_deref())
     }
 }
 
@@ -517,13 +506,13 @@ async fn prepare<'a>(
     let entry = catalog.resolve(request.target.entry_id())?;
     let action = match &request.target {
         LaunchTarget::Entry { .. } => None,
-        LaunchTarget::Action { action, .. } => Some(action.as_str()),
+        LaunchTarget::Action { action, .. } => Some(action),
     };
     if let Some(action) = action
-        && !exec::declares_action(&entry.desktop, action)
+        && !exec::declares_action(&entry.desktop, action.as_str())
     {
         return Err(LaunchDenial::ActionNotFound {
-            action: own_text(action).map_err(storage)?,
+            action: action.try_clone().map_err(storage)?,
         }
         .into());
     }
@@ -536,7 +525,6 @@ async fn prepare<'a>(
             terminal: None,
         })?;
     tracing::info!(has_action = action.is_some(), "entry resolved");
-    let profile: &str = profile.as_ref();
     let composition = {
         let config = launcher
             .config_state
@@ -558,7 +546,7 @@ async fn prepare<'a>(
         entry,
         desktop_file,
         action,
-        profile,
+        profile: profile.as_ref(),
         composition,
         desktop_dir,
         inherited_path,
@@ -583,15 +571,25 @@ fn activation_of<'a>(
         return None;
     }
     let activation = match (plan.action, request.uris.as_slice()) {
-        (Some(action), _) => Activation::Action(action),
+        (Some(action), _) => Activation::Action(action.as_str()),
         (None, []) => Activation::Activate,
         (None, uris) => Activation::Open(uris),
     };
     Some((session, activation))
 }
 
-/// Step 5: the entry activated on its bus name; `None` when the bus
-/// started no process for it and the entry has an `Exec` to run instead.
+/// Nothing was activated: `None` when the entry has an `Exec` to run instead.
+fn not_activated(entry: &Entry) -> Result<Option<LaunchOutcome>, LaunchFailure> {
+    if entry.desktop.exec().is_some() {
+        Ok(None)
+    } else {
+        Err(LaunchFault::Activation.into())
+    }
+}
+
+/// Step 5: the entry activated on its bus name; `None` when its ID is no
+/// bus name, or the bus started no process for it, and the entry has an
+/// `Exec` to run instead.
 async fn activate(
     session: &Session,
     activation: Activation<'_>,
@@ -599,14 +597,17 @@ async fn activate(
     plan: &Plan<'_>,
 ) -> Result<Option<LaunchOutcome>, LaunchFailure> {
     let entry = plan.entry;
-    let bus_name = own_text(entry.id()).map_err(storage)?;
+    let Ok(bus_name) = BusName::new(own_text(entry.id()).map_err(storage)?) else {
+        tracing::warn!("a D-Bus activatable entry's ID is no bus name");
+        return not_activated(entry);
+    };
     let activated = tokio::time::timeout_at(
         plan.deadline,
         application::activate(
             session,
             entry.id(),
             activation,
-            request.activation_token.as_deref(),
+            request.activation_token.as_ref().map(Text::as_str),
         ),
     )
     .await;
@@ -620,11 +621,7 @@ async fn activate(
                 errno = PrivateCause::errno(&cause),
                 "D-Bus activation started nothing"
             );
-            if entry.desktop.exec().is_some() {
-                Ok(None)
-            } else {
-                Err(LaunchFault::Activation.into())
-            }
+            not_activated(entry)
         }
         Ok(Err(ActivationError::Unknown(cause))) => {
             tracing::warn!(
@@ -698,7 +695,7 @@ async fn start(
     let gpu_env = non_default_gpu(launcher, entry).await;
     let variables = environment::project(
         environment::Launch {
-            activation_token: request.activation_token.as_deref(),
+            activation_token: request.activation_token.as_ref().map(Text::as_str),
             desktop_file: plan.desktop_file,
             gpu: &gpu_env,
             profile_env: &plan.composition.env,
@@ -742,7 +739,7 @@ async fn start(
                     wrapped = !commands.wrapper.is_empty(),
                     files = invocation.uris.len(),
                     tag_count = request.tags.len(),
-                    secret_count = plan.composition.secrets.iter().len(),
+                    secret_count = plan.composition.secrets.len(),
                     gpu = !gpu_env.is_empty(),
                     "launched"
                 );
@@ -799,13 +796,6 @@ async fn non_default_gpu(launcher: &Launcher, entry: &Entry) -> Vec<(String, Str
     }
 }
 
-/// Split a tag into its trust profile and launch profile names.
-/// Unqualified: `"dev-rust"` → (`default_profile`, `"dev-rust"`).
-/// Qualified: `"work:corp"` → (`"work"`, `"corp"`).
-fn parse_tag<'a>(tag: &'a str, default_profile: &'a str) -> (&'a str, &'a str) {
-    tag.split_once(':').unwrap_or((default_profile, tag))
-}
-
 /// The environment variable launch profile secret `name` sets
 /// (`secret_env::env_var_name`). A protected variable refuses the launch:
 /// the launch profile names the secret explicitly, so skipping it would
@@ -813,6 +803,7 @@ fn parse_tag<'a>(tag: &'a str, default_profile: &'a str) -> (&'a str, &'a str) {
 fn secret_env_var(name: &str) -> Result<String, LaunchFailure> {
     let variable = sesame_types::v1::secret_env::env_var_name(name, None).map_err(storage)?;
     if sesame_types::v1::secret_env::is_protected_env_var(&variable) {
+        let variable = Variable::new(variable).map_err(|_| LaunchFault::Configuration)?;
         return Err(LaunchDenial::ProtectedVariable { variable }.into());
     }
     Ok(variable)
@@ -849,6 +840,15 @@ mod tests {
         config
     }
 
+    fn composed(
+        config: &sesame_config::v1::Config,
+        tags: &[&str],
+    ) -> Result<Composition, LaunchFailure> {
+        let tags: Vec<LaunchTag> = tags.iter().map(|tag| tag.parse().unwrap()).collect();
+        let default = TrustProfileName::try_from("default").unwrap();
+        compose(config, &tags, &default)
+    }
+
     #[test]
     fn the_last_tag_wins_for_environment_and_secrets() {
         let config = config(&[
@@ -863,25 +863,20 @@ mod tests {
                 launch_profile(&[("EDITOR", "hx")], &["api-token"]),
             ),
         ]);
-        let tags = ["base".to_owned(), "work:corp".to_owned()];
-        let composition = compose(&config, &tags, "default").ok().unwrap();
-        assert_eq!(composition.env.get("EDITOR").unwrap().as_str(), "hx");
-        assert_eq!(composition.env.get("PAGER").unwrap().as_str(), "less");
+        let composition = composed(&config, &["base", "work:corp"]).ok().unwrap();
+        assert_eq!(*composition.env.get("EDITOR").unwrap(), "hx");
+        assert_eq!(*composition.env.get("PAGER").unwrap(), "less");
         let (name, owner) = composition.secrets.get("API_TOKEN").unwrap();
         assert_eq!(name, "api-token");
         assert_eq!(owner.as_ref(), "work");
         assert!(!composition.is_empty());
-        assert!(compose(&config, &[], "default").ok().unwrap().is_empty());
+        assert!(composed(&config, &[]).ok().unwrap().is_empty());
     }
 
     #[test]
     fn unknown_profiles_and_launch_profiles_are_denied() {
         let config = config(&[("default", "base", launch_profile(&[], &[]))]);
-        assert_eq!(
-            compose(&config, &["Bad Name:x".into()], "default").err(),
-            Some(LaunchFailure::Failed(LaunchFault::Configuration))
-        );
-        let denial = |tag: &str| match compose(&config, &[tag.to_owned()], "default") {
+        let denial = |tag: &str| match composed(&config, &[tag]) {
             Err(LaunchFailure::Denied(denial)) => denial,
             Err(other) => panic!("expected a denial, got {other}"),
             Ok(_) => panic!("expected a denial for {tag}"),
@@ -896,7 +891,7 @@ mod tests {
             denial("missing"),
             LaunchDenial::LaunchProfileNotFound {
                 profile: TrustProfileName::try_from("default").unwrap(),
-                launch_profile: "missing".into(),
+                launch_profile: Identifier::new("missing").unwrap(),
             }
         );
     }
@@ -909,35 +904,32 @@ mod tests {
     }
 
     #[test]
-    fn secret_answers_require_the_requested_key_and_empty_denials() {
-        let answer = |key: &str, denial| Reply::SecretGet {
-            key: key.into(),
-            value: sesame_types::v1::SensitiveBytes::empty(),
-            denial,
+    fn secret_answers_require_the_requested_key() {
+        use sesame_types::v1::SensitiveBytes;
+        use sesame_types::v1::exact::identifier::SecretKey;
+
+        let found = |key: &str, value: &[u8]| {
+            Reply::SecretGet(SecretRead::Found {
+                key: SecretKey::new(key).unwrap(),
+                value: SensitiveBytes::try_from_slice(value).unwrap(),
+            })
         };
-        for reply in [
-            answer("other", None),
-            answer("private", Some(SecretDenialReason::Locked)),
-            Reply::WmActivateOverlay,
-        ] {
+        for reply in [found("other", b"hidden"), Reply::WmActivateOverlay] {
             assert_eq!(
                 secret_answer(&reply, "private").err(),
                 Some(LaunchFault::SecretRead)
             );
         }
+        let denied = Reply::SecretGet(SecretRead::Denied(SecretDenialReason::Locked));
         assert!(matches!(
-            secret_answer(&answer("", Some(SecretDenialReason::Locked)), "private"),
+            secret_answer(&denied, "private"),
             Ok(SecretAnswer::Denied(SecretDenialReason::Locked))
         ));
         assert!(matches!(
-            secret_answer(&answer("private", None), "private"),
-            Ok(SecretAnswer::Value(_))
+            secret_answer(&found("private", b"hidden"), "private"),
+            Ok(SecretAnswer::Value(value)) if value == "hidden"
         ));
-        let reply = Reply::SecretGet {
-            key: "private".into(),
-            value: sesame_types::v1::SensitiveBytes::try_from_slice(b"hidden\xff").unwrap(),
-            denial: None,
-        };
+        let reply = found("private", b"hidden\xff");
         assert_eq!(
             secret_answer(&reply, "private").err(),
             Some(LaunchFault::SecretEncoding)
@@ -973,17 +965,11 @@ mod tests {
         ] {
             let config = config(&[("default", "base", launch_profile(&[], &[name]))]);
             assert_eq!(
-                compose(&config, &["base".into()], "default").err(),
+                composed(&config, &["base"]).err(),
                 Some(LaunchFailure::Denied(LaunchDenial::ProtectedVariable {
-                    variable: variable.into(),
+                    variable: Variable::new(variable).unwrap(),
                 }))
             );
         }
-    }
-
-    #[test]
-    fn tags_split_into_profile_and_launch_profile() {
-        assert_eq!(parse_tag("dev-rust", "default"), ("default", "dev-rust"));
-        assert_eq!(parse_tag("work:corp", "default"), ("work", "corp"));
     }
 }

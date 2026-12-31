@@ -11,8 +11,10 @@
 #[cfg(test)]
 mod persistence_tests;
 
+use std::ops::Deref;
 use std::time::Duration;
 
+use dcbor::TryClone;
 use sesame_bus::v1::hub::Hub;
 use sesame_profile::v1::AuditAction;
 use sesame_profile::v1::audit::provisioned::{AuditIo, ExchangeClock};
@@ -20,10 +22,12 @@ use sesame_profile::v1::audit::writer::{
     AuditRecordSink, AuthenticatedAuditWriter, CheckpointCustody,
 };
 use sesame_profile::v1::transition::TransitionRecord;
+use sesame_types::v1::exact::Held;
+use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{
     Daemon, Event, ProfileAvailability, ProfileFailure, REPLY_TIMEOUT, Reply, SecretsRequest,
-    SecurityLevel, TransitionFailure, TransitionIntent, TransitionOutcome, TransitionResult,
-    TransitionStatus, TransitionUncertainty,
+    SecurityLevel, TransitionFailure, TransitionId, TransitionIntent, TransitionOutcome,
+    TransitionResult, TransitionStatus, TransitionUncertainty,
 };
 use tokio::time::Instant;
 
@@ -33,7 +37,7 @@ use tokio::time::Instant;
 /// # Errors
 ///
 /// As [`ask_by`].
-pub(crate) async fn ask(hub: &Hub, request: SecretsRequest) -> Result<Reply, String> {
+pub(crate) async fn ask(hub: &Hub, request: SecretsRequest) -> Result<Held<Reply>, String> {
     ask_by(hub, request, Instant::now() + REPLY_TIMEOUT).await
 }
 
@@ -56,7 +60,7 @@ pub(crate) async fn ask_by(
     hub: &Hub,
     request: SecretsRequest,
     deadline: Instant,
-) -> Result<Reply, String> {
+) -> Result<Held<Reply>, String> {
     let waited = deadline.saturating_duration_since(Instant::now());
     if tokio::time::timeout_at(deadline, hub.in_session(Daemon::Secrets))
         .await
@@ -111,8 +115,7 @@ pub(crate) async fn execute<I: ExchangeClock, W: AuditRecordSink, C: CheckpointC
     intent
         .validate()
         .map_err(|_| TransitionFailure::InvalidIntent)?;
-    let retained = TransitionIntent::try_from(intent)?;
-    record(io, audit, TransitionRecord::Intent(retained)).await?;
+    record(io, audit, TransitionRecord::Intent(intent.try_clone()?)).await?;
     let result = execute_or_lookup(intent, io.expires(), async |request, deadline| {
         ask_by(hub, request, deadline).await
     })
@@ -124,13 +127,13 @@ pub(crate) async fn execute<I: ExchangeClock, W: AuditRecordSink, C: CheckpointC
 }
 
 fn evidence(
-    operation_id: uuid::Uuid,
+    operation_id: TransitionId,
     result: &Result<TransitionStatus, Outcome>,
 ) -> Result<Option<AuditAction>, std::collections::TryReserveError> {
     let reason = match result {
         Ok(TransitionStatus::Executed(execution)) => {
             return Ok(Some(AuditAction::ProfileTransitionExecuted {
-                execution: sesame_types::v1::TransitionExecution::try_from(execution)?,
+                execution: execution.try_clone()?,
             }));
         }
         Ok(TransitionStatus::Unknown) => TransitionUncertainty::Unknown,
@@ -150,11 +153,14 @@ fn evidence(
 /// is read, to a lookup of it. The lookup is a request of its own carrying
 /// the same operation: an execution answer that arrives late is the
 /// execution request's and cannot answer it.
-async fn execute_or_lookup(
+async fn execute_or_lookup<R>(
     intent: &TransitionIntent,
     deadline: Instant,
-    mut exchange: impl AsyncFnMut(SecretsRequest, Instant) -> Result<Reply, String>,
-) -> Result<TransitionStatus, Outcome> {
+    mut exchange: impl AsyncFnMut(SecretsRequest, Instant) -> Result<R, String>,
+) -> Result<TransitionStatus, Outcome>
+where
+    R: Deref<Target = Reply>,
+{
     // Reserve the last reply window for retained evidence. A late answer
     // never authorizes a second execution.
     let execution = deadline
@@ -165,16 +171,16 @@ async fn execute_or_lookup(
     }
     // Reserve the lookup before the mutation can be sent.
     let request = SecretsRequest::TransitionExecute {
-        intent: TransitionIntent::try_from(intent)?,
+        intent: intent.try_clone()?,
     };
     let lookup = SecretsRequest::TransitionExecutionLookup {
-        intent: TransitionIntent::try_from(intent)?,
+        intent: intent.try_clone()?,
     };
     let response = match exchange(request, execution).await {
         Ok(response) => Some(response),
         Err(_) => exchange(lookup, deadline).await.ok(),
     };
-    lookup_status(intent, response.as_ref())
+    lookup_status(intent, response.as_deref())
 }
 
 pub(crate) fn lookup_status(
@@ -183,7 +189,7 @@ pub(crate) fn lookup_status(
 ) -> Result<TransitionStatus, Outcome> {
     let response = response.ok_or(Outcome::Uncertain(TransitionUncertainty::Unanswered))?;
     match intent.status_in(response) {
-        TransitionResult::Reported(status) => Ok(TransitionStatus::try_from(status)?),
+        TransitionResult::Reported(status) => Ok(status.try_clone()?),
         TransitionResult::Refused(failure) => Err(Outcome::Refused(failure)),
         TransitionResult::Uncertain(reason) => Err(Outcome::Uncertain(reason)),
     }
@@ -215,7 +221,8 @@ pub(crate) fn begun(intent: &TransitionIntent) -> Event {
     match intent.desired {
         ProfileAvailability::Active => Event::ProfileActivationBegun {
             target: intent.target,
-            trigger: format!("explicit activation of {}", intent.profile),
+            trigger: Identifier::new(format!("explicit activation of {}", intent.profile))
+                .expect("a profile's name holds no control character"),
         },
         ProfileAvailability::Inactive => Event::ProfileDeactivationBegun {
             target: intent.target,
@@ -255,7 +262,7 @@ pub(crate) fn ended(
         Ok(TransitionStatus::Unknown) => ProfileFailure::Uncertain(TransitionUncertainty::Unknown),
         Err(Outcome::Uncertain(reason)) => ProfileFailure::Uncertain(*reason),
         Err(Outcome::Storage(_)) => ProfileFailure::Storage,
-        Err(Outcome::Refused(failure)) => ProfileFailure::Refused(failure.clone()),
+        Err(Outcome::Refused(failure)) => ProfileFailure::Refused(*failure),
     };
     match intent.desired {
         ProfileAvailability::Active => Event::ProfileActivationFailed { target, reason },
@@ -277,7 +284,7 @@ mod tests {
 
     fn intent(desired: ProfileAvailability) -> TransitionIntent {
         TransitionIntent {
-            operation_id: uuid::Uuid::from_u128(1),
+            operation_id: TransitionId::new(uuid::Uuid::from_u128(1)).unwrap(),
             target: ProfileId::from_uuid(uuid::Uuid::from_u128(7)),
             profile: TrustProfileName::try_from("work").unwrap(),
             requested_by: DaemonId::from_uuid(uuid::Uuid::from_u128(2)),
@@ -362,7 +369,8 @@ mod tests {
     fn a_beginning_is_announced_in_its_own_direction() {
         assert!(matches!(
             begun(&intent(ProfileAvailability::Active)),
-            Event::ProfileActivationBegun { trigger, .. } if trigger.contains("work")
+            Event::ProfileActivationBegun { trigger, .. }
+                if trigger.as_str() == "explicit activation of work"
         ));
         assert!(matches!(
             begun(&intent(ProfileAvailability::Inactive)),
@@ -392,7 +400,7 @@ mod tests {
                 (2, SecretsRequest::TransitionExecutionLookup { intent }) => {
                     assert_eq!(intent, request);
                     assert_eq!(expires, end);
-                    Ok(intent.answer(Ok(TransitionStatus::Unknown)))
+                    Ok(Box::new(intent.answer(Ok(TransitionStatus::Unknown))))
                 }
                 _ => panic!("unexpected execution or lookup"),
             }
@@ -400,11 +408,11 @@ mod tests {
         .await;
         assert!(matches!(result, Ok(TransitionStatus::Unknown)));
         assert_eq!(calls, 2);
-        let expired = execute_or_lookup(&request, Instant::now(), async |_, _| {
+        let expired = execute_or_lookup::<Box<Reply>>(&request, Instant::now(), async |_, _| {
             panic!("expired caller submitted an execution")
         })
         .await;
-        let lost = execute_or_lookup(&request, end, async |_, _| {
+        let lost = execute_or_lookup::<Box<Reply>>(&request, end, async |_, _| {
             calls += 1;
             Err("lost".into())
         })

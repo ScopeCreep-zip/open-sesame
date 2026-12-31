@@ -10,12 +10,12 @@ use sesame_bus::v1::dialler::{Attempts, Dialler};
 use sesame_bus::v1::hub::{Hub, Inboxes};
 use sesame_daemon::v1::ConfigWatch;
 use sesame_layout::v1::{Layout, VaultFile};
-use sesame_types::v1::Principal;
+use sesame_types::v1::exact::Held;
 use sesame_types::v1::{
     AuthCombineMode, AuthFactorId, Daemon, DaemonId, EnrollmentFailure, Event, FactorFailure,
-    NoiseCipher, NoiseHash, ProfileAvailability, ProfileId, Reply, SecretDenialReason,
-    SensitiveBytes, TransitionFailure, TransitionIntent, TransitionOutcome, TransitionStatus,
-    UnlockRejectedReason,
+    FactorOutcome, NoiseCipher, NoiseHash, Principal, ProfileAvailability, ProfileId, Reply,
+    SecretChange, SecretDenialReason, SecretKeys, SecretRead, SensitiveBytes, TransitionFailure,
+    TransitionId, TransitionIntent, TransitionOutcome, TransitionStatus, UnlockRejectedReason,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -42,7 +42,7 @@ struct Harness {
     hub: Arc<Hub>,
     client: Dialler,
     watch: ConfigWatch,
-    told: mpsc::UnboundedReceiver<Event>,
+    told: mpsc::UnboundedReceiver<Held<Event>>,
     vault_state: VaultState,
     rate_limiter: SecretRateLimiter,
     regulator: Regulator,
@@ -147,7 +147,9 @@ impl Harness {
             &self.vault_state.owner.scope(),
             &self.vault_state.layout,
             &work,
+            std::future::pending(),
         )
+        .await
         .unwrap()
         .algorithms
         .hkdf;
@@ -169,14 +171,14 @@ impl Harness {
         self.vault_state.lock(Some(&work)).await.unwrap();
     }
 
-    async fn submit(&mut self, requester: &Requester<'_>, factor: AuthFactorId, byte: u8) -> Reply {
+    async fn submit(&mut self, requester: &Requester, factor: AuthFactorId, byte: u8) -> Reply {
         self.submit_with(requester, factor, byte, regulation::now)
             .await
     }
 
     async fn submit_with(
         &mut self,
-        requester: &Requester<'_>,
+        requester: &Requester,
         factor: AuthFactorId,
         byte: u8,
         clock: fn() -> anyhow::Result<regulation::Moment>,
@@ -198,7 +200,7 @@ impl Harness {
 
     async fn transition(
         &mut self,
-        requester: &Requester<'_>,
+        requester: &Requester,
         intent: &TransitionIntent,
         asked: lifecycle::Asked,
     ) -> Result<TransitionStatus, TransitionFailure> {
@@ -210,7 +212,7 @@ impl Harness {
             matches!(&reply, Reply::ProfileTransition { operation_id, .. } if *operation_id == intent.operation_id)
         );
         match intent.status_in(&reply) {
-            TransitionResult::Reported(status) => Ok(TransitionStatus::try_from(status).unwrap()),
+            TransitionResult::Reported(status) => Ok(status.clone()),
             TransitionResult::Refused(failure) => Err(failure),
             TransitionResult::Uncertain(reason) => {
                 panic!("unexpected executor uncertainty: {reason}")
@@ -220,7 +222,7 @@ impl Harness {
 
     fn intent(&self, name: &str, desired: ProfileAvailability) -> TransitionIntent {
         TransitionIntent {
-            operation_id: Uuid::new_v4(),
+            operation_id: TransitionId::generate(),
             target: ProfileId::of_profile(&self.namespace, name),
             profile: profile(name),
             requested_by: DaemonId::new(),
@@ -241,7 +243,7 @@ impl Harness {
                 action: told,
                 outcome,
                 ..
-            } = event
+            } = &*event
                 && told.label() == action
             {
                 outcomes.push(outcome.label());
@@ -259,7 +261,7 @@ impl Harness {
                     key,
                     outcome,
                     ..
-                } = &event
+                } = &*event
                 {
                     assert_eq!(action.label(), expected_action);
                     assert_eq!(outcome.label(), expected_outcome);
@@ -281,30 +283,32 @@ impl Harness {
     }
 }
 
-fn requester(name: &str) -> Requester<'_> {
+fn requester(principal: impl Into<Principal>) -> Requester {
     Requester {
         id: DaemonId::new(),
-        name,
+        principal: principal.into(),
     }
 }
 
-fn user() -> Requester<'static> {
-    requester(Principal::User.name())
+fn user() -> Requester {
+    requester(Principal::User)
 }
 
-fn hub() -> Requester<'static> {
-    requester(Daemon::Profile.name())
+fn hub() -> Requester {
+    requester(Daemon::Profile)
 }
 
+/// Whether an accepted factor unlocked the vault, and the factors still named.
 fn accepted(reply: &Reply) -> Option<(bool, Vec<AuthFactorId>)> {
     match reply {
         Reply::Factor {
-            accepted: true,
-            unlock_complete,
-            remaining_factors,
-            error: None,
+            outcome: FactorOutcome::Unlocked,
             ..
-        } => Some((*unlock_complete, remaining_factors.clone())),
+        } => Some((true, vec![])),
+        Reply::Factor {
+            outcome: FactorOutcome::MoreRequired { factors, .. },
+            ..
+        } => Some((false, factors.clone())),
         _ => None,
     }
 }
@@ -312,9 +316,7 @@ fn accepted(reply: &Reply) -> Option<(bool, Vec<AuthFactorId>)> {
 fn rejection(reply: &Reply) -> Option<FactorFailure> {
     match reply {
         Reply::Factor {
-            accepted: false,
-            unlock_complete: false,
-            error: Some(error),
+            outcome: FactorOutcome::Rejected(error),
             ..
         } => Some(*error),
         _ => None,
@@ -350,7 +352,7 @@ async fn a_key_that_does_not_open_the_vault_unlocks_nothing_and_repeated_ones_re
     let mut daemon = Harness::new().await;
     daemon.enroll(AuthCombineMode::Any);
     daemon.create_vault(0x31).await;
-    let launcher = requester(Daemon::Launcher.name());
+    let launcher = requester(Daemon::Launcher);
     for _ in 0..MAX_FAILURES {
         let reply = daemon.submit(&launcher, AuthFactorId::Password, 0x32).await;
         assert_eq!(rejection(&reply), Some(FactorFailure::KeyRejected));
@@ -381,7 +383,11 @@ async fn a_key_that_does_not_open_the_vault_unlocks_nothing_and_repeated_ones_re
     assert!(
         daemon
             .regulator
-            .refused_until(launcher.name, &profile("work"), regulation::now().unwrap())
+            .refused_until(
+                launcher.principal.name(),
+                &profile("work"),
+                regulation::now().unwrap()
+            )
             .is_some()
     );
     daemon.end().await;
@@ -651,7 +657,8 @@ async fn corrupt_enrollment_discards_progress_without_charging_the_requester() {
         Some((false, vec![AuthFactorId::SshAgent]))
     );
     let path = VaultMetadata::path(&daemon.vault_state.layout, &work).unwrap();
-    std::fs::write(path, br#"{"private-field":false,"version":2}"#).unwrap();
+    // This version, and nothing else of its record.
+    std::fs::write(path, b"\xa1\x00\x04").unwrap();
     for _ in 0..MAX_FAILURES {
         let refused = daemon.submit(&requester, AuthFactorId::SshAgent, 2).await;
         assert_eq!(
@@ -711,10 +718,8 @@ async fn without_an_applied_policy_no_factor_is_taken_and_no_secret_is_read_but_
     let mut ctx = daemon.ctx();
     assert!(matches!(
         crud::handle_secret_get(&user(), &mut ctx, &work, "api-key").await.unwrap(),
-        Reply::SecretGet {
-            denial: Some(SecretDenialReason::PolicyUnavailable(class)),
-            ..
-        } if class.label() == "policy-unavailable"
+        Reply::SecretGet(SecretRead::Denied(SecretDenialReason::PolicyUnavailable(class)))
+            if class.label() == "policy-unavailable"
     ));
     assert!(matches!(
         unlock::handle_lock_request(&user(), &mut ctx, None)
@@ -771,9 +776,11 @@ fn policy_and_key_denials_publish_only_their_classes() {
         },
         "policy-unavailable",
     );
-    assert!(matches!(reply, Reply::SecretGet {
-        key, value, denial: Some(SecretDenialReason::PolicyUnavailable(class)),
-    } if key.is_empty() && value.is_empty() && class.label() == "policy-unavailable"));
+    assert!(matches!(
+        reply,
+        Reply::SecretGet(SecretRead::Denied(SecretDenialReason::PolicyUnavailable(class)))
+            if class.label() == "policy-unavailable"
+    ));
     runtime.block_on(daemon.assert_gate_audit("get", "denied-policy-unavailable"));
     std::fs::write(
         daemon.vault_state.layout.config_file().unwrap(),
@@ -789,13 +796,18 @@ fn policy_and_key_denials_publish_only_their_classes() {
     daemon.vault_state.activate_profile(&work);
     let reply = captured_denial(
         &runtime,
-        crud::handle_secret_delete(&requester, &mut daemon.ctx(), &work, "../private-marker"),
+        async {
+            crud::handle_secret_delete(&requester, &mut daemon.ctx(), &work, "../private-marker")
+                .await
+                .unwrap()
+        },
         "validation",
     );
-    assert!(matches!(reply, Reply::SecretDelete {
-        success: false,
-        denial: Some(SecretDenialReason::VaultError(class)),
-    } if class.label() == "validation"));
+    assert!(matches!(
+        reply,
+        Reply::SecretDelete(SecretChange::Denied(SecretDenialReason::VaultError(class)))
+            if class.label() == "validation"
+    ));
     runtime.block_on(daemon.assert_gate_audit("delete", "denied-invalid-key"));
     assert!(daemon.vault_state.vaults.is_empty());
     runtime.block_on(daemon.end());
@@ -807,37 +819,38 @@ async fn a_secret_is_read_through_every_gate_and_each_gate_denies_in_its_turn() 
     daemon.enroll(AuthCombineMode::Any);
     daemon.create_vault(0x31).await;
     let work = profile("work");
-    let get = |reply: Result<Reply, std::collections::TryReserveError>| match reply.unwrap() {
-        Reply::SecretGet { value, denial, .. } => {
-            if denial.is_some() {
-                assert_eq!(value.len(), 0, "a denied read returned bytes");
-            }
-            (value, denial)
-        }
+    let read = |reply: Result<Reply, std::collections::TryReserveError>| match reply.unwrap() {
+        Reply::SecretGet(read) => read,
         other => panic!("a get is answered {}", other.name()),
+    };
+    let denial = |reply| match read(reply) {
+        SecretRead::Denied(reason) => reason,
+        SecretRead::Found { .. } => panic!("the read was not denied"),
     };
 
     let mut ctx = daemon.ctx();
-    let (_, denial) = get(crud::handle_secret_get(&user(), &mut ctx, &work, "api-key").await);
-    assert_eq!(denial, Some(SecretDenialReason::Locked));
+    let reply = crud::handle_secret_get(&user(), &mut ctx, &work, "api-key").await;
+    assert_eq!(denial(reply), SecretDenialReason::Locked);
 
     daemon.submit(&user(), AuthFactorId::Password, 0x31).await;
     let mut ctx = daemon.ctx();
-    let (_, denial) = get(crud::handle_secret_get(&user(), &mut ctx, &work, "api-key").await);
-    assert_eq!(denial, Some(SecretDenialReason::ProfileNotActive));
+    let reply = crud::handle_secret_get(&user(), &mut ctx, &work, "api-key").await;
+    assert_eq!(denial(reply), SecretDenialReason::ProfileNotActive);
 
     daemon.vault_state.activate_profile(&work);
     let mut ctx = daemon.ctx();
     let key = String::from("api-key");
     let reply = crud::handle_secret_get(&user(), &mut ctx, &work, &key).await;
-    let Ok(Reply::SecretGet { key: retained, .. }) = &reply else {
-        panic!("expected a secret reply")
+    let SecretRead::Found {
+        key: retained,
+        value,
+    } = read(reply)
+    else {
+        panic!("expected a secret")
     };
-    assert_ne!(key.as_ptr(), retained.as_ptr());
+    assert_ne!(key.as_ptr(), retained.as_str().as_ptr());
     drop(key);
-    assert_eq!(retained, "api-key");
-    let (value, denial) = get(reply);
-    assert_eq!(denial, None);
+    assert_eq!(retained.as_str(), "api-key");
     // The value crosses the bus sealed under the profile's IPC key when
     // `ipc-field-encryption` is on, as stored otherwise: opened as the
     // daemon opens a value it is sent.
@@ -845,14 +858,14 @@ async fn a_secret_is_read_through_every_gate_and_each_gate_denies_in_its_turn() 
     assert!(opened.as_bytes() == b"value", "stored secret mismatch");
     // A key the user's list does not hold, and a principal the map does
     // not name.
-    let (_, denial) = get(crud::handle_secret_get(&user(), &mut ctx, &work, "db-pass").await);
-    assert_eq!(denial, Some(SecretDenialReason::AccessDenied));
-    let launcher = requester(Daemon::Launcher.name());
-    let (_, denial) = get(crud::handle_secret_get(&launcher, &mut ctx, &work, "api-key").await);
-    assert_eq!(denial, Some(SecretDenialReason::AccessDenied));
+    let reply = crud::handle_secret_get(&user(), &mut ctx, &work, "db-pass").await;
+    assert_eq!(denial(reply), SecretDenialReason::AccessDenied);
+    let launcher = requester(Daemon::Launcher);
+    let reply = crud::handle_secret_get(&launcher, &mut ctx, &work, "api-key").await;
+    assert_eq!(denial(reply), SecretDenialReason::AccessDenied);
     assert!(matches!(
         crud::handle_secret_list(&user(), &mut ctx, &work).await,
-        Reply::SecretList { keys, denial: None } if keys == ["api-key"]
+        Reply::SecretList(SecretKeys::Listed(keys)) if keys == [retained]
     ));
     assert_eq!(
         daemon.audited("get").await,

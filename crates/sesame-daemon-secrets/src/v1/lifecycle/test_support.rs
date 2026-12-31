@@ -2,17 +2,16 @@ use std::path::Path;
 
 use sesame_config::v1::{Config, ProfileConfig};
 use sesame_types::v1::{
-    DaemonId, ProfileAvailability, ProfileId, TransitionIntent, TrustProfileName,
+    DaemonId, ProfileAvailability, ProfileId, TransitionId, TransitionIntent, TrustProfileName,
 };
-use uuid::Uuid;
 
 use crate::v1::vault::VaultState;
 
 /// An intent to activate profile `work`.
 pub(super) fn intent() -> TransitionIntent {
     TransitionIntent {
-        operation_id: Uuid::new_v4(),
-        target: ProfileId::from_uuid(Uuid::new_v4()),
+        operation_id: TransitionId::generate(),
+        target: ProfileId::new(),
         profile: TrustProfileName::try_from("work").unwrap(),
         requested_by: DaemonId::new(),
         desired: ProfileAvailability::Active,

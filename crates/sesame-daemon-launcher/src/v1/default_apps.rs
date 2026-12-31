@@ -15,8 +15,10 @@
 //! the windows of a `Terminal=true` entry belong to the terminal it runs in.
 
 use crate::v1::catalog::{Catalog, Entry};
+use dcbor::TryClone;
 use sesame_layout::v1::Layout;
-use sesame_types::v1::{AppRole, DefaultApp, LaunchApp, own_text};
+use sesame_types::v1::exact::identifier::Identifier;
+use sesame_types::v1::{AppRole, DefaultApp, LaunchApp};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -183,7 +185,7 @@ pub fn resolve_all<'a>(
         if let Some(resolved) = resolve_entry(role, lists, desktops, &entry) {
             roles.push(DefaultApp {
                 role,
-                entry_id: own_text(resolved.id())?,
+                entry_id: resolved.id.try_clone()?,
                 window_app_ids: resolved.window_app_ids()?,
             });
         }
@@ -222,7 +224,7 @@ pub fn role_apps(
 /// # Errors
 /// Refuses the entire answer when a row or its identifiers cannot be retained.
 pub fn resolve_launches(
-    names: &[String],
+    names: &[Identifier],
     catalog: &Catalog,
 ) -> Result<Vec<LaunchApp>, std::collections::TryReserveError> {
     let mut launches: Vec<LaunchApp> = Vec::new();
@@ -230,11 +232,11 @@ pub fn resolve_launches(
         if launches.iter().any(|known| &known.name == name) {
             continue;
         }
-        if let Some(entry) = catalog.unique(name) {
+        if let Some(entry) = catalog.unique(name.as_str()) {
             launches.try_reserve(1)?;
             launches.push(LaunchApp {
-                name: own_text(name)?,
-                entry_id: own_text(entry.id())?,
+                name: name.try_clone()?,
+                entry_id: entry.id.try_clone()?,
                 window_app_ids: entry.window_app_ids()?,
             });
         }
@@ -245,7 +247,7 @@ pub fn resolve_launches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::catalog::tests::{app, catalog_of};
+    use crate::v1::catalog::tests::{app, catalog_of, ids};
 
     /// A launch name's application is the entry a launch of it starts,
     /// with the app ids its windows report; unresolvable names are left
@@ -264,17 +266,21 @@ mod tests {
             ("org.gnome.Terminal.desktop", &app("T", "t", "")),
             ("org.kde.terminal.desktop", &app("T", "t", "")),
         ]);
-        let names = ["chromium", "absent", "terminal", "chromium"].map(str::to_owned);
+        let names = ids(["chromium", "absent", "terminal", "chromium"]);
         let launches = resolve_launches(&names, &catalog).unwrap();
-        assert_ne!(launches[0].name.as_ptr(), names[0].as_ptr());
+        assert_ne!(
+            launches[0].name.as_str().as_ptr(),
+            names[0].as_str().as_ptr()
+        );
         drop(names);
         drop(catalog);
+        let [name, entry_id] = ids(["chromium", "chromium_chromium"]);
         assert_eq!(
             launches,
             [LaunchApp {
-                name: "chromium".into(),
-                entry_id: "chromium_chromium".into(),
-                window_app_ids: vec!["chromium_chromium".into(), "chromium".into()],
+                name,
+                entry_id,
+                window_app_ids: ids(["chromium_chromium", "chromium"]).into(),
             }],
             "once; the absent and the ambiguous name are left out"
         );
@@ -355,10 +361,10 @@ mod tests {
             ("com.system76.CosmicTerm", None, false),
         ]);
         let app = resolve(AppRole::Terminal, &lists, &[], lookup(&entries)).unwrap();
-        assert_eq!(app.entry_id, "com.mitchellh.ghostty");
+        assert_eq!(app.entry_id.as_str(), "com.mitchellh.ghostty");
         assert_eq!(
             app.window_app_ids,
-            ["com.mitchellh.ghostty"],
+            ids(["com.mitchellh.ghostty"]),
             "one id when the class is the id"
         );
     }
@@ -378,8 +384,8 @@ mod tests {
             ("firefox", Some("firefox"), false),
         ]);
         let app = resolve(AppRole::WebBrowser, &lists, &[], lookup(&entries)).unwrap();
-        assert_eq!(app.entry_id, "edge");
-        assert_eq!(app.window_app_ids, ["edge", "microsoft-edge"]);
+        assert_eq!(app.entry_id.as_str(), "edge");
+        assert_eq!(app.window_app_ids, ids(["edge", "microsoft-edge"]));
     }
 
     /// An uninstalled or terminal entry is passed over for the next one:
@@ -399,7 +405,7 @@ mod tests {
             ("com.system76.CosmicEdit", None, false),
         ]);
         let app = resolve(AppRole::TextEditor, &lists, &[], lookup(&entries)).unwrap();
-        assert_eq!(app.entry_id, "com.system76.CosmicEdit");
+        assert_eq!(app.entry_id.as_str(), "com.system76.CosmicEdit");
     }
 
     #[test]
@@ -409,7 +415,8 @@ mod tests {
         assert_eq!(
             resolve(AppRole::Settings, &[], &cosmic, lookup(&entries))
                 .unwrap()
-                .entry_id,
+                .entry_id
+                .as_str(),
             "com.system76.CosmicSettings"
         );
         assert!(

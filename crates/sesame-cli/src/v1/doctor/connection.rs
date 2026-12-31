@@ -19,12 +19,11 @@
 use sesame_layout::v1::Layout;
 use sesame_types::v1::{
     AUDIT_CUSTODY_EXCHANGE_TIMEOUT, AuditConnections, Connections, Daemon, HelperMeasured,
-    ListenerMeasured, ServiceManagerMeasured,
+    HubStatus, ListenerMeasured, ServiceManagerMeasured,
 };
 
 use super::probe;
 use super::{Check, Status};
-use crate::v1::status::HubStatus;
 
 const CATEGORY: &str = "connection";
 const BUS: &str = "connection.bus";
@@ -145,8 +144,8 @@ fn custody_verdict(audit: Option<&AuditConnections>, idle_bound_secs: Option<u64
     };
     let bound = AUDIT_CUSTODY_EXCHANGE_TIMEOUT;
     let idle_for_the_bound = idle_bound_secs
-        .zip(measured.last_completed_age_ms)
-        .is_some_and(|(bound, age)| age / 1000 >= bound);
+        .zip(measured.exchanges)
+        .is_some_and(|(bound, exchanges)| exchanges.last_age_ms / 1000 >= bound);
     let state = if measured.held { "held" } else { "none" };
     let value = format!(
         "holder={} state={state} {} exchange-bound={}s{}",
@@ -175,8 +174,8 @@ fn custody_verdict(audit: Option<&AuditConnections>, idle_bound_secs: Option<u64
         );
     }
     let slow = measured
-        .slowest_ms
-        .is_some_and(|slowest| u128::from(slowest) * 2 >= bound.as_millis());
+        .exchanges
+        .is_some_and(|exchanges| u128::from(exchanges.slowest_ms) * 2 >= bound.as_millis());
     if slow {
         return Check::new(
             CUSTODY,
@@ -405,7 +404,8 @@ pub(super) async fn checks(
 
 #[cfg(test)]
 mod tests {
-    use sesame_types::v1::{ConnectionMeasured, CustodyHolder, SessionMeasured};
+    use sesame_types::v1::exact::Positive;
+    use sesame_types::v1::{ConnectionMeasured, CustodyHolder, Exchanges, SessionMeasured};
 
     use super::*;
 
@@ -417,16 +417,18 @@ mod tests {
         }
     }
 
-    fn exchanged(age_ms: u64, slowest_ms: u64) -> ConnectionMeasured {
+    fn exchanged(last_age_ms: u64, slowest_ms: u64) -> ConnectionMeasured {
         ConnectionMeasured {
             held: true,
             opened: 1,
             closed_by_peer: 0,
-            completed: 4,
             failed: 0,
-            last_completed_age_ms: Some(age_ms),
-            last_took_ms: Some(2),
-            slowest_ms: Some(slowest_ms),
+            exchanges: Some(Exchanges {
+                completed: Positive::new_static::<4>(),
+                last_age_ms,
+                last_took_ms: 2,
+                slowest_ms,
+            }),
         }
     }
 

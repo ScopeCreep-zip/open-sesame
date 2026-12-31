@@ -10,20 +10,21 @@ use std::time::{Duration, Instant};
 
 use super::audit::daemon_io;
 use anyhow::Context;
+use dcbor::TryClone;
 use sesame_bus::v1::carried::Refusal;
-use sesame_bus::v1::dialler::{AnswerError, Asked};
+use sesame_bus::v1::dialler::{AnswerError, Served};
 use sesame_bus::v1::hub::{Hub, RefusedSend, RefusedWhat, Told};
-use sesame_bus::v1::serve::Served;
 use sesame_daemon::v1::{ConfigApplicationState, Reload};
 use sesame_profile::v1::audit::provisioned::{ExchangeClock, RuntimeIo, Steps};
-use sesame_profile::v1::{AuditAction, ContextEngine, ContextSignal, OperationName, Refused};
-use sesame_types::v1::Principal;
+use sesame_profile::v1::{AuditAction, ContextEngine, ContextSignal, Refused};
+use sesame_types::v1::exact::Held;
+use sesame_types::v1::exact::identifier::Operation;
 use sesame_types::v1::{
     AccountFailure, AuditMeters, AuditReceipt, Daemon, DaemonAnnouncement, DaemonEnforcement,
-    DaemonId, DaemonRequest, DaemonUptime, EnforcementReport, Event, HubRequest,
-    ProfileAvailability, ProfileId, ProfileSummary, Reply, SecretsRequest, SecurityLevel,
-    TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName, VaultInventory,
-    VaultsObserved,
+    DaemonId, DaemonRequest, DaemonUptime, EnforcementReport, Event, HubRequest, HubStatus,
+    Incarnation, ProfileAvailability, ProfileId, ProfileSummary, Reply, Request, SecretsRequest,
+    SecurityLevel, TransitionFailure, TransitionIntent, TransitionStatus, TrustProfileName,
+    VaultInventory, VaultsObserved,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -56,7 +57,7 @@ impl Enforcements {
         self.announced.insert(
             daemon,
             DaemonEnforcement {
-                confinement: announcement.confinement.clone(),
+                confinement: announcement.confinement,
                 process: announcement.process.clone(),
             },
         );
@@ -94,13 +95,13 @@ impl Enforcements {
 /// alone: an announcement again under a rotated key carries the same one.
 #[derive(Default)]
 pub(crate) struct DaemonTracker {
-    incarnations: HashMap<Daemon, uuid::Uuid>,
+    incarnations: HashMap<Daemon, Incarnation>,
 }
 
 impl DaemonTracker {
     /// Note that `daemon` announced itself as `incarnation`. True when it
     /// had announced another before: the daemon has started again.
-    pub(crate) fn track(&mut self, daemon: Daemon, incarnation: uuid::Uuid) -> bool {
+    pub(crate) fn track(&mut self, daemon: Daemon, incarnation: Incarnation) -> bool {
         self.incarnations
             .insert(daemon, incarnation)
             .is_some_and(|before| before != incarnation)
@@ -146,21 +147,24 @@ impl Vaults {
         }
     }
 
-    /// The secrets daemon's account, given at `now`.
+    /// Keep a copy of the secrets daemon's account, given at `now`: later
+    /// announcements change it. A refused copy leaves the account before.
     fn told(
         &mut self,
         now: Instant,
-        mut active_profiles: Vec<TrustProfileName>,
-        lock_state: VaultInventory,
-    ) {
-        active_profiles.sort_unstable();
-        active_profiles.dedup();
+        active_profiles: &Vec<TrustProfileName>,
+        lock_state: &VaultInventory,
+    ) -> Result<(), TryReserveError> {
+        let mut active = active_profiles.try_clone()?;
+        active.sort_unstable();
+        active.dedup();
         self.account = Some(Account {
             at: now,
-            active: active_profiles,
-            lock_state,
+            active,
+            lock_state: lock_state.try_clone()?,
         });
         self.failure = None;
+        Ok(())
     }
 
     /// A request for the account went unanswered, for `reason`. The
@@ -178,10 +182,21 @@ impl Vaults {
 
     // Never keep an earlier unlocked observation after a failed update.
     fn update(&mut self, profile: &TrustProfileName, locked: bool) {
-        if let Some(account) = &mut self.account
-            && let VaultInventory::Known(lock_state) = &mut account.lock_state
-            && lock_state.set(profile, locked).is_err()
-        {
+        let Some(Account {
+            lock_state: VaultInventory::Known(lock_state),
+            ..
+        }) = &mut self.account
+        else {
+            return;
+        };
+        if let Some(held) = lock_state.get_mut::<str>(profile) {
+            *held = locked;
+            return;
+        }
+        let kept = profile
+            .try_clone()
+            .and_then(|name| lock_state.insert(name, locked));
+        if kept.is_err() {
             tracing::error!("vault announcement storage unavailable");
             self.forget(AccountFailure::Unanswered);
         }
@@ -196,7 +211,9 @@ impl Vaults {
         if profiles.is_empty() {
             account.active.clear();
             if let VaultInventory::Known(lock_state) = &mut account.lock_state {
-                lock_state.lock_all();
+                for (_, locked) in lock_state.iter_mut() {
+                    *locked = true;
+                }
             }
             return;
         }
@@ -232,8 +249,8 @@ impl Vaults {
                     now.saturating_duration_since(account.at).as_millis(),
                 )
                 .unwrap_or(u64::MAX),
-                active_profiles: TrustProfileName::retain_all(account.active.iter())?,
-                lock_state: VaultInventory::try_from(&account.lock_state)?,
+                active_profiles: account.active.try_clone()?,
+                lock_state: account.lock_state.try_clone()?,
                 unrenewed: self.failure,
             },
             None => VaultsObserved::Unknown {
@@ -278,11 +295,6 @@ pub(crate) struct Orchestrator {
     /// The tasks the daemon owns (context monitors, the rotation's grace
     /// timer): joined at shutdown (`children::finish`).
     pub(crate) children: JoinSet<()>,
-}
-
-fn audit_principal(name: Option<&str>) -> anyhow::Result<Option<Principal>> {
-    name.map(|value| Principal::named(value).context("unrecognized audit principal"))
-        .transpose()
 }
 
 impl Orchestrator {
@@ -336,51 +348,56 @@ impl Orchestrator {
     /// asker's: an answer its asker did not take is logged.
     pub(crate) async fn serve(
         &mut self,
-        question: Asked<Served<HubRequest>>,
+        question: Served<HubRequest, Request>,
     ) -> anyhow::Result<()> {
-        let name = question.request().name();
-        tracing::info!(request = name, asker = %question.asker().name, "request received");
+        let name = question.name();
         let started = Instant::now();
-        let reply = match question.request() {
-            Served::OfItself(DaemonRequest::ConfigStatus) => match self.application.status() {
-                Ok(status) => Reply::ConfigStatus {
-                    daemon: Daemon::Profile,
-                    status,
-                },
-                Err(error) => {
-                    tracing::error!(%error, "the configuration status is unavailable");
-                    given(
-                        question
+        let answered = match question {
+            Served::OfItself(asked) => {
+                let DaemonRequest::ConfigStatus = asked.request();
+                tracing::info!(
+                    request = name,
+                    asker = asked.asker().principal().name(),
+                    "request received"
+                );
+                match self.application.status() {
+                    Ok(status) => {
+                        let reply = Reply::ConfigStatus {
+                            daemon: Daemon::Profile,
+                            status,
+                        };
+                        asked.reply(&reply).await
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "the configuration status is unavailable");
+                        asked
                             .refuse(Refusal::Failed, "configuration status unavailable")
-                            .await,
-                        name,
-                    );
-                    return Ok(());
+                            .await
+                    }
                 }
-            },
-            // The asker's id is its key's, as the hub admitted it: what a
-            // request states of its requester is held to it.
-            Served::Own(request) => {
-                match self
-                    .answer(question.asker().daemon_id(), request, question.deadline())
-                    .await
-                {
-                    Ok(reply) => reply,
+            }
+            Served::Own(asked) => {
+                tracing::info!(
+                    request = name,
+                    asker = asked.asker().principal().name(),
+                    "request received"
+                );
+                // The asker's id is its key's, as the hub admitted it: what a
+                // request states of its requester is held to it.
+                let sender = asked.asker().daemon_id();
+                match self.answer(sender, asked.request(), asked.deadline()).await {
+                    Ok(reply) => asked.reply(&reply).await,
                     Err(error) if error.is::<TryReserveError>() => {
                         tracing::error!(operation = name, "reply storage unavailable");
-                        given(
-                            question
-                                .refuse(Refusal::Failed, "reply storage unavailable")
-                                .await,
-                            name,
-                        );
-                        return Ok(());
+                        asked
+                            .refuse(Refusal::Failed, "reply storage unavailable")
+                            .await
                     }
                     Err(error) => return Err(error),
                 }
             }
         };
-        given(question.reply(&reply).await, name);
+        given(answered, name);
         tracing::info!(
             request = name,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -400,7 +417,7 @@ impl Orchestrator {
         let io = RuntimeIo::until(deadline);
         Ok(match request {
             HubRequest::Status => self.status(deadline).await?,
-            HubRequest::ProfileList => self.profile_list(),
+            HubRequest::ProfileList => self.profile_list()?,
             HubRequest::ProfileTransition { intent } => {
                 self.transition(&io, intent, sender, Asking::Execution)
                     .await?
@@ -457,10 +474,10 @@ impl Orchestrator {
             Asking::Execution => self.execute(io, intent).await,
             Asking::Lookup => {
                 let lookup = SecretsRequest::TransitionExecutionLookup {
-                    intent: TransitionIntent::try_from(intent)?,
+                    intent: intent.try_clone()?,
                 };
                 let response = activation::ask_by(&self.hub, lookup, io.expires()).await;
-                activation::lookup_status(intent, response.as_ref().ok())
+                activation::lookup_status(intent, response.as_deref().ok())
             }
         };
         self.reconcile_secrets_state().await;
@@ -531,19 +548,19 @@ impl Orchestrator {
 
     /// Every configured profile, under its installation-scoped id, active
     /// or not as the secrets daemon's standing account says.
-    fn profile_list(&self) -> Reply {
+    fn profile_list(&self) -> Result<Reply, TryReserveError> {
         let now = Instant::now();
-        let profiles = self
-            .config_profile_names
-            .iter()
-            .map(|name| ProfileSummary {
+        let mut profiles = Vec::new();
+        profiles.try_reserve_exact(self.config_profile_names.len())?;
+        for name in &self.config_profile_names {
+            profiles.push(ProfileSummary {
                 id: ProfileId::of_profile(&self.install_ns, name.as_ref()),
-                name: name.clone(),
+                name: name.try_clone()?,
                 is_active: self.vaults.is_active(now, name),
                 is_default: *name == self.default_profile_name,
-            })
-            .collect();
-        Reply::ProfileList { profiles }
+            });
+        }
+        Ok(Reply::ProfileList { profiles })
     }
 
     /// Whether `profile_name` is configured; a request naming another is
@@ -568,7 +585,7 @@ impl Orchestrator {
             return Ok(false);
         }
         tracing::info!(previous = %self.default_profile_name, new = %profile_name, "set default profile requested");
-        self.default_profile_name = TrustProfileName::try_from(profile_name)?;
+        self.default_profile_name = profile_name.try_clone()?;
         let current = ProfileId::of_profile(&self.install_ns, profile_name.as_ref());
         if let Some(previous) = self.context_engine.set_default(current) {
             self.default_changed(io, previous, current).await?;
@@ -663,25 +680,25 @@ impl Orchestrator {
         let Told {
             publisher, event, ..
         } = told;
-        match event {
+        match &*event {
             Event::DaemonStarted {
                 daemon_id,
                 announcement,
             } => {
-                self.enforcements.record(publisher, &announcement);
+                self.enforcements.record(publisher, announcement);
                 if self
                     .daemon_tracker
                     .track(publisher, announcement.incarnation)
                 {
-                    self.daemon_restarted(publisher, daemon_id).await?;
+                    self.daemon_restarted(publisher, *daemon_id).await?;
                 }
             }
             Event::VaultUnlocked { profile } => {
-                self.vaults.update(&profile, false);
+                self.vaults.update(profile, false);
                 tracing::info!(%profile, "vault unlocked");
             }
             Event::VaultsLocked { profiles } => {
-                self.vaults.locked(&profiles);
+                self.vaults.locked(profiles);
                 tracing::info!(
                     audit = "security",
                     ?profiles,
@@ -695,16 +712,19 @@ impl Orchestrator {
                 profile,
                 key,
                 requester,
-                requester_name,
+                requester_principal,
                 outcome,
-            } => self.record(&daemon_io(), AuditAction::SecretOperationAudited {
-                action,
-                profile,
-                key,
-                requester,
-                requester_principal: audit_principal(requester_name.as_deref())?,
-                outcome,
-            }).await?,
+            } => {
+                let audited = AuditAction::SecretOperationAudited {
+                    action: *action,
+                    profile: profile.try_clone()?,
+                    key: key.try_clone()?,
+                    requester: *requester,
+                    requester_principal: *requester_principal,
+                    outcome: *outcome,
+                };
+                self.record(&daemon_io(), audited).await?;
+            }
             // Every other event is its subscribers': the profile daemon
             // does nothing with it. Named, so that an event added is
             // decided here.
@@ -803,8 +823,8 @@ impl Orchestrator {
         )
         .await?;
         self.announce(&Event::KeyRotationPending {
-            daemon_name: daemon.name().into(),
-            new_pubkey: reissued.key,
+            principal: daemon.into(),
+            new_pubkey: reissued.key.into(),
             grace_period_s: KEY_ROTATION_GRACE,
         })
         .await;
@@ -819,20 +839,17 @@ impl Orchestrator {
     ///
     /// When the record is not committed.
     pub(crate) async fn refused(&mut self, refused: RefusedSend) -> anyhow::Result<()> {
-        let sender_principal = audit_principal(refused.principal.as_deref())?;
+        let sender_principal = refused.principal;
+        // A name the bus states is one of its own operations' names; the
+        // codec's refusal, which can state a character, is not carried on.
+        let operation = |name: &'static str| {
+            Operation::new(name)
+                .map(|name| Refused::Operation { name })
+                .map_err(|_| anyhow::anyhow!("a refused operation's name is no operation name"))
+        };
         let (what, asked_of) = match refused.what {
-            RefusedWhat::Request { name, server } => (
-                Refused::Operation {
-                    name: OperationName::try_from(name)?,
-                },
-                Some(server),
-            ),
-            RefusedWhat::Event { name } => (
-                Refused::Operation {
-                    name: OperationName::try_from(name)?,
-                },
-                None,
-            ),
+            RefusedWhat::Request { name, server } => (operation(name)?, Some(server)),
+            RefusedWhat::Event { name } => (operation(name)?, None),
             // The session itself, closed for what it kept sending: each
             // refusal before it has its own record here.
             RefusedWhat::Session { refusals } => (Refused::SessionClosed { refusals }, None),
@@ -873,13 +890,13 @@ impl Orchestrator {
             let left = deadline.saturating_duration_since(now);
             let asked =
                 activation::ask_by(&self.hub, SecretsRequest::SecretsState, now + left / 2).await;
-            self.account_renewed(asked.map_err(|_| AccountFailure::Unanswered));
+            self.account_renewed(&asked.map_err(|_| AccountFailure::Unanswered));
         } else {
-            self.account_renewed(Err(AccountFailure::Disconnected));
+            self.account_renewed(&Err(AccountFailure::Disconnected));
         }
         let uptime_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(Reply::Status {
-            default_profile: TrustProfileName::try_from(&self.default_profile_name)?,
+        Ok(Reply::Status(HubStatus {
+            default_profile: self.default_profile_name.try_clone()?,
             daemon_uptimes_ms: vec![DaemonUptime {
                 daemon_id: self.hub.daemon_id(),
                 uptime_ms,
@@ -887,7 +904,7 @@ impl Orchestrator {
             vaults: self.vaults.report(Instant::now())?,
             enforcement: self.enforcements.report(&self.hub.connected()),
             connections: self.hub.connections(Some(self.audit_meters.measured())),
-        })
+        }))
     }
 
     /// Ask the secrets daemon for its account of its vaults and keep it.
@@ -897,23 +914,28 @@ impl Orchestrator {
     /// locked nor that a profile is still active.
     pub(crate) async fn reconcile_secrets_state(&mut self) {
         let asked = activation::ask(&self.hub, SecretsRequest::SecretsState).await;
-        self.account_renewed(asked.map_err(|_| AccountFailure::Unanswered));
+        self.account_renewed(&asked.map_err(|_| AccountFailure::Unanswered));
     }
 
     /// Keep the secrets daemon's answer to a state request as its account,
     /// or record why it is not renewed.
-    fn account_renewed(&mut self, asked: Result<Reply, AccountFailure>) {
-        let unanswered = match asked {
+    fn account_renewed(&mut self, asked: &Result<Held<Reply>, AccountFailure>) {
+        let unanswered = match asked.as_deref() {
             Ok(Reply::SecretsState {
                 active_profiles,
                 lock_state,
             }) => {
-                self.vaults
+                let kept = self
+                    .vaults
                     .told(Instant::now(), active_profiles, lock_state);
-                return;
+                if kept.is_ok() {
+                    return;
+                }
+                tracing::error!("vault account storage unavailable");
+                AccountFailure::Unanswered
             }
             Ok(_) => AccountFailure::WrongReply,
-            Err(failure) => failure,
+            Err(failure) => *failure,
         };
         tracing::warn!(
             reason = unanswered.description(),
@@ -935,37 +957,24 @@ enum Asking {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn audit_identity_preserves_the_user_and_refuses_unknown_names() {
-        assert_eq!(audit_principal(None).unwrap(), None);
-        assert_eq!(
-            audit_principal(Some("user")).unwrap(),
-            Some(Principal::User)
-        );
-        assert_eq!(
-            audit_principal(Some("sesame-daemon-launcher")).unwrap(),
-            Some(Principal::Daemon(Daemon::Launcher))
-        );
-        assert!(audit_principal(Some("unknown")).is_err());
-    }
 
     fn profile(name: &str) -> TrustProfileName {
         TrustProfileName::try_from(name).unwrap()
     }
 
+    /// The inventory of these vaults, each with whether it is locked.
+    fn known(vaults: &[(&str, bool)]) -> VaultInventory {
+        let mut locks = sesame_types::v1::VaultLocks::default();
+        for (name, locked) in vaults {
+            assert_eq!(locks.insert(profile(name), *locked), Ok(None));
+        }
+        VaultInventory::Known(locks)
+    }
+
     /// An account of `work` unlocked and active and `home` locked.
     fn told_at(vaults: &mut Vaults, at: Instant) {
-        vaults.told(
-            at,
-            vec![profile("work")],
-            VaultInventory::Known(
-                BTreeMap::from([(profile("work"), false), (profile("home"), true)])
-                    .try_into()
-                    .unwrap(),
-            ),
-        );
+        let inventory = known(&[("work", false), ("home", true)]);
+        vaults.told(at, &vec![profile("work")], &inventory).unwrap();
     }
 
     #[test]
@@ -1094,22 +1103,25 @@ mod tests {
             panic!("the account stands");
         };
         assert!(active_profiles.is_empty(), "work is locked: not active");
+        assert_eq!(lock_state, known(&[("work", true), ("home", false)]));
+
+        // A vault the account did not name is one it names from then on.
+        vaults.update(&profile("new"), false);
+        vaults.locked(&[profile("home")]);
+        let VaultsObserved::Observed { lock_state, .. } = vaults.report(given).unwrap() else {
+            panic!("the account stands");
+        };
         assert_eq!(
             lock_state,
-            VaultInventory::Known(
-                BTreeMap::from([(profile("work"), true), (profile("home"), false)])
-                    .try_into()
-                    .unwrap()
-            )
+            known(&[("work", true), ("home", true), ("new", false)])
         );
 
         vaults.locked(&[]);
         assert_eq!(vaults.report(given).unwrap().locked(), Some(true));
-        vaults.told(
-            given,
-            vec![profile("work")],
-            VaultInventory::Unavailable(sesame_types::v1::InventoryFailure::Io),
-        );
+        let unavailable = VaultInventory::Unavailable(sesame_types::v1::InventoryFailure::Io);
+        vaults
+            .told(given, &vec![profile("work")], &unavailable)
+            .unwrap();
         vaults.update(&profile("home"), false);
         assert_eq!(vaults.report(given).unwrap().locked(), None);
         vaults.locked(&[]);
@@ -1128,8 +1140,8 @@ mod tests {
     #[test]
     fn a_daemon_announced_under_another_incarnation_has_started_again() {
         let mut tracker = DaemonTracker::default();
-        let first = uuid::Uuid::from_u128(1);
-        let second = uuid::Uuid::from_u128(2);
+        let first = Incarnation::from_uuid(uuid::Uuid::from_u128(1));
+        let second = Incarnation::from_uuid(uuid::Uuid::from_u128(2));
         assert!(!tracker.track(Daemon::Wm, first), "the first start");
         assert!(
             !tracker.track(Daemon::Wm, first),
@@ -1153,17 +1165,17 @@ mod tests {
             transport_io: TransportIo::Ring,
             user_namespace: UserNamespace::Private { mapped },
             custody_home: None,
-            unit_unenforced: vec![],
-            process_unenforced: vec![],
-            helper_unenforced: vec![],
+            unit_unenforced: sesame_types::v1::UnitProtections::EMPTY,
+            process_unenforced: sesame_types::v1::ProcessProtections::EMPTY,
+            helper_unenforced: sesame_types::v1::HelperProtections::EMPTY,
         };
         let enforcement = |confinement, mapped| DaemonEnforcement {
             confinement,
             process: process(mapped),
         };
         let announcement = |confinement: Confinement, mapped| DaemonAnnouncement {
-            incarnation: uuid::Uuid::from_u128(1),
-            version: "0".into(),
+            incarnation: Incarnation::from_uuid(uuid::Uuid::from_u128(1)),
+            version: "0".parse().unwrap(),
             capabilities: sesame_types::v1::BusCapabilities::default(),
             confinement,
             process: process(mapped),

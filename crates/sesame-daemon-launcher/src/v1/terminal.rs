@@ -93,7 +93,7 @@ fn wrap(entry: &Entry, locales: &[String]) -> Result<Vec<String>, LaunchDenial> 
     let mut prefix = exec::invocations(&entry.desktop, None, &[], &[], locales)
         .map_err(|mut denial| {
             if let LaunchDenial::ExecInvalid { terminal, .. } = &mut denial {
-                *terminal = Some(entry.id().to_owned());
+                *terminal = Some(entry.id.clone());
             }
             denial
         })?
@@ -289,7 +289,7 @@ mod tests {
             broken.unwrap_err(),
             LaunchDenial::ExecInvalid {
                 reason: sesame_types::v1::ExecError::UnmatchedQuote,
-                terminal: Some("z.broken".into()),
+                terminal: Some(catalog.get("z.broken").unwrap().id.clone()),
             }
         );
     }

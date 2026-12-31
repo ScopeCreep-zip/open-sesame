@@ -15,12 +15,16 @@ use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use dcbor::bounded::decode::construction::in_place::CanonicalMap;
 use sesame_layout::v1::{AuditFile, Layout};
 use sesame_platform_unix::v1::custody::{CustodyFile, TrustedDirectory};
-use sesame_types::v1::exact::driver::{Contract, Governance, Scope};
+use sesame_types::v1::exact::driver::{Contract, Governance, JsonEnvelope, Scope};
+use sesame_types::v1::exact::{self, DecodeError};
+use sesame_types::v1::lines::Line;
+use sesame_types::v1::log_frame::{Failure, Step};
 use sesame_types::v1::{
     AgentId, AuditCheckpoint, AuditCustody, AuditGenesis, AuditMeters, ConnectionMeter,
-    CustodyAcknowledgement, CustodyHolder, Error, Result,
+    CustodyAcknowledgement, CustodyHolder, Error, PrivateCause, Result,
 };
 use uuid::Uuid;
 
@@ -43,8 +47,11 @@ pub const WITNESS_LOG: &str = "SESAME_AUDIT_LOG";
 pub const WITNESS_INSTALLATION: &str = "SESAME_AUDIT_INSTALLATION";
 /// The journal field holding the witnessed checkpoint's sequence.
 pub const WITNESS_SEQUENCE: &str = "SESAME_AUDIT_SEQUENCE";
-/// The journal field holding the witnessed checkpoint, as the custodian's
-/// journal holds it.
+/// The journal field holding the witnessed checkpoint: the bytes the
+/// custodian's journal holds, in lowercase hexadecimal. The journal prints
+/// a field that is not printable text as an array of numbers
+/// (`logs-show.c`, `sd_json_variant_new_array_bytes` where
+/// `utf8_is_printable` fails), and a verifier reads strings.
 pub const WITNESS_CHECKPOINT: &str = "SESAME_AUDIT_CHECKPOINT";
 
 /// The system journal as a witness of checkpoints: a connection to its
@@ -125,14 +132,12 @@ impl JournalWitness {
         genesis: &AuditGenesis,
         checkpoint: &AuditCheckpoint,
     ) -> Result<()> {
-        let encoded = owner
-            .scope::<AuditCheckpoint>()
-            .run(io.deadline(), |turn| {
-                sesame_types::v1::archive::encode_public(turn, checkpoint)
-            })
+        let scope = owner.scope::<AuditCheckpoint>();
+        let record = exact::encode_bounded_async(&scope, checkpoint, io.deadline())
             .await
             .map_err(Error::audit_custody("checkpoint witness encoding stopped"))?
             .map_err(Error::audit_custody("cannot encode a witnessed checkpoint"))?;
+        let encoded = witness_text(&record)?;
         let log = genesis.log_id;
         let installation = genesis.installation_id;
         let sequence = checkpoint.sequence;
@@ -151,7 +156,7 @@ impl JournalWitness {
                 (WITNESS_LOG, log.as_bytes()),
                 (WITNESS_INSTALLATION, installation.as_bytes()),
                 (WITNESS_SEQUENCE, sequence.as_bytes()),
-                (WITNESS_CHECKPOINT, &encoded),
+                (WITNESS_CHECKPOINT, encoded.as_bytes()),
             ];
             #[cfg(target_os = "linux")]
             {
@@ -263,7 +268,7 @@ impl InstalledCustody {
                     "this installation's audit checkpoints are held by the storage \
                              helper, which is not reached; they are not kept anywhere else",
                 ))?;
-                let genesis = remote.genesis().clone();
+                let genesis = *remote.genesis();
                 let authority = remote.authority();
                 (Custodian::Helper(Box::new(remote)), genesis, authority)
             }
@@ -407,7 +412,7 @@ impl InstalledCustody {
                 Ok((records, archive, archive_directory))
             })
             .await?;
-        let genesis = self.genesis.clone();
+        let genesis = self.genesis;
         let refuses = tail == UncommittedTail::Refuse;
         let owner = Arc::clone(&self.owner);
         AuthenticatedAuditWriter::recover(
@@ -529,7 +534,8 @@ impl RetainedCheckpoints {
         trust: &InstallationTrust,
         genesis: &AuditGenesis,
     ) -> Result<Self> {
-        let origin = genesis.verify(trust.log_id, trust.installation_id, &genesis.authority)?;
+        let writer = *genesis.authority.as_array();
+        let origin = genesis.verify(trust.log_id, trust.installation_id, &writer)?;
         let (retained, authority) = match trust.custodian {
             CustodyHolder::Helper => {
                 let remote = RemoteCustody::installed(
@@ -537,7 +543,7 @@ impl RetainedCheckpoints {
                     &io.step(),
                     layout,
                     trust.installation_id,
-                    genesis.authority,
+                    writer,
                 )
                 .await?;
                 if remote.genesis() != genesis {
@@ -556,7 +562,7 @@ impl RetainedCheckpoints {
                     ACCOUNT_CUSTODY,
                     MAX_JOURNAL_BYTES,
                     origin,
-                    genesis.authority,
+                    writer,
                 )
                 .await
                 .map_err(Error::audit_custody(
@@ -587,7 +593,7 @@ impl RetainedCheckpoints {
     pub async fn head(&mut self, io: &impl ExchangeClock) -> Result<AuditCheckpoint> {
         match self {
             Self::Helper(custody) => custody.retained(io).await,
-            Self::Account(history) => history.head().cloned(),
+            Self::Account(history) => history.head().copied(),
         }
     }
 
@@ -599,7 +605,7 @@ impl RetainedCheckpoints {
     pub async fn at(&mut self, io: &impl ExchangeClock, sequence: u64) -> Result<AuditCheckpoint> {
         match self {
             Self::Helper(custody) => Ok(custody.historical(io, sequence).await?.checkpoint),
-            Self::Account(history) => history.at(sequence).cloned(),
+            Self::Account(history) => history.at(sequence).copied(),
         }
     }
 }
@@ -635,7 +641,9 @@ pub fn witness_query(genesis: &AuditGenesis, uid: u32) -> Vec<String> {
 /// looks like.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Witnessed {
-    checkpoints: sesame_types::v1::exact::Ordered<u64, Vec<AuditCheckpoint>>,
+    /// By sequence ascending: an unsigned integer's canonical order is its
+    /// own.
+    checkpoints: CanonicalMap<u64, Vec<AuditCheckpoint>>,
     set_aside: usize,
 }
 
@@ -659,14 +667,14 @@ struct JournalEntry<'a> {
     uid: &'a str,
 }
 
-impl sesame_types::v1::exact::driver::JsonEnvelope for JournalEntry<'_> {
+impl JsonEnvelope for JournalEntry<'_> {
     type Embedded = AuditCheckpoint;
     // Identities, cursor, timestamps, field names, delimiters and LF.
     const OVERHEAD: usize = 8 * 1024;
 }
 
 impl Contract for JournalEntry<'_> {
-    const BYTES: usize = <Self as sesame_types::v1::exact::driver::JsonEnvelope>::LIMIT;
+    const BYTES: usize = <Self as JsonEnvelope>::LIMIT;
 }
 
 impl sesame_types::v1::archive::StringFields<4> for JournalEntry<'_> {
@@ -675,7 +683,7 @@ impl sesame_types::v1::archive::StringFields<4> for JournalEntry<'_> {
             ("_UID", self.uid.len()),
             ("MESSAGE_ID", WITNESS_MESSAGE_ID.len()),
             (WITNESS_LOG, self.log.len()),
-            (WITNESS_CHECKPOINT, AuditCheckpoint::BYTES),
+            (WITNESS_CHECKPOINT, Self::DIGITS),
         ]
     }
 }
@@ -688,17 +696,11 @@ impl Witnessed {
     /// A failed or incomplete stream cannot establish the absence of a witness.
     pub async fn read<D: Future<Output = ()>>(
         owner: &Governance,
-        mut journal: impl AsyncFnMut(
-            u64,
-        ) -> std::result::Result<
-            sesame_types::v1::log_frame::Step,
-            sesame_types::v1::log_frame::Failure,
-        >,
+        mut journal: impl AsyncFnMut(u64) -> std::result::Result<Step<Line>, Failure>,
         genesis: &AuditGenesis,
         uid: u32,
         mut deadline: impl FnMut() -> D,
     ) -> Result<Self> {
-        use sesame_types::v1::log_frame::Step;
         let lines = owner.scope::<JournalEntry<'_>>();
         let checkpoints = owner.scope::<AuditCheckpoint>();
         let mut witnessed = Self::default();
@@ -709,7 +711,7 @@ impl Witnessed {
             uid: &uid,
         };
         loop {
-            let frame = match journal(lines.file_bytes())
+            let line = match journal(lines.file_bytes())
                 .await
                 .map_err(Error::audit_custody("cannot read the journal witness"))?
             {
@@ -717,21 +719,16 @@ impl Witnessed {
                 Step::Incomplete(_) => {
                     return Err(Error::Other("incomplete journal witness".into()));
                 }
-                Step::Complete(frame) => frame,
+                Step::Complete(line) => line,
             };
             let record = lines
                 .run(deadline(), |turn| {
-                    witness_record(turn, frame.payload(), &selection)
+                    witness_record(turn, line.text(), &selection)
                 })
                 .await
                 .map_err(Error::audit_custody("journal entry decoding stopped"))??;
             let accepted = if let Some(record) = record {
-                checkpoints
-                    .run(deadline(), |turn| {
-                        witnessed_checkpoint(turn, &record, genesis)
-                    })
-                    .await
-                    .map_err(Error::audit_custody("journal checkpoint decoding stopped"))??
+                witnessed_checkpoint(&checkpoints, &record, genesis, deadline()).await?
             } else {
                 None
             };
@@ -768,7 +765,7 @@ impl Witnessed {
         row.push(checkpoint);
         if insert {
             self.checkpoints
-                .set(sequence, fresh)
+                .insert(sequence, fresh)
                 .map_err(Error::audit_storage("journal witness index unavailable"))?;
         }
         Ok(())
@@ -807,7 +804,7 @@ impl Witnessed {
             highest = Some(sequence);
         }
         Ok(WitnessReport {
-            witnessed: self.checkpoints.iter().len(),
+            witnessed: self.checkpoints.len(),
             highest,
             unwitnessed: highest.map_or(head.sequence, |highest| head.sequence - highest),
             set_aside: self.set_aside,
@@ -829,7 +826,12 @@ fn witness_record(
 ) -> Result<Option<String>> {
     let selected = sesame_types::v1::archive::string_fields(lines, line, selection)
         .map_err(Error::audit_storage("journal witness storage unavailable"))?;
-    let Some([sender, message, history, record]) = witness_field(selected)? else {
+    let selected = witness_field(
+        selected,
+        sesame_types::v1::archive::Error::codec_class,
+        PrivateCause::new,
+    )?;
+    let Some([sender, message, history, record]) = selected else {
         return Ok(None);
     };
     if sender != selection.uid || message != WITNESS_MESSAGE_ID || history != selection.log {
@@ -838,21 +840,66 @@ fn witness_record(
     Ok(Some(record))
 }
 
-fn witnessed_checkpoint(
+/// A checkpoint's encoding as the journal's field holds it: lowercase
+/// hexadecimal, two digits a byte.
+fn witness_text(encoded: &[u8]) -> Result<String> {
+    let unavailable = Error::audit_storage("journal witness storage unavailable");
+    let digits = encoded.len().checked_mul(2).ok_or_else(|| {
+        Error::Other("a witnessed checkpoint's text is longer than a length".into())
+    })?;
+    let mut text = Vec::new();
+    text.try_reserve_exact(digits).map_err(unavailable)?;
+    text.resize(digits, b'0');
+    hex::encode_to_slice(encoded, &mut text)
+        .map_err(Error::audit_custody("cannot spell a witnessed checkpoint"))?;
+    String::from_utf8(text).map_err(Error::audit_custody("cannot spell a witnessed checkpoint"))
+}
+
+/// The bytes a witness field spells, or `None` for a field that is not one
+/// checkpoint's lowercase hexadecimal: another spelling of the same bytes is
+/// another field, and is no witness.
+fn witness_bytes(record: &str) -> Result<Option<Vec<u8>>> {
+    let digits = record.as_bytes();
+    if digits.len() > JournalEntry::DIGITS
+        || !digits.len().is_multiple_of(2)
+        || !digits
+            .iter()
+            .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(digits.len() / 2)
+        .map_err(Error::audit_storage("journal witness storage unavailable"))?;
+    bytes.resize(digits.len() / 2, 0);
+    Ok(hex::decode_to_slice(digits, &mut bytes)
+        .ok()
+        .map(|()| bytes))
+}
+
+async fn witnessed_checkpoint(
     checkpoints: &Scope<'_, AuditCheckpoint>,
     record: &str,
     genesis: &AuditGenesis,
+    deadline: impl Future<Output = ()>,
 ) -> Result<Option<AuditCheckpoint>> {
-    let Some(checkpoint) = witness_field(
-        sesame_types::v1::archive::decode_local::<AuditCheckpoint>(checkpoints, record.as_bytes()),
-    )?
-    else {
+    let Some(bytes) = witness_bytes(record)? else {
         return Ok(None);
     };
+    let held = checkpoints
+        .hold_async::<AuditCheckpoint>(&bytes, deadline)
+        .await
+        .map_err(Error::audit_custody("journal checkpoint decoding stopped"))?;
+    let Some(checkpoint) = witness_field(held, |class| *class, PrivateCause::new)? else {
+        return Ok(None);
+    };
+    // The entry's checkpoint is lent to its own verification, at the
+    // sequence it states; what is kept is the verified copy.
     Ok(AuditCheckpoint::try_from(&CheckpointWire {
         checkpoint: &checkpoint,
         origin: genesis.digest(),
-        authority: &genesis.authority,
+        authority: genesis.authority.as_array(),
         sequence: checkpoint.sequence,
     })
     .ok())
@@ -860,16 +907,17 @@ fn witnessed_checkpoint(
 
 // A malformed entry is set aside. Resource exhaustion invalidates the
 // entire query: skipping evidence could hide a conflicting signed head.
-fn witness_field<T>(
-    result: std::result::Result<T, sesame_types::v1::archive::Error>,
+fn witness_field<T, E>(
+    result: std::result::Result<T, E>,
+    class: impl FnOnce(&E) -> DecodeError,
+    cause: impl FnOnce(E) -> PrivateCause,
 ) -> Result<Option<T>> {
-    use sesame_types::v1::exact::DecodeError;
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) => match error.codec_class() {
+        Err(error) => match class(&error) {
             DecodeError::LocalResource => Err(Error::InvalidRecord {
                 detail: "journal witness decoding unavailable",
-                cause: error.into(),
+                cause: cause(error),
             }),
             DecodeError::Malformed
             | DecodeError::Trailing
@@ -900,8 +948,8 @@ pub async fn enroll_account(
         io,
         directory,
         ACCOUNT_CUSTODY,
-        enrollment.initial.clone(),
-        genesis.authority,
+        enrollment.initial,
+        *genesis.authority.as_array(),
     )
     .await
     .map_err(Error::audit_custody(
@@ -911,7 +959,7 @@ pub async fn enroll_account(
         log_id: genesis.log_id,
         installation_id: genesis.installation_id,
         custodian: CustodyHolder::Account,
-        custody_authority: custody.authority(),
+        custody_authority: custody.authority().into(),
     })
 }
 
@@ -1020,7 +1068,8 @@ mod tests {
     use super::*;
     use crate::v1::audit::attestation::AuditAuthority;
     use provisioned::RuntimeIo;
-    use provisioned::tests::{Immediate, complete};
+    use provisioned::tests::Immediate;
+    use sesame_types::v1::exact::test_seams::finished as complete;
 
     thread_local! {
         pub(super) static REFUSE_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1042,9 +1091,17 @@ mod tests {
             directory: &directory,
             io: Immediate { expire: None },
         };
-        let enrollment = complete(files.provision(AuditHash::Blake3, Uuid::new_v4())).unwrap();
+        let installation = sesame_types::v1::InstallationUuid::from_uuid(Uuid::new_v4());
+        let enrollment = complete(files.provision(AuditHash::Blake3, installation, None)).unwrap();
         let authority = AuditAuthority::from_seed(provisioned::seed(&directory).unwrap().unwrap());
         (root, directory, enrollment, authority)
+    }
+
+    /// A checkpoint as the journal's field holds it.
+    fn spelled(checkpoint: &AuditCheckpoint) -> String {
+        let owner = Governance::start();
+        let scope = owner.scope::<AuditCheckpoint>();
+        witness_text(&exact::encode_bounded(&scope, checkpoint).unwrap()).unwrap()
     }
 
     /// A custody the account keeps is enrolled under a key that is not the
@@ -1060,7 +1117,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(trust.custodian, CustodyHolder::Account);
-        assert_ne!(trust.custody_authority, authority.public_key());
+        assert_ne!(*trust.custody_authority.as_array(), authority.public_key());
         assert_eq!(
             enroll_account(&owner, &io, &directory, &enrollment)
                 .await
@@ -1079,7 +1136,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(custody.holder(), CustodyHolder::Account);
-        assert_eq!(custody.authority(), trust.custody_authority);
+        assert_eq!(custody.authority(), *trust.custody_authority.as_array());
         assert_eq!(custody.genesis(), &enrollment.genesis);
         assert!(custody.witness().is_none());
         assert_eq!(custody.retained(&io).await.unwrap(), enrollment.initial);
@@ -1091,7 +1148,7 @@ mod tests {
             .await
             .unwrap();
         acknowledged
-            .verify(&trust.custody_authority, &next)
+            .verify(trust.custody_authority.as_array(), &next)
             .unwrap();
         assert_eq!(custody.historical(&io, 1).await.unwrap().checkpoint, next);
     }
@@ -1122,7 +1179,7 @@ mod tests {
             Err(error) => error.to_string(),
         };
         let another_key = InstallationTrust {
-            custody_authority: [9; 32],
+            custody_authority: [9; 32].into(),
             ..trust
         };
         assert!(said(&another_key).await.contains("another key"));
@@ -1141,7 +1198,7 @@ mod tests {
             "_UID": uid,
             "MESSAGE_ID": WITNESS_MESSAGE_ID,
             WITNESS_LOG: genesis.log_id.to_string(),
-            WITNESS_CHECKPOINT: serde_json::to_string(checkpoint).unwrap(),
+            WITNESS_CHECKPOINT: spelled(checkpoint),
         })
         .to_string()
     }
@@ -1156,19 +1213,14 @@ mod tests {
         genesis: &AuditGenesis,
         uid: u32,
     ) -> Result<Witnessed> {
-        let mut input = sesame_types::v1::log_frame::Replay::new(journal, u64::MAX);
-        let mut read = std::pin::pin!(Witnessed::read(
+        let mut input = sesame_types::v1::lines::Lines::new(journal, u64::MAX);
+        complete(Witnessed::read(
             owner,
             async |limit| input.read(limit),
             genesis,
             uid,
             std::future::pending,
-        ));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let std::task::Poll::Ready(result) = read.as_mut().poll(&mut cx) else {
-            panic!("in-memory witness blocked");
-        };
-        result
+        ))
     }
 
     /// A history is held to its witness: what was witnessed and is still
@@ -1201,8 +1253,8 @@ mod tests {
             + "\n";
         let owner = Governance::start();
         let witnessed = read_witness(&owner, journal.as_bytes(), genesis, 1000).unwrap();
-        let held = [enrollment.initial.clone(), first.clone(), second.clone()];
-        let at = async |sequence: u64| Ok(held[usize::try_from(sequence).unwrap()].clone());
+        let held = [enrollment.initial, first, second];
+        let at = async |sequence: u64| Ok(held[usize::try_from(sequence).unwrap()]);
         assert_eq!(
             complete(witnessed.hold(&second, &at)).unwrap(),
             WitnessReport {
@@ -1226,26 +1278,40 @@ mod tests {
         let (_root, _directory, enrollment, _) = provisioned_history();
         let genesis = &enrollment.genesis;
         let valid = entry(genesis, "1000", &enrollment.initial);
-        let mut document: serde_json::Value =
-            sesame_types::v1::archive::decode(valid.as_bytes()).unwrap();
-        document["extra"] = serde_json::json!([0, 255]);
+        let checkpoint = spelled(&enrollment.initial);
+        assert!(checkpoint.starts_with("a4"), "{checkpoint}");
+        let holding = |text: &str, extra: bool| {
+            let mut document = serde_json::json!({
+                "_UID": "1000",
+                "MESSAGE_ID": WITNESS_MESSAGE_ID,
+                WITNESS_LOG: genesis.log_id.to_string(),
+                WITNESS_CHECKPOINT: text,
+            });
+            if extra {
+                document["extra"] = serde_json::json!([0, 255]);
+            }
+            document.to_string()
+        };
+        // A field the reader does not select is no part of the witness; a
+        // field stated twice makes the entry none.
         let mut lines = vec![
-            document.to_string(),
+            holding(&checkpoint, true),
             valid.replacen('{', r#"{"_\u0055ID":"1000","#, 1),
         ];
-        let checkpoint = document[WITNESS_CHECKPOINT].as_str().unwrap().to_owned();
+        // A byte after the checkpoint, another spelling of the same bytes,
+        // half a byte, and a fifth field in a closed record.
         for invalid in [
-            format!("{checkpoint}{{}}"),
-            format!("{checkpoint}{}", " ".repeat(AuditCheckpoint::BYTES)),
-            checkpoint.replacen('{', r#"{"sequence":0,"#, 1),
+            format!("{checkpoint}00"),
+            checkpoint.to_uppercase(),
+            checkpoint[..checkpoint.len() - 1].to_owned(),
+            format!("a5{}0400", &checkpoint[2..]),
         ] {
-            document[WITNESS_CHECKPOINT] = invalid.into();
-            lines.push(document.to_string());
+            lines.push(holding(&invalid, false));
         }
         let journal = lines.join("\n") + "\n";
         let witnessed =
             read_witness(&Governance::start(), journal.as_bytes(), genesis, 1000).unwrap();
-        assert_eq!(witnessed.set_aside, 4);
+        assert_eq!(witnessed.set_aside, 5);
         assert_eq!(
             witnessed.checkpoints.get(&0).unwrap(),
             &[enrollment.initial]
@@ -1254,10 +1320,20 @@ mod tests {
 
     #[test]
     fn local_decode_refusal_cannot_discard_a_witness() {
-        let failure = String::new().try_reserve(usize::MAX).unwrap_err();
-        let cause = sesame_types::v1::OutputError::Allocation(failure);
-        let error = witness_field::<()>(Err(cause.into())).unwrap_err();
+        let refused = |class: DecodeError| {
+            witness_field::<(), _>(Err(class), |class| *class, PrivateCause::new)
+        };
+        let error = refused(DecodeError::LocalResource).unwrap_err();
         assert_eq!(error.to_string(), "journal witness decoding unavailable");
+        // Every refusal of the entry's own bytes sets it aside and no more.
+        for class in [
+            DecodeError::Malformed,
+            DecodeError::Trailing,
+            DecodeError::Unsupported,
+            DecodeError::DepthLimit,
+        ] {
+            assert!(refused(class).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -1268,29 +1344,19 @@ mod tests {
         let other = AuditCheckpoint::create(genesis, 1, head(2), &authority).unwrap();
         let mut evidence = Witnessed::default();
         REFUSE_ROW.set(true);
-        assert!(
-            evidence
-                .retain(first.clone())
-                .unwrap_err()
-                .is_memory_refusal()
-        );
+        assert!(evidence.retain(first).unwrap_err().is_memory_refusal());
         assert_eq!(evidence, Witnessed::default());
-        evidence.retain(first.clone()).unwrap();
+        evidence.retain(first).unwrap();
         // A duplicate needs no storage; the next distinct head must still fail.
         REFUSE_ROW.set(true);
-        evidence.retain(first.clone()).unwrap();
-        assert!(
-            evidence
-                .retain(other.clone())
-                .unwrap_err()
-                .is_memory_refusal()
-        );
+        evidence.retain(first).unwrap();
+        assert!(evidence.retain(other).unwrap_err().is_memory_refusal());
         assert_eq!(
             evidence.checkpoints.get(&1).unwrap(),
             std::slice::from_ref(&first)
         );
-        evidence.retain(other.clone()).unwrap();
-        assert!(complete(evidence.hold(&first, async |_| Ok(first.clone()))).is_err());
+        evidence.retain(other).unwrap();
+        assert!(complete(evidence.hold(&first, async |_| Ok(first))).is_err());
         assert_eq!(evidence.checkpoints.get(&1).unwrap(), &[first, other]);
     }
 
@@ -1349,20 +1415,44 @@ mod tests {
             + "\n";
         let witnessed =
             read_witness(&Governance::start(), journal.as_bytes(), genesis, 1000).unwrap();
-        let rolled_back = complete(witnessed.hold(&enrollment.initial, async |_| {
-            Ok(enrollment.initial.clone())
-        }))
-        .unwrap_err()
-        .to_string();
+        let rolled_back =
+            complete(witnessed.hold(&enrollment.initial, async |_| Ok(enrollment.initial)))
+                .unwrap_err()
+                .to_string();
         assert!(rolled_back.contains("rolled back"), "{rolled_back}");
-        let held = [enrollment.initial.clone(), rewritten.clone()];
+        let held = [enrollment.initial, rewritten];
         let said = complete(witnessed.hold(&rewritten, async |sequence| {
-            Ok(held[usize::try_from(sequence).unwrap()].clone())
+            Ok(held[usize::try_from(sequence).unwrap()])
         }))
         .unwrap_err()
         .to_string();
         assert!(said.contains("sequence 1"), "{said}");
         assert!(said.contains("rewritten"), "{said}");
+    }
+
+    /// Append the activations of profiles `1..=count`.
+    async fn append_activations(
+        writer: &mut AuthenticatedAuditWriter<File, InstalledCustody>,
+        io: &RuntimeIo,
+        count: u128,
+    ) {
+        for n in 1..=count {
+            let action = crate::v1::AuditAction::ProfileActivated {
+                target: sesame_types::v1::ProfileId::from_uuid(Uuid::from_u128(n)),
+                duration_ms: 1,
+            };
+            writer.append(io, action).await.unwrap();
+        }
+    }
+
+    /// Where each record `stored` holds ends.
+    fn record_ends(stored: &[u8]) -> Vec<usize> {
+        let mut records = sesame_types::v1::log_frame::Replay::new(stored, u64::MAX);
+        let mut ends = Vec::new();
+        while let Step::Complete(_) = records.read(u64::MAX).unwrap() {
+            ends.push(usize::try_from(records.position()).unwrap());
+        }
+        ends
     }
 
     /// The account's checkpoint journal moved back one checkpoint makes a
@@ -1372,9 +1462,6 @@ mod tests {
     /// archive.
     #[tokio::test]
     async fn the_accounts_custody_removes_no_tail_unattended() {
-        use crate::v1::AuditAction;
-        use sesame_types::v1::ProfileId;
-
         let (root, directory, enrollment, authority) = provisioned_history();
         let layout = Layout::under(root.path());
         let owner = Arc::new(Governance::start());
@@ -1385,7 +1472,7 @@ mod tests {
         let installation = AuditInstallation {
             log_id: trust.log_id,
             installation_id: trust.installation_id,
-            custody_authority: trust.custody_authority,
+            custody_authority: *trust.custody_authority.as_array(),
             hash: AuditHash::Blake3,
         };
         let signer = || AuditAuthority::from_seed(provisioned::seed(&directory).unwrap().unwrap());
@@ -1417,25 +1504,16 @@ mod tests {
             )
             .await
             .unwrap();
-        for n in 1..=2 {
-            writer
-                .append(
-                    &io,
-                    AuditAction::ProfileActivated {
-                        target: ProfileId::from_uuid(Uuid::from_u128(n)),
-                        duration_ms: 1,
-                    },
-                )
-                .await
-                .unwrap();
-        }
+        append_activations(&mut writer, &io, 2).await;
         drop(writer);
         let committed = std::fs::read(&log).unwrap();
 
-        let checkpoints = std::fs::read_to_string(&journal).unwrap();
-        let kept: Vec<&str> = checkpoints.lines().collect();
-        assert_eq!(kept.len(), 3);
-        std::fs::write(&journal, format!("{}\n", kept[..2].join("\n"))).unwrap();
+        // Three records: the enrolled checkpoint and one for each append.
+        let checkpoints = std::fs::read(&journal).unwrap();
+        let ends = record_ends(&checkpoints);
+        assert_eq!(ends.len(), 3);
+        assert_eq!(ends[2], checkpoints.len());
+        std::fs::write(&journal, &checkpoints[..ends[1]]).unwrap();
 
         let Err(refused) = open()
             .await
@@ -1521,7 +1599,7 @@ mod tests {
         assert_eq!(retained.at(&io, 0).await.unwrap(), enrollment.initial);
         assert!(retained.at(&io, 1).await.is_err());
         let another_key = InstallationTrust {
-            custody_authority: [9; 32],
+            custody_authority: [9; 32].into(),
             ..trust
         };
         let Err(refused) = RetainedCheckpoints::read(
@@ -1570,10 +1648,7 @@ mod tests {
             format!("MESSAGE_ID={WITNESS_MESSAGE_ID}\n"),
             format!("{WITNESS_LOG}={}\n", enrollment.genesis.log_id),
             format!("{WITNESS_SEQUENCE}=0\n"),
-            format!(
-                "{WITNESS_CHECKPOINT}={}\n",
-                serde_json::to_string(&enrollment.initial).unwrap()
-            ),
+            format!("{WITNESS_CHECKPOINT}={}\n", spelled(&enrollment.initial)),
         ] {
             assert!(entry.contains(&field), "{entry} lacks {field}");
         }

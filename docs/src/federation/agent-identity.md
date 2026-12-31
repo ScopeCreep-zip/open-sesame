@@ -167,9 +167,9 @@ machine agent's `AgentIdentity` is established as follows:
 ### Registration
 
 Agent registration creates an `AgentId` and associates it with an `AgentType` and initial
-capability set. For built-in daemons, registration is automatic at IPC bus connection via
-the clearance registry (`core-ipc/src/registry.rs`). Each daemon's X25519 public key maps
-to a `DaemonId` and `SecurityLevel`.
+capability set. The built-in daemons are registered by the hub before they connect: it issues each
+one an X25519 key and registers it as that daemon, at that daemon's `SecurityLevel`
+(`sesame-bus/src/v1/hub.rs`). A daemon's `DaemonId` is made from its key.
 
 ### Key Rotation (Design Intent)
 

@@ -1211,11 +1211,11 @@ done
 # With the profile daemon stopped, the recovery command holds the history
 # to its witness, opens the account's custody, and leaves a log that ends
 # at its checkpoint as it is.
-before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+before=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.log")
 sesame_run audit recover
 expect_match "sesame audit recover runs once the profile daemon has stopped, and finds the log at its checkpoint" \
     'the audit log ends at its retained checkpoint, sequence [1-9][0-9]*'
-after=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.jsonl")
+after=$(sha256sum "$XDG_CONFIG_HOME/pds/audit.log")
 if [[ $after == "$before" ]]; then
     pass "sesame audit recover leaves a log that ends at its checkpoint unchanged"
 else

@@ -14,11 +14,11 @@ use sesame_profile::v1::audit::installed::InstalledCustody;
 use sesame_profile::v1::audit::provisioned::{self, AuditIo, RuntimeIo, StepBudget, Steps};
 use sesame_profile::v1::audit::writer::{AuditInstallation, AuthenticatedAuditWriter};
 use sesame_types::v1::AUDIT_CUSTODY_EXCHANGE_TIMEOUT;
-use sesame_types::v1::exact::driver::Governance;
+use sesame_types::v1::exact::{self, driver::Governance};
 use sesame_types::v1::{
-    AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditMeters, AuditSigner, Minimum,
+    AgentId, AuditCustodyFloor, AuditGenesis, AuditHash, AuditMeters, AuditSigner,
+    InstallationUuid, Minimum,
 };
-use uuid::Uuid;
 
 /// The audit writer the daemon records with.
 pub(crate) type ProductionAudit = AuthenticatedAuditWriter<File, InstalledCustody>;
@@ -50,7 +50,7 @@ pub(crate) async fn open(
     owner: &Arc<Governance>,
     layout: &Layout,
     agent: AgentId,
-    installation_id: Uuid,
+    installation_id: InstallationUuid,
     hash: AuditHash,
     floor: &Minimum<AuditCustodyFloor>,
 ) -> anyhow::Result<(ProductionAudit, AuditMeters)> {
@@ -112,7 +112,7 @@ pub(crate) async fn open(
     let installation = AuditInstallation {
         log_id: provisioned.log_id,
         installation_id,
-        custody_authority: provisioned.custody_authority,
+        custody_authority: *provisioned.custody_authority.as_array(),
         hash,
     };
     genesis
@@ -151,22 +151,17 @@ async fn publish_genesis(
         .blocking(move || Ok(reader.read_file(name, limit)))
         .await
         .context("audit genesis read interrupted")??;
-    let replacement = scope
-        .run(io.deadline(), |turn| -> anyhow::Result<_> {
-            if let Some(bytes) = &snapshot {
-                let retained: AuditGenesis = sesame_types::v1::archive::decode_local(turn, bytes)?;
-                anyhow::ensure!(
-                    &retained == genesis,
-                    "the published audit genesis is not the one custody retains"
-                );
-                Ok(None)
-            } else {
-                Ok(Some(sesame_types::v1::archive::encode_public(
-                    turn, genesis,
-                )?))
-            }
-        })
-        .await??;
+    let replacement = if let Some(bytes) = &snapshot {
+        // The published genesis is held for the comparison alone.
+        let retained = scope.hold_async::<AuditGenesis>(bytes, io.deadline());
+        anyhow::ensure!(
+            *retained.await?? == *genesis,
+            "the published audit genesis is not the one custody retains"
+        );
+        None
+    } else {
+        Some(exact::encode_bounded_async(&scope, genesis, io.deadline()).await??)
+    };
     let directory = Arc::clone(directory);
     io.blocking(move || {
         Ok(

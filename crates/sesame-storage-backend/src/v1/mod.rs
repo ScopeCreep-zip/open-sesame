@@ -5,9 +5,9 @@
 //! recovery semantics. The coordinator and executor own authority,
 //! ordering, exclusion, authorization, journaling, and recovery.
 //!
-//! Native intent is typed end to end: actions and conditions are
-//! backend associated types serialized into the journal, never
-//! untyped JSON.
+//! Native intent is typed end to end: actions and conditions are backend
+//! associated types, recorded in the journal in each one's durable form,
+//! never as an untyped value.
 //!
 //! This crate is the contract and nothing of either side of it. The
 //! engine drives a backend; a native storage adapter is one; the helper
@@ -29,7 +29,8 @@ use std::collections::TryReserveError;
 use std::fmt::Debug;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use dcbor::bounded::encoding::{Instruction, Schema};
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable, CBORTryClone, TryClone};
 use sesame_storage_types::v1::identity::StorageIdentity;
 use sesame_storage_types::v1::operation::ActionId;
 use sesame_storage_types::v1::outcome::DeferralReason;
@@ -83,25 +84,32 @@ pub enum BackendError {
     Inconsistent { detail: String },
 }
 
-/// The representation is borrowed for the lifetime of the bounded writer.
-/// Replay takes custody of the complete representation without duplicating
-/// its allocations. It must reject values outside the native domain.
+/// A native action or condition, and the durable form it is recorded in.
+///
+/// The durable form is borrowed for the writer's life and encoded as it
+/// stands. A recorded one is lent by whoever decoded it: replay makes the
+/// native value from that borrow, in storage of its own, and must reject
+/// values outside the native domain.
+///
+/// An admitted value is copied through [`TryClone`], which reports refused
+/// storage and releases whatever was copied before it.
+///
+/// Intent is recorded in ordinary storage, so it is declared public: a type
+/// that holds a secret can be neither an action nor a condition.
 pub trait NativeIntent:
-    Payload<Storage = Vec<u8>> + Sized + Debug + Eq + Send + Sync + 'static
+    Payload<Storage = Vec<u8>> + TryClone + Debug + Eq + Send + Sync + 'static
 {
-    type Durable: Payload<Storage = Vec<u8>> + Eq;
+    type Durable: Payload<Storage = Vec<u8>> + Encode + Decode + Eq;
 
     fn durable(&self) -> &Self::Durable;
 
-    /// # Errors
-    /// Refuses an invalid native target or condition before recovery.
-    fn replay(value: Self::Durable) -> Result<Self, InvalidIntent>;
-
-    /// Acquire independent storage for an already admitted native value.
+    /// The native value `stored` names: validated, and independent of the
+    /// record it was read from.
     ///
     /// # Errors
-    /// Returns the first failed reservation after releasing partial storage.
-    fn try_retain(&self) -> Result<Self, TryReserveError>;
+    /// Refuses an invalid native target or condition before recovery, and
+    /// a refused reservation of the value's own storage.
+    fn replay(stored: &Self::Durable) -> Result<Self, ReplayError>;
 
     /// Consume the field exactly once on retirement. In-place reclamation
     /// skips Rust destructors, so that owner must invoke this operation
@@ -113,9 +121,20 @@ pub trait NativeIntent:
 #[error("invalid native intent")]
 pub struct InvalidIntent;
 
-/// A replayed or materialized field owns its cleanup immediately. Serde can
-/// discard any prefix before constructing the action, action list or intent.
-/// Only the durable representation participates in the enclosing record.
+/// Why a recorded intent did not become a native value.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayError {
+    /// The record names a value outside the native domain.
+    #[error(transparent)]
+    Invalid(#[from] InvalidIntent),
+    /// The native value's own storage was refused.
+    #[error("native intent storage unavailable")]
+    Storage(#[from] TryReserveError),
+}
+
+/// A replayed or materialized field owns its cleanup immediately. Only the
+/// durable representation participates in the enclosing record: the field is
+/// encoded as its durable form and as nothing else.
 #[derive(PartialEq, Eq)]
 pub struct OwnedIntent<T: NativeIntent> {
     // Present until the consuming retirement or the destructor takes custody.
@@ -164,30 +183,58 @@ impl<T: NativeIntent> AsRef<T> for OwnedIntent<T> {
     }
 }
 
+/// The copy owns its own cleanup, as the source does its own.
+impl<T: NativeIntent> TryClone for OwnedIntent<T> {
+    fn try_clone(&self) -> Result<Self, TryReserveError> {
+        self.as_ref().try_clone().map(Self::from)
+    }
+}
+
 impl<T: NativeIntent> Drop for OwnedIntent<T> {
     fn drop(&mut self) {
         self.retire();
     }
 }
 
-impl<T: NativeIntent<Durable: Encode>> Serialize for OwnedIntent<T> {
-    fn serialize<S: serde::Serializer>(&self, writer: S) -> Result<S::Ok, S::Error> {
-        self.as_ref().durable().serialize(writer)
+impl<T: NativeIntent> Payload for OwnedIntent<T> {
+    type Storage = Vec<u8>;
+}
+
+/// The field's one encoding is its durable form's.
+impl<T: NativeIntent> Schema for OwnedIntent<T> {
+    fn instruction(&self, index: usize) -> Instruction<'_> {
+        self.as_ref().durable().instruction(index)
     }
 }
 
-impl<'de, T: NativeIntent<Durable: Decode<'de>>> Deserialize<'de> for OwnedIntent<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        let stored = T::Durable::deserialize(reader)?;
-        T::replay(stored)
-            .map(Self::from)
-            .map_err(serde::de::Error::custom)
-    }
+/// One backend-derived action with its complete durable semantics, over how
+/// its intent is held: `X` the action and `Y` its two conditions. A closed
+/// record, the same keys whichever way it is held.
+///
+/// In memory it holds native values ([`NativeAction`]) and is encoded as
+/// their durable forms. Read back, it holds those durable forms
+/// ([`StoredAction`]), lent by whoever decoded it, and becomes native again
+/// only through [`NativeAction::replay`]. A copy refused part way reclaims
+/// the intents copied before the refusal.
+#[derive(Debug, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable, CBORTryClone)]
+pub struct ActionRecord<X, Y> {
+    #[cbor(n = 0)]
+    pub action_id: ActionId,
+    #[cbor(n = 1)]
+    pub effect: StorageEffect,
+    #[cbor(n = 2)]
+    pub action: X,
+    #[cbor(n = 3)]
+    pub precondition: Y,
+    #[cbor(n = 4)]
+    pub postcondition: Y,
+    #[cbor(n = 5)]
+    pub recovery: RecoveryPolicy,
+    #[cbor(n = 6)]
+    pub convergence: ConvergencePolicy,
 }
 
-/// One backend-derived action with its complete durable semantics.
-/// Keys: 0 `action_id`, 1 `effect`, 2 `action`, 3 `precondition`,
-/// 4 `postcondition`, 5 `recovery`, 6 `convergence`.
+/// An action as the engine holds and executes it.
 ///
 /// ```compile_fail,E0599
 /// use sesame_storage_backend::v1::{NativeAction, NativeIntent};
@@ -195,52 +242,61 @@ impl<'de, T: NativeIntent<Durable: Decode<'de>>> Deserialize<'de> for OwnedInten
 ///     let _ = action.clone();
 /// }
 /// ```
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(bound(
-    serialize = "A: NativeIntent<Durable: Encode>, C: NativeIntent<Durable: Encode>",
-    deserialize = "A: NativeIntent<Durable: Decode<'de>>, C: NativeIntent<Durable: Decode<'de>>"
-))]
-pub struct NativeAction<A: NativeIntent, C: NativeIntent> {
-    pub action_id: ActionId,
-    pub effect: StorageEffect,
-    pub action: OwnedIntent<A>,
-    pub precondition: OwnedIntent<C>,
-    pub postcondition: OwnedIntent<C>,
-    pub recovery: RecoveryPolicy,
-    pub convergence: ConvergencePolicy,
-}
+pub type NativeAction<A, C> = ActionRecord<OwnedIntent<A>, OwnedIntent<C>>;
 
-impl<A: NativeIntent, C: NativeIntent> Payload for NativeAction<A, C> {
+/// An action as a journal record holds it: each intent in its durable form.
+pub type StoredAction<A, C> =
+    ActionRecord<<A as NativeIntent>::Durable, <C as NativeIntent>::Durable>;
+
+/// A record is public only where both kinds of intent it holds are.
+///
+/// ```compile_fail,E0277
+/// use sesame_storage_backend::v1::ActionRecord;
+/// use sesame_types::v1::exact::Payload;
+/// struct Unclassified;
+/// fn public<T: Payload<Storage = Vec<u8>>>() {}
+/// public::<ActionRecord<Unclassified, Unclassified>>();
+/// ```
+impl<X: Payload<Storage = Vec<u8>>, Y: Payload<Storage = Vec<u8>>> Payload for ActionRecord<X, Y> {
     type Storage = Vec<u8>;
 }
 
-impl<A: NativeIntent, C: NativeIntent> TryFrom<&Self> for NativeAction<A, C> {
-    type Error = TryReserveError;
-
-    fn try_from(source: &Self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            action_id: ActionId::try_from(&source.action_id)?,
-            action: source.action.as_ref().try_retain()?.into(),
-            precondition: source.precondition.as_ref().try_retain()?.into(),
-            postcondition: source.postcondition.as_ref().try_retain()?.into(),
-            ..*source
-        })
-    }
-}
-
 impl<A: NativeIntent, C: NativeIntent> NativeAction<A, C> {
-    /// Acquire an ordered action list without publishing a partial prefix.
+    /// The action a record states, each intent replayed from its durable
+    /// form into storage of its own: the record stays with whoever lent it.
     ///
     /// # Errors
-    /// Reclaims all acquired native fields on reservation failure.
-    pub fn retain_all(source: &[Self]) -> Result<Vec<Self>, TryReserveError> {
-        let mut retained = Vec::new();
-        retained.try_reserve_exact(source.len())?;
-        for entry in source {
-            retained.push(Self::try_from(entry)?);
+    /// A convergence policy whose fields do not bound each other, the first
+    /// intent outside its native domain, or a refused reservation. Intents
+    /// already replayed are reclaimed.
+    pub fn replay(stored: &StoredAction<A, C>) -> Result<Self, ReplayError> {
+        // The record's shape bounds each field alone; this bounds them
+        // together, before any native value is made.
+        stored.convergence.admitted().map_err(|_| InvalidIntent)?;
+        Ok(Self {
+            action_id: stored.action_id.try_clone()?,
+            effect: stored.effect,
+            action: A::replay(&stored.action)?.into(),
+            precondition: C::replay(&stored.precondition)?.into(),
+            postcondition: C::replay(&stored.postcondition)?.into(),
+            recovery: stored.recovery,
+            convergence: stored.convergence,
+        })
+    }
+
+    /// The ordered actions a record states, each replayed: none is published
+    /// unless all are.
+    ///
+    /// # Errors
+    /// As [`Self::replay`], for the first action refused. The actions before
+    /// it are reclaimed.
+    pub fn replay_all(stored: &[StoredAction<A, C>]) -> Result<Vec<Self>, ReplayError> {
+        let mut replayed = Vec::new();
+        replayed.try_reserve_exact(stored.len())?;
+        for entry in stored {
+            replayed.push(Self::replay(entry)?);
         }
-        Ok(retained)
+        Ok(replayed)
     }
 }
 
@@ -269,7 +325,9 @@ pub struct DerivedPlan<P> {
     pub interruption: InterruptionRequirement,
     pub native_plan: P,
     pub storage_identity: Option<StorageIdentity>,
-    pub backend_version: String,
+    /// The backend build that derived the plan, as its durable intent
+    /// records it: a label under the build rule from where it is stated.
+    pub backend_version: sesame_types::v1::exact::identifier::Build,
 }
 
 /// Result of executing one native action.
@@ -422,30 +480,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn storage_identity_rejects_malformed_uuid() {
-        assert!(sesame_types::v1::archive::decode::<StorageIdentity>(
-            br#"{"Apfs":{"container_uuid":"not-a-uuid","volume_uuid":"00000000-0000-0000-0000-000000000000"}}"#
-        )
-        .is_err());
-    }
-
+    /// The record's bytes, its bound and its replay are pinned over the
+    /// conformance model's intents (`conformance.rs`).
+    ///
+    /// A recovery policy is its number: no right is named beside it.
     #[test]
     fn recovery_policy_carries_no_right_name() {
-        #[derive(Serialize)]
-        struct Policy(RecoveryPolicy);
-        impl sesame_types::v1::exact::Payload for Policy {
-            type Storage = Vec<u8>;
-        }
-        impl sesame_types::v1::exact::driver::Contract for Policy {
-            const BYTES: usize = 64;
-        }
-        let owner = sesame_types::v1::exact::driver::Governance::start();
-        let expected = br#""RequiresFreshAuthorization""#;
-        let policy = Policy(RecoveryPolicy::RequiresFreshAuthorization);
-        assert_eq!(
-            sesame_types::v1::archive::encode_public(&owner.scope(), &policy).unwrap(),
-            expected
-        );
+        use sesame_types::v1::exact::test_seams::{refuses, vector};
+        vector(&RecoveryPolicy::RequiresFreshAuthorization, &[0x02]);
+        refuses::<RecoveryPolicy>(b"\x82\x02\x65right");
     }
 }

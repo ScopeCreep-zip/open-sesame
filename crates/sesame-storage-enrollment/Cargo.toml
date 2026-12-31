@@ -18,9 +18,9 @@ sesame-storage-types = { workspace = true }
 # The record contract a backend keeps its enrolled volume through.
 sesame-storage-backend = { workspace = true }
 sesame-platform-unix = { workspace = true }
-serde = { workspace = true }
+# The enrollment file's one closed record.
+dcbor = { workspace = true }
 thiserror = { workspace = true }
-toml = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # A directory custody accepts, for the store's tests.

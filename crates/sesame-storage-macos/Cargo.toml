@@ -14,6 +14,12 @@ workspace = true
 # content, LaunchDaemon plists) are plain data transforms and build and
 # test on every target.
 [dependencies]
+# The evidence, actions and conditions a plan is committed to and journaled as.
+dcbor = { workspace = true }
+# The rule a name is under, which the automount lookup shares with the
+# backend's recorded names.
+sesame-types = { workspace = true }
+# diskutil's plist records alone: an external format.
 serde = { workspace = true }
 uuid = { workspace = true }
 # diskutil's -plist output.
@@ -24,7 +30,6 @@ thiserror = { workspace = true }
 # tested on every Unix target; the system behind the trait is macOS's.
 [target.'cfg(unix)'.dependencies]
 tracing = { workspace = true }
-sesame-types = { workspace = true }
 # The macOS system directories the backend keeps custody of.
 sesame-product-identity = { workspace = true }
 sesame-storage-types = { workspace = true }
@@ -38,6 +43,7 @@ sesame-platform-unix = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-serde_json = { workspace = true }
+# The literal vectors of every durable record.
+sesame-types = { workspace = true, features = ["test-seams"] }
 # A directory custody accepts, for the backend's conformance tests.
 sesame-platform-unix = { workspace = true, features = ["test-seams"] }

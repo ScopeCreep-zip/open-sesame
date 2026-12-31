@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dcbor::bounded::governance::Inspected;
 use rekindle_transport_ipc::v4::client::RequestReplyError;
 use rekindle_transport_ipc::v4::config::ServerConfig;
 use rekindle_transport_ipc::v4::crypto::noise::{NoiseSuite, StaticKeypair};
@@ -39,7 +40,7 @@ use rekindle_transport_ipc::v4::server::{ConnectionHandle, IpcServer, ServerErro
 use rekindle_transport_ipc::v4::session::admission::{PeerAdmission, Quota, Registry, peer_id_of};
 use rekindle_transport_ipc::v4::session::handshake::HandshakeConfig;
 use rekindle_transport_ipc::v4::stream::flow_control::HeldBuf;
-use rekindle_transport_ipc::v4::stream::resume::Held;
+use rekindle_transport_ipc::v4::stream::resume;
 use rekindle_transport_ipc::v4::streaming::dmabuf::DmaBufRef;
 use rekindle_transport_ipc::v4::streaming::{SharedMemRef, SlotData};
 use rekindle_transport_ipc::v4::topics::{Fanout, PublishError, Topic, Topics};
@@ -48,29 +49,26 @@ use rekindle_transport_ipc::v4::wire::clearance::Clearance;
 use rekindle_transport_ipc::v4::wire::failure::FailureCode;
 use rekindle_transport_ipc::v4::wire::outbound::OutboundFrame;
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::Held;
+use sesame_types::v1::exact::driver::{Governance, Scope};
 use sesame_types::v1::{
-    AuditConnections, Connections, Daemon, DaemonId, DaemonRequest, Event, HubRequest,
-    MessageStorage, NoiseCipher, NoiseHash, Reply, Request, RequestFrame, SecurityLevel, Serves,
-    SessionMeasured, exact,
+    AuditConnections, Connections, Daemon, DaemonId, DaemonRequest, Event, HubRequest, NoiseCipher,
+    NoiseHash, Principal, Reply, Request, SecurityLevel, Serves, SessionMeasured, exact,
 };
-#[cfg(test)]
-use sesame_types::v1::{BorrowedRequest, SensitiveBytes};
 use tokio::sync::{mpsc, watch};
 
 use super::carried::{Asker, Carried, Refusal, daemon_id};
-use super::dialler::{AskError, Asked};
+use super::dialler::{AskError, Selected, Served};
 use super::keys::{self, Endpoint, KeyError};
 use super::level::{clearance, level};
-use super::serve::{AskedOfADaemon, Served, askers, publisher};
+use super::serve::{AskedOfADaemon, ReceiveError, askers, publisher, subject};
 use super::wire::{self, WireError};
-use sesame_types::v1::Principal;
-use sesame_types::v1::exact::driver::{Governance, Scope};
 
 /// An event an end told the hub, which the hub has carried on.
 pub struct Told {
     /// The daemon that published it, as its session was admitted.
     pub publisher: Daemon,
-    pub event: Event,
+    pub event: Held<Event>,
     pub level: SecurityLevel,
 }
 
@@ -86,12 +84,11 @@ impl std::fmt::Debug for Told {
 
 #[test]
 fn delivery_diagnostics_identify_the_event_without_rendering_its_fields() {
+    let owner = Governance::start();
+    let frame = b"\x82\x13\xa2\x00\x4aprivate-id\x01\x4fprivate-preview";
     let told = Told {
         publisher: Daemon::Input,
-        event: Event::MacroTriggered {
-            macro_id: "private-id".into(),
-            expansion_preview: sesame_types::v1::GuardedText::try_from("private-preview").unwrap(),
-        },
+        event: wire::hold_now(&owner.scope(), frame).unwrap(),
         level: SecurityLevel::Internal,
     };
     assert_eq!(
@@ -140,10 +137,10 @@ impl Default for Inboxes {
 /// may send it: the hub's decision, for its application to record where
 /// decisions are recorded. Who was refused is what the session's admission
 /// established, never anything the refused message states.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefusedSend {
-    /// The name the end was admitted under.
-    pub principal: Option<String>,
+    /// The end, as it was admitted.
+    pub principal: Option<Principal>,
     /// Its daemon id: its key's.
     pub sender: DaemonId,
     pub what: RefusedWhat,
@@ -165,6 +162,9 @@ pub enum RefusedWhat {
 /// What the hub's routers share.
 struct Sessions {
     owner: Arc<Governance>,
+    /// The longest frame a request is carried in, for a test to lower.
+    #[cfg(test)]
+    frame_limit: usize,
     /// The session of each daemon admitted under its name: the one a
     /// request it serves is carried to.
     daemons: Mutex<HashMap<Daemon, ConnectionHandle>>,
@@ -175,7 +175,7 @@ struct Sessions {
     /// `daemons` holds only the newest session per daemon; a daemon whose
     /// key is in rotation also holds the session under its key before.
     named: Mutex<Vec<Named>>,
-    asked: mpsc::Sender<Asked<Served<HubRequest>>>,
+    asked: mpsc::Sender<Served<HubRequest, Request>>,
     told: mpsc::Sender<Told>,
     refused: mpsc::Sender<RefusedSend>,
     /// The most refusals a session may cause (`Inboxes::most_refusals`).
@@ -286,7 +286,7 @@ impl Sessions {
     /// for is logged as an error: the decision stands, its record is lost.
     fn refused(&self, info: &ConnectionInfo, what: RefusedWhat) {
         let record = RefusedSend {
-            principal: info.principal.as_deref().map(str::to_owned),
+            principal: admitted_as(info),
             sender: daemon_id(&info.peer_id),
             what,
         };
@@ -388,6 +388,11 @@ impl Sessions {
     }
 }
 
+/// The principal a session was admitted as. The registry holds no other name.
+fn admitted_as(info: &ConnectionInfo) -> Option<Principal> {
+    info.principal.as_deref().and_then(Principal::named)
+}
+
 /// The daemon a session admitted as `principal` is, if it is one. The hub
 /// issues itself no key, so no session is the profile daemon's.
 fn named_daemon(principal: Option<&str>) -> Option<Daemon> {
@@ -396,20 +401,15 @@ fn named_daemon(principal: Option<&str>) -> Option<Daemon> {
         .filter(|named| *named != Daemon::Profile)
 }
 
-#[derive(Clone)]
+/// What the hub's codec work is held to, given once where it opens.
 struct Forwarding {
     owner: Arc<Governance>,
     #[cfg(test)]
     frame_limit: usize,
-    reserve: Arc<ReserveIdentity>,
 }
-
-type ReserveIdentity =
-    dyn Fn(&str) -> Result<String, std::collections::TryReserveError> + Send + Sync;
 
 /// One session's router.
 pub struct HubRouter {
-    forwarding: Forwarding,
     sessions: Arc<Sessions>,
     /// The session, for the hub to close it.
     handle: ConnectionHandle,
@@ -462,7 +462,7 @@ impl HubRouter {
     async fn carry(
         to: ConnectionHandle,
         carrying: Carrying,
-        payload: wire::Payload,
+        payload: exact::Encoded,
         at: Clearance,
         within: Duration,
         answer: rekindle_transport_ipc::v4::router::Answer,
@@ -525,11 +525,9 @@ fn given(answered: Result<(), rekindle_transport_ipc::v4::router::NotAnswered>) 
 }
 
 /// Only a malformed frame or a forbidden operation spends a peer refusal.
-/// Keep the admission decision and the borrowed fields in the same call.
 enum AdmissionError {
     Malformed,
     Denied(RefusedWhat),
-    Storage(exact::EncodeError),
     Unavailable(WireError),
 }
 
@@ -553,10 +551,6 @@ impl AdmissionError {
                 penalize(Some(what));
                 Refusal::Unauthorized
             }
-            Self::Storage(error) => {
-                tracing::error!(%error, "carried request unavailable");
-                Refusal::Failed
-            }
             Self::Unavailable(error) => {
                 tracing::error!(class = %error.codec_class(), "bus payload unavailable");
                 Refusal::Failed
@@ -565,59 +559,43 @@ impl AdmissionError {
     }
 }
 
+/// A request its asker may ask, still in the frame it was checked in: none of
+/// its fields is constructed, and what is carried on is the inspection itself.
 struct Admitted<'frame> {
     asker: Asker,
-    frame: RequestFrame<'frame>,
+    request: Inspected<'frame, Request>,
     at: SecurityLevel,
-}
-
-impl exact::Payload for Carried<()> {
-    type Storage = Vec<u8>;
-}
-
-impl Admitted<'_> {
-    // Postcard writes struct fields positionally. The unit field occupies
-    // zero bytes, so this is exactly the prefix of the receiving Carried.
-    fn forward(
-        self,
-        scope: &Scope<'_, wire::Frame<Carried>>,
-    ) -> Result<wire::Payload, exact::EncodeError> {
-        let prefix = Carried {
-            asker: self.asker,
-            request: (),
-        };
-        match self.frame.storage() {
-            MessageStorage::Public(body) => body.prepend(scope, &prefix).map(wire::Payload::Plain),
-            MessageStorage::Guarded(body) => {
-                body.prepend(scope, &prefix).map(wire::Payload::Guarded)
-            }
-        }
-    }
 }
 
 fn admit<'frame>(
     scope: &Scope<'_, wire::Frame<Request>>,
     payload: &'frame [u8],
     clearance: Clearance,
-    principal: Option<&str>,
+    principal: Option<Principal>,
     peer: [u8; 32],
-    reserve: impl FnOnce(&str) -> Result<String, std::collections::TryReserveError>,
 ) -> Result<Admitted<'frame>, AdmissionError> {
     let at = level(clearance).map_err(|_| AdmissionError::Malformed)?;
-    let frame = wire::request(scope, payload)?;
-    let request = frame.request();
-    let Some(name) = principal.filter(|name| askers(request).admits(name)) else {
+    let request = wire::inspect::<Request>(scope, payload)?;
+    let route = request.view().route();
+    let Some(principal) = principal.filter(|principal| askers(route).admits(*principal)) else {
         return Err(AdmissionError::Denied(RefusedWhat::Request {
-            name: request.name(),
-            server: request.server(),
+            name: route.name(),
+            server: route.server(),
         }));
     };
     Ok(Admitted {
-        asker: Asker::registered(name, peer, reserve)
-            .map_err(|error| AdmissionError::Storage(error.into()))?,
-        frame,
+        asker: Asker::new(principal, peer),
+        request,
         at,
     })
+}
+
+/// The hub's own request, constructed from the frame it was admitted in.
+fn own(
+    scope: &Scope<'_, wire::Frame<Request>>,
+    payload: &[u8],
+) -> Result<Selected<HubRequest, Request>, ReceiveError> {
+    Selected::of(wire::hold_now(scope, payload)?, |request| request)
 }
 
 impl FrameRouter for HubRouter {
@@ -631,9 +609,8 @@ impl FrameRouter for HubRouter {
             &self.sessions.owner.scope(),
             &delivered.payload,
             delivered.sender_clearance,
-            info.principal.as_deref(),
+            admitted_as(info),
             info.peer_id,
-            self.forwarding.reserve.as_ref(),
         ) {
             Ok(read) => read,
             Err(error) => {
@@ -649,22 +626,18 @@ impl FrameRouter for HubRouter {
                 return Err(delivered.answer.refuse(refusal.code()));
             }
         };
-        let server = admitted.frame.request().server();
+        let server = admitted.request.view().route().server();
         if server == HubRequest::SERVER {
-            let own = match Served::<HubRequest>::receive(
-                admitted.frame.request(),
-                sesame_types::v1::SensitiveBytes::try_from_slice,
-            ) {
-                Ok(local) => local,
+            let own = match own(&self.sessions.owner.scope(), &delivered.payload) {
+                Ok(own) => own,
                 Err(failure) => {
                     failure.report(server);
                     return Err(delivered.answer.refuse(failure.refusal().code()));
                 }
             };
-            return match self.sessions.asked.try_send(Asked::new(
+            return match self.sessions.asked.try_send(own.asked(
                 &self.sessions.owner,
                 admitted.asker,
-                own,
                 admitted.at,
                 delivered.answer,
                 deadline,
@@ -683,8 +656,8 @@ impl FrameRouter for HubRouter {
         };
         let scope = self.sessions.owner.scope::<wire::Frame<Carried>>();
         #[cfg(test)]
-        let scope = scope.within_transport(self.forwarding.frame_limit);
-        let payload = match admitted.forward(&scope) {
+        let scope = scope.within_transport(self.sessions.frame_limit);
+        let payload = match wire::forward(&scope, &admitted.asker, &admitted.request) {
             Ok(payload) => payload,
             Err(error) => {
                 tracing::error!(%error, "a request not carried");
@@ -719,30 +692,34 @@ impl FrameRouter for HubRouter {
             Refused(refusal.code())
         };
         let at = level(sender_clearance).map_err(|_| unread(AdmissionError::Malformed))?;
-        let event = wire::publication(&self.sessions.owner.scope(), &payload)
-            .map_err(|error| unread(error.into()))?;
+        let scope = self.sessions.owner.scope();
+        let (kind, subject) = {
+            let inspected =
+                wire::inspect::<Event>(&scope, &payload).map_err(|error| unread(error.into()))?;
+            let view = inspected.view();
+            let subject = subject(&view);
+            (view.kind(), subject)
+        };
         let principal = info.principal.as_deref();
-        // One decision: the event is this end's to publish, and what a
-        // daemon says of itself it says under its own id, which is its
-        // key's.
+        // One decision, before any field is constructed: the event is this
+        // end's to publish, and what a daemon says of itself it says under
+        // its own id, which is its key's.
         let sender = daemon_id(&info.peer_id);
-        let Some(told_by) =
-            named_daemon(principal).filter(|told_by| publisher(&event).admits(*told_by, sender))
+        let Some(told_by) = named_daemon(principal)
+            .filter(|told_by| publisher(kind).admits(*told_by, sender, subject))
         else {
             tracing::warn!(
                 conn_id = info.conn_id,
                 ?principal,
-                event = event.name(),
+                event = kind.name(),
                 "an event refused: not this end's to publish"
             );
-            self.refused(info, RefusedWhat::Event { name: event.name() });
+            self.refused(info, RefusedWhat::Event { name: kind.name() });
             return Err(Refused(Refusal::Unauthorized.code()));
         };
-        let event = Event::try_from(&event).map_err(|error| {
-            tracing::error!(%error, "event storage unavailable");
-            Refused(Refusal::Failed.code())
-        })?;
-        let topic = Topic::named(event.name());
+        let event =
+            wire::hold_now::<Event>(&scope, &payload).map_err(|error| unread(error.into()))?;
+        let topic = Topic::named(kind.name());
         self.sessions
             .told
             .try_send(Told {
@@ -847,7 +824,7 @@ impl FrameRouter for HubRouter {
         _info: &ConnectionInfo,
         _stream_id: u8,
         _transfer_id: uuid::Uuid,
-        _held: Held,
+        _held: resume::Held,
     ) {
     }
 
@@ -856,7 +833,7 @@ impl FrameRouter for HubRouter {
         _info: &ConnectionInfo,
         _stream_id: u8,
         _transfer_id: uuid::Uuid,
-        _held: Held,
+        _held: resume::Held,
     ) -> Delivery {
         Err(Refused(FailureCode::TransferIdUnknown))
     }
@@ -866,7 +843,7 @@ impl FrameRouter for HubRouter {
         _info: &ConnectionInfo,
         _stream_id: u8,
         _transfer_id: uuid::Uuid,
-        _held: Held,
+        _held: resume::Held,
     ) {
     }
 
@@ -1003,7 +980,7 @@ pub struct Hub {
     layout: Layout,
     /// The hub's own id, as it states itself to a daemon it asks.
     peer: [u8; 32],
-    asked: tokio::sync::Mutex<mpsc::Receiver<Asked<Served<HubRequest>>>>,
+    asked: tokio::sync::Mutex<mpsc::Receiver<Served<HubRequest, Request>>>,
     told: tokio::sync::Mutex<mpsc::Receiver<Told>>,
     refused: tokio::sync::Mutex<mpsc::Receiver<RefusedSend>>,
 }
@@ -1053,7 +1030,6 @@ impl Hub {
                 owner: Arc::clone(owner),
                 #[cfg(test)]
                 frame_limit: owner.scope::<wire::Frame<Carried>>().bytes(),
-                reserve: Arc::new(sesame_types::v1::own_text),
             },
         )
         .await
@@ -1136,7 +1112,9 @@ impl Hub {
         let (told_tx, told) = mpsc::channel(inboxes.told);
         let (refused_tx, refused) = mpsc::channel(inboxes.refused);
         let sessions = Arc::new(Sessions {
-            owner: Arc::clone(&forwarding.owner),
+            owner: forwarding.owner,
+            #[cfg(test)]
+            frame_limit: forwarding.frame_limit,
             daemons: Mutex::new(HashMap::new()),
             admissions: Mutex::new(HashMap::new()),
             named: Mutex::new(Vec::new()),
@@ -1169,7 +1147,6 @@ impl Hub {
         let factory: Factory = Box::new(move |handle| {
             for_sessions.joined(&handle);
             HubRouter {
-                forwarding: forwarding.clone(),
                 sessions: Arc::clone(&for_sessions),
                 handle,
                 refusals: AtomicU32::new(0),
@@ -1389,7 +1366,7 @@ impl Hub {
     /// The next request the hub itself serves: one of its own, or one
     /// every daemon serves of itself asked of the profile daemon; `None`
     /// once the hub is dropped.
-    pub async fn asked(&self) -> Option<Asked<Served<HubRequest>>> {
+    pub async fn asked(&self) -> Option<Served<HubRequest, Request>> {
         self.asked.lock().await.recv().await
     }
 
@@ -1409,7 +1386,7 @@ impl Hub {
         request: R,
         at: SecurityLevel,
         within: Duration,
-    ) -> Result<Reply, HubAskError> {
+    ) -> Result<Held<Reply>, HubAskError> {
         self.ask_request(request.into(), at, within).await
     }
 
@@ -1426,7 +1403,7 @@ impl Hub {
         request: DaemonRequest,
         at: SecurityLevel,
         within: Duration,
-    ) -> Result<Reply, HubAskError> {
+    ) -> Result<Held<Reply>, HubAskError> {
         self.ask_request(Request::Daemon { daemon, request }, at, within)
             .await
     }
@@ -1437,7 +1414,7 @@ impl Hub {
         request: Request,
         at: SecurityLevel,
         within: Duration,
-    ) -> Result<Reply, HubAskError> {
+    ) -> Result<Held<Reply>, HubAskError> {
         let server = request.server();
         let (to, _carrying) = self
             .sessions
@@ -1448,7 +1425,7 @@ impl Hub {
             request,
         };
         let deadline = tokio::time::Instant::now() + within;
-        let payload = wire::outgoing(&self.sessions.owner, deadline, "carried request", &carried)
+        let payload = wire::encode(&self.sessions.owner, deadline, &carried)
             .await
             .map_err(AskError::from)?;
         // The carried request held secrets, perhaps: let go of before its
@@ -1463,14 +1440,11 @@ impl Hub {
             .await
             .map_err(AskError::from)?;
         drop(payload);
-        Ok(wire::incoming(
-            &self.sessions.owner,
-            deadline,
-            &answered.payload,
-            wire::reply,
+        Ok(
+            wire::hold(&self.sessions.owner, deadline, &answered.payload)
+                .await
+                .map_err(AskError::from)?,
         )
-        .await
-        .map_err(AskError::from)?)
     }
 
     /// Publish the hub's own `event` at `at` to every session that
@@ -1486,7 +1460,7 @@ impl Hub {
         at: SecurityLevel,
     ) -> Result<Fanout, HubPublishError> {
         let deadline = tokio::time::Instant::now() + wire::Frame::<Event>::TIMEOUT;
-        let payload = wire::outgoing(&self.sessions.owner, deadline, "event", event).await?;
+        let payload = wire::encode(&self.sessions.owner, deadline, event).await?;
         Ok(self.server.topics().publish(
             &Topic::named(event.name()),
             clearance(at),
@@ -1527,237 +1501,118 @@ fn decoder_resource_refusal_never_spends_a_session_penalty() {
 }
 
 #[test]
-fn request_admission_charges_only_peer_failures_and_borrows_until_authorized() {
-    use sesame_types::v1::{AuthFactorId, SecretsBody, SecretsRequest, TrustProfileName};
+fn request_admission_charges_only_peer_failures_and_constructs_nothing() {
     use std::cell::Cell;
 
-    let profile = TrustProfileName::try_from("work").unwrap();
-    let secret = || SensitiveBytes::try_from_slice(b"private").unwrap();
-    for request in [
-        SecretsRequest::SecretSet {
-            profile: profile.clone(),
-            key: "api".into(),
-            value: secret(),
-        },
-        SecretsRequest::FactorSubmit {
-            profile: profile.clone(),
-            factor_id: AuthFactorId::Password,
-            key_material: secret(),
-            audit_metadata: sesame_types::v1::FactorMetadata::default(),
-        },
-    ] {
-        let request = Request::from(request);
-        let owner = Governance::start();
-        let encoded = wire::encode(&owner.scope(), "request", &request).unwrap();
-        let bytes = encoded.as_ref();
-        let penalties = Cell::new(0);
-        let peer = [42; 32];
-        let refused = |frame: &[u8], principal: Principal| {
-            let Err(error) = admit(
-                &owner.scope(),
-                frame,
-                Clearance::Internal,
-                Some(principal.name()),
-                peer,
-                |_| panic!("reservation before authorization"),
-            ) else {
-                panic!("unexpected dispatch");
-            };
-            error.refuse(|_| penalties.set(penalties.get() + 1))
+    let owner = Governance::start();
+    let peer = [42; 32];
+    let admitted = |frame: &'static [u8], principal: Principal| {
+        admit(
+            &owner.scope(),
+            frame,
+            Clearance::Internal,
+            Some(principal),
+            peer,
+        )
+    };
+    let penalties = Cell::new(0);
+    let refused = |frame, principal| {
+        let Err(error) = admitted(frame, principal) else {
+            panic!("unexpected dispatch");
         };
+        error.refuse(|_| penalties.set(penalties.get() + 1))
+    };
+    for (count, (frame, name, server)) in [
+        (
+            &b"\x82\x00\x82\x01\xa3\x00\x64work\x01\x43key\x02\x47private"[..],
+            "SecretSet",
+            Daemon::Secrets,
+        ),
+        (
+            b"\x82\x00\x82\x04\xa4\x00\x00\x01\x47private\x02\x61p\x03\xa2\x41a\x41y\x41z\x41x",
+            "FactorSubmit",
+            Daemon::Secrets,
+        ),
+        (
+            b"\x82\x06\x82\x02\xa3\x00\x61p\x01\x41t\x02\x42\xc3\xa9",
+            "SnippetAdd",
+            Daemon::Snippets,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert_eq!(
-            refused(&bytes[..bytes.len() - 1], Principal::User),
+            refused(&frame[..frame.len() - 1], Principal::User),
             Refusal::Malformed
         );
         assert_eq!(
-            refused(bytes, Daemon::Clipboard.into()),
+            refused(frame, Daemon::Clipboard.into()),
             Refusal::Unauthorized
         );
-        assert_eq!(penalties.get(), 2);
-        let authorized = || {
-            admit(
-                &owner.scope(),
-                bytes,
-                Clearance::Internal,
-                Some(Principal::User.name()),
-                peer,
-                sesame_types::v1::own_text,
-            )
-            .unwrap_or_else(|_| panic!("the next valid request must be admitted"))
-        };
-        let admitted = authorized();
-        assert_eq!(admitted.at, SecurityLevel::Internal);
-        assert_eq!(admitted.frame.request().name(), request.name());
-        assert_eq!(admitted.frame.request().server(), Daemon::Secrets);
-        match admitted.frame.request() {
-            BorrowedRequest::Secrets(
-                SecretsBody::SecretSet { value, .. }
-                | SecretsBody::FactorSubmit {
-                    key_material: value,
-                    ..
-                },
-            ) => assert!(bytes.as_ptr_range().contains(&value.as_ptr())),
-            _ => panic!("different operation admitted"),
-        }
-        let expected = Carried {
-            asker: Asker {
-                name: "user".into(),
-                peer,
-            },
-            request,
-        };
-        let wire::Payload::Guarded(original) =
-            wire::encode(&owner.scope(), "carried request", &expected).unwrap()
-        else {
-            panic!("unprotected carried request");
-        };
-        let limit = original.as_ref().len();
-        let scope = owner.scope::<wire::Frame<Carried>>();
-        let error = admitted
-            .forward(&scope.within_transport(limit - 1))
-            .unwrap_err();
-        assert!(matches!(error, exact::EncodeError::TooLarge));
-        let refusal = AdmissionError::Storage(error).refuse(|_| penalties.set(penalties.get() + 1));
-        assert_eq!((refusal, penalties.get()), (Refusal::Failed, 2));
-        let wire::Payload::Guarded(actual) = authorized()
-            .forward(&scope.within_transport(limit))
-            .unwrap()
-        else {
-            panic!("unprotected forwarded frame");
-        };
-        assert_eq!(actual, original);
+        assert_eq!(penalties.get(), 2 * (count + 1));
+        let next = admitted(frame, Principal::User)
+            .unwrap_or_else(|_| panic!("the next valid request must be admitted"));
+        assert_eq!(next.at, SecurityLevel::Internal);
+        assert_eq!(next.asker, Asker::new(Principal::User, peer));
+        let route = next.request.view().route();
+        assert_eq!((route.name(), route.server()), (name, server));
+        assert_eq!(next.request.encoded().as_ptr(), frame.as_ptr());
     }
-}
-
-#[test]
-fn template_admission_borrows_utf8_and_checks_the_complete_body() {
-    use sesame_types::v1::SnippetsBody;
-    let bytes = b"\x06\x02\x01p\x01t\x02\xc3\xa9";
-    let admitted = admit(
-        &Governance::start().scope(),
-        bytes,
-        Clearance::Internal,
-        Some("user"),
-        [7; 32],
-        sesame_types::v1::own_text,
-    )
-    .unwrap_or_else(|_| panic!("valid template"));
-    let BorrowedRequest::Snippets(SnippetsBody::SnippetAdd { template, .. }) =
-        admitted.frame.request()
-    else {
-        panic!("wrong request");
-    };
-    assert_eq!(template.as_ptr(), bytes[7..].as_ptr());
-    let wire::Payload::Guarded(frame) = admitted
-        .forward(
-            &Governance::start()
-                .scope::<wire::Frame<Carried>>()
-                .within_transport(46),
-        )
-        .unwrap()
-    else {
-        panic!("template must travel guarded");
-    };
-    assert!(frame.as_ref().ends_with(bytes));
+    // Metadata stated twice or out of order, and a template that is no text.
     for invalid in [
-        &bytes[..8],
-        b"\x06\x02\x01p\x01t\x01\xff",
-        b"\x06\x02\x01p\x01t\x00\x00",
+        &b"\x82\x00\x82\x04\xa4\x00\x00\x01\x40\x02\x61p\x03\xa2\x41z\x41x\x41z\x41y"[..],
+        b"\x82\x00\x82\x04\xa4\x00\x00\x01\x40\x02\x61p\x03\xa2\x41z\x41x\x41a\x41y",
+        b"\x82\x06\x82\x02\xa3\x00\x61p\x01\x41t\x02\x42\xc3\x28",
     ] {
         assert!(matches!(
-            admit(
-                &Governance::start().scope(),
-                invalid,
-                Clearance::Internal,
-                Some("user"),
-                [7; 32],
-                |_| panic!("reserved before validation")
-            ),
+            admitted(invalid, Principal::User),
             Err(AdmissionError::Malformed)
         ));
     }
-}
-
-#[test]
-fn a_forwarded_request_keeps_the_original_field_order() {
-    // FactorSubmit, password, empty material, profile "p", metadata z before a.
-    // Re-encoding the admitted table would sort it.
-    let bytes = b"\x00\x04\x00\x00\x01p\x02\x01z\x01x\x01a\x01y";
-    let admitted = admit(
-        &Governance::start().scope(),
-        bytes,
-        Clearance::Internal,
-        Some("user"),
-        [7; 32],
-        sesame_types::v1::own_text,
-    )
-    .unwrap_or_else(|_| panic!("valid factor"));
-    let owner = Governance::start();
-    let scope = owner.scope::<wire::Frame<Carried>>();
-    let payload = admitted.forward(&scope.within_transport(128)).unwrap();
-    assert!(payload.as_ref().ends_with(bytes));
-    let carried = wire::carried(&scope, payload.as_ref()).unwrap();
-    assert_eq!(carried.asker.name, "user");
-    assert_eq!(carried.asker.peer, [7; 32]);
-    assert_eq!(carried.request.name(), "FactorSubmit");
-    let served = Served::<sesame_types::v1::SecretsRequest>::receive(
-        &carried.request,
-        sesame_types::v1::SensitiveBytes::try_from_slice,
-    )
-    .unwrap();
-    drop(carried);
-    drop(payload);
-    let Served::Own(sesame_types::v1::SecretsRequest::FactorSubmit {
-        audit_metadata,
-        key_material,
-        ..
-    }) = served
-    else {
-        panic!("expected factor submission")
-    };
-    assert!(key_material.is_empty());
-    assert_eq!(audit_metadata.get("a"), Some("y"));
-    assert_eq!(audit_metadata.get("z"), Some("x"));
-    let duplicate = b"\x00\x04\x00\x00\x01p\x02\x01z\x01x\x01z\x01y";
+    // An end the registry holds under no principal is allowed nothing.
     assert!(matches!(
         admit(
             &owner.scope(),
-            duplicate,
+            b"\x82\x01\x05",
             Clearance::Internal,
-            Some("user"),
-            [7; 32],
-            |_| { panic!("reserved identity for ambiguous metadata") }
+            None,
+            peer
         ),
-        Err(AdmissionError::Malformed)
+        Err(AdmissionError::Denied(RefusedWhat::Request {
+            name: "Status",
+            server: Daemon::Profile
+        }))
     ));
+}
 
-    let public = b"\x05\x01";
-    let admit_public = || {
-        admit(
-            &owner.scope(),
-            public,
-            Clearance::Internal,
-            Some("user"),
-            [7; 32],
-            sesame_types::v1::own_text,
-        )
-        .unwrap_or_else(|_| panic!("valid input status"))
-    };
-    for limit in [0, 1, 2, 38] {
+/// The hub's own request is its application's, one another daemon serves is
+/// not, and the explicit form is the hub's only when it names the hub.
+#[test]
+fn the_hub_constructs_the_requests_it_serves_and_no_other() {
+    let owner = Governance::start();
+    let scope = owner.scope();
+    assert!(matches!(
+        own(&scope, b"\x82\x01\x05"),
+        Ok(Selected::Own(request)) if matches!(*request, HubRequest::Status)
+    ));
+    assert!(matches!(
+        own(&scope, b"\x82\x07\xa2\x00\x00\x01\x00"),
+        Ok(Selected::OfItself(request)) if matches!(*request, DaemonRequest::ConfigStatus)
+    ));
+    for (frame, name) in [
+        (&b"\x82\x00\x07"[..], "SecretsState"),
+        (b"\x82\x07\xa2\x00\x01\x01\x00", "ConfigStatus"),
+    ] {
         assert!(matches!(
-            admit_public().forward(&scope.within_transport(limit)),
-            Err(exact::EncodeError::TooLarge)
+            own(&scope, frame),
+            Err(ReceiveError::NotServed { name: refused }) if refused == name
         ));
     }
-    let wire::Payload::Plain(frame) = admit_public().forward(&scope.within_transport(39)).unwrap()
-    else {
-        panic!("public request acquired guarded storage");
-    };
-    assert_eq!(&frame[37..], public);
 }
 
 #[cfg(test)]
-async fn refusal_hub(layout: &Layout, counted: Arc<AtomicU32>) -> Arc<Hub> {
+async fn refusal_hub(layout: &Layout) -> Arc<Hub> {
     Arc::new(
         Hub::open_with(
             layout,
@@ -1770,13 +1625,7 @@ async fn refusal_hub(layout: &Layout, counted: Arc<AtomicU32>) -> Arc<Hub> {
             },
             Forwarding {
                 owner: Arc::new(Governance::start()),
-                frame_limit: 64,
-                reserve: Arc::new(move |name| {
-                    if counted.fetch_add(1, Ordering::Relaxed) == 0 {
-                        return Err(String::new().try_reserve_exact(usize::MAX).unwrap_err());
-                    }
-                    sesame_types::v1::own_text(name)
-                }),
+                frame_limit: 80,
             },
         )
         .await
@@ -1787,14 +1636,13 @@ async fn refusal_hub(layout: &Layout, counted: Arc<AtomicU32>) -> Arc<Hub> {
 #[tokio::test]
 async fn local_refusals_preserve_the_session_and_dispatch_only_the_next_request() {
     use super::dialler::{Attempts, Dialler};
-    use sesame_types::v1::{SecretsRequest, TrustProfileName};
+    use sesame_types::v1::{SecretChange, SecretsRequest, SensitiveBytes, TrustProfileName};
 
     const WITHIN: Duration = Duration::from_secs(10);
     let root = tempfile::tempdir().unwrap();
     let layout = Layout::under(root.path());
     let daemon = Principal::Daemon(Daemon::Secrets);
-    let reservations = Arc::new(AtomicU32::new(0));
-    let hub = refusal_hub(&layout, Arc::clone(&reservations)).await;
+    let hub = refusal_hub(&layout).await;
     let running = Arc::clone(&hub);
     let task = tokio::spawn(async move { running.run().await.unwrap() });
     let server = Dialler::join(&hub.sessions.owner, &layout, daemon, Attempts::ONCE)
@@ -1818,21 +1666,13 @@ async fn local_refusals_preserve_the_session_and_dispatch_only_the_next_request(
             value: SensitiveBytes::try_from_slice(b"private").unwrap(),
         })
     };
-    let attempts = AtomicU32::new(0);
-    let receive = server.asked_with::<SecretsRequest>(|field| {
-        if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-            return Err(sesame_types::v1::ProtectedAllocError::Unsupported);
-        }
-        SensitiveBytes::try_from_slice(field)
-    });
+    let receive = server.asked::<SecretsRequest>();
     let exercise = async {
         tokio::pin!(receive);
-        for (key, reserved, expected) in [
-            ("allocation", 1, 0),
-            ("frame longer than the forwarding limit", 2, 0),
-            ("lock", 3, 1),
-        ] {
-            let request = write(key);
+        // Longer than the hub may forward: its own limit, so the session,
+        // which may cause no refusal, goes on.
+        for _ in 0..2 {
+            let request = write("a frame longer than the forwarding limit");
             tokio::select! {
                 _ = &mut receive => panic!("dispatch or session loss on local refusal"),
                 result = cli.ask(&request, SecurityLevel::Internal, WITHIN) => {
@@ -1841,13 +1681,8 @@ async fn local_refusals_preserve_the_session_and_dispatch_only_the_next_request(
                     };
                     assert_eq!(refusal, Refusal::Failed);
                     assert!(!detail.contains("private"));
-                    if expected == 1 {
-                        assert_eq!(detail, "protected storage unavailable");
-                    }
                 }
             }
-            assert_eq!(attempts.load(Ordering::Relaxed), expected);
-            assert_eq!(reservations.load(Ordering::Relaxed), reserved);
             assert!(matches!(
                 hub.refused.lock().await.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
@@ -1855,28 +1690,25 @@ async fn local_refusals_preserve_the_session_and_dispatch_only_the_next_request(
         }
         let request = write("valid");
         let serve = async {
-            let asked = receive.await.unwrap();
+            let Some(Served::Own(asked)) = receive.await else {
+                panic!("the next request is the daemon's own");
+            };
             assert_eq!(asked.asker().daemon_id(), cli.daemon_id());
-            assert!(
-                matches!(asked.request(), Served::Own(SecretsRequest::SecretSet { key, .. }) if key == "valid")
-            );
+            let SecretsRequest::SecretSet { key, value, .. } = asked.request() else {
+                panic!("another request");
+            };
+            assert_eq!(key.as_str(), "valid");
+            assert_eq!(value.as_bytes(), b"private");
             asked
-                .reply(&Reply::SecretSet {
-                    success: true,
-                    denial: None,
-                })
+                .reply(&Reply::SecretSet(SecretChange::Done))
                 .await
                 .unwrap();
         };
         let (reply, ()) = tokio::join!(cli.ask(&request, SecurityLevel::Internal, WITHIN), serve);
         assert!(matches!(
-            reply,
-            Ok(Reply::SecretSet {
-                success: true,
-                denial: None
-            })
+            *reply.unwrap(),
+            Reply::SecretSet(SecretChange::Done)
         ));
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     };
     tokio::time::timeout(WITHIN, exercise).await.unwrap();
     cli.leave().await;

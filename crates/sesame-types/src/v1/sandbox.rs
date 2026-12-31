@@ -11,6 +11,11 @@
 //! - [`HelperProtection`]: what the storage helper gives the host.
 //! - [`PeerAttestation`]: what the helper's transport uses of the kernel.
 //!
+//! Each kind is declared once with its numbers, its configuration names and
+//! the set of its members (`members!`). Conditions that are or are not in
+//! effect are always such a set: each member at most once, in the kind's
+//! own order, with one encoding.
+//!
 //! The first four are [`Floored`]. The configuration names members to
 //! require them, under the keys `require`, `require_unit`,
 //! `require_process` and `require_helper` of `[global.sandbox]`. A
@@ -22,7 +27,9 @@
 //! applied it, and its [`ProcessEnforcement`] travel in its `DaemonStarted`
 //! announcement and are reported by `sesame status`.
 
-use serde::{Deserialize, Serialize};
+use super::MemberSet;
+use dcbor::{CBORBoundedDecodable, CBORBoundedEncodable};
+// A floor's level is read from the configuration, whose format is TOML.
 
 /// What a condition requires of a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +75,9 @@ impl Provision {
 /// probe reads by their effect. `sesame status` reports what is not in
 /// effect, and the configuration names a member to require it.
 pub trait Condition: Copy + Ord + std::fmt::Debug + 'static {
+    /// The set of the kind's members: what is, or is not, in effect.
+    type Set: MemberSet<Member = Self>;
+
     /// Every member, in the kind's own order.
     const ALL: &'static [Self];
 
@@ -84,8 +94,8 @@ pub trait Condition: Copy + Ord + std::fmt::Debug + 'static {
     /// The unit protections that mediate the same access where this one
     /// is not in effect. None for most.
     #[must_use]
-    fn covered_by(self) -> &'static [UnitProtection] {
-        &[]
+    fn covered_by(self) -> UnitProtections {
+        UnitProtections::EMPTY
     }
 
     /// The action that enforces it, as one imperative sentence: `Run Linux
@@ -103,7 +113,7 @@ pub trait Condition: Copy + Ord + std::fmt::Debug + 'static {
     fn mitigation(self) -> Option<String> {
         let covers: Vec<String> = self
             .covered_by()
-            .iter()
+            .members()
             .map(|unit| match unit.provision() {
                 Provision::Setting(setting) => setting.to_owned(),
                 other => other.remediation(),
@@ -141,9 +151,9 @@ pub trait Floored: Condition {
 /// enforces, the remediation clears the finding, and the mitigation
 /// reduces its exposure while it stands.
 #[must_use]
-pub fn describe<C: Condition>(conditions: &[C]) -> String {
+pub fn describe<S: MemberSet<Member: Condition>>(conditions: S) -> String {
     conditions
-        .iter()
+        .members()
         .map(|condition| {
             let mitigation = condition
                 .mitigation()
@@ -163,13 +173,13 @@ pub fn describe<C: Condition>(conditions: &[C]) -> String {
 
 /// `conditions` by name, separated by commas; `none` when empty.
 #[must_use]
-pub fn names<C: Condition>(conditions: &[C]) -> String {
+pub fn names<S: MemberSet<Member: Condition>>(conditions: S) -> String {
     if conditions.is_empty() {
         "none".to_owned()
     } else {
         conditions
-            .iter()
-            .map(|condition| condition.name())
+            .members()
+            .map(Condition::name)
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -187,17 +197,13 @@ pub fn names<C: Condition>(conditions: &[C]) -> String {
 /// reports a ruleset fully, partially or not enforced, and `AppArmor` a
 /// profile in enforce mode.
 #[must_use]
-pub fn enforced<C: Condition>(kind: &str, of: &[C], unenforced: &[C]) -> String {
-    let rest: Vec<C> = of
-        .iter()
-        .copied()
-        .filter(|condition| unenforced.contains(condition))
-        .collect();
+pub fn enforced<S: MemberSet<Member: Condition>>(kind: &str, of: S, unenforced: S) -> String {
+    let rest = of.intersection(unenforced);
     let counted = format!("{kind}-enforced={}/{}", of.len() - rest.len(), of.len());
     if rest.is_empty() {
         counted
     } else {
-        format!("{counted} {kind}-not-enforced={}", names(&rest))
+        format!("{counted} {kind}-not-enforced={}", names(rest))
     }
 }
 
@@ -207,9 +213,9 @@ pub fn enforced<C: Condition>(kind: &str, of: &[C], unenforced: &[C]) -> String 
 /// # Errors
 ///
 /// The first name that is no member of the kind.
-pub fn named<C: Condition>(stated: &str) -> Result<Vec<C>, String> {
+pub fn named<C: Condition>(stated: &str) -> Result<C::Set, String> {
     if stated == "none" {
-        return Ok(Vec::new());
+        return Ok(C::Set::default());
     }
     stated
         .split(',')
@@ -237,55 +243,47 @@ printed_by_name!(
     PeerAttestation
 );
 
-/// A restriction of the daemons' kernel sandbox, introduced by one Linux
-/// release: Landlock's, each by the ABI that introduced it, and the
-/// restriction of what a task's `io_uring` rings run. The configuration
-/// names it in kebab case (`pathname-sockets`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum SandboxProtection {
+members!(
+    /// Protections of the kernel sandbox, in the order of the Linux releases
+    /// that introduced them.
+    SandboxProtections,
+    /// A restriction of the daemons' kernel sandbox, introduced by one Linux
+    /// release: Landlock's, each by the ABI that introduced it, and the
+    /// restriction of what a task's `io_uring` rings run. The configuration
+    /// names it in kebab case (`pathname-sockets`).
+    SandboxProtection,
+    "sandbox protection",
     /// File system access control (Landlock ABI 1).
-    Filesystem = 0,
+    Filesystem = 0 => "filesystem",
     /// Linking and renaming files across directories (`Refer`, ABI 2).
-    Reparenting = 1,
+    Reparenting = 1 => "reparenting",
     /// Truncating files (`Truncate`, ABI 3).
-    Truncation = 2,
+    Truncation = 2 => "truncation",
     /// TCP bind and connect (ABI 4).
-    Tcp = 3,
+    Tcp = 3 => "tcp",
     /// Device `ioctl(2)` (`IoctlDev`, ABI 5).
-    DeviceIoctl = 4,
+    DeviceIoctl = 4 => "device-ioctl",
     /// Abstract Unix sockets and signals outside the sandbox (scopes,
     /// ABI 6).
-    Scopes = 5,
+    Scopes = 5 => "scopes",
     /// The `io_uring` operations and registrations every ring of a daemon
     /// may use: a restriction its task holds, which the kernel copies onto
     /// each ring the task and its threads create
     /// (`IORING_REGISTER_RESTRICTIONS` with no ring).
-    IoUringOperations = 6,
+    IoUringOperations = 6 => "io-uring-operations",
     /// Connecting to pathname Unix sockets (`ResolveUnix`, ABI 9).
-    PathnameSockets = 7,
+    PathnameSockets = 7 => "pathname-sockets",
     /// UDP bind, connect, and send (ABI 10).
-    Udp = 8,
-}
+    Udp = 8 => "udp",
+);
 
 impl Floored for SandboxProtection {
     const FLOOR: &'static str = "require";
 }
 
-configuration_names!(SandboxProtection {
-    Filesystem => "filesystem",
-    Reparenting => "reparenting",
-    Truncation => "truncation",
-    Tcp => "tcp",
-    DeviceIoctl => "device-ioctl",
-    Scopes => "scopes",
-    IoUringOperations => "io-uring-operations",
-    PathnameSockets => "pathname-sockets",
-    Udp => "udp",
-});
-
 /// In the order of the Linux releases that introduced them.
 impl Condition for SandboxProtection {
+    type Set = SandboxProtections;
     configuration_names!(@condition SandboxProtection);
 
     /// The first Linux release that enforces it.
@@ -330,8 +328,8 @@ impl Condition for SandboxProtection {
     /// The namespace that mediates the same access: read-only mounts for
     /// file access, the masked socket for the session bus, and a network
     /// namespace for the sockets a ring creates.
-    fn covered_by(self) -> &'static [UnitProtection] {
-        match self {
+    fn covered_by(self) -> UnitProtections {
+        UnitProtections::of(match self {
             Self::Filesystem => &[UnitProtection::System, UnitProtection::Home],
             Self::PathnameSockets => &[UnitProtection::SessionBus],
             Self::IoUringOperations => &[UnitProtection::Network],
@@ -341,42 +339,38 @@ impl Condition for SandboxProtection {
             | Self::DeviceIoctl
             | Self::Scopes
             | Self::Udp => &[],
-        }
+        })
     }
 }
 
-/// What a service manager's mount or network namespace gives a daemon's
-/// process, read by its effect. The system's service manager builds the
-/// namespaces of a unit that states the setting. A user's builds them in
-/// a user namespace that user owns (systemd `src/core/exec-invoke.c`,
-/// `exec_needs_cap_sys_admin`), which costs [`ProcessProtection::Untraceable`],
-/// and starts the unit without them where it cannot. The configuration
-/// names each in kebab case (`session-bus`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum UnitProtection {
+members!(
+    /// Protections of a daemon's service unit.
+    UnitProtections,
+    /// What a service manager's mount or network namespace gives a daemon's
+    /// process, read by its effect. The system's service manager builds the
+    /// namespaces of a unit that states the setting. A user's builds them in
+    /// a user namespace that user owns (systemd `src/core/exec-invoke.c`,
+    /// `exec_needs_cap_sys_admin`), which costs [`ProcessProtection::Untraceable`],
+    /// and starts the unit without them where it cannot. The configuration
+    /// names each in kebab case (`session-bus`).
+    UnitProtection,
+    "unit protection",
     /// The mount of the file system's root read-only.
-    System = 0,
+    System = 0 => "system",
     /// The mount of the account's home directory read-only.
-    Home = 1,
+    Home = 1 => "home",
     /// The session D-Bus socket out of reach.
-    SessionBus = 2,
+    SessionBus = 2 => "session-bus",
     /// A network namespace holding the loopback interface alone.
-    Network = 3,
-}
+    Network = 3 => "network",
+);
 
 impl Floored for UnitProtection {
     const FLOOR: &'static str = "require_unit";
 }
 
-configuration_names!(UnitProtection {
-    System => "system",
-    Home => "home",
-    SessionBus => "session-bus",
-    Network => "network",
-});
-
 impl Condition for UnitProtection {
+    type Set = UnitProtections;
     configuration_names!(@condition UnitProtection);
 
     /// The unit setting of systemd.exec(5) that gives it.
@@ -399,12 +393,14 @@ impl Condition for UnitProtection {
     }
 }
 
-/// What the kernel gives a daemon's process against the user's other
-/// processes, read by its effect. The configuration names it in kebab
-/// case (`untraceable`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum ProcessProtection {
+members!(
+    /// Protections of a daemon's process against the user's others.
+    ProcessProtections,
+    /// What the kernel gives a daemon's process against the user's other
+    /// processes, read by its effect. The configuration names it in kebab
+    /// case (`untraceable`).
+    ProcessProtection,
+    "process protection",
     /// No other process of the user attaches to the daemon (ptrace(2)):
     /// the process is not dumpable, and its user namespace is the initial
     /// one or Yama refuses every attach. In a user namespace the user
@@ -412,16 +408,15 @@ pub enum ProcessProtection {
     /// daemon (`security/commoncap.c`, `cap_capable`), which waives the
     /// refusal of a process that is not dumpable (`kernel/ptrace.c`,
     /// `__ptrace_may_access`) and Yama's first two scopes.
-    Untraceable = 0,
-}
+    Untraceable = 0 => "untraceable",
+);
 
 impl Floored for ProcessProtection {
     const FLOOR: &'static str = "require_process";
 }
 
-configuration_names!(ProcessProtection { Untraceable => "untraceable" });
-
 impl Condition for ProcessProtection {
+    type Set = ProcessProtections;
     configuration_names!(@condition ProcessProtection);
 
     /// Either of the two states in which the kernel refuses the attach.
@@ -444,35 +439,32 @@ impl Condition for ProcessProtection {
     }
 }
 
-/// What the storage helper gives a host, read from the hello it answers.
-/// The configuration names each in kebab case, as `descriptor-refusal`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum HelperProtection {
+members!(
+    /// Protections the storage helper gives a host.
+    HelperProtections,
+    /// What the storage helper gives a host, read from the hello it answers.
+    /// The configuration names each in kebab case, as `descriptor-refusal`.
+    HelperProtection,
+    "helper protection",
     /// A helper serves this host: it holds the audit checkpoints apart
     /// from the account, and has the system's service manager run the
     /// daemons.
-    Serving = 0,
+    Serving = 0 => "serving",
     /// The service manager sets the options of the helper's listener, so
     /// every connection is made with them. Where it does not, the helper
     /// sets them on each connection before it admits it.
-    ListenerOptions = 1,
+    ListenerOptions = 1 => "listener-options",
     /// The kernel refuses a descriptor sent to the helper at its sender,
     /// where it has [`PeerAttestation::DescriptorRefusal`].
-    DescriptorRefusal = 2,
-}
+    DescriptorRefusal = 2 => "descriptor-refusal",
+);
 
 impl Floored for HelperProtection {
     const FLOOR: &'static str = "require_helper";
 }
 
-configuration_names!(HelperProtection {
-    Serving => "serving",
-    ListenerOptions => "listener-options",
-    DescriptorRefusal => "descriptor-refusal",
-});
-
 impl Condition for HelperProtection {
+    type Set = HelperProtections;
     configuration_names!(@condition HelperProtection);
 
     fn provision(self) -> Provision {
@@ -504,28 +496,31 @@ impl Condition for HelperProtection {
     }
 }
 
-/// What the storage helper's Linux transport uses of the kernel to hold a
-/// connection to the process that made it. Each is a definition of the
-/// kernel's user API, first present in the release its provision names
-/// and absent in the release before: `SO_PEERPIDFD` and `SO_PASSPIDFD` of
-/// `include/uapi/asm-generic/socket.h`, `PID_FS_MAGIC` of
-/// `include/uapi/linux/magic.h`, `PIDFD_GET_INFO` of
-/// `include/uapi/linux/pidfd.h`, and `SO_PASSRIGHTS`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum PeerAttestation {
+members!(
+    /// What a kernel gives the helper's transport, in the order of the Linux
+    /// releases that introduced each.
+    PeerAttestations,
+    /// What the storage helper's Linux transport uses of the kernel to hold a
+    /// connection to the process that made it. Each is a definition of the
+    /// kernel's user API, first present in the release its provision names
+    /// and absent in the release before: `SO_PEERPIDFD` and `SO_PASSPIDFD` of
+    /// `include/uapi/asm-generic/socket.h`, `PID_FS_MAGIC` of
+    /// `include/uapi/linux/magic.h`, `PIDFD_GET_INFO` of
+    /// `include/uapi/linux/pidfd.h`, and `SO_PASSRIGHTS`.
+    PeerAttestation,
+    "peer attestation",
     /// A pidfd for the process that connected, and one with every record
     /// for the process that sent it.
-    PeerPidfd = 0,
+    PeerPidfd = 0 => "peer-pidfd",
     /// The file system of pidfds, whose inode names one process for the
     /// boot.
-    Pidfs = 1,
+    Pidfs = 1 => "pidfs",
     /// A pidfd's own account of its process: its identifier, credentials
     /// and control group.
-    PidfdInformation = 2,
+    PidfdInformation = 2 => "pidfd-information",
     /// A descriptor sent to the helper refused at its sender.
-    DescriptorRefusal = 3,
-}
+    DescriptorRefusal = 3 => "descriptor-refusal",
+);
 
 impl PeerAttestation {
     /// Whether the helper serves no connection without it. Without one
@@ -550,13 +545,6 @@ impl PeerAttestation {
     }
 }
 
-configuration_names!(PeerAttestation {
-    PeerPidfd => "peer-pidfd",
-    Pidfs => "pidfs",
-    PidfdInformation => "pidfd-information",
-    DescriptorRefusal => "descriptor-refusal",
-});
-
 // The helper floor names the same kernel control as the peer attestation.
 const _: () = {
     let helper = HelperProtection::DescriptorRefusal.name().as_bytes();
@@ -571,6 +559,7 @@ const _: () = {
 
 /// In the order of the Linux releases that introduced them.
 impl Condition for PeerAttestation {
+    type Set = PeerAttestations;
     configuration_names!(@condition PeerAttestation);
 
     fn provision(self) -> Provision {
@@ -596,17 +585,20 @@ impl Condition for PeerAttestation {
 
 /// How much of a Landlock ruleset the kernel enforces, as
 /// `landlock_restrict_self(2)` reported it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum LandlockEnforcement {
     /// Every right and scope the ruleset requests: the kernel lacks no
     /// protection.
-    FullyEnforced = 0,
+    #[cbor(n = 0)]
+    FullyEnforced,
     /// The rights and scopes of the kernel's ABI; the rest are named by
     /// [`KernelEnforcement::unenforced`].
-    PartiallyEnforced = 1,
+    #[cbor(n = 1)]
+    PartiallyEnforced,
     /// None: the kernel has no Landlock.
-    NotEnforced = 2,
+    #[cbor(n = 2)]
+    NotEnforced,
 }
 
 impl LandlockEnforcement {
@@ -630,22 +622,23 @@ impl std::fmt::Display for LandlockEnforcement {
 /// What the running kernel enforced of a daemon's sandbox: its Landlock
 /// ruleset as `landlock_restrict_self(2)` reported it, and every
 /// protection it does not enforce.
-/// Wire keys: 0 `landlock`, 1 `unenforced`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct KernelEnforcement {
+    #[cbor(n = 0)]
     pub landlock: LandlockEnforcement,
-    /// The protections the running kernel does not enforce, in the order
-    /// of [`SandboxProtection::ALL`].
-    pub unenforced: Vec<SandboxProtection>,
+    /// The protections the running kernel does not enforce.
+    #[cbor(n = 1)]
+    pub unenforced: SandboxProtections,
 }
 
-/// Wire variants: 0 `X86_64`, 1 `Aarch64`. Each requires a seccomp table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Each requires a seccomp table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum Architecture {
-    X86_64 = 0,
-    Aarch64 = 1,
+    #[cbor(n = 0)]
+    X86_64,
+    #[cbor(n = 1)]
+    Aarch64,
 }
 
 impl Architecture {
@@ -659,36 +652,40 @@ impl Architecture {
 }
 
 /// A daemon's in-process sandbox, as the daemon applied it at startup.
-/// Wire keys: 0 `architecture`, 1 `capabilities`, 2 `kernel`, 3 `required`, 4 `allowed_calls`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct SandboxEnforcement {
     /// The architecture whose system call table the filter was built from.
+    #[cbor(n = 0)]
     pub architecture: Architecture,
     /// The capabilities the daemon declares.
+    #[cbor(n = 1)]
     pub capabilities: super::DaemonCapabilities,
+    #[cbor(n = 2)]
     pub kernel: KernelEnforcement,
     /// The configured floor (`[global.sandbox] require`) it was applied
     /// under.
-    pub required: Vec<SandboxProtection>,
+    #[cbor(n = 3)]
+    pub required: SandboxProtections,
     /// Number of distinct system calls its seccomp filter admits.
+    #[cbor(n = 4)]
     pub allowed_calls: u16,
 }
 
 /// What a daemon runs confined by.
-/// Wire variants: 0 `Sandboxed` (0 `enforcement`), 1 `UnitOnly`, 2 `Unsupported`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum Confinement {
     /// Landlock and seccomp, applied in-process before any other thread
     /// started, under its unit's hardening.
-    Sandboxed(SandboxEnforcement) = 0,
+    #[cbor(n = 0)]
+    Sandboxed(SandboxEnforcement),
     /// Its unit's hardening only: the daemon declares no in-process sandbox
     /// (sesame-daemon-launcher, whose work is on the session bus).
-    UnitOnly = 1,
+    #[cbor(n = 1)]
+    UnitOnly,
     /// No in-process sandbox exists on this platform.
-    Unsupported = 2,
+    #[cbor(n = 2)]
+    Unsupported,
 }
 
 impl Confinement {
@@ -703,14 +700,17 @@ impl Confinement {
     }
 }
 
-/// Wire variants: 0 `Unsupported`, 1 `Absent`, 2 `Forbidden`, 3 `Lacking`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
 pub enum RingRefusal {
-    Unsupported = 0,
-    Absent = 1,
-    Forbidden = 2,
-    Lacking = 3,
+    #[cbor(n = 0)]
+    Unsupported,
+    #[cbor(n = 1)]
+    Absent,
+    #[cbor(n = 2)]
+    Forbidden,
+    #[cbor(n = 3)]
+    Lacking,
 }
 
 impl RingRefusal {
@@ -728,76 +728,69 @@ impl RingRefusal {
 /// The I/O a daemon's bus sessions run on: one `io_uring` ring per
 /// connection task, or blocking reads and writes where the kernel refuses
 /// rings (the bus's transport decides once per process).
-/// Wire variants: 0 `Ring`, 1 `Blocking` (0 `refusal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum TransportIo {
-    Ring = 0,
-    Blocking { refusal: RingRefusal } = 1,
+    #[cbor(n = 0)]
+    Ring,
+    #[cbor(n = 1)]
+    Blocking {
+        #[cbor(n = 0)]
+        refusal: RingRefusal,
+    },
 }
 
 /// The user namespace a daemon's process runs in (`user_namespaces(7)`).
-/// Wire variants: 0 `Initial`, 1 `Private` (0 `mapped`), 2 `Unread`, 3 `Unsupported`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 #[repr(u8)]
-#[serde(deny_unknown_fields)]
 pub enum UserNamespace {
     /// The initial namespace, by the inode of `/proc/self/ns/user`: no
     /// unprivileged process holds a capability over the daemon.
-    Initial = 0,
+    #[cbor(n = 0)]
+    Initial,
     /// Another namespace, mapping `mapped` uids (`/proc/self/uid_map`):
     /// the one a per-user service manager makes for a unit with a mount
     /// or network namespace setting maps one, and its owner's processes
     /// hold every capability over the daemon.
-    Private { mapped: u64 } = 1,
+    #[cbor(n = 1)]
+    Private {
+        #[cbor(n = 0)]
+        mapped: u64,
+    },
     /// The namespace is not read: the kernel or a security module refused
     /// the process `/proc/self/ns/user`, and its uid map is the initial
     /// namespace's or is refused too. The daemon logs the refusal and runs.
-    Unread = 2,
+    #[cbor(n = 2)]
+    Unread,
     /// The platform has no user namespaces.
-    Unsupported = 3,
+    #[cbor(n = 3)]
+    Unsupported,
 }
 
 /// What a daemon's process runs under beside its confinement, read before
 /// its sandbox applies.
-/// Wire keys: 0 `transport_io`, 1 `user_namespace`, 2 `custody_home`,
-/// 3 `unit_unenforced`, 4 `process_unenforced`, 5 `helper_unenforced`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct ProcessEnforcement {
+    #[cbor(n = 0)]
     pub transport_io: TransportIo,
+    #[cbor(n = 1)]
     pub user_namespace: UserNamespace,
     /// The home directory custody's user policy is bounded at, as the
-    /// account database records it; `None`: custody judges every directory
-    /// from `/`.
-    #[serde(with = "super::exact::native_path::optional")]
-    pub custody_home: Option<std::path::PathBuf>,
-    /// The unit protections that are not in effect in the process, in the
-    /// order of [`UnitProtection::ALL`].
-    pub unit_unenforced: Vec<UnitProtection>,
-    /// The process protections that are not in effect, in the order of
-    /// [`ProcessProtection::ALL`].
-    pub process_unenforced: Vec<ProcessProtection>,
-    /// The helper protections that are not in effect for the process, in
-    /// the order of [`HelperProtection::ALL`]: every one for a process the
-    /// user's service manager runs, and for a service the storage helper
-    /// started, those the helper stated to it.
-    pub helper_unenforced: Vec<HelperProtection>,
-}
-
-/// The protections of `floor` among `unenforced`, each once, in the
-/// protections' own order: what runs without what the configuration
-/// requires. The one comparison of every floor of `[global.sandbox]`.
-fn below_floor<P: Floored>(floor: &[P], unenforced: &[P]) -> Vec<P> {
-    let mut below: Vec<P> = floor
-        .iter()
-        .copied()
-        .filter(|protection| unenforced.contains(protection))
-        .collect();
-    below.sort_unstable();
-    below.dedup();
-    below
+    /// account database records it, in its exact spelling; `None`: custody
+    /// judges every directory from `/`.
+    #[cbor(n = 2)]
+    pub custody_home: Option<super::exact::NativePath>,
+    /// The unit protections that are not in effect in the process.
+    #[cbor(n = 3)]
+    pub unit_unenforced: UnitProtections,
+    /// The process protections that are not in effect.
+    #[cbor(n = 4)]
+    pub process_unenforced: ProcessProtections,
+    /// The helper protections that are not in effect for the process:
+    /// every one for a process the user's service manager runs, and for a
+    /// service the storage helper started, those the helper stated to it.
+    #[cbor(n = 5)]
+    pub helper_unenforced: HelperProtections,
 }
 
 /// The configuration layers that set a floor, as one phrase: `set by
@@ -821,7 +814,7 @@ pub fn set_by(layers: &[std::path::PathBuf]) -> String {
 /// platform that applies a sandbox, a daemon at its start, the doctor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Floor<P: Floored> {
-    protections: Vec<P>,
+    protections: P::Set,
     /// The layers that name a protection, in loading order. Stated by the
     /// loader, never read from a file.
     origins: Vec<std::path::PathBuf>,
@@ -829,29 +822,25 @@ pub struct Floor<P: Floored> {
 
 impl<P: Floored> Default for Floor<P> {
     fn default() -> Self {
-        Self {
-            protections: Vec::new(),
-            origins: Vec::new(),
-        }
+        Self::stated(P::Set::default())
     }
 }
 
 impl<P: Floored> Floor<P> {
-    /// A single layer in declaration order, including repetitions. Only
-    /// [`Self::raise`] attributes a source and merges it into policy.
+    /// What one configuration layer states, before [`Self::raise`]
+    /// attributes it to its layer and merges it into policy.
     #[must_use]
-    pub fn stated(protections: Vec<P>) -> Self {
+    pub fn stated(protections: P::Set) -> Self {
         Self {
             protections,
             origins: Vec::new(),
         }
     }
 
-    /// The protections the floor names: as one file states them, or, of a
-    /// loaded configuration, each once in the kind's own order.
+    /// The protections the floor names.
     #[must_use]
-    pub fn protections(&self) -> &[P] {
-        &self.protections
+    pub fn protections(&self) -> P::Set {
+        self.protections
     }
 
     /// The layers that set it, as the one phrase [`set_by`] returns.
@@ -860,25 +849,21 @@ impl<P: Floored> Floor<P> {
         set_by(&self.origins)
     }
 
-    /// Add what the layer at `path` states to the floor, in the kind's
-    /// own order, and record the layer where it states any.
+    /// Add what the layer at `path` states to the floor, and record the
+    /// layer where it states any.
     pub fn raise(&mut self, path: &std::path::Path, stated: &Self) {
-        for protection in &stated.protections {
-            if !self.protections.contains(protection) {
-                self.protections.push(*protection);
-            }
-        }
+        self.protections = self.protections.union(stated.protections);
         if !stated.protections.is_empty() {
             self.origins.push(path.to_path_buf());
         }
-        self.protections.sort_unstable();
     }
 
-    /// The protections of the floor among `unenforced`, each once, in the
-    /// kind's own order.
+    /// The protections of the floor among `unenforced`: what runs without
+    /// what the configuration requires. The one comparison of every floor
+    /// of `[global.sandbox]`.
     #[must_use]
-    pub fn below(&self, unenforced: &[P]) -> Vec<P> {
-        below_floor(&self.protections, unenforced)
+    pub fn below(&self, unenforced: P::Set) -> P::Set {
+        self.protections.intersection(unenforced)
     }
 
     /// Hold what is not in effect to the floor: the one statement of
@@ -892,16 +877,16 @@ impl<P: Floored> Floor<P> {
     /// `measured`, and each protection as [`describe`] states it.
     /// `measured` is the fact the reporter read on this host, as a
     /// sentence: `Host runs Linux 6.8.12.` Empty where it read none.
-    pub fn hold(&self, unenforced: &[P], measured: &str) -> Result<(), String> {
+    pub fn hold(&self, unenforced: P::Set, measured: &str) -> Result<(), String> {
         let below = self.below(unenforced);
         if below.is_empty() {
             return Ok(());
         }
         Err(unmet(
-            &format!("[global.sandbox] {} includes {}", P::FLOOR, names(&below)),
+            &format!("[global.sandbox] {} includes {}", P::FLOOR, names(below)),
             &self.origin(),
             measured,
-            &describe(&below),
+            &describe(below),
         ))
     }
 }
@@ -943,17 +928,15 @@ pub trait Level: Copy + Ord + Default + std::fmt::Display + 'static {
 }
 
 /// One floor of a [`Level`]: the strictest level any configuration layer
-/// states, and the layers that state one above the default. A file states
-/// it as the level. The loader raises it from every layer, so it only
-/// tightens. Every reader of the floor holds this one object, as every
-/// reader of a set of protections holds a [`Floor`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+/// states, and the layers that state one above the default. The loader
+/// raises it from every layer, so it only tightens. Every reader of the
+/// floor holds this one object, as every reader of a set of protections
+/// holds a [`Floor`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Minimum<L: Level> {
     level: L,
     /// The layers that state a level above the default, in loading order.
     /// Stated by the loader, never read from a file.
-    #[serde(skip)]
     origins: Vec<std::path::PathBuf>,
 }
 
@@ -1000,23 +983,14 @@ impl<L: Level> Minimum<L> {
     }
 }
 
-/// The floor at `level` that no layer set: a test's.
+/// The floor at `level` that no layer is recorded for: what one layer states
+/// before it is raised into the configuration's.
 impl<L: Level> From<L> for Minimum<L> {
     fn from(level: L) -> Self {
         Self {
             level,
             origins: Vec::new(),
         }
-    }
-}
-
-/// The floor that names `protections` and that no layer set: a test's.
-impl<P: Floored> From<&[P]> for Floor<P> {
-    fn from(protections: &[P]) -> Self {
-        let mut floor = Self::stated(protections.to_vec());
-        floor.protections.sort_unstable();
-        floor.protections.dedup();
-        floor
     }
 }
 
@@ -1048,9 +1022,9 @@ impl ProcessEnforcement {
             .map_or_else(|| "unbounded".to_owned(), |home| home.display().to_string());
         format!(
             "io={io} user-namespace={namespace} custody-home={home} {} {} {}",
-            enforced("unit", daemon.unit_protections(), &self.unit_unenforced),
-            enforced("process", &ProcessProtection::ALL, &self.process_unenforced),
-            enforced("helper", &HelperProtection::ALL, &self.helper_unenforced)
+            enforced("unit", daemon.unit_protections(), self.unit_unenforced),
+            enforced("process", ProcessProtections::ALL, self.process_unenforced),
+            enforced("helper", HelperProtections::ALL, self.helper_unenforced)
         )
     }
 
@@ -1059,7 +1033,7 @@ impl ProcessEnforcement {
     /// cause. The system's runs it where the storage helper serves it.
     #[must_use]
     pub fn manager(&self) -> &'static str {
-        if self.helper_unenforced.contains(&HelperProtection::Serving) {
+        if self.helper_unenforced.contains(HelperProtection::Serving) {
             "The user service manager runs the daemon."
         } else {
             "The system service manager runs the daemon."
@@ -1083,11 +1057,11 @@ impl ProcessEnforcement {
 
 /// What a daemon runs under, as it announced it: its confinement and its
 /// process's enforcement.
-/// Wire keys: 0 `confinement`, 1 `process`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, CBORBoundedEncodable, CBORBoundedDecodable)]
 pub struct DaemonEnforcement {
+    #[cbor(n = 0)]
     pub confinement: Confinement,
+    #[cbor(n = 1)]
     pub process: ProcessEnforcement,
 }
 
@@ -1106,8 +1080,8 @@ impl Confinement {
                 enforcement.kernel.landlock,
                 enforced(
                     "kernel",
-                    &SandboxProtection::ALL,
-                    &enforcement.kernel.unenforced
+                    SandboxProtections::ALL,
+                    enforcement.kernel.unenforced
                 )
             ),
             Self::UnitOnly | Self::Unsupported => format!("confinement={}", self.kind()),
@@ -1128,7 +1102,7 @@ impl std::fmt::Display for Confinement {
             let floor = if enforcement.required.is_empty() {
                 "unset".to_owned()
             } else {
-                names(&enforcement.required)
+                names(enforcement.required)
             };
             write!(
                 f,
@@ -1148,28 +1122,53 @@ impl std::fmt::Display for Confinement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::exact::NativePath;
+    use crate::v1::exact::test_seams::{refuses, vector, wire_cases};
+
+    fn kernel(members: &[SandboxProtection]) -> SandboxProtections {
+        SandboxProtections::of(members)
+    }
+
+    fn units(members: &[UnitProtection]) -> UnitProtections {
+        UnitProtections::of(members)
+    }
+
+    fn helpers(members: &[HelperProtection]) -> HelperProtections {
+        HelperProtections::of(members)
+    }
 
     #[test]
-    fn helper_protections_have_one_binary_spelling() {
-        #[derive(Serialize)]
-        struct Protections(Vec<HelperProtection>);
-        impl crate::v1::exact::Payload for Protections {
-            type Storage = Vec<u8>;
-        }
-        let protections = Protections(vec![
-            HelperProtection::Serving,
-            HelperProtection::ListenerOptions,
-            HelperProtection::DescriptorRefusal,
-        ]);
-        let bytes = b"\x03\x00\x01\x02";
-        assert_eq!(crate::v1::exact::encode(&protections).unwrap(), bytes);
-        assert_eq!(
-            crate::v1::exact::decode::<Vec<HelperProtection>>(bytes).unwrap(),
-            protections.0
+    fn a_set_of_protections_is_the_integer_of_its_members_bits() {
+        vector(&HelperProtections::ALL, &[0x07]);
+        vector(&HelperProtections::EMPTY, &[0x00]);
+        vector(
+            &helpers(&[
+                HelperProtection::DescriptorRefusal,
+                HelperProtection::Serving,
+                HelperProtection::Serving,
+            ]),
+            &[0x05],
         );
-        for invalid in [b"\x01\x03".as_slice(), b"\x02\x01", b"\x01\x02\x00"] {
-            assert!(crate::v1::exact::decode::<Vec<HelperProtection>>(invalid).is_err());
-        }
+        // Nine kernel protections: bits 0 to 8.
+        vector(&SandboxProtections::ALL, &[0x19, 0x01, 0xff]);
+        vector(&ProcessProtections::ALL, &[0x01]);
+        vector(&UnitProtections::ALL, &[0x0f]);
+        vector(&PeerAttestations::ALL, &[0x0f]);
+        // A bit no member has, and a list of members in a set's place.
+        refuses::<HelperProtections>(&[0x08]);
+        refuses::<SandboxProtections>(&[0x19, 0x02, 0x00]);
+        refuses::<ProcessProtections>(&[0x02]);
+        refuses::<HelperProtections>(&[0x83, 0x00, 0x01, 0x02]);
+        // A repeat is a mistake where a set is declared member by member.
+        assert_eq!(
+            HelperProtections::new([HelperProtection::Serving; 2]),
+            Err("repeated helper protection")
+        );
+        let serving = HelperProtections::from(HelperProtection::Serving);
+        assert_eq!(serving.len(), 1);
+        assert_eq!(HelperProtections::ALL.intersection(serving), serving);
+        assert_eq!(serving.union(HelperProtections::EMPTY), serving);
+        assert!(HelperProtections::EMPTY.is_empty());
     }
 
     #[test]
@@ -1179,10 +1178,113 @@ mod tests {
                 SandboxProtection::named(protection.name()),
                 Some(protection)
             );
-            let json = serde_json::to_vec(protection.name()).unwrap();
-            assert!(crate::v1::archive::decode::<SandboxProtection>(&json).is_err());
+            // The name as a text is no protection on the wire.
+            let name = protection.name().as_bytes();
+            let mut text = vec![0x60 | u8::try_from(name.len()).unwrap()];
+            text.extend_from_slice(name);
+            refuses::<SandboxProtection>(&text);
         }
         assert_eq!(SandboxProtection::named("sockets"), None);
+    }
+
+    #[test]
+    fn a_confinement_is_its_number_and_a_sandbox_its_closed_record() {
+        // [0, {0: 1, 1: 16, 2: {0: 1, 1: 256}, 3: 32, 4: 31}]: notify is
+        // capability bit 4, udp protection bit 8 and scopes bit 5.
+        wire_cases(&[
+            (
+                &[
+                    0x82, 0x00, 0xa5, 0x00, 0x01, 0x01, 0x10, 0x02, 0xa2, 0x00, 0x01, 0x01, 0x19,
+                    0x01, 0x00, 0x03, 0x18, 0x20, 0x04, 0x18, 0x1f,
+                ][..],
+                Confinement::Sandboxed(SandboxEnforcement {
+                    architecture: Architecture::Aarch64,
+                    capabilities: crate::v1::DaemonCapabilities::new([
+                        crate::v1::DaemonCapability::Notify,
+                    ])
+                    .unwrap(),
+                    kernel: KernelEnforcement {
+                        landlock: LandlockEnforcement::PartiallyEnforced,
+                        unenforced: kernel(&[SandboxProtection::Udp]),
+                    },
+                    required: kernel(&[SandboxProtection::Scopes]),
+                    allowed_calls: 31,
+                }),
+            ),
+            (&[0x01], Confinement::UnitOnly),
+            (&[0x02], Confinement::Unsupported),
+        ]);
+        // A sandbox without its kernel report, and one with a sixth field.
+        refuses::<Confinement>(&[
+            0x82, 0x00, 0xa4, 0x00, 0x01, 0x01, 0x10, 0x03, 0x00, 0x04, 0x00,
+        ]);
+        refuses::<Confinement>(&[
+            0x82, 0x00, 0xa6, 0x00, 0x01, 0x01, 0x10, 0x02, 0xa2, 0x00, 0x00, 0x01, 0x00, 0x03,
+            0x00, 0x04, 0x00, 0x05, 0x00,
+        ]);
+    }
+
+    #[test]
+    fn a_process_report_keeps_its_home_as_bytes_or_omits_it() {
+        let report = |custody_home| ProcessEnforcement {
+            transport_io: TransportIo::Blocking {
+                refusal: RingRefusal::Absent,
+            },
+            user_namespace: UserNamespace::Private { mapped: 1 },
+            custody_home,
+            unit_unenforced: UnitProtections::EMPTY,
+            process_unenforced: ProcessProtections::ALL,
+            helper_unenforced: HelperProtections::ALL,
+        };
+        // {0: [1, {0: 1}], 1: [1, {0: 1}], 2: h'/home/alice', 3: 0, 4: 1,
+        //  5: 7}
+        let io = [0x82, 0x01, 0xa1, 0x00, 0x01];
+        let rest = [0x03, 0x00, 0x04, 0x01, 0x05, 0x07];
+        vector(
+            &report(Some(NativePath::new("/home/alice").unwrap())),
+            &[
+                &[0xa6, 0x00][..],
+                &io,
+                &[0x01],
+                &io,
+                b"\x02\x4b/home/alice",
+                &rest,
+            ]
+            .concat(),
+        );
+        vector(
+            &report(None),
+            &[&[0xa5, 0x00][..], &io, &[0x01], &io, &rest].concat(),
+        );
+        vector(
+            &DaemonEnforcement {
+                confinement: Confinement::UnitOnly,
+                process: report(None),
+            },
+            &[
+                &[0xa2, 0x00, 0x01, 0x01, 0xa5, 0x00][..],
+                &io,
+                &[0x01],
+                &io,
+                &rest,
+            ]
+            .concat(),
+        );
+        // A home as a text, and an empty one.
+        refuses::<ProcessEnforcement>(
+            &[
+                &[0xa6, 0x00][..],
+                &io,
+                &[0x01],
+                &io,
+                b"\x02\x6b/home/alice",
+                &rest,
+            ]
+            .concat(),
+        );
+        refuses::<ProcessEnforcement>(
+            &[&[0xa6, 0x00][..], &io, &[0x01], &io, &[0x02, 0x40], &rest].concat(),
+        );
     }
 
     #[test]
@@ -1196,12 +1298,12 @@ mod tests {
             .unwrap(),
             kernel: KernelEnforcement {
                 landlock: LandlockEnforcement::PartiallyEnforced,
-                unenforced: vec![SandboxProtection::PathnameSockets, SandboxProtection::Udp],
+                unenforced: kernel(&[SandboxProtection::PathnameSockets, SandboxProtection::Udp]),
             },
-            required: vec![],
+            required: SandboxProtections::EMPTY,
             allowed_calls: 3,
         };
-        let partial = Confinement::Sandboxed(enforcement.clone());
+        let partial = Confinement::Sandboxed(enforcement);
         assert_eq!(
             partial.summary(),
             "confinement=sandboxed landlock=partially-enforced kernel-enforced=7/9 \
@@ -1216,9 +1318,9 @@ mod tests {
         let whole = Confinement::Sandboxed(SandboxEnforcement {
             kernel: KernelEnforcement {
                 landlock: LandlockEnforcement::FullyEnforced,
-                unenforced: vec![],
+                unenforced: SandboxProtections::EMPTY,
             },
-            required: vec![SandboxProtection::Filesystem, SandboxProtection::Udp],
+            required: kernel(&[SandboxProtection::Udp, SandboxProtection::Filesystem]),
             ..enforcement
         });
         assert_eq!(
@@ -1239,17 +1341,28 @@ mod tests {
     #[test]
     fn a_kind_is_stated_by_its_count_enforced_and_what_is_not() {
         use UnitProtection::{Home, Network, SessionBus, System};
-        assert_eq!(enforced("unit", &[System, Home], &[]), "unit-enforced=2/2");
         assert_eq!(
-            enforced("unit", &[System, Home], &[SessionBus, Network]),
+            enforced("unit", units(&[System, Home]), UnitProtections::EMPTY),
             "unit-enforced=2/2"
         );
         assert_eq!(
-            enforced("unit", &UnitProtection::ALL, &[Home, Network]),
+            enforced(
+                "unit",
+                units(&[System, Home]),
+                units(&[SessionBus, Network])
+            ),
+            "unit-enforced=2/2"
+        );
+        assert_eq!(
+            enforced("unit", UnitProtections::ALL, units(&[Network, Home])),
             "unit-enforced=2/4 unit-not-enforced=home,network"
         );
         assert_eq!(
-            enforced::<ProcessProtection>("process", &[], &[]),
+            enforced(
+                "process",
+                ProcessProtections::EMPTY,
+                ProcessProtections::EMPTY
+            ),
             "process-enforced=0/0"
         );
     }
@@ -1261,10 +1374,10 @@ mod tests {
                 refusal: RingRefusal::Absent,
             },
             user_namespace: UserNamespace::Private { mapped: 1 },
-            custody_home: Some("/home/alice".into()),
-            unit_unenforced: vec![],
-            process_unenforced: vec![ProcessProtection::Untraceable],
-            helper_unenforced: HelperProtection::ALL.to_vec(),
+            custody_home: Some(NativePath::new("/home/alice").unwrap()),
+            unit_unenforced: UnitProtections::EMPTY,
+            process_unenforced: ProcessProtections::ALL,
+            helper_unenforced: HelperProtections::ALL,
         };
         assert_eq!(
             enforcement.fields(crate::v1::Daemon::Secrets),
@@ -1276,9 +1389,9 @@ mod tests {
             transport_io: TransportIo::Ring,
             user_namespace: UserNamespace::Initial,
             custody_home: None,
-            unit_unenforced: vec![UnitProtection::System, UnitProtection::Network],
-            process_unenforced: vec![],
-            helper_unenforced: vec![HelperProtection::ListenerOptions],
+            unit_unenforced: units(&[UnitProtection::System, UnitProtection::Network]),
+            process_unenforced: ProcessProtections::EMPTY,
+            helper_unenforced: helpers(&[HelperProtection::ListenerOptions]),
         };
         // The secrets daemon declares a network namespace and the launcher
         // none: the same process counts it for the one alone.
@@ -1330,10 +1443,15 @@ mod tests {
                     assert!(action.ends_with('.'), "{action}");
                 }
             }
-            assert_eq!(named::<C>(&names(C::ALL)).unwrap(), C::ALL);
-            assert_eq!(names::<C>(&[]), "none");
+            // A set reads its members in the kind's order, and its names
+            // are read back as the set they were written from.
+            let every: C::Set = C::ALL.iter().copied().collect();
+            assert_eq!(every.members().collect::<Vec<_>>(), C::ALL);
+            assert_eq!(every.len(), C::ALL.len());
+            assert_eq!(named::<C>(&names(every)), Ok(every));
+            assert_eq!(names(C::Set::default()), "none");
             for empty in ["none", ""] {
-                assert_eq!(named::<C>(empty), Ok(Vec::new()));
+                assert_eq!(named::<C>(empty), Ok(C::Set::default()));
             }
             assert_eq!(named::<C>("no-such-member"), Err("no-such-member".into()));
         }
@@ -1375,23 +1493,24 @@ mod tests {
     fn a_floors_failure_names_its_key_its_origin_and_what_is_below_it() {
         use UnitProtection::{Home, Network, System};
         /// The floor a layer `a` raises to `protections`.
-        fn raised<P: Floored>(protections: &[P]) -> Floor<P> {
+        fn raised<P: Floored>(protections: P::Set) -> Floor<P> {
             let mut floor = Floor::default();
-            floor.raise(std::path::Path::new("a"), &Floor::from(protections));
+            floor.raise(std::path::Path::new("a"), &Floor::stated(protections));
             floor
         }
-        assert_eq!(raised(&[System]).hold(&[Network], ""), Ok(()));
+        let unit = raised::<UnitProtection>;
+        assert_eq!(unit(units(&[System])).hold(units(&[Network]), ""), Ok(()));
         let unset = Floor::<UnitProtection>::default();
-        assert_eq!(unset.hold(&UnitProtection::ALL, ""), Ok(()));
+        assert_eq!(unset.hold(UnitProtections::ALL, ""), Ok(()));
         assert_eq!(unset.origin(), "default");
         // A layer that states none raises nothing and is no origin.
-        let mut stated_none = raised(&[System]);
+        let mut stated_none = unit(units(&[System]));
         stated_none.raise(std::path::Path::new("b"), &Floor::default());
-        assert_eq!(stated_none, raised(&[System]));
-        let floor = raised(&[Network, System, Network]);
-        assert_eq!(floor.protections(), [System, Network]);
-        assert_eq!(floor.below(&[Network, Home]), [Network]);
-        let failure = floor.hold(&[System, Home, Network], "").unwrap_err();
+        assert_eq!(stated_none, unit(units(&[System])));
+        let floor = unit(units(&[Network, System, Network]));
+        assert_eq!(floor.protections(), units(&[System, Network]));
+        assert_eq!(floor.below(units(&[Network, Home])), units(&[Network]));
+        let failure = floor.hold(units(&[System, Home, Network]), "").unwrap_err();
         assert_eq!(
             failure,
             "Policy: [global.sandbox] require_unit includes system,network. Source: a. system: \
@@ -1403,9 +1522,9 @@ mod tests {
         // A condition whose action alone states what it needs has no
         // requirement sentence. The measured fact follows the source.
         assert_eq!(
-            Floor::from(ProcessProtection::ALL.as_slice())
+            Floor::<ProcessProtection>::stated(ProcessProtections::ALL)
                 .hold(
-                    &ProcessProtection::ALL,
+                    ProcessProtections::ALL,
                     "Daemon runs in a user namespace its user owns."
                 )
                 .unwrap_err(),
@@ -1417,12 +1536,10 @@ mod tests {
         );
         // A kernel protection a namespace covers states the cover as the
         // second way to the same result.
+        let sockets = kernel(&[SandboxProtection::PathnameSockets]);
         assert_eq!(
-            raised(&[SandboxProtection::PathnameSockets])
-                .hold(
-                    &[SandboxProtection::PathnameSockets],
-                    "Host runs Linux 6.8.12."
-                )
+            raised::<SandboxProtection>(sockets)
+                .hold(sockets, "Host runs Linux 6.8.12.")
                 .unwrap_err(),
             "Policy: [global.sandbox] require includes pathname-sockets. Source: a. Cause: Host \
              runs Linux 6.8.12. pathname-sockets: not enforced. Control: Landlock limits the \
@@ -1446,12 +1563,12 @@ mod tests {
         );
         assert_eq!(SandboxProtection::Udp.mitigation(), None);
         assert_eq!(
-            raised(&HelperProtection::ALL)
+            raised::<HelperProtection>(HelperProtections::ALL)
                 .hold(
-                    &[
+                    helpers(&[
                         HelperProtection::ListenerOptions,
                         HelperProtection::DescriptorRefusal
-                    ],
+                    ]),
                     ""
                 )
                 .unwrap_err(),
@@ -1478,42 +1595,57 @@ mod tests {
         // A protection of one kind is no name of another's.
         assert_eq!(UnitProtection::named("untraceable"), None);
         assert_eq!(ProcessProtection::named("home"), None);
-        assert_eq!(describe::<UnitProtection>(&[]), "");
+        assert_eq!(describe(UnitProtections::EMPTY), "");
         assert_eq!(
-            describe(&[PeerAttestation::Pidfs]),
+            describe(PeerAttestations::from(PeerAttestation::Pidfs)),
             "pidfs: not enforced. Control: The kernel gives each pidfd an inode that names one \
              process. Remediation: Run Linux 6.9 or later."
         );
     }
 
     /// A process is below the floor by what the floor names among what is
-    /// not in effect, each once and in the protections' own order.
+    /// not in effect: a set, so each once and in the kind's own order
+    /// however either was stated.
     #[test]
     fn a_process_is_below_the_floor_by_what_the_floor_names_and_it_lacks() {
         use SandboxProtection::{Filesystem, PathnameSockets, Scopes, Udp};
         use UnitProtection::{Home, Network, SessionBus, System};
-        assert_eq!(below_floor(&[], &[System, Network]), []);
-        assert_eq!(below_floor(&[SessionBus], &[System, Network]), []);
-        assert_eq!(below_floor(&[System, Home], &[]), []);
+        let below = |floor: &[UnitProtection], unenforced: &[UnitProtection]| {
+            Floor::<UnitProtection>::stated(units(floor)).below(units(unenforced))
+        };
+        assert_eq!(below(&[], &[System, Network]), UnitProtections::EMPTY);
         assert_eq!(
-            below_floor(&[Network, Home, System, Network], &[System, Network]),
+            below(&[SessionBus], &[System, Network]),
+            UnitProtections::EMPTY
+        );
+        assert_eq!(below(&[System, Home], &[]), UnitProtections::EMPTY);
+        assert_eq!(
+            below(&[Network, Home, System, Network], &[System, Network])
+                .members()
+                .collect::<Vec<_>>(),
             [System, Network]
         );
+        let kernel_floor =
+            Floor::<SandboxProtection>::stated(kernel(&[Udp, PathnameSockets, Filesystem]));
         assert_eq!(
-            below_floor(
-                &[Udp, PathnameSockets, Filesystem],
-                &[Scopes, PathnameSockets, Udp]
-            ),
+            kernel_floor
+                .below(kernel(&[Scopes, PathnameSockets, Udp]))
+                .members()
+                .collect::<Vec<_>>(),
             [PathnameSockets, Udp]
         );
-        assert_eq!(below_floor(&[Filesystem], &[Udp]), []);
-        assert_eq!(below_floor(&[], &SandboxProtection::ALL), []);
         assert_eq!(
-            below_floor(
-                &[ProcessProtection::Untraceable],
-                &[ProcessProtection::Untraceable]
-            ),
-            [ProcessProtection::Untraceable]
+            Floor::<SandboxProtection>::stated(kernel(&[Filesystem])).below(kernel(&[Udp])),
+            SandboxProtections::EMPTY
+        );
+        assert_eq!(
+            Floor::<SandboxProtection>::default().below(SandboxProtections::ALL),
+            SandboxProtections::EMPTY
+        );
+        assert_eq!(
+            Floor::<ProcessProtection>::stated(ProcessProtections::ALL)
+                .below(ProcessProtections::ALL),
+            ProcessProtections::ALL
         );
     }
 }

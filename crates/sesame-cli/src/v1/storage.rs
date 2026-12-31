@@ -29,20 +29,22 @@
 
 use std::collections::HashMap;
 
+use dcbor::{TryClone, TryReserveError};
 use sesame_storage_protocol::v1::{
     self as protocol, ApplyRequest, AuditCustodyRequest, AuthorizeRecoveryRequest,
     BlockingExchange, CallError, CancelRequest, CustodyOperation, CustodyResult, HelperCall,
-    HelperCapability, HelperHello, InspectRequest, PrepareRequest, StatusRequest, VerifyRequest,
+    HelperHello, InspectRequest, PrepareRequest, Reply, StatusRequest, VerifyRequest,
 };
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::error::{TransportErrorKind, WorkspaceStorageError};
-use sesame_storage_types::v1::operation::{OperationState, OperationStatus, legal_transition};
-use sesame_storage_types::v1::outcome::WorkspaceStorageOutcome;
-use sesame_storage_types::v1::plan::{AuthorizedPlan, OperationId, WorkspaceStoragePlan};
+use sesame_storage_types::v1::operation::{OperationState, legal_transition};
+use sesame_storage_types::v1::plan::{AuthorizedPlan, OperationId};
 use sesame_storage_types::v1::policy::WorkspaceStorageSpec;
-use sesame_storage_types::v1::state::WorkspaceStorageState;
 use sesame_types::v1::exact::driver::Governance;
-use sesame_types::v1::{AuditCheckpoint, AuditGenesis, AuthorizationRight, GuardedRecord};
+use sesame_types::v1::{
+    AuditCheckpoint, AuditGenesis, AuthorizationRight, GuardedRecord, HelperCapabilities,
+    HelperCapability,
+};
 
 /// Opens a new authenticated transport.
 pub(crate) trait Connector: Send + Sync + 'static {
@@ -104,16 +106,18 @@ pub(crate) trait ProofSource: Send + Sync + 'static {
 
 /// The capabilities that gate the operations this client sends: one for
 /// each of its operations.
-const REQUIRED: [HelperCapability; 8] = [
-    HelperCapability::Inspect,
-    HelperCapability::Plan,
-    HelperCapability::Apply,
-    HelperCapability::Verify,
-    HelperCapability::Status,
-    HelperCapability::Cancel,
-    HelperCapability::AuthorizeRecovery,
-    HelperCapability::AuditCustody,
-];
+fn required() -> HelperCapabilities {
+    HelperCapabilities::of(&[
+        HelperCapability::Inspect,
+        HelperCapability::Plan,
+        HelperCapability::Apply,
+        HelperCapability::Verify,
+        HelperCapability::Status,
+        HelperCapability::Cancel,
+        HelperCapability::AuthorizeRecovery,
+        HelperCapability::AuditCustody,
+    ])
+}
 
 // Only the inner result can contain a correlated refusal of this operation.
 type OperationReply<T> =
@@ -179,10 +183,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
 
     /// One typed call on the current connection. A transport failure lets
     /// go of the connection; the next call connects anew.
-    async fn call<R: HelperCall>(
-        &mut self,
-        request: R,
-    ) -> Result<R::Response, WorkspaceStorageError> {
+    async fn call<R: HelperCall>(&mut self, request: R) -> Result<Reply<R>, WorkspaceStorageError> {
         let deadline = tokio::time::Instant::now() + self.connector.timeout();
         self.call_until(deadline, request)
             .await?
@@ -193,7 +194,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
         &mut self,
         deadline: tokio::time::Instant,
         request: R,
-    ) -> OperationReply<R::Response> {
+    ) -> OperationReply<Reply<R>> {
         let (transport, hello) = self.negotiated(deadline).await?;
         let mut channel = Some(transport);
         let result = call_helper(self.owner, &mut channel, deadline, request).await;
@@ -209,7 +210,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
         deadline: Option<tokio::time::Instant>,
         obtain: impl FnOnce(&P) -> Result<Option<P::Proof>, WorkspaceStorageError> + Send + 'static,
         request: impl FnOnce(AuthorizationEvidence) -> Result<R, WorkspaceStorageError>,
-    ) -> OperationReply<R::Response> {
+    ) -> OperationReply<Reply<R>> {
         let proofs = std::sync::Arc::clone(&self.proofs);
         let (send, evidence) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel::<()>();
@@ -265,7 +266,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
         deadline: tokio::time::Instant,
         right: Option<AuthorizationRight>,
         request: impl Fn(AuthorizationEvidence) -> Result<R, WorkspaceStorageError>,
-    ) -> Result<R::Response, WorkspaceStorageError> {
+    ) -> Result<Reply<R>, WorkspaceStorageError> {
         match self
             .call_under(
                 Some(deadline),
@@ -285,7 +286,8 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
         .map_err(async_failure)
     }
 
-    /// The storage `spec` names, as the helper inspects it.
+    /// The storage `spec` names, as the helper inspects it: its reply,
+    /// which lends the state.
     ///
     /// # Errors
     ///
@@ -293,16 +295,15 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
     pub(crate) async fn inspect(
         &mut self,
         spec: &WorkspaceStorageSpec,
-    ) -> Result<WorkspaceStorageState, WorkspaceStorageError> {
-        Ok(self
-            .call(InspectRequest {
-                spec: WorkspaceStorageSpec::try_from(spec)?,
-            })
-            .await?
-            .state)
+    ) -> Result<Reply<InspectRequest>, WorkspaceStorageError> {
+        self.call(InspectRequest {
+            spec: spec.try_clone()?,
+        })
+        .await
     }
 
-    /// The helper's plan to bring storage to `spec`.
+    /// The helper's plan to bring storage to `spec`: its reply, which lends
+    /// the plan and holds its token until released.
     ///
     /// # Errors
     ///
@@ -310,17 +311,15 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
     pub(crate) async fn plan(
         &mut self,
         spec: &WorkspaceStorageSpec,
-    ) -> Result<WorkspaceStoragePlan, WorkspaceStorageError> {
-        Ok(self
-            .call(PrepareRequest {
-                spec: WorkspaceStorageSpec::try_from(spec)?,
-            })
-            .await?
-            .plan)
+    ) -> Result<Reply<PrepareRequest>, WorkspaceStorageError> {
+        self.call(PrepareRequest {
+            spec: spec.try_clone()?,
+        })
+        .await
     }
 
     /// Apply an approved plan, its authorization asked as the module
-    /// states.
+    /// states: the helper's reply, which lends the outcome.
     ///
     /// # Errors
     ///
@@ -329,26 +328,21 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
     pub(crate) async fn apply(
         &mut self,
         plan: AuthorizedPlan,
-    ) -> Result<WorkspaceStorageOutcome, WorkspaceStorageError> {
+    ) -> Result<Reply<ApplyRequest>, WorkspaceStorageError> {
         let (plan_id, token, requirement) = plan.into_parts();
-        let response = self
-            .authorized(
-                tokio::time::Instant::now() + self.connector.timeout(),
-                requirement.right(),
-                |authorization| {
-                    Ok(ApplyRequest {
-                        plan_id,
-                        token: token
-                            .as_bytes()
-                            .as_slice()
-                            .try_into()
-                            .map_err(|error| transport_error(TransportErrorKind::Framing, error))?,
-                        authorization,
-                    })
-                },
-            )
-            .await?;
-        Ok(response.outcome)
+        self.authorized(
+            tokio::time::Instant::now() + self.connector.timeout(),
+            requirement.right(),
+            // Asked at most twice: each request carries its own copy.
+            |authorization| {
+                Ok(ApplyRequest {
+                    plan_id,
+                    token: token.copied(),
+                    authorization,
+                })
+            },
+        )
+        .await
     }
 
     /// Cancel an approved plan.
@@ -373,7 +367,8 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
         }
     }
 
-    /// The status of `operation`, held to the state machine.
+    /// The status of `operation`, held to the state machine: the helper's
+    /// reply, which lends it.
     ///
     /// # Errors
     ///
@@ -382,7 +377,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
     pub(crate) async fn status(
         &mut self,
         operation: OperationId,
-    ) -> Result<OperationStatus, WorkspaceStorageError> {
+    ) -> Result<Reply<StatusRequest>, WorkspaceStorageError> {
         self.status_until(
             operation,
             tokio::time::Instant::now() + self.connector.timeout(),
@@ -394,8 +389,8 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
         &mut self,
         operation: OperationId,
         deadline: tokio::time::Instant,
-    ) -> Result<OperationStatus, WorkspaceStorageError> {
-        let status = self
+    ) -> Result<Reply<StatusRequest>, WorkspaceStorageError> {
+        let reply = self
             .call_until(
                 deadline,
                 StatusRequest {
@@ -403,8 +398,8 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
                 },
             )
             .await?
-            .map_err(async_failure)?
-            .status;
+            .map_err(async_failure)?;
+        let status = &reply.status;
         if status.operation_id != operation {
             return Err(transport_error(
                 TransportErrorKind::Mismatch,
@@ -417,7 +412,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
             &status.state,
             HashMap::try_reserve,
         )?;
-        Ok(status)
+        Ok(reply)
     }
 
     /// Authorize the recovery of an operation awaiting it: the class the
@@ -432,16 +427,20 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
     pub(crate) async fn authorize_recovery(
         &mut self,
         operation: OperationId,
-    ) -> Result<WorkspaceStorageOutcome, WorkspaceStorageError> {
+    ) -> Result<Reply<AuthorizeRecoveryRequest>, WorkspaceStorageError> {
         let deadline = tokio::time::Instant::now() + self.connector.timeout();
-        let status = self.status_until(operation, deadline).await?;
-        if !matches!(status.state, OperationState::PendingAuthorization { .. }) {
-            return Err(WorkspaceStorageError::NotPendingAuthorization {
-                operation_id: operation,
-            });
-        }
+        let right = {
+            let reply = self.status_until(operation, deadline).await?;
+            let status = &reply.status;
+            if !matches!(status.state, OperationState::PendingAuthorization { .. }) {
+                return Err(WorkspaceStorageError::NotPendingAuthorization {
+                    operation_id: operation,
+                });
+            }
+            status.authorization.right()
+        };
         let response = self
-            .authorized(deadline, status.authorization.right(), |authorization| {
+            .authorized(deadline, right, |authorization| {
                 Ok(AuthorizeRecoveryRequest {
                     operation_id: operation,
                     authorization,
@@ -454,7 +453,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
                 "recovery acknowledged another operation",
             ));
         }
-        Ok(response.outcome)
+        Ok(response)
     }
 
     /// The storage `operation` left, freshly inspected, with whether its
@@ -467,7 +466,7 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
     pub(crate) async fn verify(
         &mut self,
         operation: OperationId,
-    ) -> Result<protocol::VerifyResponse, WorkspaceStorageError> {
+    ) -> Result<Reply<VerifyRequest>, WorkspaceStorageError> {
         self.call(VerifyRequest {
             operation_id: operation,
         })
@@ -501,23 +500,23 @@ impl<'a, C: Connector, P: ProofSource> StorageClient<'a, C, P> {
                     Ok(AuditCustodyRequest {
                         installation_id: genesis.installation_id,
                         operation: CustodyOperation::Enroll {
-                            genesis: genesis.clone(),
-                            initial: initial.clone(),
+                            genesis: *genesis,
+                            initial: *initial,
                             authorization,
                         },
                     })
                 },
             )
             .await?;
-        match answer {
+        match *answer {
             CustodyResult::Retained { genesis: held, .. } if held == *genesis => Ok(()),
             CustodyResult::Retained { .. } => Err(transport_error(
                 TransportErrorKind::Mismatch,
                 "an audit enrollment answered with another genesis than the one enrolled",
             )),
-            CustodyResult::Acknowledged(_) => Err(transport_error(
+            CustodyResult::Acknowledged(_) | CustodyResult::Sealed { .. } => Err(transport_error(
                 TransportErrorKind::Mismatch,
-                "an audit enrollment answered with an acknowledgement",
+                "an audit enrollment answered with something other than what is retained",
             )),
         }
     }
@@ -531,7 +530,7 @@ fn observe_state(
     reserve: impl FnOnce(
         &mut HashMap<OperationId, OperationState>,
         usize,
-    ) -> Result<(), std::collections::TryReserveError>,
+    ) -> Result<(), TryReserveError>,
 ) -> Result<(), WorkspaceStorageError> {
     let previous = observed.get(&operation);
     if let Some(state) = previous {
@@ -541,13 +540,13 @@ fn observe_state(
         if !legal_transition(Some(state), next) {
             return Err(WorkspaceStorageError::IllegalStateTransition {
                 operation_id: operation,
-                from: Some(OperationState::try_from(state)?),
-                to: OperationState::try_from(next)?,
+                from: Some(state.try_clone()?),
+                to: next.try_clone()?,
             });
         }
     }
     let additional = usize::from(previous.is_none());
-    let retained = OperationState::try_from(next)?;
+    let retained = next.try_clone()?;
     reserve(observed, additional)?;
     observed.insert(operation, retained);
     Ok(())
@@ -585,7 +584,7 @@ async fn negotiate<T: BlockingExchange<Error = WorkspaceStorageError>>(
             &mut channel,
             &uuid::Uuid::now_v7().to_string(),
             env!("CARGO_PKG_VERSION"),
-            &REQUIRED,
+            required(),
         )
         .await
         .map_err(|error| match error {
@@ -594,7 +593,9 @@ async fn negotiate<T: BlockingExchange<Error = WorkspaceStorageError>>(
                 WorkspaceStorageError::ProtocolIncompatible(Box::new(error))
             }
         })?;
-    Ok((channel.ok_or_else(retired)?, hello))
+    // A hello is public and outlives its reply with the connection it was
+    // answered on.
+    Ok((channel.ok_or_else(retired)?, HelperHello::clone(&hello)))
 }
 
 #[derive(Clone, Copy)]
@@ -614,7 +615,7 @@ async fn call_helper<T: BlockingExchange<Error = WorkspaceStorageError>, R: Help
     channel: &mut Option<T>,
     deadline: tokio::time::Instant,
     request: R,
-) -> Result<R::Response, protocol::AsyncCallError<WorkspaceStorageError>> {
+) -> Result<Reply<R>, protocol::AsyncCallError<WorkspaceStorageError>> {
     let scope = channel
         .as_ref()
         .ok_or_else(|| CallError::Exchange(retired()))?
@@ -1188,6 +1189,15 @@ mod tests {
 
     struct Answer(Option<HelperResult>);
 
+    fn offering(capabilities: HelperCapabilities) -> HelperHello {
+        HelperHello::offering("test", capabilities).unwrap()
+    }
+
+    /// A hello that offers nothing.
+    fn negotiated() -> HelperResult {
+        HelperResult::Negotiated(offering(HelperCapabilities::EMPTY))
+    }
+
     #[tokio::test]
     async fn only_the_correlated_helper_refusal_can_request_interaction() {
         struct Local;
@@ -1231,13 +1241,7 @@ mod tests {
             result,
             Err(WorkspaceStorageError::AuthorizationRequired)
         ));
-        client.connection = Some((
-            Answer(Some(HelperResult::Negotiated(HelperHello::offering(
-                "test",
-                vec![],
-            )))),
-            HelperHello::offering("test", REQUIRED.to_vec()),
-        ));
+        client.connection = Some((Answer(Some(negotiated())), offering(required())));
         assert!(matches!(
             client
                 .call_until(tokio::time::Instant::now(), request())
@@ -1316,7 +1320,7 @@ mod tests {
             Answer(Some(HelperResult::Error(protocol::HelperError {
                 code: protocol::HelperErrorCode::AuthorizationRequired,
             }))),
-            HelperHello::offering("test", REQUIRED.to_vec()),
+            offering(required()),
         ));
         let call = client.authorized(
             tokio::time::Instant::now() + sesame_types::v1::HELPER_EXCHANGE_TIMEOUT,
@@ -1425,7 +1429,7 @@ mod tests {
                 }));
             }
             Ok(HelperResponse {
-                request_id: request.request_id,
+                request_id: Some(request.request_id.clone()),
                 result,
             }
             .encode(&owner.scope())
@@ -1435,10 +1439,7 @@ mod tests {
 
     #[tokio::test]
     async fn negotiation_retains_the_protocol_cause_and_result_names() {
-        let answer = Answer(Some(HelperResult::Negotiated(HelperHello::offering(
-            "test",
-            vec![],
-        ))));
+        let answer = Answer(Some(negotiated()));
         let owner = Governance::start();
         let deadline = tokio::time::Instant::now() + sesame_types::v1::HELPER_EXCHANGE_TIMEOUT;
         let Err(failure) = negotiate(&owner, answer, deadline).await else {

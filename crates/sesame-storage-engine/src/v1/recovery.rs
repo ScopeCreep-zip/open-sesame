@@ -22,6 +22,7 @@
 //!
 //! Proofs and authorization success are never journaled.
 
+use dcbor::TryClone;
 use sesame_storage_types::v1::authorization::AuthorizationEvidence;
 use sesame_storage_types::v1::operation::{ActionId, OperationState};
 use sesame_storage_types::v1::outcome::WorkspaceStorageOutcome;
@@ -117,7 +118,7 @@ impl<B: StorageBackend> Coordinator<B> {
             return Err(CoordinatorError::NotPendingAuthorization { operation_id });
         };
         let requirement = pending_requirement(&operation, action_id)?;
-        let recovering = ActionId::try_from(action_id)?;
+        let recovering = action_id.try_clone()?;
         drop(operation.actions);
         drop(operation.intent);
         self.authorizer.authorize(OperationAuthorization {

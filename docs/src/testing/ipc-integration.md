@@ -1,6 +1,6 @@
 # Bus Integration Tests
 
-`crates/sesame-bus/tests/v1/sessions.rs` holds 32 tests. Each one runs the bus over a real Unix socket: a hub, plus
+`crates/sesame-bus/tests/v1/sessions.rs` holds 34 tests. Each one runs the bus over a real Unix socket: a hub, plus
 daemons and the user's CLI that dial it, each under the key the hub issued it. Every session is Noise-encrypted on
 `rekindle-transport-ipc`; the bus has no plaintext path.
 
@@ -35,8 +35,13 @@ dialler has swapped sessions.
   `ServerAbsent` at once; the asker does not wait out its timeout.
 - **`a_daemons_refusal_is_its_askers_error`**: a daemon's `refuse(Unauthorized, detail)` reaches the asker as
   `AskError::Refused`, with the same refusal and detail.
-- **`a_request_another_end_serves_is_refused_where_it_arrives_and_not_handed_on`**: a session reading requests of a
-  type it does not serve refuses the request `NotServed`, naming it, and hands nothing to its reader.
+- **`only_the_intended_receiver_dispatches_each_carried_family_and_explicit_target`**: one request of each family
+  another daemon serves, and `ConfigStatus` asked of each of those daemons, is read by a session as every possible
+  receiver in turn. A receiver that does not serve it refuses it `NotServed`, naming it, and hands nothing to its
+  reader.
+- **`deferred_launcher_questions_keep_identity_deadline_and_answer`**: the launcher takes a request apart into the one
+  question it asks (`Asked::launcher`) and answers it later. Each of the six questions the window manager may ask
+  keeps its asker, its deadline and its own fields, and its refusal reaches the asker.
 - **`a_request_every_daemon_serves_is_carried_to_the_daemon_it_names`**: `DaemonRequest::ConfigStatus`, which every
   daemon serves, reaches the daemon it names as `Served::OfItself`. That holds when the CLI asks it and when the hub
   does (`ask_of_itself`). Asked of a daemon with no session, it is refused `ServerAbsent`.
@@ -118,6 +123,9 @@ dialler has swapped sessions.
   `DaemonStarted` with the same announcement under the new key's id.
 - **`a_request_in_flight_when_its_daemons_key_is_rotated_is_answered_and_the_next_goes_to_the_new_session`**: a request
   carried before the swap is answered on the session it arrived on, and the next request goes to the new session.
+- **`cancelled_answers_on_retired_and_current_sessions_do_not_replay_requests`**: a request dropped unanswered, on the
+  session before the swap or the one after, leaves its asker with `AskError::Unanswered`. The daemon is not asked it
+  again: the next request it reads is a new one.
 - **`a_subscription_follows_its_dialler_to_the_session_under_the_rotated_key`**: an `Events` subscription goes on
   across the swap.
 - **`a_session_still_under_the_key_before_is_closed_when_its_rotation_ends`**: `finalize_rotation` closes a session

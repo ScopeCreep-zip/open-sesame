@@ -12,15 +12,17 @@ pub mod mount;
 pub mod verify;
 
 use error::MounterError;
+use sesame_types::v1::exact::driver::Governance;
 
-/// Runs the mounter once. Returns success only after the enrolled volume
-/// is mounted and verified.
-pub fn run() -> ExitCode {
+/// Runs the mounter once, reading the enrollment under the binary's
+/// `owner`. Returns success only after the enrolled volume is mounted and
+/// verified.
+pub fn run(owner: Governance) -> ExitCode {
     if let Err(error) = sesame_logging::v1::install(sesame_logging::v1::Process::Mounter) {
         eprintln!("sesame-storage-mounter: {error}");
         return ExitCode::FAILURE;
     }
-    match mount_enrolled() {
+    match mount_enrolled(owner) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %error, "workspace mount failed");
@@ -43,11 +45,11 @@ fn require_no_arguments() -> Result<(), MounterError> {
 /// state directory under root-private custody, canonical `/workspace`),
 /// read as the helper's backend reads it, then mounted and verified.
 #[cfg(target_os = "macos")]
-fn mount_enrolled() -> Result<(), MounterError> {
+fn mount_enrolled(owner: Governance) -> Result<(), MounterError> {
     use sesame_storage_enrollment::v1::store::EnrollmentStore;
 
     require_no_arguments()?;
-    let store = EnrollmentStore::installed();
+    let store = EnrollmentStore::installed(std::sync::Arc::new(owner));
     let enrollment = store
         .load()?
         .ok_or_else(|| MounterError::EnrollmentAbsent { path: store.path() })?;
@@ -63,8 +65,10 @@ fn mount_enrolled() -> Result<(), MounterError> {
     Ok(())
 }
 
+// The enrollment is macOS's; elsewhere there is nothing for the owner to
+// read under.
 #[cfg(not(target_os = "macos"))]
-fn mount_enrolled() -> Result<(), MounterError> {
+fn mount_enrolled(_owner: Governance) -> Result<(), MounterError> {
     require_no_arguments()?;
     Err(MounterError::UnsupportedPlatform)
 }

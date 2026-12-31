@@ -7,8 +7,9 @@
 //! neither its uid map nor the account database.
 
 use sesame_layout::v1::Layout;
+use sesame_types::v1::exact::NativePath;
 use sesame_types::v1::{
-    HelperProtection, ProcessEnforcement, ProcessProtection, UnitProtection, UserNamespace,
+    HelperProtections, ProcessEnforcement, ProcessProtections, UnitProtections, UserNamespace,
 };
 
 /// This process's enforcement, fixed by [`fix`].
@@ -16,12 +17,12 @@ static PROCESS: std::sync::OnceLock<ProcessEnforcement> = std::sync::OnceLock::n
 
 /// The helper protections that are not in effect for this process, stated
 /// by [`state_helper`].
-static HELPER: std::sync::OnceLock<Vec<HelperProtection>> = std::sync::OnceLock::new();
+static HELPER: std::sync::OnceLock<HelperProtections> = std::sync::OnceLock::new();
 
 /// State the helper protections that are not in effect for this process,
 /// as `crate::v1::service::enter` learned them at its start. The first
 /// statement stands.
-pub(crate) fn state_helper(unenforced: Vec<HelperProtection>) {
+pub(crate) fn state_helper(unenforced: HelperProtections) {
     HELPER.get_or_init(|| unenforced);
 }
 
@@ -41,7 +42,7 @@ pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessEnforcement
     }
     let helper_unenforced = HELPER
         .get()
-        .cloned()
+        .copied()
         .context("Helper protections unset. startup runs before confine.")?;
     let custody_home = custody_home();
     let user_namespace = user_namespace(layout)?;
@@ -57,10 +58,9 @@ pub(crate) fn fix(layout: &Layout) -> anyhow::Result<&'static ProcessEnforcement
 }
 
 /// The process protections that are not in effect in this process
-/// (`sesame_platform_linux::v1::security::untraceable`), in the order of
-/// [`ProcessProtection::ALL`]. A platform with no read of them reports
-/// each not in effect.
-fn process_unenforced(layout: &Layout, namespace: UserNamespace) -> Vec<ProcessProtection> {
+/// (`sesame_platform_linux::v1::security::untraceable`). A platform with no
+/// read of them reports each not in effect.
+fn process_unenforced(layout: &Layout, namespace: UserNamespace) -> ProcessProtections {
     #[cfg(target_os = "linux")]
     {
         let initial = match namespace {
@@ -73,15 +73,15 @@ fn process_unenforced(layout: &Layout, namespace: UserNamespace) -> Vec<ProcessP
             .map(|proc| proc.join("sys/kernel/yama/ptrace_scope"))
             .and_then(|path| std::fs::read_to_string(path).ok());
         if sesame_platform_linux::v1::security::untraceable(initial, scope.as_deref()) {
-            Vec::new()
+            ProcessProtections::EMPTY
         } else {
-            ProcessProtection::ALL.to_vec()
+            ProcessProtections::ALL
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (layout, namespace);
-        ProcessProtection::ALL.to_vec()
+        ProcessProtections::ALL
     }
 }
 
@@ -205,17 +205,16 @@ fn is_initial_map(uid_map: &str) -> bool {
 const ROOT: &str = "/";
 
 /// The namespace protections that are not in effect in this process
-/// (`sesame_platform_linux::v1::unit`), whatever its unit states, in the
-/// order of [`UnitProtection::ALL`]. `home` is the account's home
-/// directory.
-fn unit_unenforced(layout: &Layout, home: Option<&std::path::Path>) -> Vec<UnitProtection> {
+/// (`sesame_platform_linux::v1::unit`), whatever its unit states. `home` is
+/// the account's home directory.
+fn unit_unenforced(layout: &Layout, home: Option<&std::path::Path>) -> UnitProtections {
     #[cfg(target_os = "linux")]
     {
         use sesame_platform_linux::v1::unit::{Places, unenforced};
         let session_bus = layout.session_bus_socket().ok();
         let interfaces = layout.proc_root().map(|proc| proc.join("self/net/dev"));
         unenforced(
-            &UnitProtection::ALL,
+            UnitProtections::ALL,
             &Places {
                 root: std::path::Path::new(ROOT),
                 home,
@@ -227,15 +226,22 @@ fn unit_unenforced(layout: &Layout, home: Option<&std::path::Path>) -> Vec<UnitP
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (layout, home);
-        UnitProtection::ALL.to_vec()
+        UnitProtections::ALL
     }
 }
 
-/// The home directory custody's user policy is bounded at.
-fn custody_home() -> Option<std::path::PathBuf> {
+/// The home directory custody's user policy is bounded at, in its exact
+/// spelling. A home no system call accepts, an empty one or one holding a
+/// NUL, bounds nothing: it is logged and custody is reported unbounded.
+fn custody_home() -> Option<NativePath> {
     #[cfg(unix)]
     {
-        sesame_platform_unix::v1::custody::user_home().map(std::path::Path::to_path_buf)
+        let home = sesame_platform_unix::v1::custody::user_home()?;
+        let spelled = NativePath::new(home);
+        if spelled.is_err() {
+            tracing::warn!("The account's home directory is no path, custody is unbounded");
+        }
+        spelled.ok()
     }
     #[cfg(not(unix))]
     {
@@ -336,15 +342,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_namespace_protections_are_read_at_the_layouts_places() {
-        use UnitProtection::{Home, Network, SessionBus, System};
+        use sesame_types::v1::UnitProtection::{Home, Network, SessionBus};
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let layout = Layout::under(root.path());
-        let without_the_root = |home: Option<&std::path::Path>| -> Vec<UnitProtection> {
+        let beside_the_root = UnitProtections::of(&[Home, SessionBus, Network]);
+        let without_the_root = |home: Option<&std::path::Path>| {
             unit_unenforced(&layout, home)
-                .into_iter()
-                .filter(|protection| *protection != System)
-                .collect()
+                .intersection(beside_the_root)
+                .members()
+                .collect::<Vec<_>>()
         };
         // No home named, no bus at its path, no interface list.
         assert_eq!(without_the_root(None), [Home, Network]);
@@ -375,13 +382,13 @@ mod tests {
         for namespace in [UserNamespace::Private { mapped: 1 }, UserNamespace::Unread] {
             assert_eq!(
                 process_unenforced(&layout, namespace),
-                [ProcessProtection::Untraceable],
+                ProcessProtections::ALL,
                 "no Yama"
             );
             std::fs::write(yama.join("ptrace_scope"), "1\n").unwrap();
             assert_eq!(
                 process_unenforced(&layout, namespace),
-                [ProcessProtection::Untraceable],
+                ProcessProtections::ALL,
                 "scope 1"
             );
             std::fs::write(yama.join("ptrace_scope"), "3\n").unwrap();

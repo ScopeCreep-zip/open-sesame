@@ -9,8 +9,10 @@ use crate::v1::render::OverlayTheme;
 use crate::v1::surface::wayland::{self, OverlayCmd, OverlayEvent};
 use crate::v1::winlist::Refresh;
 use anyhow::Context;
+use dcbor::TryClone;
 use sesame_bus::v1::dialler::{Asked, Dialler};
 use sesame_config::v1::{Config, WmConfig};
+use sesame_types::v1::exact::identifier::Identifier;
 use sesame_types::v1::{
     ApplicationFailure, LauncherRequest, OverlayRequest, PrivateCause, REPLY_TIMEOUT, Reply,
     ResolvedApps, SecurityLevel, WindowManagerRequest,
@@ -142,20 +144,27 @@ impl Respawns {
 /// to, as the launcher answers `LaunchDefaultApps` on `client`'s session;
 /// `None` (logged) when it gives no answer, which leaves the previous
 /// resolution standing.
-async fn resolved_apps(client: Dialler, launch_names: Vec<String>) -> Option<ResolvedApps> {
+async fn resolved_apps(client: Dialler, launch_names: Vec<Identifier>) -> Option<ResolvedApps> {
     let request = LauncherRequest::LaunchDefaultApps { launch_names }.into();
     match client
         .ask(&request, SecurityLevel::Internal, REPLY_TIMEOUT)
         .await
     {
-        Ok(Reply::LaunchDefaultApps { resolved }) => Some(resolved),
-        Ok(other) => {
-            tracing::warn!(
-                reply = other.name(),
-                "the launcher answered LaunchDefaultApps with another reply"
-            );
-            None
-        }
+        Ok(reply) => match &*reply {
+            Reply::LaunchDefaultApps { resolved } => resolved
+                .try_clone()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "no storage for the default applications; the previous resolution stands");
+                })
+                .ok(),
+            other => {
+                tracing::warn!(
+                    reply = other.name(),
+                    "the launcher answered LaunchDefaultApps with another reply"
+                );
+                None
+            }
+        },
         Err(error) => {
             tracing::warn!(%error, "default applications unavailable; the previous resolution stands");
             None
@@ -331,7 +340,7 @@ impl Runtime {
                 Reply::WmListWindows { windows }
             }
             WindowManagerRequest::WmActivateWindow { window_id } => Reply::WmActivateWindow {
-                success: self.activate_by_id(window_id).await,
+                success: self.activate_by_id(window_id.as_str()).await,
             },
             WindowManagerRequest::WmHints => {
                 let config = self.controller_config().await;

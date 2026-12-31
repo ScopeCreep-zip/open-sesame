@@ -7,6 +7,6 @@ error: no rules expected identifier `unknown`
 note: while trying to match `allow`
  --> src/v1/ids.rs
   |
-  |     (@nil $name:ident, allow) => {
-  |                        ^^^^^
+  |     (@nil $attrs:tt $name:ident, allow) => {
+  |                                  ^^^^^
   = note: this error originates in the macro `sesame_types::v1_uuid_identifier` (in Nightly builds, run with -Z macro-backtrace for more info)

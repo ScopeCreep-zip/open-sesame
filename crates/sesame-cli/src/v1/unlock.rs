@@ -3,6 +3,7 @@
 
 use crate::v1::style::Paint as _;
 use anyhow::Context;
+use dcbor::TryClone;
 use sesame_auth::v1::{AuthInteraction, FactorProgress, VaultAuthBackend, VaultKeying};
 use sesame_bus::v1::dialler::Dialler;
 use sesame_layout::v1::Layout;
@@ -27,8 +28,8 @@ pub(crate) async fn submit_factor(
 ) -> anyhow::Result<FactorProgress> {
     let factor_id = outcome.factor_id;
     let request = outcome.into_factor_submit(profile)?;
-    let progress =
-        FactorProgress::from_response(rpc(client, request, SecurityLevel::SecretsOnly).await?)?;
+    let reply = rpc(client, request, SecurityLevel::SecretsOnly).await?;
+    let progress = FactorProgress::from_response(&reply)?;
     match &progress {
         FactorProgress::Unlocked => println!(
             "{}",
@@ -41,13 +42,8 @@ pub(crate) async fn submit_factor(
         FactorProgress::MoreRequired => {
             tracing::debug!(%profile, %factor_id, "factor accepted, more required");
         }
-        FactorProgress::Rejected {
-            reason: Some(reason),
-        } => {
+        FactorProgress::Rejected(reason) => {
             anyhow::bail!("factor {factor_id} rejected for vault '{profile}': {reason}")
-        }
-        FactorProgress::Rejected { reason: None } => {
-            anyhow::bail!("factor {factor_id} rejected: the secrets daemon gave no reason")
         }
     }
     Ok(progress)
@@ -106,10 +102,10 @@ async fn remaining_factors(
     profile: &TrustProfileName,
 ) -> anyhow::Result<Vec<AuthFactorId>> {
     let request = SecretsRequest::VaultAuthQuery {
-        profile: TrustProfileName::try_from(profile)?,
+        profile: profile.try_clone()?,
     };
     let reply = rpc(client, request, SecurityLevel::SecretsOnly).await?;
-    sesame_auth::v1::remaining_factors(reply).with_context(|| format!("vault '{profile}'"))
+    sesame_auth::v1::remaining_factors(&reply).with_context(|| format!("vault '{profile}'"))
 }
 
 /// Unlock one vault: every factor it still requires, the non-interactive
@@ -179,7 +175,7 @@ pub(crate) async fn cmd_lock(
     profile: Option<TrustProfileName>,
 ) -> anyhow::Result<()> {
     let client = bus.joined().await?;
-    match rpc(
+    match &*rpc(
         client,
         SecretsRequest::Lock { profile },
         SecurityLevel::SecretsOnly,
@@ -193,7 +189,7 @@ pub(crate) async fn cmd_lock(
             if profiles_locked.is_empty() {
                 println!("{}", "All vaults locked. Key material zeroized.".green());
             } else {
-                for p in &profiles_locked {
+                for p in profiles_locked {
                     println!(
                         "{}",
                         format!("Vault '{p}' locked. Key material zeroized.").green()
@@ -203,6 +199,6 @@ pub(crate) async fn cmd_lock(
             Ok(())
         }
         Reply::Lock { success: false, .. } => anyhow::bail!("lock failed"),
-        other => Err(unexpected(&other)),
+        other => Err(unexpected(other)),
     }
 }

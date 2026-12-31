@@ -36,8 +36,10 @@
 //! ([`Search::defer_commit`]), so a commit acts on the latest matches,
 //! never on rows a later answer replaces.
 
+use dcbor::{TryClone, TryReserveError};
 use sesame_fuzzy::v1::{Entry, Field, Index, RankKey, Standing, Tier};
-use sesame_types::v1::{AppStanding, LaunchResult, MatchRank, Reply};
+use sesame_types::v1::exact::identifier::{Identifier, Text};
+use sesame_types::v1::{LaunchResult, MatchRank, Reply};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -58,7 +60,7 @@ const TITLE_FIELD: usize = 1;
 /// usage ranks it), and the app name and title its row shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchWindow {
-    pub app_id: String,
+    pub app_id: Identifier,
     pub app: String,
     pub title: String,
 }
@@ -99,15 +101,15 @@ pub enum Completion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
     Window(usize),
-    Launch(String),
+    Launch(Identifier),
 }
 
 /// A picker entry with byte ranges resolved against its original name.
 #[derive(Debug, Clone)]
 pub struct Launch {
-    pub entry_id: String,
-    name: String,
-    pub window_app_ids: Vec<String>,
+    pub entry_id: Identifier,
+    name: Text,
+    pub window_app_ids: Vec<Identifier>,
     name_matches: Vec<Range<usize>>,
     rank: MatchRank,
 }
@@ -115,7 +117,7 @@ pub struct Launch {
 impl Launch {
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     #[must_use]
@@ -127,27 +129,36 @@ impl Launch {
 #[derive(Debug)]
 pub enum QueryError {
     WrongReply,
-    Storage(std::collections::TryReserveError),
+    Storage(TryReserveError),
+}
+
+impl From<TryReserveError> for QueryError {
+    fn from(refused: TryReserveError) -> Self {
+        Self::Storage(refused)
+    }
 }
 
 fn query_rows<T>(count: usize) -> Result<Vec<T>, QueryError> {
     let mut rows = Vec::new();
-    rows.try_reserve_exact(count).map_err(QueryError::Storage)?;
+    rows.try_reserve_exact(count)?;
     Ok(rows)
 }
 
-impl TryFrom<LaunchResult> for Launch {
+impl TryFrom<&LaunchResult> for Launch {
     type Error = QueryError;
 
-    fn try_from(result: LaunchResult) -> Result<Self, Self::Error> {
+    fn try_from(result: &LaunchResult) -> Result<Self, Self::Error> {
         let mut name_matches = query_rows(result.name_matches.len())?;
-        for span in result.name_matches {
-            name_matches.push(span.in_name(&result.name).ok_or(QueryError::WrongReply)?);
+        for span in &result.name_matches {
+            name_matches.push(
+                span.in_name(result.name.as_str())
+                    .ok_or(QueryError::WrongReply)?,
+            );
         }
         Ok(Self {
-            entry_id: result.entry_id,
-            name: result.name,
-            window_app_ids: result.window_app_ids,
+            entry_id: result.entry_id.try_clone()?,
+            name: result.name.try_clone()?,
+            window_app_ids: result.window_app_ids.try_clone()?,
             name_matches,
             rank: result.rank,
         })
@@ -165,7 +176,7 @@ pub struct LaunchMatches {
     total: usize,
     /// The standing of the application of each window app id asked that
     /// resolves to one.
-    standings: Vec<AppStanding>,
+    standings: Vec<(Identifier, Standing)>,
 }
 
 impl LaunchMatches {
@@ -175,15 +186,15 @@ impl LaunchMatches {
     }
 }
 
-impl TryFrom<Reply> for LaunchMatches {
+impl TryFrom<&Reply> for LaunchMatches {
     type Error = QueryError;
 
-    fn try_from(reply: Reply) -> Result<Self, Self::Error> {
+    fn try_from(reply: &Reply) -> Result<Self, Self::Error> {
         let Reply::LaunchQuery {
             results,
             matched,
             total,
-            standings,
+            standings: answered,
         } = reply
         else {
             return Err(QueryError::WrongReply);
@@ -192,10 +203,21 @@ impl TryFrom<Reply> for LaunchMatches {
         for result in results {
             launches.push(Launch::try_from(result)?);
         }
+        let mut standings = query_rows(answered.len())?;
+        for standing in answered {
+            standings.push((
+                standing.app_id.try_clone()?,
+                Standing {
+                    pinned: false,
+                    chosen: f64::from(standing.chosen),
+                    frecency: f64::from(standing.frecency),
+                },
+            ));
+        }
         Ok(Self {
             results: launches,
-            matched: usize::try_from(matched).map_err(|_| QueryError::WrongReply)?,
-            total: usize::try_from(total).map_err(|_| QueryError::WrongReply)?,
+            matched: usize::try_from(*matched).map_err(|_| QueryError::WrongReply)?,
+            total: usize::try_from(*total).map_err(|_| QueryError::WrongReply)?,
             standings,
         })
     }
@@ -251,7 +273,7 @@ pub struct Search {
     /// Each window's app name and title, in the picker's order.
     windows: Vec<Entry>,
     /// Each window's app id, in the picker's order.
-    app_ids: Vec<String>,
+    app_ids: Vec<Identifier>,
     pins: Pins,
     query: String,
     /// The serial of the latest launch query asked.
@@ -259,7 +281,7 @@ pub struct Search {
     /// Whether the latest query, not blank, awaits its answer.
     awaiting: bool,
     /// The standing of each window app id for the query, as answered.
-    standings: HashMap<String, Standing>,
+    standings: HashMap<Identifier, Standing>,
     /// The launches answered, for the query or, while a query extending it
     /// awaits its answer, for the previous one.
     launches: Vec<Launch>,
@@ -335,8 +357,8 @@ impl Search {
     /// The windows' app ids, each once, in the picker's order: whose
     /// standings a launch query asks for.
     #[must_use]
-    pub fn window_app_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
+    pub fn window_app_ids(&self) -> Vec<Identifier> {
+        let mut ids: Vec<Identifier> = Vec::new();
         for id in &self.app_ids {
             if !ids.contains(id) {
                 ids.push(id.clone());
@@ -407,10 +429,10 @@ impl Search {
     fn windows_of(&self, launch: &Launch) -> Vec<usize> {
         (0..self.app_ids.len())
             .filter(|&index| {
-                launch
-                    .window_app_ids
-                    .iter()
-                    .any(|id| id.eq_ignore_ascii_case(&self.app_ids[index]))
+                launch.window_app_ids.iter().any(|id| {
+                    id.as_str()
+                        .eq_ignore_ascii_case(self.app_ids[index].as_str())
+                })
             })
             .collect()
     }
@@ -436,9 +458,12 @@ impl Search {
                 })
                 .collect();
             launches.sort_by_key(|&at| {
-                !self
-                    .pins
-                    .covers(self.launches[at].window_app_ids.iter().map(String::as_str))
+                !self.pins.covers(
+                    self.launches[at]
+                        .window_app_ids
+                        .iter()
+                        .map(Identifier::as_str),
+                )
             });
             self.rows = windows
                 .into_iter()
@@ -461,7 +486,7 @@ impl Search {
         for (at, launch) in self.launches.iter().enumerate() {
             let pinned = self
                 .pins
-                .covers(launch.window_app_ids.iter().map(String::as_str));
+                .covers(launch.window_app_ids.iter().map(Identifier::as_str));
             let key = launch_key(&launch.rank, pinned);
             let open = self.windows_of(launch);
             if open.is_empty() {
@@ -517,20 +542,7 @@ impl Search {
             self.launches_total = answer.total;
             self.launches = answer.results;
             self.launches_matched = answer.matched.max(self.launches.len());
-            self.standings = answer
-                .standings
-                .into_iter()
-                .map(|standing| {
-                    (
-                        standing.app_id,
-                        Standing {
-                            pinned: false,
-                            chosen: f64::from(standing.chosen),
-                            frecency: f64::from(standing.frecency),
-                        },
-                    )
-                })
-                .collect();
+            self.standings = answer.standings.into_iter().collect();
         } else {
             self.launches.clear();
             self.launches_matched = 0;
@@ -616,8 +628,8 @@ impl Search {
 
     /// The app id of the window at `index` among the snapshot's windows.
     #[must_use]
-    pub fn window_app_id(&self, index: usize) -> Option<&str> {
-        self.app_ids.get(index).map(String::as_str)
+    pub fn window_app_id(&self, index: usize) -> Option<&Identifier> {
+        self.app_ids.get(index)
     }
 
     /// The name the top row is known by: its app name for a window, its
@@ -658,13 +670,10 @@ impl Search {
     /// The application the selected row is, as the launcher resolves
     /// it: a window's app id, an application's entry id.
     #[must_use]
-    pub fn selected_app(&self) -> Option<&str> {
+    pub fn selected_app(&self) -> Option<&Identifier> {
         match self.rows.get(self.selection)? {
             Found::Window { index, .. } => self.window_app_id(*index),
-            Found::Launch(at) => self
-                .launches
-                .get(*at)
-                .map(|launch| launch.entry_id.as_str()),
+            Found::Launch(at) => self.launches.get(*at).map(|launch| &launch.entry_id),
         }
     }
 
@@ -714,10 +723,15 @@ impl Search {
 )]
 mod tests {
     use super::*;
+    use sesame_types::v1::AppStanding;
+
+    fn identifier(text: &str) -> Identifier {
+        Identifier::new(text).unwrap()
+    }
 
     fn window(app_id: &str, app: &str, title: &str) -> SearchWindow {
         SearchWindow {
-            app_id: app_id.to_owned(),
+            app_id: identifier(app_id),
             app: app.to_owned(),
             title: title.to_owned(),
         }
@@ -743,20 +757,20 @@ mod tests {
 
     fn launch(id: &str, name: &str) -> LaunchResult {
         LaunchResult {
-            entry_id: id.into(),
+            entry_id: identifier(id),
             name: name.into(),
             generic_name: None,
             comment: None,
             icon: None,
             actions: Vec::new(),
-            window_app_ids: vec![id.into()],
+            window_app_ids: vec![identifier(id)],
             name_matches: vec![sesame_types::v1::NameMatch::try_from(0..2).unwrap()],
             rank: rank(Tier::Prefix, 1.0),
         }
     }
 
     fn matches(results: Vec<LaunchResult>, matched: u32, total: u32) -> LaunchMatches {
-        LaunchMatches::try_from(Reply::LaunchQuery {
+        LaunchMatches::try_from(&Reply::LaunchQuery {
             results,
             matched,
             total,
@@ -776,22 +790,26 @@ mod tests {
                 results: vec![launch("files", "Files"), second],
                 matched: 2,
                 total: 40,
-                standings: vec![standing("files", 1.0, 0.5)],
+                standings: vec![AppStanding {
+                    app_id: identifier("files"),
+                    chosen: 1.0_f64.try_into().unwrap(),
+                    frecency: sesame_types::v1::PerMille::from_fraction(0.5).unwrap(),
+                }],
             }
         };
         for range in [0..1, 1..2, 0..6] {
             assert!(matches!(
-                LaunchMatches::try_from(reply(range)),
+                LaunchMatches::try_from(&reply(range)),
                 Err(QueryError::WrongReply)
             ));
         }
         assert!(matches!(
-            LaunchMatches::try_from(Reply::LaunchChoice { recorded: true }),
+            LaunchMatches::try_from(&Reply::LaunchChoice { recorded: true }),
             Err(QueryError::WrongReply)
         ));
-        let admitted = LaunchMatches::try_from(reply(0..2)).unwrap();
+        let admitted = LaunchMatches::try_from(&reply(0..2)).unwrap();
         assert_eq!(admitted.results.len(), 2);
-        assert_eq!(admitted.standing_count(), 1);
+        assert_eq!(admitted.standings, [standing("files", 1.0, 0.5)]);
         let last = admitted.results.last().unwrap();
         assert_eq!(last.name_matches(), &[0..2]);
         assert_eq!(last.name().get(0..2), Some("É"));
@@ -809,12 +827,13 @@ mod tests {
         ));
     }
 
-    fn standing(app_id: &str, chosen: f64, frecency: f64) -> AppStanding {
-        AppStanding {
-            app_id: app_id.to_owned(),
-            chosen: chosen.try_into().unwrap(),
-            frecency: sesame_types::v1::PerMille::from_fraction(frecency).unwrap(),
-        }
+    fn standing(app_id: &str, chosen: f64, frecency: f64) -> (Identifier, Standing) {
+        let standing = Standing {
+            pinned: false,
+            chosen,
+            frecency,
+        };
+        (identifier(app_id), standing)
     }
 
     fn new_search(windows: &[SearchWindow]) -> Search {
@@ -841,7 +860,7 @@ mod tests {
         assert!(!search.is_awaiting(), "a blank query awaits nothing");
         assert_eq!(
             search.window_app_ids(),
-            ["firefox", "com.mitchellh.ghostty"],
+            ["firefox", "com.mitchellh.ghostty"].map(identifier),
             "each app id once"
         );
         let used = |id: &str, name: &str| LaunchResult {
@@ -901,8 +920,9 @@ mod tests {
             panic!("a window row");
         };
         assert_eq!((index, title), (2, vec![0..4]));
-        assert_eq!(search.window_app_id(2), Some("firefox"));
-        assert_eq!(search.selected_app(), Some("firefox"));
+        let firefox = identifier("firefox");
+        assert_eq!(search.window_app_id(2), Some(&firefox));
+        assert_eq!(search.selected_app(), Some(&firefox));
         assert_eq!(
             search.completion(),
             Some(Completion::Name("Firefox".into())),
@@ -953,7 +973,11 @@ mod tests {
             "prefix matches of a name above a prefix match of a title"
         );
         assert_eq!(search.completion(), Some(Completion::Tail("ks".into())));
-        assert_eq!(search.selected_app(), Some("disks"), "an entry id");
+        assert_eq!(
+            search.selected_app(),
+            Some(&identifier("disks")),
+            "an entry id"
+        );
     }
 
     /// An open application is reached as its windows, ranked by the better
@@ -1080,7 +1104,7 @@ mod tests {
         );
         let last = search.len() - 1;
         search.select(last);
-        assert_eq!(search.item(last), Some(Item::Launch("fx".into())));
+        assert_eq!(search.item(last), Some(Item::Launch(identifier("fx"))));
         assert!(search.answer(2, Some(matches(Vec::new(), 0, 40))));
         assert_eq!(search.selection(), search.len() - 1, "the last row");
     }

@@ -19,7 +19,9 @@ use sesame_storage_backend::v1::specification::OwnerAccount;
 use sesame_storage_types::v1::outcome::DeferralReason;
 use sesame_storage_types::v1::policy::ConflictResolution;
 use sesame_storage_types::v1::scope::AccountName;
+use sesame_storage_types::v1::specification::PermissionMode;
 use sesame_storage_types::v1::state::StorageAvailability;
+use uuid::Uuid;
 
 use super::super::boot::{LaunchctlError, ServiceRegistration};
 use super::super::condition::VolumeRef;
@@ -86,7 +88,7 @@ struct Host {
     /// Synthetic directories that exist at the root.
     directories: BTreeSet<String>,
     /// Owner and mode of each mounted volume's root.
-    roots: BTreeMap<Uuid, (u32, u32, u32)>,
+    roots: BTreeMap<Uuid, (u32, u32, PermissionMode)>,
     services: BTreeSet<String>,
     created: u32,
     bootouts: u32,
@@ -100,6 +102,10 @@ struct Mac {
     host: Arc<Mutex<Host>>,
     /// Where the test keeps `synthetic.conf`, which `apfs.util` reads.
     configuration: PathBuf,
+}
+
+fn mode(bits: u32) -> PermissionMode {
+    PermissionMode::new(bits).unwrap()
 }
 
 fn refused(subcommand: &'static str, stderr: impl Into<String>) -> DiskUtilError {
@@ -333,12 +339,12 @@ impl Native for Mac {
         self.with(|host| host.directories.contains(name))
     }
 
-    fn root_node(&self, mount_point: &Path) -> Result<RootNode, BackendError> {
+    fn root_node(&self, mount_point: &Path) -> Result<Node, BackendError> {
         self.with(|host| {
-            let directory = |(uid, gid, mode)| RootNode::Directory { uid, gid, mode };
+            let directory = |(uid, gid, mode)| Node::Directory { uid, gid, mode };
             // A volume's root is root's until it is given away; so is the
             // synthetic directory under it.
-            let unowned = (0, 0, 0o755);
+            let unowned = (0, 0, mode(0o755));
             if let Some(volume) = host.mounts.get(mount_point) {
                 return Ok(directory(*host.roots.get(volume).unwrap_or(&unowned)));
             }
@@ -347,7 +353,7 @@ impl Native for Mac {
                 if name.is_some_and(|name| host.directories.contains(name)) {
                     directory(unowned)
                 } else {
-                    RootNode::Absent
+                    Node::Absent
                 },
             )
         })
@@ -358,7 +364,7 @@ impl Native for Mac {
         mount_point: &Path,
         uid: u32,
         gid: u32,
-        mode: u32,
+        mode: PermissionMode,
     ) -> Result<(), BackendError> {
         self.with(|host| {
             let volume = *host
@@ -520,6 +526,27 @@ fn mount_point_must_be_a_single_root_component() {
     assert!(at("/workspace").is_ok());
     assert!(at("/mnt/workspace").is_err());
     assert!(at("workspace").is_err());
+    // One component that is no name: nothing could be stated over it.
+    assert!(at("/work\nspace").is_err());
+}
+
+/// What a host reports under the nil UUID is no volume: the mount point is
+/// occupied by a filesystem without identity, and nothing is planned.
+#[test]
+fn a_mount_that_reports_the_nil_identity_is_unidentified_and_never_planned_against() {
+    let f = fixture();
+    f.mac.with(|host| {
+        host.directories.insert("workspace".into());
+        host.mounts.insert(PathBuf::from("/workspace"), Uuid::nil());
+    });
+    let (_, evidence) = f.backend.inspect(&f.spec).unwrap();
+    assert_eq!(evidence.mount, MountEvidence::Unidentified);
+    let error = f
+        .backend
+        .derive_plan(&f.spec, &evidence)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("reports no volume UUID"), "{error}");
 }
 
 #[test]
@@ -541,7 +568,7 @@ fn the_backend_holds_its_contract_from_a_host_with_no_volume_and_when_establishe
         assert_eq!(host.mounts.get(Path::new("/workspace")), Some(&volume));
         assert_eq!(
             host.roots.get(&volume),
-            Some(&(OWNER.uid, OWNER.gid, 0o755))
+            Some(&(OWNER.uid, OWNER.gid, mode(0o755)))
         );
         assert!(host.services.contains(MOUNTER_LAUNCHD_LABEL));
         assert!(host.volumes.iter().all(|listed| listed.ownership));
@@ -565,7 +592,7 @@ fn an_action_of_a_creating_plan_has_no_volume_until_its_creation_is_established(
     let f = fixture();
     let rename = MacOsAction::RenameVolume {
         volume: VolumeRef::Established,
-        name: "Workspace".into(),
+        name: Name::new("Workspace").unwrap(),
     };
     let error = f
         .backend
@@ -674,7 +701,12 @@ fn a_mounted_volume_is_not_deleted() {
     let volume = f.workspace_volume();
     let error = f
         .backend
-        .apply_action(&MacOsAction::DeleteVolume { volume }, None)
+        .apply_action(
+            &MacOsAction::DeleteVolume {
+                volume: ResourceUuid::new(volume).unwrap(),
+            },
+            None,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("mounted at /workspace"), "{error}");
@@ -773,6 +805,16 @@ fn an_enrollment_for_another_mount_point_is_refused_and_left_as_it_is() {
     let error = f.backend.inspect(&f.spec).unwrap_err().to_string();
     assert!(error.contains("/elsewhere"), "{error}");
     assert_eq!(f.enrollment.now(), Some(elsewhere));
+}
+
+/// A mode's domain holds the set-ID and sticky bits a host can report; a
+/// specification that asks for one is refused before the host is read.
+#[test]
+fn a_requested_mode_with_set_id_or_sticky_bits_is_refused_before_anything_is_inspected() {
+    let mut f = fixture();
+    f.spec.root_mode = mode(0o1755);
+    let error = f.backend.inspect(&f.spec).unwrap_err().to_string();
+    assert!(error.contains("set-ID or sticky bits"), "{error}");
 }
 
 #[test]

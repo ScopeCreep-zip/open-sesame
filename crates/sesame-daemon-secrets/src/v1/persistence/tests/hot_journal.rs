@@ -52,7 +52,7 @@ fn process_exit_recovers_hot_journal_without_losing_admission() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let journal = path.join("operations/lifecycle.db-journal");
+    let journal = path.join("operations/transitions.db-journal");
     let bytes = fs::read(&journal).unwrap();
     assert_eq!(
         &bytes[..8],
@@ -72,7 +72,7 @@ fn process_exit_recovers_hot_journal_without_losing_admission() {
 }
 
 fn leave_hot_journal(path: &Path) -> ! {
-    let connection = rusqlite::Connection::open(path.join("operations/lifecycle.db")).unwrap();
+    let connection = rusqlite::Connection::open(path.join("operations/transitions.db")).unwrap();
     // A tiny cache forces dirty pages to spill before COMMIT. SQLite must sync
     // the rollback journal first; process exit bypasses Rust/SQLite rollback.
     connection

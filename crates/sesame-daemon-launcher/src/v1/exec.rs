@@ -32,7 +32,8 @@
 //! is not is refused, never passed on altered.
 
 use freedesktop_desktop_entry::DesktopEntry;
-use sesame_types::v1::{ExecError, LaunchDenial};
+use sesame_types::v1::exact::identifier::{Identifier, Text};
+use sesame_types::v1::{ExecError, HelperReport, LaunchDenial};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -41,7 +42,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub argv: Vec<String>,
-    pub uris: Vec<String>,
+    pub uris: Vec<Text>,
 }
 
 /// Whether `entry` declares desktop action `action` (`Actions=`): the
@@ -86,17 +87,17 @@ pub fn program(exec: &str) -> Option<String> {
 ///   local path, where the command line takes local paths (`%f`, `%F`).
 pub fn invocations(
     entry: &DesktopEntry,
-    action: Option<&str>,
-    uris: &[String],
-    launch_args: &[String],
+    action: Option<&Identifier>,
+    uris: &[Text],
+    launch_args: &[Text],
     locales: &[String],
 ) -> Result<Vec<Invocation>, LaunchDenial> {
     let exec = match action {
         Some(action) => entry
-            .action_exec(action)
-            .filter(|_| declares_action(entry, action))
+            .action_exec(action.as_str())
+            .filter(|_| declares_action(entry, action.as_str()))
             .ok_or_else(|| LaunchDenial::ActionNotFound {
-                action: action.to_owned(),
+                action: action.clone(),
             })?,
         None => entry.exec().ok_or_else(|| invalid(ExecError::Missing))?,
     };
@@ -112,7 +113,7 @@ pub fn invocations(
     if !uris.is_empty() && !takes_list && !takes_one {
         words.push(vec![Piece::Code('f')]);
     }
-    let batches: Vec<Vec<String>> = if uris.is_empty() || takes_list {
+    let batches: Vec<Vec<Text>> = if uris.is_empty() || takes_list {
         vec![uris.to_vec()]
     } else {
         uris.iter().map(|uri| vec![uri.clone()]).collect()
@@ -137,7 +138,7 @@ pub fn invocations(
             if program.contains('=') {
                 return Err(invalid(ExecError::Assignment));
             }
-            argv.extend(launch_args.iter().cloned());
+            argv.extend(launch_args.iter().map(|arg| arg.as_str().to_owned()));
             if argv.iter().any(|arg| arg.contains('\0')) {
                 return Err(invalid(ExecError::Nul));
             }
@@ -152,16 +153,19 @@ pub fn invocations(
 ///
 /// # Errors
 ///
-/// [`LaunchDenial::ProgramNotFound`] when no such file exists;
-/// [`LaunchDenial::ProgramNotExecutable`] when the file it names, or the
+/// [`HelperReport::ProgramNotFound`] when no such file exists;
+/// [`HelperReport::ProgramNotExecutable`] when the file it names, or the
 /// only one the search path holds, is one this process may not execute.
 pub fn find_program(
     program: &str,
     search_path: Option<&OsStr>,
     working_dir: Option<&Path>,
-) -> Result<PathBuf, LaunchDenial> {
-    let not_found = || LaunchDenial::ProgramNotFound {
-        program: program.to_owned(),
+) -> Result<PathBuf, HelperReport> {
+    let not_found = || HelperReport::ProgramNotFound {
+        program: program.into(),
+    };
+    let not_executable = |path: &Path| HelperReport::ProgramNotExecutable {
+        path: path.to_string_lossy().into_owned().into(),
     };
     if program.contains('/') {
         let path = Path::new(program);
@@ -172,13 +176,11 @@ pub fn find_program(
         };
         return match executable(&path) {
             Some(true) => Ok(path),
-            Some(false) => Err(LaunchDenial::ProgramNotExecutable {
-                path: path.to_string_lossy().into_owned(),
-            }),
+            Some(false) => Err(not_executable(&path)),
             None => Err(not_found()),
         };
     }
-    let mut not_executable = None;
+    let mut refused = None;
     for dir in search_path
         .map(std::env::split_paths)
         .into_iter()
@@ -189,16 +191,12 @@ pub fn find_program(
         match executable(&candidate) {
             Some(true) => return Ok(candidate),
             Some(false) => {
-                not_executable.get_or_insert(candidate);
+                refused.get_or_insert(candidate);
             }
             None => {}
         }
     }
-    Err(
-        not_executable.map_or_else(not_found, |path| LaunchDenial::ProgramNotExecutable {
-            path: path.to_string_lossy().into_owned(),
-        }),
-    )
+    Err(refused.map_or_else(not_found, |path| not_executable(&path)))
 }
 
 /// Whether this process may execute the file at `path`, by its effective
@@ -290,11 +288,7 @@ struct Values<'a> {
 }
 
 /// The arguments `words` expand to for the files or URLs `uris`.
-fn expand(
-    words: &[Word],
-    uris: &[String],
-    values: &Values<'_>,
-) -> Result<Vec<String>, LaunchDenial> {
+fn expand(words: &[Word], uris: &[Text], values: &Values<'_>) -> Result<Vec<String>, LaunchDenial> {
     let mut argv = Vec::new();
     for word in words {
         if let [Piece::Code('i')] = word.as_slice() {
@@ -305,21 +299,19 @@ fn expand(
         }
         let mut current = String::new();
         let mut written = false;
+        let given = || uris.iter().map(|uri| uri.as_str().to_owned());
         for piece in word {
             let parts: Vec<String> = match piece {
                 Piece::Literal(text) => vec![text.clone()],
                 Piece::Code('f') => uris
                     .first()
-                    .map(|uri| local_path(uri))
+                    .map(local_path)
                     .transpose()?
                     .into_iter()
                     .collect(),
-                Piece::Code('u') => uris.first().cloned().into_iter().collect(),
-                Piece::Code('F') => uris
-                    .iter()
-                    .map(|uri| local_path(uri))
-                    .collect::<Result<_, _>>()?,
-                Piece::Code('U') => uris.to_vec(),
+                Piece::Code('u') => given().take(1).collect(),
+                Piece::Code('F') => uris.iter().map(local_path).collect::<Result<_, _>>()?,
+                Piece::Code('U') => given().collect(),
                 Piece::Code('i') => values.icon.map(str::to_owned).into_iter().collect(),
                 Piece::Code('c') => vec![values.name.clone()],
                 Piece::Code('k') => vec![values.file.to_owned()],
@@ -342,12 +334,12 @@ fn expand(
 
 /// `uri` as `%f` and `%F` pass it: the local path of a `file:` URI
 /// (`sesame_types::v1::file_uri_to_path`), anything else as given.
-fn local_path(uri: &str) -> Result<String, LaunchDenial> {
-    match sesame_types::v1::file_uri_to_path(uri) {
+fn local_path(uri: &Text) -> Result<String, LaunchDenial> {
+    match sesame_types::v1::file_uri_to_path(uri.as_str()) {
         Ok(Some(path)) => Ok(path),
-        Ok(None) => Ok(uri.to_owned()),
+        Ok(None) => Ok(uri.as_str().to_owned()),
         Err(reason) => Err(LaunchDenial::UriInvalid {
-            uri: uri.to_owned(),
+            uri: uri.clone(),
             reason,
         }),
     }
@@ -383,12 +375,15 @@ pub(crate) mod tests {
         action: Option<&str>,
         uris: &[&str],
     ) -> Result<Vec<Vec<String>>, LaunchDenial> {
-        let uris: Vec<String> = uris.iter().map(|&u| u.to_owned()).collect();
+        let uris: Vec<Text> = uris.iter().map(|&uri| uri.into()).collect();
+        let action = action.map(|action| Identifier::new(action).unwrap());
         let locales = ["en_US".to_owned()];
-        Ok(invocations(&entry(fields), action, &uris, &[], &locales)?
-            .into_iter()
-            .map(|invocation| invocation.argv)
-            .collect())
+        Ok(
+            invocations(&entry(fields), action.as_ref(), &uris, &[], &locales)?
+                .into_iter()
+                .map(|invocation| invocation.argv)
+                .collect(),
+        )
     }
 
     #[test]
@@ -526,7 +521,7 @@ pub(crate) mod tests {
             assert_eq!(
                 run(fields, Some(action), &[]).unwrap_err(),
                 LaunchDenial::ActionNotFound {
-                    action: action.into()
+                    action: Identifier::new(action).unwrap()
                 },
                 "{action}"
             );
@@ -548,7 +543,7 @@ pub(crate) mod tests {
             run("DBusActivatable=true\n", None, &[]),
             Err(LaunchDenial::ExecInvalid { .. })
         ));
-        let nul = ["a\0b".to_owned()];
+        let nul = ["a\0b".into()];
         assert!(matches!(
             invocations(&entry("Exec=app\n"), None, &[], &nul, &[]),
             Err(LaunchDenial::ExecInvalid { .. })
@@ -583,14 +578,19 @@ pub(crate) mod tests {
         );
         assert_eq!(
             find_program("absent", path, None).unwrap_err(),
-            LaunchDenial::ProgramNotFound {
+            HelperReport::ProgramNotFound {
                 program: "absent".into()
             }
         );
         assert_eq!(
             find_program("plain", path, None).unwrap_err(),
-            LaunchDenial::ProgramNotExecutable {
-                path: tools.path().join("plain").to_string_lossy().into_owned()
+            HelperReport::ProgramNotExecutable {
+                path: tools
+                    .path()
+                    .join("plain")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into()
             }
         );
         assert_eq!(
@@ -600,20 +600,20 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             find_program("./present", None, None),
-            Err(LaunchDenial::ProgramNotFound { .. })
+            Err(HelperReport::ProgramNotFound { .. })
         ));
     }
 
     #[test]
     fn launch_args_follow_every_invocation() {
-        let args = ["--profile".to_owned()];
-        let uris = ["/a".to_owned(), "/b".to_owned()];
+        let args = ["--profile".into()];
+        let uris = ["/a", "/b"].map(Text::from);
         let runs = invocations(&entry("Exec=app %f\n"), None, &uris, &args, &[]).unwrap();
         assert_eq!(runs.len(), 2);
         assert!(
             runs.iter()
                 .all(|run| run.argv.last().unwrap() == "--profile")
         );
-        assert_eq!(runs[1].uris, ["/b"]);
+        assert_eq!(runs[1].uris, uris[1..]);
     }
 }

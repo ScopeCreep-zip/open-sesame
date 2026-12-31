@@ -43,8 +43,13 @@ async fn bounded_retry_delivers_original_receipt_with_one_durable_record() {
     let custodian = CustodyAuthority::from_seed(Zeroizing::new([8; 32]));
     let public = signer.public_key();
     let custody_public = custodian.public_key();
-    let genesis =
-        AuditGenesis::create(AuditHash::Blake3, Uuid::new_v4(), Uuid::new_v4(), &signer).unwrap();
+    let genesis = AuditGenesis::create(
+        AuditHash::Blake3,
+        sesame_types::v1::AuditLogId::new(Uuid::new_v4()).unwrap(),
+        sesame_types::v1::InstallationUuid::from_uuid(Uuid::new_v4()),
+        &signer,
+    )
+    .unwrap();
     let initial = AuditCheckpoint::create(&genesis, 0, genesis.digest(), &signer).unwrap();
     let identity = HistoryIdentity {
         genesis: &genesis,
@@ -52,14 +57,14 @@ async fn bounded_retry_delivers_original_receipt_with_one_durable_record() {
         installation_id: genesis.installation_id,
         authority: &public,
     };
-    let head = AuthenticatedAuditHead::verify(&owner, &io, identity, &initial, "")
+    let head = AuthenticatedAuditHead::verify(&owner, &io, identity, &initial, &[])
         .await
         .unwrap();
     let custody = FileCheckpointCustody::enroll(
         &owner,
         &io,
         tempfile::tempfile().unwrap(),
-        initial.clone(),
+        initial,
         public,
         custodian,
     )
@@ -77,7 +82,7 @@ async fn bounded_retry_delivers_original_receipt_with_one_durable_record() {
             lost: false,
         },
         SigningHistory {
-            genesis: genesis.clone(),
+            genesis,
             authority: signer,
             agent: None,
         },
@@ -103,9 +108,9 @@ async fn bounded_retry_delivers_original_receipt_with_one_durable_record() {
     assert!(
         matches!(entry.action, AuditAction::ProfileActivated { target: retained, duration_ms: 17 } if retained == target)
     );
-    let bytes = std::fs::read_to_string(records.path()).unwrap();
-    assert_eq!(bytes.lines().count(), 1);
-    assert_eq!(serde_json::to_string(entry).unwrap(), bytes.trim_end());
+    // The log holds one record, the one the receipt carries.
+    let bytes = std::fs::read(records.path()).unwrap();
+    assert_eq!(receipt.proof().record.stored().unwrap().stored(), bytes);
     assert_eq!(writer.sequence(), 1);
     assert!(writer.reconcile_checkpoint(&io).await.unwrap().is_none());
 }

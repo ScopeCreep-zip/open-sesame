@@ -617,10 +617,32 @@ struct Site {
 }
 
 enum Boundary {
+    /// A function of a format owner.
     Codec,
-    Inspect(Receiver),
+    /// One of the scope's own calls, where the receiver is a scope.
+    Scoped(Receiver),
     Record(Receiver, Option<(String, usize)>),
     Exchange,
+}
+
+/// The codec calls a scope runs to completion. Each has an `_async` form that
+/// yields between slices, which is no site.
+fn runs_to_completion(method: &str) -> bool {
+    matches!(method, "inspect" | "decode" | "hold")
+}
+
+/// The functions of the two format owners that run the codec to completion.
+/// What a transport or a protocol builds on them, or on a scope's own calls,
+/// is reached through the call graph and named nowhere here.
+fn format_owner_call(module: &str, function: &str) -> bool {
+    match module {
+        "exact" => {
+            (function.starts_with("encode") && !function.ends_with("_async"))
+                || function == "commitment"
+        }
+        "archive" => matches!(function, "decode" | "string_fields"),
+        _ => false,
+    }
 }
 
 impl Calls {
@@ -1145,7 +1167,7 @@ impl Calls {
             |ty: &Name| payloads.contains(ty) || !custody.resolve(ty).is_disjoint(payloads);
         for site in &self.sites {
             let mut takes_limit = site.takes_limit;
-            if let Boundary::Inspect(receiver) = &site.boundary
+            if let Boundary::Scoped(receiver) = &site.boundary
                 && !receiver.is_type(self, custody, &SCOPE)
             {
                 continue;
@@ -1174,7 +1196,7 @@ impl Calls {
         let reached = self.witnesses(custody, &sites, diagnostics);
         for (site, takes_limit) in sites {
             let required = match site.boundary {
-                Boundary::Inspect(_) => None,
+                Boundary::Scoped(_) => None,
                 Boundary::Exchange => Some(RPC.as_slice()),
                 Boundary::Codec if !takes_limit => None,
                 Boundary::Codec | Boundary::Record(..) => Some(SCOPE.as_slice()),
@@ -1503,24 +1525,50 @@ impl Checker<'_> {
 
     pub(super) fn callback(&mut self, call: &syn::ExprMethodCall, binding: &syn::Pat) -> Context {
         let receiver = self.receiver(&call.receiver);
-        let previous = std::mem::take(&mut self.codec);
-        self.codec.bindings.clone_from(&previous.bindings);
-        self.codec.generics.clone_from(&previous.generics);
+        let previous = self.detached();
         self.bind(binding, &receiver);
-        if let Some(caller) = &previous.caller {
-            let mut callback = caller.clone();
-            let calls = &mut self.custody.calls;
-            callback.push(format!("<run callback {}>", calls.callbacks.len()));
-            calls.functions.insert(callback.clone());
-            calls.callbacks.push((
+        if let (Some(caller), Some(callback)) = (&previous.caller, &self.codec.caller) {
+            self.custody.calls.callbacks.push((
                 caller.clone(),
                 previous.asynchronous,
                 receiver,
                 callback.clone(),
             ));
+        }
+        previous
+    }
+
+    /// Enter a closure that does not run in its caller's task. It keeps the
+    /// caller's bindings and has no incoming edge of its own.
+    pub(super) fn detached(&mut self) -> Context {
+        let previous = std::mem::take(&mut self.codec);
+        self.codec.bindings.clone_from(&previous.bindings);
+        self.codec.generics.clone_from(&previous.generics);
+        if let Some(caller) = &previous.caller {
+            let functions = &mut self.custody.calls.functions;
+            let mut callback = caller.clone();
+            callback.push(format!("<callback {}>", functions.len()));
+            functions.insert(callback.clone());
             self.codec.caller = Some(callback);
         }
         previous
+    }
+
+    /// The closure handed to Tokio's blocking pool: it holds a thread kept
+    /// for that, never a worker.
+    pub(super) fn blocking_closure<'a>(
+        &self,
+        call: &'a syn::ExprCall,
+    ) -> Option<&'a syn::ExprClosure> {
+        let syn::Expr::Path(path) = &*call.func else {
+            return None;
+        };
+        let syn::Expr::Closure(work) = call.args.first()? else {
+            return None;
+        };
+        (self.resolve(&path.path) == ["tokio", "task", "spawn_blocking"]
+            && work.asyncness.is_none())
+        .then_some(work)
     }
 
     fn qualified(&self, path: &syn::Path) -> Name {
@@ -2062,9 +2110,12 @@ impl Checker<'_> {
                 line,
             });
         }
-        if method == "inspect" && call.args.len() == 2 {
-            self.codec_site(call.method.span(), Boundary::Inspect(receiver), None, false);
-        } else if matches!(method.as_str(), "encode" | "decode") {
+        if runs_to_completion(&method) {
+            let boundary = Boundary::Scoped(receiver.clone());
+            self.codec_site(call.method.span(), boundary, None, false);
+        }
+        // `decode` is a scope's call and a record's: the receiver decides.
+        if matches!(method.as_str(), "encode" | "decode") {
             self.codec_site(
                 call.method.span(),
                 Boundary::Record(receiver, Some((method.clone(), call.args.len()))),
@@ -2148,30 +2199,6 @@ impl Checker<'_> {
         let [.., module, method] = resolved.as_slice() else {
             return;
         };
-        let bus = module == "wire"
-            && matches!(
-                method.as_str(),
-                "encode"
-                    | "encode_with_limit"
-                    | "carried"
-                    | "reply"
-                    | "event"
-                    | "request"
-                    | "publication"
-            );
-        let codec = matches!(module.as_str(), "archive" | "exact" | "record")
-            && (method.starts_with("encode")
-                || method.starts_with("decode")
-                || matches!(
-                    method.as_str(),
-                    "write"
-                        | "frame"
-                        | "commitment"
-                        | "versioned"
-                        | "stored"
-                        | "read"
-                        | "string_fields"
-                ));
         let protocol = matches!(resolved.as_slice(),
             [root, generation, operation] if root == "sesame_storage_protocol"
                 && generation == "v1"
@@ -2183,50 +2210,27 @@ impl Checker<'_> {
             let receiver = self.receiver(&call.args[0]);
             self.check_grant(&receiver, &segment.ident, &call.args[1]);
         }
-        if !codec && !bus {
-            if protocol {
-                self.codec_site(span, Boundary::Exchange, call.args.first(), false);
-            } else if method == "inspect" && call.args.len() == 3 {
-                target.pop();
-                self.codec_site(
-                    span,
-                    Boundary::Inspect(Receiver::direct(target)),
-                    None,
-                    false,
-                );
-            } else if matches!(method.as_str(), "decode" | "encode") {
-                target.pop();
-                self.codec_site(
-                    span,
-                    Boundary::Record(Receiver::direct(target), None),
-                    call.args.first(),
-                    false,
-                );
-            }
+        if format_owner_call(module, method) {
+            // The binary codec's scope comes first and holds the ceiling. An
+            // allowance in any place, a constant, a conversion or a
+            // parameter, leaves no scope there.
+            let takes_limit = module == "exact" && call.args.len() >= 2;
+            self.codec_site(span, Boundary::Codec, call.args.first(), takes_limit);
             return;
         }
-        // The old call shapes take an allowance in the second position.
-        // Its expression may itself be a constant, conversion or parameter.
-        let takes_limit = matches!(
-            (module.as_str(), method.as_str()),
-            (
-                "archive",
-                "encode_public" | "encode_pretty" | "encode_guarded" | "commitment"
-            ) | (
-                "exact",
-                "encode_bounded"
-                    | "encode_guarded_bounded"
-                    | "encode_bounded_with_suffix"
-                    | "encode_guarded_with_suffix"
-            ) | ("record", "read" | "encode" | "decode")
-                | ("wire", "encode_with_limit")
-        );
-        self.codec_site(
-            span,
-            Boundary::Codec,
-            call.args.first(),
-            takes_limit && call.args.len() >= 2,
-        );
+        if protocol {
+            self.codec_site(span, Boundary::Exchange, call.args.first(), false);
+            return;
+        }
+        target.pop();
+        let owner = Receiver::direct(target);
+        if runs_to_completion(method) {
+            self.codec_site(span, Boundary::Scoped(owner.clone()), None, false);
+        }
+        if matches!(method.as_str(), "decode" | "encode") {
+            let boundary = Boundary::Record(owner, None);
+            self.codec_site(span, boundary, call.args.first(), false);
+        }
     }
 
     pub(super) fn contract_limit(&mut self, item: &syn::ItemImpl) {
