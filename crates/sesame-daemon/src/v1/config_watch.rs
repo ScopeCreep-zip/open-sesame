@@ -13,7 +13,8 @@ pub struct ConfigWatch {
     /// reload, so the watcher thread never blocks on a slow event loop.
     reloads: mpsc::Receiver<()>,
     application: crate::v1::ConfigApplicationState,
-    watcher: ConfigWatcher,
+    /// Held for its thread, which ends when the watch is dropped.
+    _watcher: ConfigWatcher,
     retry: tokio::time::Interval,
 }
 
@@ -56,17 +57,14 @@ impl ConfigWatch {
             }
         }
     }
+
     /// Request and await the same reconciliation used by events and the timer.
     ///
     /// # Errors
     ///
     /// The reconciliation task stops or the on-disk configuration is rejected.
     pub async fn reconcile(&self) -> anyhow::Result<()> {
-        let trigger = self.watcher.trigger();
-        tokio::task::spawn_blocking(move || trigger.reconcile())
-            .await
-            .context("configuration reconciliation task failed")??;
-        Ok(())
+        self.application.reconcile().await
     }
 }
 
@@ -93,9 +91,9 @@ pub fn watch_config(layout: &Layout, initial: Config) -> anyhow::Result<ConfigWa
         ConfigWatcher::with_callback(layout.clone(), initial, Some(Box::new(notify)))
             .context("failed to start config watcher")?;
     Ok(ConfigWatch {
-        application: crate::v1::ConfigApplicationState::new(state, startup),
+        application: crate::v1::ConfigApplicationState::new(state, watcher.trigger(), startup),
         reloads,
-        watcher,
+        _watcher: watcher,
         retry: tokio::time::interval(sesame_config::v1::RECONCILE_INTERVAL),
     })
 }
